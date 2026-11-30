@@ -7,6 +7,8 @@ import zlib from "node:zlib";
 const ROOT = process.cwd();
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const SVG_MAX_BYTES = 64 * 1024;
+const MAX_PNG_DIMENSION = 16384;
+const MAX_DECODED_PNG_BYTES = 64 * 1024 * 1024;
 const EXTERNAL_HREF = /\s(?:href|xlink:href)\s*=\s*(?:(["'])(.*?)\1|([^\s>]+))/gi;
 
 const CRC32_TABLE = (() => {
@@ -146,7 +148,7 @@ function validateScanlineFilters(inflated, width, height, bitDepth, colorType, i
   }
 }
 
-function readAndValidatePng(buf) {
+function readAndValidatePng(buf, checkIhdrDimensions) {
   if (buf.length < 8 || !buf.subarray(0, 8).equals(PNG_SIGNATURE)) {
     return null;
   }
@@ -164,6 +166,8 @@ function readAndValidatePng(buf) {
   let expectedBytes = 0;
   let sawIhdr = false;
   let sawPlte = false;
+  let sawIdat = false;
+  let idatClosed = false;
   let sawIend = false;
   const idatChunks = [];
 
@@ -206,25 +210,58 @@ function readAndValidatePng(buf) {
       if (width === 0 || height === 0) {
         throw new Error(`Invalid PNG dimensions ${width}x${height}`);
       }
+      if (width > MAX_PNG_DIMENSION || height > MAX_PNG_DIMENSION) {
+        throw new Error(`PNG dimensions ${width}x${height} exceed maximum ${MAX_PNG_DIMENSION}px`);
+      }
       if (compression !== 0 || filter !== 0) {
         throw new Error(`Unsupported PNG compression/filter (${compression}/${filter})`);
       }
-      // Validate IHDR metadata and compute decoded byte budget before decompressing IDAT.
+      // Enforce caller-specific dimension/aspect bounds and hard decoded byte ceiling BEFORE inflating IDAT.
+      if (checkIhdrDimensions) {
+        checkIhdrDimensions(width, height);
+      }
       expectedBytes = expectedDecodedPngBytes(width, height, bitDepth, colorType, interlace);
+      if (!Number.isSafeInteger(expectedBytes) || expectedBytes > MAX_DECODED_PNG_BYTES) {
+        throw new Error(
+          `Decoded PNG byte size ${expectedBytes} exceeds maximum ${MAX_DECODED_PNG_BYTES} bytes`,
+        );
+      }
       sawIhdr = true;
     } else if (type === "IHDR") {
       throw new Error("Duplicate IHDR chunk");
     } else if (type === "PLTE") {
-      if (idatChunks.length > 0) {
+      if (sawPlte) {
+        throw new Error("Duplicate PLTE chunk");
+      }
+      if (sawIdat) {
         throw new Error("PLTE chunk must appear before IDAT");
+      }
+      if (colorType === 0 || colorType === 4) {
+        throw new Error(`PLTE chunk is forbidden for grayscale PNG (colorType=${colorType})`);
       }
       if (length === 0 || length > 768 || length % 3 !== 0) {
         throw new Error(`Invalid PLTE chunk length ${length}`);
       }
+      if (colorType === 3) {
+        const entries = length / 3;
+        const maxEntries = 1 << bitDepth;
+        if (entries > maxEntries) {
+          throw new Error(
+            `PLTE chunk has ${entries} entries, exceeding maximum ${maxEntries} for ${bitDepth}-bit indexed PNG`,
+          );
+        }
+      }
       sawPlte = true;
     } else if (type === "IDAT") {
+      if (idatClosed) {
+        throw new Error("Non-consecutive IDAT chunk");
+      }
+      sawIdat = true;
       idatChunks.push(data);
     } else if (type === "IEND") {
+      if (sawIdat) {
+        idatClosed = true;
+      }
       if (length !== 0) {
         throw new Error(`IEND chunk must have length 0 (got ${length})`);
       }
@@ -232,6 +269,8 @@ function readAndValidatePng(buf) {
       offset = crcEnd;
       chunkCount += 1;
       break;
+    } else if (sawIdat) {
+      idatClosed = true;
     }
 
     offset = crcEnd;
@@ -337,8 +376,8 @@ function readWebpDimensions(buf) {
   throw new Error(`Unsupported WebP chunk "${chunk}"`);
 }
 
-function readImageDimensions(buf) {
-  return readAndValidatePng(buf) ?? readJpegDimensions(buf) ?? readWebpDimensions(buf);
+function readImageDimensions(buf, checkIhdrDimensions) {
+  return readAndValidatePng(buf, checkIhdrDimensions) ?? readJpegDimensions(buf) ?? readWebpDimensions(buf);
 }
 
 function fallbackFindSvgIconProblem(svg) {
@@ -399,6 +438,25 @@ function extractInlineSvg(source) {
   return null;
 }
 
+function assertIconDimensions(width, height) {
+  if (width !== height) {
+    throw new Error(`must be 1:1 square (got ${width}x${height})`);
+  }
+  if (width < 256 || width > 1024) {
+    throw new Error(`dimensions must be between 256x256 and 1024x1024 (got ${width}x${height})`);
+  }
+}
+
+function assertMediaDimensions(width, height) {
+  const ratio = width / height;
+  if (width < 1024) {
+    throw new Error(`width must be >= 1024px (got ${width}x${height})`);
+  }
+  if (ratio < 1.4 || ratio > 1.9) {
+    throw new Error(`aspect ratio must be between 1.4 and 1.9 (got ${ratio.toFixed(3)} for ${width}x${height})`);
+  }
+}
+
 function verifyIconAsset(manifest) {
   const iconRel = manifest.icon;
   if (!isSafeRelativeAssetPath(iconRel) || !/\.png$/i.test(iconRel)) {
@@ -415,7 +473,7 @@ function verifyIconAsset(manifest) {
   const buf = fs.readFileSync(iconPath);
   let dims;
   try {
-    dims = readAndValidatePng(buf);
+    dims = readAndValidatePng(buf, assertIconDimensions);
   } catch (err) {
     fail(`${iconRel}: ${err instanceof Error ? err.message : String(err)}`);
     return;
@@ -426,18 +484,8 @@ function verifyIconAsset(manifest) {
     return;
   }
 
-  if (dims.width !== dims.height) {
-    fail(`${iconRel} must be 1:1 square (got ${dims.width}x${dims.height})`);
-    return;
-  }
-
-  if (dims.width < 256 || dims.width > 1024) {
-    fail(`${iconRel} dimensions must be between 256x256 and 1024x1024 (got ${dims.width}x${dims.height})`);
-    return;
-  }
-
   pass(
-    `${iconRel}: valid PNG ${dims.width}x${dims.height} (${dims.chunkCount} CRC-verified chunks, bounded IDAT + scanline filters verified, ${(buf.length / 1024).toFixed(1)} KiB)`,
+    `${iconRel}: valid PNG ${dims.width}x${dims.height} (${dims.chunkCount} CRC-verified chunks, strict layout + bounded IDAT + scanline filters verified, ${(buf.length / 1024).toFixed(1)} KiB)`,
   );
 }
 
@@ -470,7 +518,10 @@ function verifyMediaAssets(manifest) {
     const buf = fs.readFileSync(mediaPath);
     let dims;
     try {
-      dims = readImageDimensions(buf);
+      dims = readImageDimensions(buf, assertMediaDimensions);
+      if (dims && dims.format !== "png") {
+        assertMediaDimensions(dims.width, dims.height);
+      }
     } catch (err) {
       fail(`${entry}: ${err instanceof Error ? err.message : String(err)}`);
       continue;
@@ -482,18 +533,9 @@ function verifyMediaAssets(manifest) {
     }
 
     const ratio = dims.width / dims.height;
-    if (dims.width < 1024) {
-      fail(`${entry} width must be >= 1024px (got ${dims.width}x${dims.height})`);
-      continue;
-    }
-    if (ratio < 1.4 || ratio > 1.9) {
-      fail(`${entry} aspect ratio must be between 1.4 and 1.9 (got ${ratio.toFixed(3)} for ${dims.width}x${dims.height})`);
-      continue;
-    }
-
     const pngExtra =
       dims.format === "png"
-        ? `${dims.chunkCount} CRC-verified chunks, bounded IDAT + scanline filters verified, `
+        ? `${dims.chunkCount} CRC-verified chunks, strict layout + bounded IDAT + scanline filters verified, `
         : "";
     pass(
       `${entry}: valid ${dims.format.toUpperCase()} ${dims.width}x${dims.height} (ratio ${ratio.toFixed(3)}, ${pngExtra}${(buf.length / 1024).toFixed(1)} KiB)`,

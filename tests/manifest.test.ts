@@ -5,6 +5,8 @@ import zlib from "node:zlib";
 import { describe, expect, it } from "vitest";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const MAX_PNG_DIMENSION = 16384;
+const MAX_DECODED_PNG_BYTES = 64 * 1024 * 1024;
 const PNG_SIGNATURE = Buffer.from([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
 ]);
@@ -213,6 +215,8 @@ function validatePngBuffer(buf: Buffer, label: string): DecodedPngInfo {
   let expectedBytes = 0;
   let sawIhdr = false;
   let sawPlte = false;
+  let sawIdat = false;
+  let idatClosed = false;
   let sawIend = false;
   const idatChunks: Buffer[] = [];
 
@@ -257,12 +261,17 @@ function validatePngBuffer(buf: Buffer, label: string): DecodedPngInfo {
       if (width === 0 || height === 0) {
         throw new Error(`${label}: invalid PNG dimensions ${width}x${height}`);
       }
+      if (width > MAX_PNG_DIMENSION || height > MAX_PNG_DIMENSION) {
+        throw new Error(
+          `${label}: PNG dimensions ${width}x${height} exceed maximum ${MAX_PNG_DIMENSION}px`,
+        );
+      }
       if (compression !== 0 || filter !== 0) {
         throw new Error(
           `${label}: unsupported PNG compression/filter (${compression}/${filter})`,
         );
       }
-      // Validate IHDR colorType, bitDepth, interlace, and decoded byte budget before decompressing IDAT.
+      // Validate IHDR colorType, bitDepth, interlace, and hard decoded byte ceiling BEFORE decompressing IDAT.
       expectedBytes = expectedDecodedPngBytes(
         width,
         height,
@@ -270,20 +279,52 @@ function validatePngBuffer(buf: Buffer, label: string): DecodedPngInfo {
         colorType,
         interlace,
       );
+      if (
+        !Number.isSafeInteger(expectedBytes) ||
+        expectedBytes > MAX_DECODED_PNG_BYTES
+      ) {
+        throw new Error(
+          `${label}: decoded PNG byte size ${expectedBytes} exceeds maximum ${MAX_DECODED_PNG_BYTES} bytes`,
+        );
+      }
       sawIhdr = true;
     } else if (type === "IHDR") {
       throw new Error(`${label}: duplicate IHDR chunk`);
     } else if (type === "PLTE") {
-      if (idatChunks.length > 0) {
+      if (sawPlte) {
+        throw new Error(`${label}: duplicate PLTE chunk`);
+      }
+      if (sawIdat) {
         throw new Error(`${label}: PLTE chunk must appear before IDAT`);
+      }
+      if (colorType === 0 || colorType === 4) {
+        throw new Error(
+          `${label}: PLTE chunk is forbidden for grayscale PNG (colorType=${colorType})`,
+        );
       }
       if (length === 0 || length > 768 || length % 3 !== 0) {
         throw new Error(`${label}: invalid PLTE chunk length ${length}`);
       }
+      if (colorType === 3) {
+        const entries = length / 3;
+        const maxEntries = 1 << bitDepth;
+        if (entries > maxEntries) {
+          throw new Error(
+            `${label}: PLTE chunk has ${entries} entries, exceeding maximum ${maxEntries} for ${bitDepth}-bit indexed PNG`,
+          );
+        }
+      }
       sawPlte = true;
     } else if (type === "IDAT") {
+      if (idatClosed) {
+        throw new Error(`${label}: non-consecutive IDAT chunk`);
+      }
+      sawIdat = true;
       idatChunks.push(data);
     } else if (type === "IEND") {
+      if (sawIdat) {
+        idatClosed = true;
+      }
       if (length !== 0) {
         throw new Error(`${label}: IEND chunk must have length 0`);
       }
@@ -291,6 +332,8 @@ function validatePngBuffer(buf: Buffer, label: string): DecodedPngInfo {
       offset = crcEnd;
       chunkCount += 1;
       break;
+    } else if (sawIdat) {
+      idatClosed = true;
     }
 
     offset = crcEnd;
@@ -581,5 +624,73 @@ describe("assets PNG integrity, CRC32, IDAT decode, filters, and dimensions", ()
     expect(() => validatePngBuffer(badFilterPng, "bad-filter.png")).toThrow(
       /invalid PNG scanline filter byte 5/i,
     );
+
+    // Duplicate PLTE chunk must be rejected.
+    const duplicatePltePng = Buffer.concat([
+      PNG_SIGNATURE,
+      indexedIhdr,
+      validPlte,
+      validPlte,
+      indexedIdat,
+      iend,
+    ]);
+    expect(() =>
+      validatePngBuffer(duplicatePltePng, "duplicate-plte.png"),
+    ).toThrow(/duplicate PLTE/i);
+
+    // PLTE is forbidden for grayscale PNGs (colorType=0).
+    const grayIhdr = buildPngChunk("IHDR", buildIhdrData(1, 1, 8, 0));
+    const grayPltePng = Buffer.concat([
+      PNG_SIGNATURE,
+      grayIhdr,
+      validPlte,
+      indexedIdat,
+      iend,
+    ]);
+    expect(() => validatePngBuffer(grayPltePng, "gray-plte.png")).toThrow(
+      /forbidden for grayscale/i,
+    );
+
+    // Indexed PNG PLTE with more entries than 1 << bitDepth must be rejected (2-bit max 4 entries).
+    const indexed2BitIhdr = buildPngChunk("IHDR", buildIhdrData(1, 1, 2, 3));
+    const oversizedPlte = buildPngChunk("PLTE", Buffer.alloc(15)); // 5 entries > 4
+    const indexedOversizedPltePng = Buffer.concat([
+      PNG_SIGNATURE,
+      indexed2BitIhdr,
+      oversizedPlte,
+      indexedIdat,
+      iend,
+    ]);
+    expect(() =>
+      validatePngBuffer(indexedOversizedPltePng, "indexed-oversized-plte.png"),
+    ).toThrow(/exceeding maximum 4/i);
+
+    // Non-consecutive IDAT chunks separated by a tEXt chunk must be rejected.
+    const rawRgbZlib = zlib.deflateSync(Buffer.from([0, 0x10, 0x20, 0x30]));
+    const splitAt = Math.max(1, Math.floor(rawRgbZlib.length / 2));
+    const nonConsecutiveIdatPng = Buffer.concat([
+      PNG_SIGNATURE,
+      rgbIhdr,
+      buildPngChunk("IDAT", rawRgbZlib.subarray(0, splitAt)),
+      buildPngChunk("tEXt", Buffer.from("Comment\0interleaved", "ascii")),
+      buildPngChunk("IDAT", rawRgbZlib.subarray(splitAt)),
+      iend,
+    ]);
+    expect(() =>
+      validatePngBuffer(nonConsecutiveIdatPng, "non-consecutive-idat.png"),
+    ).toThrow(/non-consecutive IDAT/i);
+
+    // Oversized IHDR dimension bomb must be rejected BEFORE calling zlib.inflateSync.
+    const bombIhdr = buildPngChunk("IHDR", buildIhdrData(10000, 10000, 8, 6));
+    const tinyIdat = buildPngChunk("IDAT", zlib.deflateSync(Buffer.alloc(0)));
+    const dimensionBombPng = Buffer.concat([
+      PNG_SIGNATURE,
+      bombIhdr,
+      tinyIdat,
+      iend,
+    ]);
+    expect(() =>
+      validatePngBuffer(dimensionBombPng, "dimension-bomb.png"),
+    ).toThrow(/exceeds maximum/i);
   });
 });

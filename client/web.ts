@@ -102,7 +102,7 @@ interface Utf8StreamDecoder {
 
 interface PendingOutputEntry {
   readonly bytes: Uint8Array;
-  readonly isReplay: boolean;
+  readonly suppressReplies: boolean;
 }
 
 export interface LocalFontBuffer {
@@ -117,6 +117,7 @@ export interface TerminalConnectInfo {
 
 export interface FeedFrameOptions {
   readonly isReplay: boolean;
+  readonly isCatchup?: boolean;
   readonly isReplayEnd: boolean;
 }
 
@@ -238,23 +239,18 @@ export function hasValidFontMagicBytes(bytes: Uint8Array): boolean {
   const b2 = bytes[2];
   const b3 = bytes[3];
 
-  // TrueType: 0x00010000
   if (b0 === 0x00 && b1 === 0x01 && b2 === 0x00 && b3 === 0x00) {
     return true;
   }
-  // OpenType CFF: "OTTO"
   if (b0 === 0x4f && b1 === 0x54 && b2 === 0x54 && b3 === 0x4f) {
     return true;
   }
-  // TrueType Collection: "ttcf"
   if (b0 === 0x74 && b1 === 0x74 && b2 === 0x63 && b3 === 0x66) {
     return true;
   }
-  // Apple TrueType: "true"
   if (b0 === 0x74 && b1 === 0x72 && b2 === 0x75 && b3 === 0x65) {
     return true;
   }
-  // Apple PostScript Type 1 sfnt: "typ1"
   if (b0 === 0x74 && b1 === 0x79 && b2 === 0x70 && b3 === 0x31) {
     return true;
   }
@@ -320,6 +316,128 @@ export function createLatestOnlySerializer<T>(
       cancelled = true;
       hasPending = false;
       latestValue = undefined;
+    },
+  };
+}
+
+export interface FontReconcilerSnapshot {
+  readonly desiredKey: string | null;
+  readonly inFlightKey: string | null;
+  readonly appliedKey: string | null;
+}
+
+export interface FontReconciler<T> {
+  markInitialApplied(key: string): void;
+  request(key: string, loadValue: () => Promise<T>): Promise<void>;
+  getSnapshot(): FontReconcilerSnapshot;
+  cancel(): void;
+}
+
+/**
+ * R3-M5: Three-key font reconciler tracking desiredKey, inFlightKey, and appliedKey
+ * separately so rapid A -> B -> A transitions while B is in flight always reconcile
+ * back to A after B settles, with at most one load/apply in flight at a time.
+ */
+export function createFontReconciler<T>(
+  apply: (key: string, value: T) => Promise<void>,
+): FontReconciler<T> {
+  let desiredKey: string | null = null;
+  let desiredLoader: (() => Promise<T>) | null = null;
+  let inFlightKey: string | null = null;
+  let appliedKey: string | null = null;
+  let cancelled = false;
+  let active = false;
+  let drainPromise: Promise<void> | null = null;
+
+  const drain = async (): Promise<void> => {
+    active = true;
+    try {
+      while (
+        !cancelled &&
+        desiredKey !== null &&
+        desiredLoader !== null &&
+        desiredKey !== appliedKey
+      ) {
+        const targetKey = desiredKey;
+        const targetLoader = desiredLoader;
+        inFlightKey = targetKey;
+
+        let loaded: T;
+        try {
+          loaded = await targetLoader();
+        } catch {
+          inFlightKey = null;
+          if (desiredKey === targetKey) {
+            break;
+          }
+          continue;
+        }
+
+        if (cancelled) {
+          inFlightKey = null;
+          return;
+        }
+
+        // Skip applying stale value if desiredKey already moved on during load.
+        if (desiredKey !== targetKey) {
+          inFlightKey = null;
+          continue;
+        }
+
+        try {
+          await apply(targetKey, loaded);
+          if (!cancelled) {
+            appliedKey = targetKey;
+          }
+        } catch {
+          inFlightKey = null;
+          if (desiredKey === targetKey) {
+            break;
+          }
+          continue;
+        }
+
+        inFlightKey = null;
+      }
+    } finally {
+      inFlightKey = null;
+      active = false;
+      drainPromise = null;
+    }
+  };
+
+  return {
+    markInitialApplied(key: string): void {
+      appliedKey = key;
+      if (desiredKey === null) {
+        desiredKey = key;
+      }
+    },
+    request(key: string, loadValue: () => Promise<T>): Promise<void> {
+      if (cancelled) {
+        return Promise.resolve();
+      }
+      desiredKey = key;
+      desiredLoader = loadValue;
+
+      if (!active && desiredKey === appliedKey && inFlightKey === null) {
+        return Promise.resolve();
+      }
+      if (!active) {
+        drainPromise = drain();
+      }
+      return drainPromise ?? Promise.resolve();
+    },
+    getSnapshot(): FontReconcilerSnapshot {
+      return {
+        desiredKey,
+        inFlightKey,
+        appliedKey,
+      };
+    },
+    cancel(): void {
+      cancelled = true;
+      desiredLoader = null;
     },
   };
 }
@@ -574,14 +692,9 @@ export const GhosttyWebTerminalCanvas = forwardRef<
   const pendingChunksRef = useRef<PendingOutputEntry[]>([]);
   const pendingBytesRef = useRef<number>(0);
   const pendingShellRef = useRef<string | null>(null);
-  const lastLoadedFontKeyRef = useRef<string | null>(null);
-  const fontApplyGenRef = useRef<number>(0);
-  const fontSerializerRef = useRef<
-    LatestOnlySerializer<{
-      readonly key: string;
-      readonly fonts: ResttyFontInput[];
-    }> | null
-  >(null);
+  const fontReconcilerRef = useRef<FontReconciler<LocalFontBuffer[]> | null>(
+    null,
+  );
   const lastReportedBackendRef = useRef<string>("");
 
   const settingsRef = useRef<GhosttySettings>(settings);
@@ -631,13 +744,16 @@ export const GhosttyWebTerminalCanvas = forwardRef<
     pendingBytesRef.current = 0;
   };
 
-  const enqueuePendingOutput = (bytes: Uint8Array, isReplay: boolean) => {
+  const enqueuePendingOutput = (
+    bytes: Uint8Array,
+    suppressReplies: boolean,
+  ) => {
     if (bytes.byteLength === 0) {
       return;
     }
     if (bytes.byteLength >= MAX_PENDING_OUTPUT_BYTES) {
       const tail = bytes.slice(bytes.byteLength - MAX_PENDING_OUTPUT_BYTES);
-      pendingChunksRef.current = [{ bytes: tail, isReplay }];
+      pendingChunksRef.current = [{ bytes: tail, suppressReplies }];
       pendingBytesRef.current = tail.byteLength;
       return;
     }
@@ -656,14 +772,14 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       }
     }
 
-    queue.push({ bytes, isReplay });
+    queue.push({ bytes, suppressReplies });
     pendingBytesRef.current += bytes.byteLength;
   };
 
   const deliverDecodedToEmulator = (
     callbacks: PtyCallbacks,
     bytes: Uint8Array,
-    isReplay: boolean,
+    suppressReplies: boolean,
   ) => {
     if (!callbacks.onData || bytes.byteLength === 0) {
       return;
@@ -672,7 +788,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
     if (decoded.length === 0) {
       return;
     }
-    if (isReplay) {
+    if (suppressReplies) {
       applyingReplayChunkRef.current = true;
       try {
         callbacks.onData(decoded);
@@ -693,15 +809,20 @@ export const GhosttyWebTerminalCanvas = forwardRef<
     pendingChunksRef.current = [];
     pendingBytesRef.current = 0;
     for (const entry of queued) {
-      deliverDecodedToEmulator(callbacks, entry.bytes, entry.isReplay);
+      deliverDecodedToEmulator(callbacks, entry.bytes, entry.suppressReplies);
     }
   };
 
+  /**
+   * R3-M1: Only suppress emulator replies for historical replay (isReplay && !isCatchup).
+   * Continuing catch-up frames (isCatchup === true) preserve live TUI query replies.
+   */
   const applyFrame = (payload: Uint8Array, opts: FeedFrameOptions) => {
+    const suppressReplies = opts.isReplay && !opts.isCatchup;
     const callbacks = ptyCallbacksRef.current;
     if (!callbacks?.onData) {
       if (payload.byteLength > 0) {
-        enqueuePendingOutput(payload, opts.isReplay);
+        enqueuePendingOutput(payload, suppressReplies);
       }
       return;
     }
@@ -711,7 +832,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
     if (payload.byteLength === 0) {
       return;
     }
-    deliverDecodedToEmulator(callbacks, payload, opts.isReplay);
+    deliverDecodedToEmulator(callbacks, payload, suppressReplies);
   };
 
   useImperativeHandle(
@@ -727,7 +848,11 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         if (!chunk || chunk.byteLength === 0) {
           return;
         }
-        applyFrame(chunk, { isReplay: false, isReplayEnd: false });
+        applyFrame(chunk, {
+          isReplay: false,
+          isCatchup: false,
+          isReplayEnd: false,
+        });
       },
       notifyConnected(shell: string): void {
         ptyConnectedRef.current = true;
@@ -848,7 +973,6 @@ export const GhosttyWebTerminalCanvas = forwardRef<
 
     const mountRestty = async () => {
       const initialFontKey = fontReloadKeyRef.current;
-      const fontGen = ++fontApplyGenRef.current;
 
       onFontsLoadingChangeRef.current?.(true);
       let loadedFonts: LocalFontBuffer[] = [];
@@ -862,11 +986,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         }
       }
 
-      if (
-        disposed ||
-        containerRef.current !== container ||
-        fontGen !== fontApplyGenRef.current
-      ) {
+      if (disposed || containerRef.current !== container) {
         return;
       }
 
@@ -877,7 +997,6 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       const initialColors = paseoThemeColorsRef.current;
       const initialOverride = themeOverrideRef.current;
 
-      lastLoadedFontKeyRef.current = initialFontKey;
       const resolvedFonts = ensureLocalOnlyFonts(
         validFonts,
         initialSettings.fontFamily,
@@ -1004,17 +1123,20 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       }
 
       resttyRef.current = restty;
-      fontSerializerRef.current = createLatestOnlySerializer(
-        async (pending) => {
+      const reconciler = createFontReconciler<LocalFontBuffer[]>(
+        async (_key, nextLoadedFonts) => {
           if (disposed || resttyRef.current !== restty) {
             return;
           }
-          await restty.setFonts(pending.fonts);
-          if (!disposed && resttyRef.current === restty) {
-            lastLoadedFontKeyRef.current = pending.key;
-          }
+          const nextValid = filterValidLocalFonts(nextLoadedFonts);
+          onFontWarningRef.current?.(nextValid.length === 0);
+          await restty.setFonts(
+            ensureLocalOnlyFonts(nextValid, settingsRef.current.fontFamily),
+          );
         },
       );
+      reconciler.markInitialApplied(initialFontKey);
+      fontReconcilerRef.current = reconciler;
 
       const activePane = restty.getActivePane();
       if (!activePane) {
@@ -1129,32 +1251,14 @@ export const GhosttyWebTerminalCanvas = forwardRef<
 
       if (fontReloadKeyRef.current !== initialFontKey) {
         const nextFontKey = fontReloadKeyRef.current;
-        const reloadGen = ++fontApplyGenRef.current;
-        void loadFontsRef
-          .current()
-          .then((nextFonts) => {
-            if (
-              disposed ||
-              resttyRef.current !== restty ||
-              reloadGen !== fontApplyGenRef.current
-            ) {
-              return;
+        onFontsLoadingChangeRef.current?.(true);
+        void reconciler
+          .request(nextFontKey, () => loadFontsRef.current())
+          .finally(() => {
+            if (!disposed) {
+              onFontsLoadingChangeRef.current?.(false);
             }
-            const nextValid = filterValidLocalFonts(nextFonts);
-            onFontWarningRef.current?.(nextValid.length === 0);
-            const serializer = fontSerializerRef.current;
-            if (!serializer) {
-              return;
-            }
-            return serializer.enqueue({
-              key: nextFontKey,
-              fonts: ensureLocalOnlyFonts(
-                nextValid,
-                settingsRef.current.fontFamily,
-              ),
-            });
-          })
-          .catch(() => undefined);
+          });
       }
     };
 
@@ -1162,8 +1266,8 @@ export const GhosttyWebTerminalCanvas = forwardRef<
 
     return () => {
       disposed = true;
-      fontSerializerRef.current?.cancel();
-      fontSerializerRef.current = null;
+      fontReconcilerRef.current?.cancel();
+      fontReconcilerRef.current = null;
       unsubscribeRuntimeEvents?.();
       unsubscribeRuntimeEvents = null;
 
@@ -1254,42 +1358,22 @@ export const GhosttyWebTerminalCanvas = forwardRef<
   ]);
 
   useEffect(() => {
-    const instance = resttyRef.current;
-    const serializer = fontSerializerRef.current;
-    if (!instance || !serializer) {
+    const reconciler = fontReconcilerRef.current;
+    if (!reconciler) {
       return;
     }
-    if (lastLoadedFontKeyRef.current === fontReloadKey) {
+    const snap = reconciler.getSnapshot();
+    if (snap.appliedKey === fontReloadKey && snap.inFlightKey === null) {
       return;
     }
+
     let cancelled = false;
-    const gen = ++fontApplyGenRef.current;
     onFontsLoadingChangeRef.current?.(true);
 
-    void loadFontsRef
-      .current()
-      .then((loadedFonts) => {
-        if (
-          cancelled ||
-          resttyRef.current !== instance ||
-          gen !== fontApplyGenRef.current
-        ) {
-          return;
-        }
-        const validFonts = filterValidLocalFonts(loadedFonts);
-        onFontWarningRef.current?.(validFonts.length === 0);
-        const resolved = ensureLocalOnlyFonts(
-          validFonts,
-          settingsRef.current.fontFamily,
-        );
-        return serializer.enqueue({
-          key: fontReloadKey,
-          fonts: resolved,
-        });
-      })
-      .catch(() => undefined)
+    void reconciler
+      .request(fontReloadKey, () => loadFontsRef.current())
       .finally(() => {
-        if (!cancelled && gen === fontApplyGenRef.current) {
+        if (!cancelled && reconciler.getSnapshot().inFlightKey === null) {
           onFontsLoadingChangeRef.current?.(false);
         }
       });

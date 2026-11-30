@@ -21,14 +21,15 @@ import {
 } from "./shared/contracts";
 import { FontDiscoveryService } from "./server/font-discovery";
 import {
+  buildAutoTmuxLaunchArgs,
   buildPtyEnv,
   buildTmuxControlEnv,
   hasTmuxSession,
   listTmuxSessions,
+  resolveAutoTmuxSessionName,
   resolveShell,
   resolveTmuxBinary,
   sanitizeTmuxAttachTarget,
-  selectAutoTmuxSessionName,
 } from "./server/pty-adapter";
 import { SessionManager, scrollbackMbToReplayBytes } from "./server/session-manager";
 
@@ -146,13 +147,15 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
       const tmuxBinary = resolveTmuxBinary();
       if (tmuxBinary) {
         const listed = await listTmuxSessions(cwd, { tmuxBinary });
-        const autoSession = selectAutoTmuxSessionName(
+        const autoSession = await resolveAutoTmuxSessionName(
           settings.tmuxSessionPrefix,
           input.workspaceId,
+          cwd,
           listed.sessions,
+          { tmuxBinary },
         );
         shell = tmuxBinary;
-        args = ["new-session", "-A", "-s", autoSession];
+        args = buildAutoTmuxLaunchArgs(autoSession, input.workspaceId);
         env = buildTmuxControlEnv();
         tmuxSession = autoSession;
         earlyExitWindowMs = 120;
@@ -204,9 +207,12 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
     };
   });
 
+  // Idempotent close (R3-L1): converges cleanly when retrying after a lost ack.
   server.handle(closeSessionRpc, (input) => {
+    const closed = sessionManager.close(input.sessionId);
+    const alreadyAbsent = !sessionManager.getSession(input.sessionId).exists;
     return {
-      ok: sessionManager.close(input.sessionId),
+      ok: closed || alreadyAbsent,
     };
   });
 

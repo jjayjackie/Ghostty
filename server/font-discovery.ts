@@ -20,6 +20,16 @@ const OPEN_NOFOLLOW_FLAGS =
   fsConstants.O_RDONLY |
   (fsConstants.O_NOFOLLOW ?? 0) |
   (fsConstants.O_NONBLOCK ?? 0);
+const OPEN_DIR_FLAGS =
+  fsConstants.O_RDONLY |
+  (fsConstants.O_DIRECTORY ?? 0) |
+  (fsConstants.O_NONBLOCK ?? 0);
+
+interface PinnedFontRoot {
+  readonly canonicalRoot: string;
+  readonly dev: number;
+  readonly ino: number;
+}
 
 export interface FontDiscoveryOptions {
   fontDirs?: readonly string[];
@@ -706,13 +716,81 @@ export class FontDiscoveryService {
     return current;
   }
 
+  private async verifyOpenedFdContainment(
+    handle: FileHandle,
+    expectedRealPath: string,
+    fdStat: { readonly dev: number; readonly ino: number },
+    pinnedRoot: PinnedFontRoot,
+  ): Promise<boolean> {
+    if (!isPathInsideRoot(expectedRealPath, pinnedRoot.canonicalRoot)) {
+      return false;
+    }
+
+    if (process.platform === "linux") {
+      const procPath = await fs.readlink(`/proc/self/fd/${handle.fd}`).catch(() => null);
+      if (procPath !== null) {
+        if (
+          procPath.endsWith(" (deleted)") ||
+          procPath !== expectedRealPath ||
+          !isPathInsideRoot(procPath, pinnedRoot.canonicalRoot)
+        ) {
+          return false;
+        }
+        const rootStat = await fs.lstat(pinnedRoot.canonicalRoot).catch(() => null);
+        return (
+          rootStat !== null &&
+          rootStat.isDirectory() &&
+          rootStat.dev === pinnedRoot.dev &&
+          rootStat.ino === pinnedRoot.ino
+        );
+      }
+    }
+
+    // Walk every parent directory from file up to pinnedRoot verifying no symlink
+    // replacement occurred and that canonicalRoot matches the pinned (dev, ino).
+    let cur = path.dirname(expectedRealPath);
+    while (true) {
+      const st = await fs.lstat(cur).catch(() => null);
+      if (!st || st.isSymbolicLink() || !st.isDirectory()) {
+        return false;
+      }
+      if (cur === pinnedRoot.canonicalRoot) {
+        if (st.dev !== pinnedRoot.dev || st.ino !== pinnedRoot.ino) {
+          return false;
+        }
+        break;
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur || !isPathInsideRoot(cur, pinnedRoot.canonicalRoot)) {
+        return false;
+      }
+      cur = parent;
+    }
+
+    const recheckedReal = await fs.realpath(expectedRealPath).catch(() => null);
+    if (recheckedReal !== expectedRealPath) {
+      return false;
+    }
+    const pathStat = await fs.lstat(expectedRealPath).catch(() => null);
+    return (
+      pathStat !== null &&
+      !pathStat.isSymbolicLink() &&
+      pathStat.isFile() &&
+      pathStat.dev === fdStat.dev &&
+      pathStat.ino === fdStat.ino
+    );
+  }
+
   private async inspectFontCandidate(
     candidatePath: string,
-    canonicalRoot: string | null,
+    pinnedRoot: PinnedFontRoot | null,
   ): Promise<ValidatedFontFile | null> {
     let realPath: string;
-    if (canonicalRoot !== null) {
-      const contained = await this.verifyStepwiseContainment(candidatePath, canonicalRoot);
+    if (pinnedRoot !== null) {
+      const contained = await this.verifyStepwiseContainment(
+        candidatePath,
+        pinnedRoot.canonicalRoot,
+      );
       if (!contained) {
         return null;
       }
@@ -741,6 +819,18 @@ export class FontDiscoveryService {
       const stat = await handle.stat();
       if (!stat.isFile() || stat.size < MIN_FONT_FILE_BYTES || stat.size > this.maxFontBytes) {
         return null;
+      }
+
+      if (pinnedRoot !== null) {
+        const verified = await this.verifyOpenedFdContainment(
+          handle,
+          realPath,
+          stat,
+          pinnedRoot,
+        );
+        if (!verified) {
+          return null;
+        }
       }
 
       const header = new Uint8Array(MIN_FONT_FILE_BYTES);
@@ -790,22 +880,23 @@ export class FontDiscoveryService {
 
     const walk = async (
       dirPath: string,
-      canonicalRoot: string,
+      pinnedRoot: PinnedFontRoot,
       depth: number,
     ): Promise<void> => {
       if (depth > this.maxScanDepth || budgetExhausted()) {
         return;
       }
 
+      const canonicalRoot = pinnedRoot.canonicalRoot;
       let realDir: string;
-      try {
-        realDir = await fs.realpath(dirPath);
-      } catch {
-        return;
-      }
-
-      if (realDir !== canonicalRoot && !isPathInsideRoot(realDir, canonicalRoot)) {
-        return;
+      if (dirPath === canonicalRoot) {
+        realDir = canonicalRoot;
+      } else {
+        const contained = await this.verifyStepwiseContainment(dirPath, canonicalRoot);
+        if (!contained) {
+          return;
+        }
+        realDir = contained;
       }
 
       if (visitedDirs.has(realDir)) {
@@ -854,7 +945,7 @@ export class FontDiscoveryService {
           const ext = path.extname(entry.name).toLowerCase();
           if (!ALLOWED_FONT_EXTENSIONS.has(ext)) continue;
 
-          const validated = await this.inspectFontCandidate(fullPath, canonicalRoot);
+          const validated = await this.inspectFontCandidate(fullPath, pinnedRoot);
           if (!validated || seenFiles.has(validated.path)) continue;
           seenFiles.add(validated.path);
           discovered.push(validated);
@@ -868,7 +959,7 @@ export class FontDiscoveryService {
         if (budgetExhausted()) {
           break;
         }
-        await walk(subdir, canonicalRoot, depth + 1);
+        await walk(subdir, pinnedRoot, depth + 1);
       }
     };
 
@@ -880,11 +971,26 @@ export class FontDiscoveryService {
       } catch {
         continue;
       }
-      const rootStat = await fs.stat(canonicalRoot).catch(() => null);
-      if (!rootStat || !rootStat.isDirectory()) {
+      let rootHandle: FileHandle;
+      try {
+        rootHandle = await fs.open(canonicalRoot, OPEN_DIR_FLAGS);
+      } catch {
         continue;
       }
-      await walk(canonicalRoot, canonicalRoot, 0);
+      try {
+        const rootStat = await rootHandle.stat();
+        if (!rootStat.isDirectory()) {
+          continue;
+        }
+        const pinnedRoot: PinnedFontRoot = {
+          canonicalRoot,
+          dev: rootStat.dev,
+          ino: rootStat.ino,
+        };
+        await walk(canonicalRoot, pinnedRoot, 0);
+      } finally {
+        await rootHandle.close();
+      }
     }
 
     this.lastScannedEntries = scannedEntries;

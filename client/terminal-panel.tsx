@@ -30,6 +30,7 @@ import {
   type GhosttyTabState,
   type PtyBackend,
   type SessionStatusEvent,
+  type StreamRecoveryError,
   type TmuxSessionInfo,
 } from "../shared/contracts";
 import { decodeStreamFrame, reconcileStreamFrame } from "../shared/stream-frame";
@@ -63,18 +64,15 @@ interface RendererMountConfig {
   readonly showResizeOverlay: boolean;
 }
 
-interface PendingHandover {
-  readonly newSessionId: string;
-  readonly newSessionGen: number;
-  readonly previousSessionId: string;
-  readonly previousSnapshot: {
-    readonly shellLabel: string;
-    readonly cwdLabel: string;
-    readonly ptyBackend: PtyBackend | null;
-    readonly connectionStatus: ConnectionStatus;
-    readonly appliedOffset: number;
-    readonly streamFromOffset: number;
-  };
+interface ProvisionalHandoverTarget {
+  readonly handoverId: number;
+  readonly sessionId: string;
+  readonly shell: string;
+  readonly cwd: string;
+  readonly backend: PtyBackend;
+  readonly streamOffset: number;
+  readonly cols: number;
+  readonly rows: number;
   readonly tmuxName?: string;
 }
 
@@ -84,10 +82,202 @@ interface CachedFontEntry {
   readonly cachedAt: number;
 }
 
+export interface StagedHandoverFrame {
+  readonly bytes: Uint8Array;
+  readonly isReplay: boolean;
+  readonly isCatchup: boolean;
+  readonly isReplayEnd: boolean;
+}
+
+export interface StagedHandoverPushResult {
+  readonly kind: "invalid" | "duplicate" | "staged" | "gap";
+  readonly canCommit: boolean;
+  readonly overflowed: boolean;
+}
+
+export interface StagedHandoverDrainResult {
+  readonly frames: readonly StagedHandoverFrame[];
+  readonly appliedOffset: number;
+  readonly overflowed: boolean;
+  readonly totalBytes: number;
+}
+
+export interface StagedHandoverBuffer {
+  markLive(): boolean;
+  pushRawFrame(rawChunk: Uint8Array): StagedHandoverPushResult;
+  canCommit(): boolean;
+  drain(): StagedHandoverDrainResult;
+}
+
+export type ResyncDecision =
+  | { readonly action: "ignore" }
+  | { readonly action: "duplicate" }
+  | { readonly action: "exhausted"; readonly message: string }
+  | { readonly action: "recover"; readonly recovery: StreamRecoveryError };
+
+export interface ResyncTracker {
+  recordProgress(newAppliedOffset: number): boolean;
+  evaluateRecovery(
+    sessionId: string,
+    subNonce: number,
+    rawMessage: string,
+  ): ResyncDecision;
+  reset(initialOffset: number): void;
+  getAttempts(): number;
+}
+
+export const MAX_STAGED_HANDOVER_BYTES = 512 * 1024;
+
 const MAX_FONT_CACHE_BYTES = 32 * 1024 * 1024;
 const FONT_CACHE_TTL_MS = 5 * 60 * 1000;
 const MAX_CONSECUTIVE_RESYNC_ATTEMPTS = 5;
 const INPUT_ERROR_TOAST_COOLDOWN_MS = 3000;
+
+/**
+ * R3-H1: Bounded staging buffer for provisional handover subscriptions.
+ * Holds incoming GTF\x01 frames off-screen without touching the active terminal
+ * until BOTH live subscription status AND STREAM_FLAG_REPLAY_END are observed.
+ */
+export function createStagedHandoverBuffer(
+  maxBytes: number = MAX_STAGED_HANDOVER_BYTES,
+  initialOffset: number = 0,
+): StagedHandoverBuffer {
+  const frames: StagedHandoverFrame[] = [];
+  let totalBytes = 0;
+  let appliedOffset =
+    Number.isSafeInteger(initialOffset) && initialOffset >= 0
+      ? initialOffset
+      : 0;
+  let isLive = false;
+  let replayEndReceived = false;
+  let overflowed = false;
+
+  const canCommit = (): boolean => isLive && replayEndReceived;
+
+  return {
+    markLive(): boolean {
+      isLive = true;
+      return canCommit();
+    },
+    pushRawFrame(rawChunk: Uint8Array): StagedHandoverPushResult {
+      const frame = decodeStreamFrame(rawChunk);
+      if (!frame) {
+        return { kind: "invalid", canCommit: canCommit(), overflowed };
+      }
+
+      const reconciled = reconcileStreamFrame(appliedOffset, frame);
+      if (reconciled.kind === "duplicate") {
+        return { kind: "duplicate", canCommit: canCommit(), overflowed };
+      }
+      if (reconciled.kind === "gap") {
+        return { kind: "gap", canCommit: false, overflowed };
+      }
+
+      appliedOffset = reconciled.nextOffset;
+      if (reconciled.isReplayEnd) {
+        replayEndReceived = true;
+      }
+
+      if (reconciled.bytes.byteLength > 0) {
+        if (reconciled.bytes.byteLength > maxBytes) {
+          overflowed = true;
+          frames.length = 0;
+          totalBytes = 0;
+        } else {
+          while (totalBytes + reconciled.bytes.byteLength > maxBytes && frames.length > 0) {
+            overflowed = true;
+            const dropped = frames.shift();
+            if (dropped) {
+              totalBytes = Math.max(0, totalBytes - dropped.bytes.byteLength);
+            }
+          }
+          frames.push({
+            bytes: reconciled.bytes,
+            isReplay: reconciled.isReplay,
+            isCatchup: reconciled.isCatchup,
+            isReplayEnd: reconciled.isReplayEnd,
+          });
+          totalBytes += reconciled.bytes.byteLength;
+        }
+      }
+
+      return { kind: "staged", canCommit: canCommit(), overflowed };
+    },
+    canCommit,
+    drain(): StagedHandoverDrainResult {
+      const drained = frames.splice(0, frames.length);
+      const snapshot: StagedHandoverDrainResult = {
+        frames: drained,
+        appliedOffset,
+        overflowed,
+        totalBytes,
+      };
+      totalBytes = 0;
+      return snapshot;
+    },
+  };
+}
+
+/**
+ * R3-M2: Per-nonce overflow/gap recovery tracker.
+ * Includes subNonce in deduplication keys so repeated overflows at the same
+ * byte offset across new subscription nonces are never silently dropped, resets
+ * retry count whenever > 0 forward bytes are applied, and signals exhaustion
+ * cleanly so the UI leaves Resyncing state.
+ */
+export function createResyncTracker(
+  maxAttempts: number = MAX_CONSECUTIVE_RESYNC_ATTEMPTS,
+): ResyncTracker {
+  let attempts = 0;
+  let lastDedupKey: string | null = null;
+  let lastProgressOffset = 0;
+
+  return {
+    recordProgress(newAppliedOffset: number): boolean {
+      if (newAppliedOffset > lastProgressOffset) {
+        lastProgressOffset = newAppliedOffset;
+        attempts = 0;
+        lastDedupKey = null;
+        return true;
+      }
+      return false;
+    },
+    evaluateRecovery(
+      sessionId: string,
+      subNonce: number,
+      rawMessage: string,
+    ): ResyncDecision {
+      const recovery = parseStreamRecoveryError(rawMessage);
+      if (!recovery) {
+        return { action: "ignore" };
+      }
+
+      const dedupKey = `${sessionId}:${subNonce}:${rawMessage}`;
+      if (lastDedupKey === dedupKey) {
+        return { action: "duplicate" };
+      }
+
+      if (attempts >= maxAttempts) {
+        return { action: "exhausted", message: rawMessage };
+      }
+
+      attempts += 1;
+      lastDedupKey = dedupKey;
+      return { action: "recover", recovery };
+    },
+    reset(initialOffset: number): void {
+      attempts = 0;
+      lastDedupKey = null;
+      lastProgressOffset =
+        Number.isSafeInteger(initialOffset) && initialOffset >= 0
+          ? initialOffset
+          : 0;
+    },
+    getAttempts(): number {
+      return attempts;
+    },
+  };
+}
 
 class BoundedFontCache {
   private readonly entries = new Map<string, CachedFontEntry>();
@@ -247,11 +437,6 @@ interface GhosttySessionSubscriberProps {
     subNonce: number,
     chunk: Uint8Array,
   ) => void;
-  readonly onOutputLive: (
-    sessionId: string,
-    sessionGen: number,
-    subNonce: number,
-  ) => void;
   readonly onStatus: (
     sessionId: string,
     sessionGen: number,
@@ -282,7 +467,6 @@ function GhosttySessionSubscriber({
   subNonce,
   fromOffset,
   onOutput,
-  onOutputLive,
   onStatus,
   onOutputSubscriptionError,
   onOutputSubscriptionClosed,
@@ -320,9 +504,7 @@ function GhosttySessionSubscriber({
   );
 
   useEffect(() => {
-    if (outputState.status === "live") {
-      onOutputLive(sessionId, sessionGen, subNonce);
-    } else if (outputState.status === "error") {
+    if (outputState.status === "error") {
       onOutputSubscriptionError(
         sessionId,
         sessionGen,
@@ -333,7 +515,6 @@ function GhosttySessionSubscriber({
       onOutputSubscriptionClosed(sessionId, sessionGen, subNonce);
     }
   }, [
-    onOutputLive,
     onOutputSubscriptionClosed,
     onOutputSubscriptionError,
     outputState,
@@ -352,6 +533,81 @@ function GhosttySessionSubscriber({
       );
     }
   }, [onStatusSubscriptionError, sessionGen, sessionId, statusState, subNonce]);
+
+  return null;
+}
+
+interface ProvisionalSessionSubscriberProps {
+  readonly handoverId: number;
+  readonly sessionId: string;
+  readonly fromOffset: number;
+  readonly onLive: (handoverId: number) => void;
+  readonly onOutput: (handoverId: number, chunk: Uint8Array) => void;
+  readonly onStatus: (handoverId: number, event: SessionStatusEvent) => void;
+  readonly onError: (handoverId: number, error: Error) => void;
+  readonly onClosed: (handoverId: number) => void;
+}
+
+/**
+ * R3-H1: Isolated off-screen subscriber for a provisional replacement session.
+ * Verifies live delivery + replay boundary before the active session is touched.
+ */
+function ProvisionalSessionSubscriber({
+  handoverId,
+  sessionId,
+  fromOffset,
+  onLive,
+  onOutput,
+  onStatus,
+  onError,
+  onClosed,
+}: ProvisionalSessionSubscriberProps) {
+  const outputInput = useMemo(
+    () => ({ sessionId, fromOffset }),
+    [fromOffset, sessionId],
+  );
+  const statusInput = useMemo(() => ({ sessionId }), [sessionId]);
+
+  const handleOutput = useCallback(
+    (chunk: Uint8Array) => {
+      onOutput(handoverId, chunk);
+    },
+    [handoverId, onOutput],
+  );
+
+  const handleStatus = useCallback(
+    (event: SessionStatusEvent) => {
+      onStatus(handoverId, event);
+    },
+    [handoverId, onStatus],
+  );
+
+  const outputState = useSubscription(
+    sessionOutputSub,
+    outputInput,
+    handleOutput,
+  );
+  const statusState = useSubscription(
+    sessionStatusSub,
+    statusInput,
+    handleStatus,
+  );
+
+  useEffect(() => {
+    if (outputState.status === "live") {
+      onLive(handoverId);
+    } else if (outputState.status === "error") {
+      onError(handoverId, outputState.error);
+    } else if (outputState.status === "closed") {
+      onClosed(handoverId);
+    }
+  }, [handoverId, onClosed, onError, onLive, outputState]);
+
+  useEffect(() => {
+    if (statusState.status === "error") {
+      onError(handoverId, statusState.error);
+    }
+  }, [handoverId, onError, statusState]);
 
   return null;
 }
@@ -414,7 +670,7 @@ export function GhosttyTerminalPanel({
   host,
   layout,
 }: PluginWorkspacePanelProps) {
-  const { t } = useGhosttyTranslation();
+  const { locale, t } = useGhosttyTranslation();
   const toast = useToast();
   const workspace = useWorkspace(workspaceId);
   const settingsState = useSettings(ghosttySettings);
@@ -460,17 +716,23 @@ export function GhosttyTerminalPanel({
   const bootstrapAttemptRef = useRef<number>(0);
   const fontRequestGenRef = useRef<number>(0);
   const appliedOffsetRef = useRef<number>(0);
-  const resyncAttemptsRef = useRef<number>(0);
-  const lastRecoveryKeyRef = useRef<string | null>(null);
+  const resyncTrackerRef = useRef<ResyncTracker>(
+    createResyncTracker(MAX_CONSECUTIVE_RESYNC_ATTEMPTS),
+  );
   const isResyncingRef = useRef<boolean>(false);
   const lastInputErrorToastAtRef = useRef<number>(0);
-  const pendingHandoverRef = useRef<PendingHandover | null>(null);
-  const needsClearBeforeNewSessionRef = useRef<boolean>(false);
+
+  const handoverIdRef = useRef<number>(0);
+  const provisionalTargetRef = useRef<ProvisionalHandoverTarget | null>(null);
+  const provisionalBufferRef = useRef<StagedHandoverBuffer | null>(null);
 
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [activeSessionGen, setActiveSessionGen] = useState<number>(0);
   const [streamFromOffset, setStreamFromOffset] = useState<number>(0);
   const [resubscribeNonce, setResubscribeNonce] = useState<number>(0);
+  const [provisionalTarget, setProvisionalTarget] =
+    useState<ProvisionalHandoverTarget | null>(null);
+
   const [rendererEpoch, setRendererEpoch] = useState<number>(0);
   const [rendererReady, setRendererReady] = useState<boolean>(false);
   const rendererReadyRef = useRef<boolean>(rendererReady);
@@ -491,18 +753,13 @@ export function GhosttyTerminalPanel({
   const [fontWarning, setFontWarning] = useState<boolean>(false);
   const [historyGapNotice, setHistoryGapNotice] = useState<boolean>(false);
   const [isResyncing, setIsResyncing] = useState<boolean>(false);
+  const [resyncExhausted, setResyncExhausted] = useState<boolean>(false);
   const [isSwitchingSession, setIsSwitchingSession] = useState<boolean>(false);
   const [endingSession, setEndingSession] = useState<boolean>(false);
   const [exitCode, setExitCode] = useState<number | null>(null);
   const [shellLabel, setShellLabel] = useState<string>("");
-  const shellLabelRef = useRef<string>(shellLabel);
-  shellLabelRef.current = shellLabel;
   const [cwdLabel, setCwdLabel] = useState<string>("");
-  const cwdLabelRef = useRef<string>(cwdLabel);
-  cwdLabelRef.current = cwdLabel;
   const [ptyBackend, setPtyBackend] = useState<PtyBackend | null>(null);
-  const ptyBackendRef = useRef<PtyBackend | null>(ptyBackend);
-  ptyBackendRef.current = ptyBackend;
   const [gpuBackend, setGpuBackend] = useState<string>("");
   const [gridSize, setGridSize] = useState<GridDimensions>({
     cols: 120,
@@ -521,13 +778,47 @@ export function GhosttyTerminalPanel({
     return next;
   }, []);
 
+  const abortProvisionalHandover = useCallback(
+    (handoverId: number, reason?: string, silent: boolean = false) => {
+      const target = provisionalTargetRef.current;
+      if (!target || target.handoverId !== handoverId) {
+        return;
+      }
+      provisionalTargetRef.current = null;
+      provisionalBufferRef.current = null;
+      setProvisionalTarget(null);
+      setIsSwitchingSession(false);
+
+      void closeSession({ sessionId: target.sessionId }).catch(() => undefined);
+
+      if (!silent && reason) {
+        toast.error(t("status.switchFailed", { message: reason }));
+      }
+    },
+    [closeSession, t, toast],
+  );
+
+  const cancelActiveProvisionalHandover = useCallback(() => {
+    const target = provisionalTargetRef.current;
+    if (target) {
+      abortProvisionalHandover(target.handoverId, undefined, true);
+    }
+  }, [abortProvisionalHandover]);
+
   useEffect(() => {
     return () => {
       bootstrapAttemptRef.current += 1;
       fontRequestGenRef.current += 1;
-      pendingHandoverRef.current = null;
+      const pending = provisionalTargetRef.current;
+      provisionalTargetRef.current = null;
+      provisionalBufferRef.current = null;
+      if (pending) {
+        void closeSession({ sessionId: pending.sessionId }).catch(
+          () => undefined,
+        );
+      }
     };
-  }, []);
+  }, [closeSession]);
 
   useEffect(() => {
     if (settingsState.status === "loading" || !webSupported) {
@@ -618,42 +909,49 @@ export function GhosttyTerminalPanel({
   );
 
   /**
-   * R2-H3: Isolated overflow recovery without unnecessary emulator resets.
-   * - On ERR_BACKPRESSURE_OVERFLOW: resume cleanly from appliedOffsetRef.current
-   *   WITHOUT clearing/resetting the emulator (zero wipe if still inside ring buffer).
-   * - ONLY on ERR_OFFSET_GAP (confirmed gap): reset emulator, jump to startOffset,
-   *   and surface the non-intrusive historyGap notice.
+   * R3-M2 + R2-H3: Per-nonce overflow/gap recovery.
+   * - Overflow resumes cleanly at appliedOffsetRef.current without resetting the emulator.
+   * - Confirmed gap resets the emulator, jumps to startOffset, and shows historyGap.
+   * - Exhausting max retries without byte progress clears Resyncing and shows error + manual Retry.
    */
   const triggerStreamRecovery = useCallback(
-    (sessionId: string, rawErrorMessage: string): boolean => {
-      const recovery = parseStreamRecoveryError(rawErrorMessage);
-      if (!recovery || sessionId !== activeSessionIdRef.current) {
+    (sessionId: string, subNonce: number, rawErrorMessage: string): boolean => {
+      if (sessionId !== activeSessionIdRef.current) {
         return false;
       }
 
-      const targetOffset =
-        recovery.kind === "overflow"
-          ? appliedOffsetRef.current
-          : recovery.nextOffset;
-      const recoveryKey = `${sessionId}:${recovery.kind}:${targetOffset}`;
-      if (lastRecoveryKeyRef.current === recoveryKey) {
+      const decision = resyncTrackerRef.current.evaluateRecovery(
+        sessionId,
+        subNonce,
+        rawErrorMessage,
+      );
+
+      if (decision.action === "ignore") {
+        return false;
+      }
+      if (decision.action === "duplicate") {
+        return true;
+      }
+      if (decision.action === "exhausted") {
+        isResyncingRef.current = false;
+        setIsResyncing(false);
+        setResyncExhausted(true);
+        setConnectionStatus("error");
+        setStatusMessage(decision.message);
+        terminalRef.current?.notifyError(decision.message);
         return true;
       }
 
-      if (resyncAttemptsRef.current >= MAX_CONSECUTIVE_RESYNC_ATTEMPTS) {
-        return false;
-      }
-
-      lastRecoveryKeyRef.current = recoveryKey;
-      resyncAttemptsRef.current += 1;
       isResyncingRef.current = true;
       setIsResyncing(true);
+      setResyncExhausted(false);
 
-      if (recovery.kind === "offset_gap") {
+      if (decision.recovery.kind === "offset_gap") {
         terminalRef.current?.resetForReplay();
-        appliedOffsetRef.current = recovery.nextOffset;
+        appliedOffsetRef.current = decision.recovery.nextOffset;
+        resyncTrackerRef.current.recordProgress(decision.recovery.nextOffset);
         setHistoryGapNotice(true);
-        setStreamFromOffset(recovery.nextOffset);
+        setStreamFromOffset(decision.recovery.nextOffset);
       } else {
         setStreamFromOffset(appliedOffsetRef.current);
       }
@@ -663,6 +961,21 @@ export function GhosttyTerminalPanel({
     },
     [bumpSubNonce],
   );
+
+  const handleManualRetryResync = useCallback(() => {
+    const sessionId = activeSessionIdRef.current;
+    if (!sessionId) {
+      return;
+    }
+    resyncTrackerRef.current.reset(appliedOffsetRef.current);
+    isResyncingRef.current = true;
+    setIsResyncing(true);
+    setResyncExhausted(false);
+    setStatusMessage(null);
+    setConnectionStatus("connected");
+    setStreamFromOffset(appliedOffsetRef.current);
+    bumpSubNonce();
+  }, [bumpSubNonce]);
 
   const reattachActiveSessionAfterReload = useCallback(
     async (sessionId: string, size: GridDimensions) => {
@@ -682,9 +995,8 @@ export function GhosttyTerminalPanel({
         }
         const startOffset = info.replayStartOffset ?? 0;
 
-        lastRecoveryKeyRef.current = null;
-        resyncAttemptsRef.current = 0;
         appliedOffsetRef.current = startOffset;
+        resyncTrackerRef.current.reset(startOffset);
         terminalRef.current?.resetDecoder();
 
         if (info.exists && info.alive) {
@@ -705,8 +1017,8 @@ export function GhosttyTerminalPanel({
         ) {
           return;
         }
-        lastRecoveryKeyRef.current = null;
         appliedOffsetRef.current = 0;
+        resyncTrackerRef.current.reset(0);
         terminalRef.current?.resetDecoder();
         setStreamFromOffset(0);
         bumpSubNonce();
@@ -727,6 +1039,7 @@ export function GhosttyTerminalPanel({
       setExitCode(null);
       setStatusMessage(null);
       setHistoryGapNotice(false);
+      setResyncExhausted(false);
       isResyncingRef.current = false;
       setIsResyncing(false);
 
@@ -744,8 +1057,7 @@ export function GhosttyTerminalPanel({
 
               activeSessionIdRef.current = savedSessionId;
               appliedOffsetRef.current = startOffset;
-              resyncAttemptsRef.current = 0;
-              lastRecoveryKeyRef.current = null;
+              resyncTrackerRef.current.reset(startOffset);
               terminalRef.current?.resetDecoder();
 
               setActiveSessionGen(nextGen);
@@ -809,8 +1121,7 @@ export function GhosttyTerminalPanel({
           rows,
         };
         appliedOffsetRef.current = created.streamOffset;
-        resyncAttemptsRef.current = 0;
-        lastRecoveryKeyRef.current = null;
+        resyncTrackerRef.current.reset(created.streamOffset);
         terminalRef.current?.resetDecoder();
 
         setActiveSessionGen(nextGen);
@@ -933,96 +1244,165 @@ export function GhosttyTerminalPanel({
     [resizeSession],
   );
 
-  const revertFailedHandover = useCallback(
-    (handover: PendingHandover, reasonMessage: string) => {
-      pendingHandoverRef.current = null;
-      needsClearBeforeNewSessionRef.current = false;
-      void closeSession({ sessionId: handover.newSessionId }).catch(
-        () => undefined,
-      );
+  /**
+   * R3-H1: Atomic commit of a verified provisional session once BOTH
+   * status === "live" AND STREAM_FLAG_REPLAY_END are received off-screen.
+   */
+  const commitProvisionalHandover = useCallback(
+    (handoverId: number) => {
+      const target = provisionalTargetRef.current;
+      const buffer = provisionalBufferRef.current;
+      if (!target || !buffer || target.handoverId !== handoverId) {
+        return;
+      }
 
-      const revertedGen = ++sessionGenRef.current;
-      activeSessionIdRef.current = handover.previousSessionId;
-      appliedOffsetRef.current = handover.previousSnapshot.appliedOffset;
-      resyncAttemptsRef.current = 0;
-      lastRecoveryKeyRef.current = null;
+      const previousSessionId = activeSessionIdRef.current;
+      const staged = buffer.drain();
+
+      provisionalTargetRef.current = null;
+      provisionalBufferRef.current = null;
+      setProvisionalTarget(null);
+
+      terminalRef.current?.resetDecoder();
+      terminalRef.current?.clearScreen();
+
+      const nextGen = ++sessionGenRef.current;
+      activeSessionIdRef.current = target.sessionId;
+      lastSentSizeRef.current = {
+        sessionId: target.sessionId,
+        cols: target.cols,
+        rows: target.rows,
+      };
+
+      const nextOffset = staged.overflowed ? 0 : staged.appliedOffset;
+      appliedOffsetRef.current = nextOffset;
+      resyncTrackerRef.current.reset(nextOffset);
       isResyncingRef.current = false;
 
+      if (!staged.overflowed) {
+        for (const frame of staged.frames) {
+          terminalRef.current?.feedFrame(frame.bytes, {
+            isReplay: frame.isReplay,
+            isCatchup: frame.isCatchup,
+            isReplayEnd: frame.isReplayEnd,
+          });
+        }
+      }
+
       setIsResyncing(false);
-      setActiveSessionGen(revertedGen);
-      setStreamFromOffset(handover.previousSnapshot.appliedOffset);
+      setResyncExhausted(false);
+      setHistoryGapNotice(false);
+      setTmuxBarOpen(false);
+      setExitCode(null);
+      setStatusMessage(null);
+      setActiveSessionGen(nextGen);
+      setStreamFromOffset(nextOffset);
       bumpSubNonce();
-      setActiveSessionId(handover.previousSessionId);
-      setShellLabel(handover.previousSnapshot.shellLabel);
-      setCwdLabel(handover.previousSnapshot.cwdLabel);
-      setPtyBackend(handover.previousSnapshot.ptyBackend);
-      setConnectionStatus(handover.previousSnapshot.connectionStatus);
+      setActiveSessionId(target.sessionId);
+      setConnectionStatus("connected");
+      setShellLabel(basenameFromPath(target.shell));
+      setCwdLabel(target.cwd);
+      setPtyBackend(target.backend);
       setIsSwitchingSession(false);
 
-      toast.error(t("status.switchFailed", { message: reasonMessage }));
-    },
-    [bumpSubNonce, closeSession, t, toast],
-  );
-
-  /**
-   * R2-H1: Finalize atomic handover once the replacement session's output
-   * subscription reaches "live" — only THEN closing the old session.
-   */
-  const handleOutputLive = useCallback(
-    (sessionId: string, sessionGen: number, subNonce: number) => {
-      if (
-        sessionId !== activeSessionIdRef.current ||
-        sessionGen !== sessionGenRef.current ||
-        subNonce !== subNonceRef.current
-      ) {
-        return;
-      }
-
-      const handover = pendingHandoverRef.current;
-      if (
-        !handover ||
-        handover.newSessionId !== sessionId ||
-        handover.newSessionGen !== sessionGen
-      ) {
-        return;
-      }
-
-      pendingHandoverRef.current = null;
-      if (needsClearBeforeNewSessionRef.current) {
-        needsClearBeforeNewSessionRef.current = false;
-        terminalRef.current?.resetDecoder();
-        terminalRef.current?.clearScreen();
-      }
-      setIsSwitchingSession(false);
+      tab.setModified(false);
       setTabState({
         ...tabStateRef.current,
-        sessionId,
+        sessionId: target.sessionId,
       });
+      terminalRef.current?.notifyConnected(target.shell);
+      terminalRef.current?.focus();
 
-      if (
-        handover.previousSessionId &&
-        handover.previousSessionId !== sessionId
-      ) {
-        void closeSession({ sessionId: handover.previousSessionId }).catch(
+      if (previousSessionId && previousSessionId !== target.sessionId) {
+        void closeSession({ sessionId: previousSessionId }).catch(
           () => undefined,
         );
       }
 
-      if (handover.tmuxName) {
-        toast.show(t("status.tmuxAttached", { name: handover.tmuxName }), {
+      if (target.tmuxName) {
+        toast.show(t("status.tmuxAttached", { name: target.tmuxName }), {
           variant: "success",
         });
       } else {
         toast.show(t("status.restarted"), { variant: "info" });
       }
     },
-    [closeSession, setTabState, t, toast],
+    [bumpSubNonce, closeSession, setTabState, t, tab, toast],
+  );
+
+  const handleProvisionalLive = useCallback(
+    (handoverId: number) => {
+      const target = provisionalTargetRef.current;
+      const buffer = provisionalBufferRef.current;
+      if (!target || !buffer || target.handoverId !== handoverId) {
+        return;
+      }
+      if (buffer.markLive()) {
+        commitProvisionalHandover(handoverId);
+      }
+    },
+    [commitProvisionalHandover],
+  );
+
+  const handleProvisionalOutput = useCallback(
+    (handoverId: number, rawChunk: Uint8Array) => {
+      const target = provisionalTargetRef.current;
+      const buffer = provisionalBufferRef.current;
+      if (!target || !buffer || target.handoverId !== handoverId) {
+        return;
+      }
+      const res = buffer.pushRawFrame(rawChunk);
+      if (res.kind === "gap") {
+        abortProvisionalHandover(handoverId, "Stream gap during startup");
+        return;
+      }
+      if (res.canCommit) {
+        commitProvisionalHandover(handoverId);
+      }
+    },
+    [abortProvisionalHandover, commitProvisionalHandover],
+  );
+
+  const handleProvisionalStatus = useCallback(
+    (handoverId: number, event: SessionStatusEvent) => {
+      const target = provisionalTargetRef.current;
+      if (!target || target.handoverId !== handoverId) {
+        return;
+      }
+      if (event.type === "exit") {
+        abortProvisionalHandover(
+          handoverId,
+          `Process exited immediately with code ${event.exitCode}`,
+        );
+      } else if (event.type === "error") {
+        abortProvisionalHandover(handoverId, event.message);
+      }
+    },
+    [abortProvisionalHandover],
+  );
+
+  const handleProvisionalError = useCallback(
+    (handoverId: number, error: Error) => {
+      abortProvisionalHandover(handoverId, error.message);
+    },
+    [abortProvisionalHandover],
+  );
+
+  const handleProvisionalClosed = useCallback(
+    (handoverId: number) => {
+      abortProvisionalHandover(
+        handoverId,
+        "Output stream closed before becoming live",
+      );
+    },
+    [abortProvisionalHandover],
   );
 
   /**
-   * R2-H2 + R2-M3: Decode GTF\x01 framed binary chunks, guard against stale
-   * session/subscription generations, deduplicate overlapping bytes via
-   * reconcileStreamFrame, and deliver deterministic replay flags to restty.
+   * R2-H2 + R3-M1 + R3-M2: Decode GTF\x01 framed binary chunks, guard against
+   * stale session/subscription generations, deduplicate overlapping bytes,
+   * reset resync retry counter strictly on > 0 byte progress, and propagate
+   * isReplay / isCatchup / isReplayEnd deterministically to restty.
    */
   const handleOutputChunk = useCallback(
     (
@@ -1052,7 +1432,7 @@ export function GhosttyTerminalPanel({
       if (reconciled.kind === "gap") {
         terminalRef.current?.resetForReplay();
         appliedOffsetRef.current = reconciled.actualOffset;
-        lastRecoveryKeyRef.current = null;
+        resyncTrackerRef.current.recordProgress(reconciled.actualOffset);
         setHistoryGapNotice(true);
         setStreamFromOffset(reconciled.actualOffset);
         bumpSubNonce();
@@ -1060,22 +1440,18 @@ export function GhosttyTerminalPanel({
       }
 
       appliedOffsetRef.current = reconciled.nextOffset;
-      resyncAttemptsRef.current = 0;
-      lastRecoveryKeyRef.current = null;
+      if (resyncTrackerRef.current.recordProgress(reconciled.nextOffset)) {
+        setResyncExhausted(false);
+      }
 
       if (isResyncingRef.current) {
         isResyncingRef.current = false;
         setIsResyncing(false);
       }
 
-      if (needsClearBeforeNewSessionRef.current) {
-        needsClearBeforeNewSessionRef.current = false;
-        terminalRef.current?.resetDecoder();
-        terminalRef.current?.clearScreen();
-      }
-
       terminalRef.current?.feedFrame(reconciled.bytes, {
         isReplay: reconciled.isReplay,
+        isCatchup: reconciled.isCatchup,
         isReplayEnd: reconciled.isReplayEnd,
       });
     },
@@ -1104,20 +1480,9 @@ export function GhosttyTerminalPanel({
       }
 
       if (event.type === "exit") {
-        const handover = pendingHandoverRef.current;
-        if (
-          handover &&
-          handover.newSessionId === sessionId &&
-          handover.newSessionGen === sessionGen
-        ) {
-          revertFailedHandover(
-            handover,
-            `Process exited immediately with code ${event.exitCode}`,
-          );
-          return;
-        }
         isResyncingRef.current = false;
         setIsResyncing(false);
+        setResyncExhausted(false);
         setConnectionStatus("exited");
         setExitCode(event.exitCode);
         tab.setModified(false);
@@ -1125,17 +1490,9 @@ export function GhosttyTerminalPanel({
         return;
       }
 
-      if (triggerStreamRecovery(sessionId, event.message)) {
-        return;
-      }
-
-      const handover = pendingHandoverRef.current;
       if (
-        handover &&
-        handover.newSessionId === sessionId &&
-        handover.newSessionGen === sessionGen
+        triggerStreamRecovery(sessionId, subNonceRef.current, event.message)
       ) {
-        revertFailedHandover(handover, event.message);
         return;
       }
 
@@ -1145,7 +1502,7 @@ export function GhosttyTerminalPanel({
       setStatusMessage(event.message);
       terminalRef.current?.notifyError(event.message);
     },
-    [revertFailedHandover, tab, triggerStreamRecovery],
+    [tab, triggerStreamRecovery],
   );
 
   const handleOutputSubscriptionError = useCallback(
@@ -1163,17 +1520,7 @@ export function GhosttyTerminalPanel({
         return;
       }
 
-      const handover = pendingHandoverRef.current;
-      if (
-        handover &&
-        handover.newSessionId === sessionId &&
-        handover.newSessionGen === sessionGen
-      ) {
-        revertFailedHandover(handover, error.message);
-        return;
-      }
-
-      if (triggerStreamRecovery(sessionId, error.message)) {
+      if (triggerStreamRecovery(sessionId, subNonce, error.message)) {
         return;
       }
 
@@ -1183,7 +1530,7 @@ export function GhosttyTerminalPanel({
       setStatusMessage(error.message);
       terminalRef.current?.notifyError(error.message);
     },
-    [revertFailedHandover, triggerStreamRecovery],
+    [triggerStreamRecovery],
   );
 
   const handleOutputSubscriptionClosed = useCallback(
@@ -1193,16 +1540,6 @@ export function GhosttyTerminalPanel({
         sessionGen !== sessionGenRef.current ||
         subNonce !== subNonceRef.current
       ) {
-        return;
-      }
-
-      const handover = pendingHandoverRef.current;
-      if (
-        handover &&
-        handover.newSessionId === sessionId &&
-        handover.newSessionGen === sessionGen
-      ) {
-        revertFailedHandover(handover, "Output stream closed before becoming live");
         return;
       }
 
@@ -1227,6 +1564,7 @@ export function GhosttyTerminalPanel({
           if (info.exists && !info.alive) {
             isResyncingRef.current = false;
             setIsResyncing(false);
+            setResyncExhausted(false);
             setConnectionStatus("exited");
             setExitCode(info.exitCode ?? 0);
             tab.setModified(false);
@@ -1235,7 +1573,7 @@ export function GhosttyTerminalPanel({
         })
         .catch(() => undefined);
     },
-    [bumpSubNonce, getSession, revertFailedHandover, tab],
+    [bumpSubNonce, getSession, tab],
   );
 
   const handleStatusSubscriptionError = useCallback(
@@ -1253,17 +1591,7 @@ export function GhosttyTerminalPanel({
         return;
       }
 
-      const handover = pendingHandoverRef.current;
-      if (
-        handover &&
-        handover.newSessionId === sessionId &&
-        handover.newSessionGen === sessionGen
-      ) {
-        revertFailedHandover(handover, error.message);
-        return;
-      }
-
-      if (triggerStreamRecovery(sessionId, error.message)) {
+      if (triggerStreamRecovery(sessionId, subNonce, error.message)) {
         return;
       }
 
@@ -1271,7 +1599,7 @@ export function GhosttyTerminalPanel({
       setStatusMessage(error.message);
       terminalRef.current?.notifyError(error.message);
     },
-    [revertFailedHandover, triggerStreamRecovery],
+    [triggerStreamRecovery],
   );
 
   const handleBackendChange = useCallback((backend: string) => {
@@ -1308,11 +1636,11 @@ export function GhosttyTerminalPanel({
   }, []);
 
   /**
-   * R2-H1: True atomic session handover.
-   * Creates the replacement session first (passing replaceSessionId), verifies
-   * created.ready === true, switches the active subscription, and ONLY closes
-   * previousSessionId after the replacement subscription reaches "live" (rolling
-   * back cleanly to previousSessionId if creation or subscription startup fails).
+   * R3-H1: Staged atomic handover.
+   * When an active session is running, keeps activeSessionId, its visible canvas,
+   * its subscriptions, and user input routing 100% untouched while mounting a
+   * separate <ProvisionalSessionSubscriber> for the replacement session.
+   * Blocks handover cleanly when !rendererReady so the old PTY is never lost.
    */
   const handleAtomicSwitchSession = useCallback(
     async (tmuxTarget?: { readonly id: string; readonly name: string }) => {
@@ -1320,21 +1648,22 @@ export function GhosttyTerminalPanel({
         return;
       }
 
+      if (!rendererReadyRef.current || rendererError !== null) {
+        toast.error(
+          t("status.rendererUnavailable", {
+            backend: rendererError ?? (gpuBackend || "none"),
+          }),
+        );
+        return;
+      }
+
       const previousSessionId = activeSessionIdRef.current;
-      const previousSnapshot = {
-        shellLabel: shellLabelRef.current,
-        cwdLabel: cwdLabelRef.current,
-        ptyBackend: ptyBackendRef.current,
-        connectionStatus: connectionStatusRef.current,
-        appliedOffset: appliedOffsetRef.current,
-        streamFromOffset,
-      };
       const attempt = ++bootstrapAttemptRef.current;
       const cols = clampInt(gridSizeRef.current.cols, 10, 500);
       const rows = clampInt(gridSizeRef.current.rows, 4, 200);
 
       setIsSwitchingSession(true);
-      let awaitingLiveHandover = false;
+      let stagedProvisional = false;
 
       try {
         const created = await createSession({
@@ -1361,30 +1690,34 @@ export function GhosttyTerminalPanel({
           throw new Error("Replacement session failed startup readiness check");
         }
 
-        const nextGen = ++sessionGenRef.current;
-        const canAwaitLiveHandover =
-          previousSessionId !== null &&
-          previousSessionId !== created.sessionId &&
-          rendererReadyRef.current &&
-          !suspendingForReload;
-
-        if (canAwaitLiveHandover) {
-          pendingHandoverRef.current = {
-            newSessionId: created.sessionId,
-            newSessionGen: nextGen,
-            previousSessionId,
-            previousSnapshot,
+        if (previousSessionId && previousSessionId !== created.sessionId) {
+          const handoverId = ++handoverIdRef.current;
+          const nextProvisional: ProvisionalHandoverTarget = {
+            handoverId,
+            sessionId: created.sessionId,
+            shell: created.shell,
+            cwd: created.cwd,
+            backend: created.backend,
+            streamOffset: created.streamOffset,
+            cols,
+            rows,
             tmuxName: tmuxTarget?.name,
           };
-          needsClearBeforeNewSessionRef.current = true;
-          awaitingLiveHandover = true;
-        } else {
-          pendingHandoverRef.current = null;
-          needsClearBeforeNewSessionRef.current = false;
-          terminalRef.current?.resetDecoder();
-          terminalRef.current?.clearScreen();
+          provisionalTargetRef.current = nextProvisional;
+          provisionalBufferRef.current = createStagedHandoverBuffer(
+            MAX_STAGED_HANDOVER_BYTES,
+            created.streamOffset,
+          );
+          setProvisionalTarget(nextProvisional);
+          stagedProvisional = true;
+          return;
         }
 
+        // Starting fresh when there is no active working session to protect.
+        terminalRef.current?.resetDecoder();
+        terminalRef.current?.clearScreen();
+
+        const nextGen = ++sessionGenRef.current;
         activeSessionIdRef.current = created.sessionId;
         lastSentSizeRef.current = {
           sessionId: created.sessionId,
@@ -1392,11 +1725,11 @@ export function GhosttyTerminalPanel({
           rows,
         };
         appliedOffsetRef.current = created.streamOffset;
-        resyncAttemptsRef.current = 0;
-        lastRecoveryKeyRef.current = null;
+        resyncTrackerRef.current.reset(created.streamOffset);
         isResyncingRef.current = false;
 
         setIsResyncing(false);
+        setResyncExhausted(false);
         setHistoryGapNotice(false);
         setTmuxBarOpen(false);
         setExitCode(null);
@@ -1410,27 +1743,19 @@ export function GhosttyTerminalPanel({
         setCwdLabel(created.cwd);
         setPtyBackend(created.backend);
         tab.setModified(false);
+        setTabState({
+          ...tabStateRef.current,
+          sessionId: created.sessionId,
+        });
         terminalRef.current?.notifyConnected(created.shell);
         terminalRef.current?.focus();
 
-        if (!canAwaitLiveHandover) {
-          setTabState({
-            ...tabStateRef.current,
-            sessionId: created.sessionId,
+        if (tmuxTarget) {
+          toast.show(t("status.tmuxAttached", { name: tmuxTarget.name }), {
+            variant: "success",
           });
-          if (previousSessionId && previousSessionId !== created.sessionId) {
-            void closeSession({ sessionId: previousSessionId }).catch(
-              () => undefined,
-            );
-          }
-          if (tmuxTarget) {
-            toast.show(
-              t("status.tmuxAttached", { name: tmuxTarget.name }),
-              { variant: "success" },
-            );
-          } else {
-            toast.show(t("status.restarted"), { variant: "info" });
-          }
+        } else {
+          toast.show(t("status.restarted"), { variant: "info" });
         }
       } catch (err) {
         if (attempt !== bootstrapAttemptRef.current) {
@@ -1439,7 +1764,7 @@ export function GhosttyTerminalPanel({
         const message = err instanceof Error ? err.message : String(err);
         toast.error(t("status.switchFailed", { message }));
       } finally {
-        if (!awaitingLiveHandover) {
+        if (!stagedProvisional) {
           setIsSwitchingSession(false);
         }
       }
@@ -1449,10 +1774,10 @@ export function GhosttyTerminalPanel({
       closeSession,
       createSession,
       endingSession,
+      gpuBackend,
       isSwitchingSession,
+      rendererError,
       setTabState,
-      streamFromOffset,
-      suspendingForReload,
       t,
       tab,
       toast,
@@ -1461,9 +1786,10 @@ export function GhosttyTerminalPanel({
   );
 
   /**
-   * R2-M2: Acknowledged End Session. Awaits closeSessionRpc FIRST; only clears
-   * tabState.sessionId and detaches subscriptions after the daemon acknowledges
-   * close. Failures preserve tabState.sessionId so the user can retry cleanly.
+   * R2-M2 + R3-L1: Acknowledged and convergent End Session.
+   * Awaits closeSessionRpc FIRST; if close fails or returns { ok: false } due to
+   * a lost ack or already-gone session, verifies via getSessionRpc — converging
+   * cleanly when !check.exists, or preserving tabState.sessionId on true failure.
    */
   const handleEndSession = useCallback(async () => {
     const sessionIdToClose = activeSessionIdRef.current;
@@ -1471,11 +1797,34 @@ export function GhosttyTerminalPanel({
       return;
     }
 
+    cancelActiveProvisionalHandover();
     setEndingSession(true);
     try {
-      const result = await closeSession({ sessionId: sessionIdToClose });
-      if (!result.ok) {
-        throw new Error("Daemon did not acknowledge session close");
+      let confirmedEnded = false;
+      let closeErrorMessage: string | null = null;
+
+      try {
+        const result = await closeSession({ sessionId: sessionIdToClose });
+        if (!result.ok) {
+          closeErrorMessage = "Daemon did not acknowledge session close";
+        } else {
+          confirmedEnded = true;
+        }
+      } catch (err) {
+        closeErrorMessage = err instanceof Error ? err.message : String(err);
+      }
+
+      if (!confirmedEnded) {
+        const verify = await getSession({ sessionId: sessionIdToClose }).catch(
+          () => null,
+        );
+        if (verify !== null && !verify.exists) {
+          confirmedEnded = true;
+        } else {
+          throw new Error(
+            closeErrorMessage ?? "Daemon did not acknowledge session close",
+          );
+        }
       }
 
       if (activeSessionIdRef.current !== sessionIdToClose) {
@@ -1484,16 +1833,14 @@ export function GhosttyTerminalPanel({
 
       bootstrapAttemptRef.current += 1;
       sessionGenRef.current += 1;
-      pendingHandoverRef.current = null;
-      needsClearBeforeNewSessionRef.current = false;
       activeSessionIdRef.current = null;
       lastSentSizeRef.current = null;
       appliedOffsetRef.current = 0;
-      resyncAttemptsRef.current = 0;
-      lastRecoveryKeyRef.current = null;
+      resyncTrackerRef.current.reset(0);
       isResyncingRef.current = false;
 
       setIsResyncing(false);
+      setResyncExhausted(false);
       setHistoryGapNotice(false);
       setTmuxBarOpen(false);
       setActiveSessionId(null);
@@ -1514,8 +1861,10 @@ export function GhosttyTerminalPanel({
       setEndingSession(false);
     }
   }, [
+    cancelActiveProvisionalHandover,
     closeSession,
     endingSession,
+    getSession,
     isSwitchingSession,
     setTabState,
     t,
@@ -1524,22 +1873,22 @@ export function GhosttyTerminalPanel({
   ]);
 
   /**
-   * R2-H4: Suspend active subscription BEFORE remounting the GPU renderer, then
-   * wait for onRendererReady + reattach to mount one clean replay subscription.
+   * R2-H4: Suspend active & provisional subscriptions BEFORE remounting the GPU
+   * renderer, then wait for onRendererReady + reattach to mount one clean replay.
    */
   const handleReloadRenderer = useCallback(() => {
-    pendingHandoverRef.current = null;
-    needsClearBeforeNewSessionRef.current = false;
-    setIsSwitchingSession(false);
+    cancelActiveProvisionalHandover();
     setRendererReady(false);
     setSuspendingForReload(true);
     setRendererError(null);
     setHistoryGapNotice(false);
+    setResyncExhausted(false);
     setGpuBackend("");
     appliedOffsetRef.current = 0;
+    resyncTrackerRef.current.reset(0);
     setStreamFromOffset(0);
     setRendererEpoch((n) => n + 1);
-  }, []);
+  }, [cancelActiveProvisionalHandover]);
 
   const handleCycleTheme = useCallback(() => {
     const nextOverride = getNextThemeOverride(tabStateRef.current.themeOverride);
@@ -1735,8 +2084,13 @@ export function GhosttyTerminalPanel({
     tabState.themeOverride,
   );
 
+  const retryLabel = locale.toLowerCase().startsWith("zh") ? "重试" : "Retry";
+
   const shouldSubscribe =
     activeSessionId !== null && rendererReady && !suspendingForReload;
+
+  const shouldMountProvisional =
+    provisionalTarget !== null && rendererReady && !suspendingForReload;
 
   return (
     <View style={[styles.root, { backgroundColor: theme.colors.surface0 }]}>
@@ -1748,11 +2102,24 @@ export function GhosttyTerminalPanel({
           subNonce={resubscribeNonce}
           fromOffset={streamFromOffset}
           onOutput={handleOutputChunk}
-          onOutputLive={handleOutputLive}
           onStatus={handleStatusEvent}
           onOutputSubscriptionError={handleOutputSubscriptionError}
           onOutputSubscriptionClosed={handleOutputSubscriptionClosed}
           onStatusSubscriptionError={handleStatusSubscriptionError}
+        />
+      ) : null}
+
+      {shouldMountProvisional ? (
+        <ProvisionalSessionSubscriber
+          key={`provisional:${provisionalTarget.sessionId}:${provisionalTarget.handoverId}`}
+          handoverId={provisionalTarget.handoverId}
+          sessionId={provisionalTarget.sessionId}
+          fromOffset={provisionalTarget.streamOffset}
+          onLive={handleProvisionalLive}
+          onOutput={handleProvisionalOutput}
+          onStatus={handleProvisionalStatus}
+          onError={handleProvisionalError}
+          onClosed={handleProvisionalClosed}
         />
       ) : null}
 
@@ -2238,34 +2605,60 @@ export function GhosttyTerminalPanel({
           >
             {t("status.error", { message: statusMessage ?? "" })}
           </Text>
-          <Pressable
-            accessibilityRole="button"
-            disabled={isSwitchingSession || endingSession}
-            onPress={() => {
-              void handleAtomicSwitchSession();
-            }}
-            style={({ pressed }) => [
-              styles.bannerActionButton,
-              {
-                backgroundColor: theme.colors.accent,
-                opacity:
-                  isSwitchingSession || endingSession
-                    ? 0.5
-                    : pressed
-                      ? 0.85
-                      : 1,
-              },
-            ]}
-          >
-            <Text
-              style={[
-                styles.bannerActionText,
-                { color: theme.colors.accentForeground },
+          <View style={styles.bannerActionsRow}>
+            {resyncExhausted && activeSessionId ? (
+              <Pressable
+                accessibilityRole="button"
+                onPress={handleManualRetryResync}
+                style={({ pressed }) => [
+                  styles.bannerSecondaryButton,
+                  {
+                    borderColor: theme.colors.border,
+                    backgroundColor: pressed
+                      ? theme.colors.surface0
+                      : theme.colors.surface2,
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.bannerActionText,
+                    { color: theme.colors.foreground },
+                  ]}
+                >
+                  {retryLabel}
+                </Text>
+              </Pressable>
+            ) : null}
+            <Pressable
+              accessibilityRole="button"
+              disabled={isSwitchingSession || endingSession}
+              onPress={() => {
+                void handleAtomicSwitchSession();
+              }}
+              style={({ pressed }) => [
+                styles.bannerActionButton,
+                {
+                  backgroundColor: theme.colors.accent,
+                  opacity:
+                    isSwitchingSession || endingSession
+                      ? 0.5
+                      : pressed
+                        ? 0.85
+                        : 1,
+                },
               ]}
             >
-              {t("toolbar.restart")}
-            </Text>
-          </Pressable>
+              <Text
+                style={[
+                  styles.bannerActionText,
+                  { color: theme.colors.accentForeground },
+                ]}
+              >
+                {t("toolbar.restart")}
+              </Text>
+            </Pressable>
+          </View>
         </View>
       ) : null}
 
@@ -2418,6 +2811,17 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: "500",
     flex: 1,
+  },
+  bannerActionsRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  bannerSecondaryButton: {
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 6,
+    borderWidth: 1,
   },
   bannerActionButton: {
     paddingHorizontal: 10,

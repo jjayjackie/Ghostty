@@ -60,6 +60,90 @@ export interface SettingsTextDraft {
   readonly tmuxSessionPrefix: string;
 }
 
+export type SettingsSnapshotLike =
+  | { readonly status: "loading" }
+  | { readonly status: "error"; readonly error: string }
+  | {
+      readonly status: "invalid";
+      readonly error: string;
+      readonly revision: string;
+    }
+  | {
+      readonly status: "ready";
+      readonly values: GhosttySettings;
+      readonly revision: string;
+    };
+
+export type ReloadEffectDecision =
+  | { readonly action: "noop" }
+  | {
+      readonly action: "apply_reload";
+      readonly values: GhosttySettings;
+      readonly revision: string;
+    }
+  | { readonly action: "reload_failed" };
+
+export interface ReloadCoordinator {
+  beginReload(): void;
+  markReloadResolved(): number;
+  markReloadRejected(): void;
+  isReloading(): boolean;
+  consumePostReloadEffect(
+    completedGen: number,
+    state: SettingsSnapshotLike,
+  ): ReloadEffectDecision;
+}
+
+/**
+ * R3-M6: Post-resolve reload coordinator.
+ * Never arms draft clearing before settings.reload() settles (preventing premature
+ * draft wipe while Paseo's useSettings keeps cached status === "ready" visible during
+ * fetch). Only consumes a post-resolve token after reload() resolves: applies fresh
+ * ready values (even on identical revision) or reports failure while preserving drafts.
+ */
+export function createReloadCoordinator(): ReloadCoordinator {
+  let reloading = false;
+  let completedGen = 0;
+  let appliedGen = 0;
+
+  return {
+    beginReload(): void {
+      reloading = true;
+    },
+    markReloadResolved(): number {
+      reloading = false;
+      completedGen += 1;
+      return completedGen;
+    },
+    markReloadRejected(): void {
+      reloading = false;
+    },
+    isReloading(): boolean {
+      return reloading;
+    },
+    consumePostReloadEffect(
+      targetGen: number,
+      state: SettingsSnapshotLike,
+    ): ReloadEffectDecision {
+      if (reloading || targetGen <= appliedGen) {
+        return { action: "noop" };
+      }
+      if (state.status === "loading") {
+        return { action: "noop" };
+      }
+      appliedGen = targetGen;
+      if (state.status === "ready") {
+        return {
+          action: "apply_reload",
+          values: state.values,
+          revision: state.revision,
+        };
+      }
+      return { action: "reload_failed" };
+    },
+  };
+}
+
 export function createTextDraft(values: GhosttySettings): SettingsTextDraft {
   return {
     scrollbackMb: String(values.scrollbackMb),
@@ -122,6 +206,9 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
   const toast = useToast();
   const settings = useSettings(ghosttySettings);
 
+  const latestSettingsRef = useRef<SettingsSnapshotLike>(settings);
+  latestSettingsRef.current = settings;
+
   const readyValues = settings.status === "ready" ? settings.values : null;
   const readyRevision = settings.status === "ready" ? settings.revision : null;
 
@@ -141,7 +228,11 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
   const [acknowledgedConflictRevision, setAcknowledgedConflictRevision] =
     useState<string | null>(null);
   const [reloading, setReloading] = useState<boolean>(false);
-  const [reloadNonce, setReloadNonce] = useState<number>(0);
+  const [reloadCompletedGen, setReloadCompletedGen] = useState<number>(0);
+
+  const reloadCoordinatorRef = useRef<ReloadCoordinator>(
+    createReloadCoordinator(),
+  );
 
   const scrollbackInputRef = useRef<SettingsInputHandle | null>(null);
   const customThemeInputRef = useRef<SettingsInputHandle | null>(null);
@@ -152,7 +243,6 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
   const tmuxPrefixInputRef = useRef<SettingsInputHandle | null>(null);
 
   const baseRevisionRef = useRef<string | null>(null);
-  const pendingReloadClearRef = useRef<boolean>(false);
   const lastSaveErrorRef = useRef<string | null>(null);
 
   const getInputHandle = useCallback(
@@ -196,26 +286,33 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
   }, []);
 
   /**
-   * R2-M7: Handle remote revision updates and safe reload completion.
-   * - Explicit Reload clears dirty/conflict state ONLY after fresh ready values arrive.
-   *   If reload lands in error/invalid, preserves user drafts and notifies failure.
-   * - Remote revision updates sync non-dirty fields cleanly and record field-level
-   *   conflicts whenever a dirty field's server value diverges from its captured base.
+   * R3-M6 + R2-M7: Post-resolve reload commit + remote revision conflict sync.
+   * - While settings.reload() is in flight, cached status === "ready" renders
+   *   NEVER clear drafts because reloadCompletedGen only increments AFTER reload() resolves.
+   * - After reload() resolves, applies fresh ready values (even on identical revision)
+   *   and clears dirty/conflict state, or keeps drafts intact on error/invalid.
+   * - On remote revision changes, syncs non-dirty fields and flags per-field conflicts.
    */
   useEffect(() => {
-    if (pendingReloadClearRef.current) {
-      if (settings.status === "loading") {
-        return;
-      }
-      if (settings.status !== "ready" || !readyValues || !readyRevision) {
-        pendingReloadClearRef.current = false;
-        toast.error(t("settings.reloadFailed"));
-        return;
-      }
-      pendingReloadClearRef.current = false;
-      baseRevisionRef.current = readyRevision;
+    const reloadDecision =
+      reloadCoordinatorRef.current.consumePostReloadEffect(
+        reloadCompletedGen,
+        latestSettingsRef.current,
+      );
+
+    if (reloadDecision.action === "apply_reload") {
+      baseRevisionRef.current = reloadDecision.revision;
       clearDirtyAndConflicts();
-      syncAllInputsToDraft(createTextDraft(readyValues));
+      syncAllInputsToDraft(createTextDraft(reloadDecision.values));
+      return;
+    }
+
+    if (reloadDecision.action === "reload_failed") {
+      toast.error(t("settings.reloadFailed"));
+      return;
+    }
+
+    if (reloadCoordinatorRef.current.isReloading()) {
       return;
     }
 
@@ -278,7 +375,7 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
     getInputHandle,
     readyRevision,
     readyValues,
-    reloadNonce,
+    reloadCompletedGen,
     settings.status,
     syncAllInputsToDraft,
     t,
@@ -442,13 +539,9 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
     [readyRevision, settings, t, toast],
   );
 
-  /**
-   * Isolated switch/select save: merges ONLY the single toggled/selected field
-   * onto clean server settings.values — never sweeping dirty/invalid text drafts.
-   */
   const handlePatchImmediate = useCallback(
     (patch: Partial<GhosttySettings>) => {
-      if (!readyValues || settings.saving) {
+      if (!readyValues || settings.saving || reloading) {
         return;
       }
       void persistValidated({
@@ -456,13 +549,9 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
         ...patch,
       });
     },
-    [persistValidated, readyValues, settings.saving],
+    [persistValidated, readyValues, reloading, settings.saving],
   );
 
-  /**
-   * R2-M7: Explicit Save for dirty text/numeric inputs with strict validation
-   * and two-step field-conflict acknowledgment (refusing silent overwrites).
-   */
   const handleSaveDrafts = useCallback(() => {
     const activeDirtyBases = dirtyFieldBasesRef.current;
     const activeDirtyKeys = Object.keys(activeDirtyBases) as DraftFieldKey[];
@@ -470,6 +559,7 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
       !readyValues ||
       !readyRevision ||
       settings.saving ||
+      reloading ||
       activeDirtyKeys.length === 0
     ) {
       return;
@@ -538,17 +628,13 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
     persistValidated,
     readyRevision,
     readyValues,
+    reloading,
     settings.saving,
     syncAllInputsToDraft,
     t,
     toast,
   ]);
 
-  /**
-   * Explicit Reset resync: clears dirty/conflict state and resets all 7
-   * SettingsInputHandle refs directly to DEFAULT_GHOSTTY_SETTINGS even if
-   * the content-derived revision string is unchanged.
-   */
   const handleReset = useCallback(async () => {
     if (settings.saving || reloading) {
       return;
@@ -569,21 +655,23 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
   ]);
 
   /**
-   * R2-M7: Safe Reload. Preserves dirtyFieldBases & conflictedFields until
-   * settings.reload() resolves AND fresh status === "ready" values arrive;
-   * preserves drafts and shows settings.reloadFailed on error.
+   * R3-M6: Safe Reload. Never arms draft clearing before settings.reload() resolves;
+   * only increments reloadCompletedGen AFTER await settings.reload() finishes so the
+   * post-fetch commit effect applies fresh ready values or preserves drafts on failure.
    */
   const handleReload = useCallback(async () => {
     if (reloading || settings.saving) {
       return;
     }
+    reloadCoordinatorRef.current.beginReload();
     setReloading(true);
-    pendingReloadClearRef.current = true;
     try {
       await settings.reload();
-      setReloadNonce((n) => n + 1);
+      const nextCompletedGen =
+        reloadCoordinatorRef.current.markReloadResolved();
+      setReloadCompletedGen(nextCompletedGen);
     } catch {
-      pendingReloadClearRef.current = false;
+      reloadCoordinatorRef.current.markReloadRejected();
       toast.error(t("settings.reloadFailed"));
     } finally {
       setReloading(false);

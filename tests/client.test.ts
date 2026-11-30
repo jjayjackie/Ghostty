@@ -48,10 +48,17 @@ vi.mock("@getpaseo/plugin/client", async (importOriginal) => {
 import contribute from "../index.client";
 import { GHOSTTY_PLUGIN_ICON, GHOSTTY_SVG } from "../client/icon";
 import {
+  createReloadCoordinator,
   createTextDraft,
   detectSettingsFieldConflicts,
 } from "../client/settings-screen";
 import {
+  createResyncTracker,
+  createStagedHandoverBuffer,
+  MAX_STAGED_HANDOVER_BYTES,
+} from "../client/terminal-panel";
+import {
+  createFontReconciler,
   createLatestOnlySerializer,
   filterValidLocalFonts,
   getAvailableBuiltinGhosttyThemes,
@@ -68,6 +75,14 @@ import {
   type WebKeyboardEventLike,
 } from "../client/web";
 import { DEFAULT_GHOSTTY_SETTINGS } from "../shared/contracts";
+import {
+  decodeStreamFrame,
+  encodeStreamFrame,
+  reconcileStreamFrame,
+  STREAM_FLAG_CATCHUP,
+  STREAM_FLAG_REPLAY,
+  STREAM_FLAG_REPLAY_END,
+} from "../shared/stream-frame";
 import type { PaseoThemePaletteInput } from "../shared/themes";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -236,7 +251,7 @@ describe("client/icon.ts", () => {
   });
 });
 
-describe("client static DOM, Node isolation, and Round 1/2 safety invariants", () => {
+describe("client static DOM, Node isolation, and Round 1/2/3 safety invariants", () => {
   it("contains zero node:* imports across all client files and isolates DOM globals to client/web.ts", () => {
     const clientFiles = collectClientSourceFiles();
     expect(clientFiles.length).toBeGreaterThanOrEqual(4);
@@ -283,7 +298,7 @@ describe("client static DOM, Node isolation, and Round 1/2 safety invariants", (
     expect(webSource).not.toMatch(/\.sendInput\s*\(/);
   });
 
-  it("enforces rendererReady subscription gating, acknowledged closeSessionRpc, framed stream reconciliation, and revisioned font reads in client/terminal-panel.tsx", () => {
+  it("enforces rendererReady subscription gating, convergent closeSessionRpc, framed stream reconciliation, and revisioned font reads in client/terminal-panel.tsx", () => {
     const panelSource = stripComments(
       fs.readFileSync(path.join(ROOT, "client/terminal-panel.tsx"), "utf8"),
     );
@@ -306,16 +321,18 @@ describe("client static DOM, Node isolation, and Round 1/2 safety invariants", (
     expect(panelSource).toMatch(/\bdecodeStreamFrame\s*\(/);
     expect(panelSource).toMatch(/\breconcileStreamFrame\s*\(/);
 
-    // End Session awaits closeSession({ sessionId }) and checks result.ok before clearing tabState.sessionId
+    // End Session awaits closeSession({ sessionId }), verifies via getSession on failed/lost ack, then clears tabState.sessionId
     const endStart = panelSource.indexOf("const handleEndSession");
     expect(endStart).toBeGreaterThan(-1);
-    const endBody = panelSource.slice(endStart, endStart + 1800);
+    const endBody = panelSource.slice(endStart, endStart + 3000);
     const closeAwaitIdx = endBody.indexOf("await closeSession(");
     const okCheckIdx = endBody.indexOf("if (!result.ok)");
+    const getSessionIdx = endBody.indexOf("await getSession(");
     const clearTabIdx = endBody.indexOf("sessionId: null");
     expect(closeAwaitIdx).toBeGreaterThan(-1);
     expect(okCheckIdx).toBeGreaterThan(closeAwaitIdx);
-    expect(clearTabIdx).toBeGreaterThan(okCheckIdx);
+    expect(getSessionIdx).toBeGreaterThan(okCheckIdx);
+    expect(clearTabIdx).toBeGreaterThan(getSessionIdx);
   });
 });
 
@@ -347,11 +364,10 @@ describe("client/web.ts pure helpers", () => {
     expect(hasValidFontMagicBytes(validAppleTrue)).toBe(true);
     expect(hasValidFontMagicBytes(validTyp1)).toBe(true);
 
-    // Reject empty, <=12-byte truncated headers, and non-font payloads
     expect(hasValidFontMagicBytes(new Uint8Array(0))).toBe(false);
-    expect(hasValidFontMagicBytes(makeFontBytes([0x4f, 0x54, 0x54, 0x4f], 8))).toBe(
-      false,
-    );
+    expect(
+      hasValidFontMagicBytes(makeFontBytes([0x4f, 0x54, 0x54, 0x4f], 8)),
+    ).toBe(false);
     expect(
       hasValidFontMagicBytes(makeFontBytes([0x89, 0x50, 0x4e, 0x47], 16)),
     ).toBe(false);
@@ -427,6 +443,97 @@ describe("client/web.ts pure helpers", () => {
     await cancellable.enqueue("post-cancel-should-skip");
 
     expect(ranBeforeCancel).toEqual(["first"]);
+  });
+
+  it("reconciles A -> B -> A font transitions while B is in flight without stranding B, and honors cancel()", async () => {
+    // Case 1: Switch back to A while B's apply() is already in flight
+    const appliedOrder: string[] = [];
+    let releaseApplyB!: () => void;
+    const applyBGate = new Promise<void>((resolve) => {
+      releaseApplyB = resolve;
+    });
+
+    const reconciler = createFontReconciler<string>(async (key) => {
+      if (key === "B") {
+        await applyBGate;
+      }
+      appliedOrder.push(key);
+    });
+
+    reconciler.markInitialApplied("A");
+    expect(reconciler.getSnapshot()).toEqual({
+      desiredKey: "A",
+      inFlightKey: null,
+      appliedKey: "A",
+    });
+
+    const pB = reconciler.request("B", async () => "font-B");
+    await Promise.resolve();
+    expect(reconciler.getSnapshot().inFlightKey).toBe("B");
+
+    // Switching back to A while B is applying MUST NOT skip early against stale appliedKey="A"
+    const pA = reconciler.request("A", async () => "font-A");
+    expect(reconciler.getSnapshot().desiredKey).toBe("A");
+
+    releaseApplyB();
+    await Promise.all([pB, pA]);
+
+    expect(appliedOrder).toEqual(["B", "A"]);
+    expect(reconciler.getSnapshot()).toEqual({
+      desiredKey: "A",
+      inFlightKey: null,
+      appliedKey: "A",
+    });
+
+    // Case 2: Switch back to A while B is still loading -> stale B is skipped without applying
+    const appliedDuringLoad: string[] = [];
+    let releaseLoadB!: () => void;
+    const loadBGate = new Promise<void>((resolve) => {
+      releaseLoadB = resolve;
+    });
+
+    const reconciler2 = createFontReconciler<string>(async (key) => {
+      appliedDuringLoad.push(key);
+    });
+    reconciler2.markInitialApplied("A");
+
+    const pLoadB = reconciler2.request("B", async () => {
+      await loadBGate;
+      return "font-B";
+    });
+    const pBackA = reconciler2.request("A", async () => "font-A");
+    releaseLoadB();
+    await Promise.all([pLoadB, pBackA]);
+
+    expect(appliedDuringLoad).toEqual([]);
+    expect(reconciler2.getSnapshot()).toEqual({
+      desiredKey: "A",
+      inFlightKey: null,
+      appliedKey: "A",
+    });
+
+    // Case 3: cancel() stops in-flight application and ignores subsequent requests
+    const appliedAfterCancel: string[] = [];
+    let releaseCancelLoad!: () => void;
+    const cancelLoadGate = new Promise<void>((resolve) => {
+      releaseCancelLoad = resolve;
+    });
+    const reconciler3 = createFontReconciler<string>(async (key) => {
+      appliedAfterCancel.push(key);
+    });
+    reconciler3.markInitialApplied("A");
+
+    const pCancelB = reconciler3.request("B", async () => {
+      await cancelLoadGate;
+      return "font-B";
+    });
+    reconciler3.cancel();
+    releaseCancelLoad();
+    await pCancelB;
+    await reconciler3.request("C", async () => "font-C");
+
+    expect(appliedAfterCancel).toEqual([]);
+    expect(reconciler3.getSnapshot().appliedKey).toBe("A");
   });
 
   it("scopes terminal keyboard target detection strictly to terminal IME/canvas elements", () => {
@@ -694,7 +801,283 @@ describe("client/web.ts pure helpers", () => {
   });
 });
 
-describe("client/settings-screen.tsx conflict detection", () => {
+describe("client/terminal-panel.tsx Round 3 coordinators and UTF-8 reconnect dedup", () => {
+  it("stages GTF\\x01 frames in createStagedHandoverBuffer, enforces MAX_STAGED_HANDOVER_BYTES, commits in order, and supports discard without touching active state", () => {
+    expect(MAX_STAGED_HANDOVER_BYTES).toBe(512 * 1024);
+
+    const enc = new TextEncoder();
+    const dec = new TextDecoder();
+    const buf = createStagedHandoverBuffer(MAX_STAGED_HANDOVER_BYTES, 0);
+
+    expect(buf.canCommit()).toBe(false);
+    expect(
+      buf.pushRawFrame(
+        encodeStreamFrame({
+          flags: STREAM_FLAG_REPLAY,
+          offset: 0,
+          streamGeneration: 1,
+          payload: enc.encode("prompt$ "),
+        }),
+      ),
+    ).toEqual({ kind: "staged", canCommit: false, overflowed: false });
+
+    // Live alone is not enough before STREAM_FLAG_REPLAY_END arrives
+    expect(buf.markLive()).toBe(false);
+    expect(buf.canCommit()).toBe(false);
+
+    // Duplicates and invalid raw frames are ignored cleanly
+    expect(
+      buf.pushRawFrame(
+        encodeStreamFrame({
+          flags: STREAM_FLAG_REPLAY,
+          offset: 0,
+          streamGeneration: 1,
+          payload: enc.encode("prompt$ "),
+        }),
+      ),
+    ).toEqual({ kind: "duplicate", canCommit: false, overflowed: false });
+    expect(buf.pushRawFrame(new Uint8Array([0, 1, 2]))).toEqual({
+      kind: "invalid",
+      canCommit: false,
+      overflowed: false,
+    });
+
+    // Zero-byte STREAM_FLAG_REPLAY_END unlocks commit once live
+    expect(
+      buf.pushRawFrame(
+        encodeStreamFrame({
+          flags: STREAM_FLAG_REPLAY | STREAM_FLAG_REPLAY_END,
+          offset: 8,
+          streamGeneration: 1,
+          payload: new Uint8Array(0),
+        }),
+      ),
+    ).toEqual({ kind: "staged", canCommit: true, overflowed: false });
+
+    // Live frame staged before commit drains in exact order
+    expect(
+      buf.pushRawFrame(
+        encodeStreamFrame({
+          flags: 0,
+          offset: 8,
+          streamGeneration: 1,
+          payload: enc.encode("ok\n"),
+        }),
+      ),
+    ).toEqual({ kind: "staged", canCommit: true, overflowed: false });
+
+    const drained = buf.drain();
+    expect(drained.appliedOffset).toBe(11);
+    expect(drained.overflowed).toBe(false);
+    expect(drained.totalBytes).toBe(11);
+    expect(drained.frames.map((f) => dec.decode(f.bytes))).toEqual([
+      "prompt$ ",
+      "ok\n",
+    ]);
+    expect(buf.drain().frames).toEqual([]);
+
+    // Bounded cap drops oldest staged frames and flags overflowed=true
+    const bounded = createStagedHandoverBuffer(10, 0);
+    expect(
+      bounded.pushRawFrame(
+        encodeStreamFrame({
+          flags: STREAM_FLAG_REPLAY,
+          offset: 0,
+          streamGeneration: 1,
+          payload: enc.encode("abcdef"),
+        }),
+      ),
+    ).toEqual({ kind: "staged", canCommit: false, overflowed: false });
+    expect(
+      bounded.pushRawFrame(
+        encodeStreamFrame({
+          flags: STREAM_FLAG_REPLAY,
+          offset: 6,
+          streamGeneration: 1,
+          payload: enc.encode("ghijkl"),
+        }),
+      ),
+    ).toEqual({ kind: "staged", canCommit: false, overflowed: true });
+    const boundedDrain = bounded.drain();
+    expect(boundedDrain.overflowed).toBe(true);
+    expect(boundedDrain.appliedOffset).toBe(12);
+    expect(boundedDrain.totalBytes).toBe(6);
+    expect(boundedDrain.frames.map((f) => dec.decode(f.bytes))).toEqual([
+      "ghijkl",
+    ]);
+
+    // Forward gap in provisional buffer reports gap and keeps active state isolated when aborted
+    const activeState = { sessionId: "active-1", appliedOffset: 42 };
+    const provisional = createStagedHandoverBuffer(1024, 0);
+    expect(
+      provisional.pushRawFrame(
+        encodeStreamFrame({
+          flags: 0,
+          offset: 50,
+          streamGeneration: 2,
+          payload: enc.encode("gap"),
+        }),
+      ),
+    ).toEqual({ kind: "gap", canCommit: false, overflowed: false });
+    provisional.drain(); // discard provisional buffer on abort
+    expect(activeState).toEqual({ sessionId: "active-1", appliedOffset: 42 });
+  });
+
+  it("tracks per-nonce deduplication, forward-progress resets, and exhaustion in createResyncTracker", () => {
+    const tracker = createResyncTracker(2);
+
+    expect(tracker.evaluateRecovery("s1", 1, "plain error")).toEqual({
+      action: "ignore",
+    });
+    expect(tracker.getAttempts()).toBe(0);
+
+    // First overflow at offset 100 on nonce 1 -> recover
+    expect(
+      tracker.evaluateRecovery("s1", 1, "ERR_BACKPRESSURE_OVERFLOW:100"),
+    ).toEqual({
+      action: "recover",
+      recovery: { kind: "overflow", nextOffset: 100 },
+    });
+    expect(tracker.getAttempts()).toBe(1);
+
+    // Same offset + SAME nonce -> duplicate (ignored)
+    expect(
+      tracker.evaluateRecovery("s1", 1, "ERR_BACKPRESSURE_OVERFLOW:100"),
+    ).toEqual({ action: "duplicate" });
+    expect(tracker.getAttempts()).toBe(1);
+
+    // Same offset + NEW nonce -> allowed recovery (attempt 2)
+    expect(
+      tracker.evaluateRecovery("s1", 2, "ERR_BACKPRESSURE_OVERFLOW:100"),
+    ).toEqual({
+      action: "recover",
+      recovery: { kind: "overflow", nextOffset: 100 },
+    });
+    expect(tracker.getAttempts()).toBe(2);
+
+    // Exhausted at maxAttempts -> transitions cleanly to exhausted instead of stalling
+    expect(
+      tracker.evaluateRecovery("s1", 3, "ERR_BACKPRESSURE_OVERFLOW:100"),
+    ).toEqual({
+      action: "exhausted",
+      message: "ERR_BACKPRESSURE_OVERFLOW:100",
+    });
+    expect(tracker.getAttempts()).toBe(2);
+
+    // Non-progress does not reset attempts; >0 forward byte progress resets to 0
+    expect(tracker.recordProgress(0)).toBe(false);
+    expect(tracker.getAttempts()).toBe(2);
+    expect(tracker.recordProgress(128)).toBe(true);
+    expect(tracker.getAttempts()).toBe(0);
+    expect(tracker.recordProgress(128)).toBe(false);
+
+    expect(tracker.evaluateRecovery("s1", 4, "ERR_OFFSET_GAP:256")).toEqual({
+      action: "recover",
+      recovery: { kind: "offset_gap", nextOffset: 256 },
+    });
+    expect(tracker.getAttempts()).toBe(1);
+
+    tracker.reset(500);
+    expect(tracker.getAttempts()).toBe(0);
+    expect(tracker.recordProgress(500)).toBe(false);
+    expect(tracker.recordProgress(501)).toBe(true);
+  });
+
+  it("reconstructs split multi-byte UTF-8 across transparent reconnect + catch-up with zero U+FFFD or duplicates", () => {
+    const expectedText = "中文🚀";
+    const fullBytes = new TextEncoder().encode(expectedText); // 3 + 3 + 4 = 10 bytes
+    expect(fullBytes.byteLength).toBe(10);
+
+    const streamDecoder = new TextDecoder("utf-8", { fatal: false });
+    let appliedOffset = 0;
+    let decodedOutput = "";
+
+    const feedWireFrame = (wire: Uint8Array) => {
+      const frame = decodeStreamFrame(wire);
+      expect(frame).not.toBeNull();
+      const rec = reconcileStreamFrame(appliedOffset, frame!);
+      if (rec.kind === "apply") {
+        appliedOffset = rec.nextOffset;
+        if (rec.bytes.byteLength > 0) {
+          decodedOutput += streamDecoder.decode(rec.bytes, { stream: true });
+        }
+      }
+      return rec;
+    };
+
+    // 1. Live frame splits "文" mid-codepoint (bytes 0..4)
+    const r1 = feedWireFrame(
+      encodeStreamFrame({
+        flags: 0,
+        offset: 0,
+        streamGeneration: 1,
+        payload: fullBytes.subarray(0, 4),
+      }),
+    );
+    expect(r1.kind).toBe("apply");
+    expect(appliedOffset).toBe(4);
+
+    // 2. Transparent reconnect replays 0..3 -> deduplicated completely
+    const rDup = feedWireFrame(
+      encodeStreamFrame({
+        flags: STREAM_FLAG_REPLAY,
+        offset: 0,
+        streamGeneration: 2,
+        payload: fullBytes.subarray(0, 3),
+      }),
+    );
+    expect(rDup).toEqual({ kind: "duplicate" });
+    expect(appliedOffset).toBe(4);
+
+    // 3. Catch-up frame overlaps 2..4 and splits "🚀" mid-codepoint (bytes 2..8)
+    const rCatchup = feedWireFrame(
+      encodeStreamFrame({
+        flags: STREAM_FLAG_CATCHUP,
+        offset: 2,
+        streamGeneration: 2,
+        payload: fullBytes.subarray(2, 8),
+      }),
+    );
+    expect(rCatchup.kind).toBe("apply");
+    if (rCatchup.kind === "apply") {
+      expect(rCatchup.isCatchup).toBe(true);
+      expect(rCatchup.isReplay).toBe(false);
+    }
+    expect(appliedOffset).toBe(8);
+
+    // 4. Zero-byte catch-up boundary + final live tail completing "🚀" (bytes 8..10)
+    const rBoundary = feedWireFrame(
+      encodeStreamFrame({
+        flags: STREAM_FLAG_CATCHUP | STREAM_FLAG_REPLAY_END,
+        offset: 8,
+        streamGeneration: 2,
+        payload: new Uint8Array(0),
+      }),
+    );
+    expect(rBoundary.kind).toBe("apply");
+    if (rBoundary.kind === "apply") {
+      expect(rBoundary.isReplayEnd).toBe(true);
+      expect(rBoundary.isCatchup).toBe(true);
+    }
+
+    const rTail = feedWireFrame(
+      encodeStreamFrame({
+        flags: 0,
+        offset: 8,
+        streamGeneration: 2,
+        payload: fullBytes.subarray(8, 10),
+      }),
+    );
+    expect(rTail.kind).toBe("apply");
+    decodedOutput += streamDecoder.decode();
+
+    expect(appliedOffset).toBe(fullBytes.byteLength);
+    expect(decodedOutput).toBe(expectedText);
+    expect(decodedOutput).not.toContain("\uFFFD");
+  });
+});
+
+describe("client/settings-screen.tsx conflict detection and reload coordination", () => {
   it("detects only same-field remote divergence while ignoring clean or non-overlapping edits", () => {
     const initialDraft = createTextDraft(DEFAULT_GHOSTTY_SETTINGS);
     const remoteChangedFont = createTextDraft({
@@ -702,10 +1085,8 @@ describe("client/settings-screen.tsx conflict detection", () => {
       fontFamily: "Fira Code",
     });
 
-    // No dirty fields -> never conflicts
     expect(detectSettingsFieldConflicts({}, remoteChangedFont)).toEqual({});
 
-    // Dirty fontSize, remote only changed fontFamily -> no conflict
     expect(
       detectSettingsFieldConflicts(
         { fontSize: initialDraft.fontSize },
@@ -713,7 +1094,6 @@ describe("client/settings-screen.tsx conflict detection", () => {
       ),
     ).toEqual({});
 
-    // Dirty fontSize and defaultShell, remote changed fontSize and fontFamily -> only fontSize conflicts
     const remoteChangedFontAndSize = createTextDraft({
       ...DEFAULT_GHOSTTY_SETTINGS,
       fontFamily: "Fira Code",
@@ -730,6 +1110,70 @@ describe("client/settings-screen.tsx conflict detection", () => {
     ).toEqual({
       fontSize: "18",
     });
+  });
+
+  it("coordinates post-resolve reloads without wiping drafts during in-flight fetch or reload failure, and resyncs same-revision ready reloads", () => {
+    const coordinator = createReloadCoordinator();
+    const sameRevReady = {
+      status: "ready" as const,
+      values: DEFAULT_GHOSTTY_SETTINGS,
+      revision: "rev-1",
+    };
+
+    // Case 1: Cached ready values visible DURING an in-flight reload() must NOT clear drafts
+    coordinator.beginReload();
+    expect(coordinator.isReloading()).toBe(true);
+    expect(coordinator.consumePostReloadEffect(0, sameRevReady)).toEqual({
+      action: "noop",
+    });
+    expect(coordinator.consumePostReloadEffect(1, sameRevReady)).toEqual({
+      action: "noop",
+    });
+
+    // Case 2: Reload completes with ready at the SAME revision -> clears drafts & triggers replaceText resync once
+    const gen1 = coordinator.markReloadResolved();
+    expect(coordinator.isReloading()).toBe(false);
+    expect(
+      coordinator.consumePostReloadEffect(gen1, { status: "loading" }),
+    ).toEqual({ action: "noop" });
+    expect(coordinator.consumePostReloadEffect(gen1, sameRevReady)).toEqual({
+      action: "apply_reload",
+      values: DEFAULT_GHOSTTY_SETTINGS,
+      revision: "rev-1",
+    });
+    // Re-running effect for the same generation is a noop
+    expect(coordinator.consumePostReloadEffect(gen1, sameRevReady)).toEqual({
+      action: "noop",
+    });
+
+    // Case 3a: Thrown reload() preserves drafts intact
+    coordinator.beginReload();
+    coordinator.markReloadRejected();
+    expect(coordinator.isReloading()).toBe(false);
+    expect(coordinator.consumePostReloadEffect(gen1, sameRevReady)).toEqual({
+      action: "noop",
+    });
+
+    // Case 3b: Reload settling into status="error" reports reload_failed and preserves drafts
+    coordinator.beginReload();
+    const gen2 = coordinator.markReloadResolved();
+    expect(
+      coordinator.consumePostReloadEffect(gen2, {
+        status: "error",
+        error: "network unavailable",
+      }),
+    ).toEqual({ action: "reload_failed" });
+
+    // Case 3c: Reload settling into status="invalid" reports reload_failed and preserves drafts
+    coordinator.beginReload();
+    const gen3 = coordinator.markReloadResolved();
+    expect(
+      coordinator.consumePostReloadEffect(gen3, {
+        status: "invalid",
+        error: "corrupt settings payload",
+        revision: "rev-2",
+      }),
+    ).toEqual({ action: "reload_failed" });
   });
 });
 

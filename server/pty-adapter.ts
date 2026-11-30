@@ -8,7 +8,9 @@ import { execCommand } from "@getpaseo/plugin/server";
 import type { PtyBackend, TmuxSessionInfo } from "../shared/contracts";
 
 export const MAX_PENDING_INPUT_BYTES = 256 * 1024; // 256 KiB
-export const PYTHON_CLOSE_WATCHDOG_MS = 2500;
+export const PYTHON_CLOSE_WATCHDOG_MS = 3000;
+export const PYTHON_FORCE_CLOSE_WATCHDOG_MS = 2000;
+export const PASEO_TMUX_WORKSPACE_OPTION = "@paseo_workspace_id";
 
 export const TRUSTED_PYTHON_PATHS = [
   "/usr/bin/python3",
@@ -147,6 +149,7 @@ export const PYTHON_PTY_BRIDGE = [
   "POST_EXIT_DRAIN_MAX_SEC = 0.25",
   "SHUTDOWN_SIGHUP_SEC = 0.8",
   "SHUTDOWN_SIGTERM_SEC = 0.8",
+  "FORCE_SIGTERM_SEC = 0.4",
   "SHUTDOWN_SIGKILL_SEC = 0.5",
   "master_fd, slave_fd = pty.openpty()",
   "err_r, err_w = os.pipe()",
@@ -289,6 +292,12 @@ export const PYTHON_PTY_BRIDGE = [
   "        shutdown_stage = 1",
   "        kill_group(signal.SIGHUP)",
   "        shutdown_deadline = time.monotonic() + SHUTDOWN_SIGHUP_SEC",
+  "def start_force_shutdown():",
+  "    global shutdown_stage, shutdown_deadline",
+  "    if shutdown_stage < 2 and not poll_child():",
+  "        shutdown_stage = 2",
+  "        kill_group(signal.SIGTERM)",
+  "        shutdown_deadline = time.monotonic() + FORCE_SIGTERM_SEC",
   "def step_shutdown():",
   "    global shutdown_stage, shutdown_deadline",
   "    if shutdown_stage == 0 or poll_child():",
@@ -413,6 +422,9 @@ export const PYTHON_PTY_BRIDGE = [
   "                    parts = line.strip().split()",
   "                    if len(parts) == 1 and parts[0] == b'CLOSE':",
   "                        start_shutdown()",
+  "                        continue",
+  "                    if len(parts) == 1 and parts[0] == b'FORCE_CLOSE':",
+  "                        start_force_shutdown()",
   "                        continue",
   "                    if len(parts) == 3 and parts[0] == b'R':",
   "                        dim_parts = parts[1:3]",
@@ -757,15 +769,37 @@ export function buildAutoTmuxSessionName(prefix: string, workspaceId: string): s
 }
 
 /**
- * Chooses the auto-attach tmux session name with legacy migration:
+ * Builds tmux argv for auto-attached workspace sessions, tagging the session
+ * atomically with `@paseo_workspace_id` so future auto-attach checks never
+ * confuse untagged or colliding sessions across workspaces.
+ */
+export function buildAutoTmuxLaunchArgs(sessionName: string, workspaceId: string): string[] {
+  return [
+    "new-session",
+    "-A",
+    "-s",
+    sessionName,
+    ";",
+    "set-option",
+    "-q",
+    PASEO_TMUX_WORKSPACE_OPTION,
+    workspaceId,
+  ];
+}
+
+/**
+ * Chooses the auto-attach tmux session name requiring exact `@paseo_workspace_id`
+ * ownership before adopting a legacy unhashed session:
  * 1. If the hashed session name already exists, reuse it.
- * 2. Else if an exact unambiguous legacy unhashed session exists, attach to it.
- * 3. Otherwise create/attach the new collision-resistant hashed session name.
+ * 2. Else if an unambiguous legacy unhashed session exists AND its
+ *    `@paseo_workspace_id` option matches the exact `workspaceId`, adopt it.
+ * 3. Otherwise create/attach the collision-resistant hashed session name.
  */
 export function selectAutoTmuxSessionName(
   prefix: string,
   workspaceId: string,
   existingSessions: readonly TmuxSessionInfo[],
+  legacyOwnerWorkspaceId?: string | null,
 ): string {
   const hashedName = buildAutoTmuxSessionName(prefix, workspaceId);
   if (existingSessions.some((session) => session.name === hashedName)) {
@@ -774,10 +808,80 @@ export function selectAutoTmuxSessionName(
   const legacyName = buildLegacyAutoTmuxSessionName(prefix, workspaceId);
   if (legacyName !== hashedName) {
     const legacyMatches = existingSessions.filter((session) => session.name === legacyName);
-    if (legacyMatches.length === 1) {
+    if (legacyMatches.length === 1 && legacyOwnerWorkspaceId === workspaceId) {
       return legacyName;
     }
   }
+  return hashedName;
+}
+
+/**
+ * Queries a tmux session option (e.g. `@paseo_workspace_id`) for an existing
+ * session target via `tmux display-message -p`.
+ */
+export async function getTmuxSessionOption(
+  target: string,
+  optionName: string,
+  cwd: string,
+  options?: ListTmuxSessionsOptions,
+): Promise<string | null> {
+  const sanitized = sanitizeTmuxAttachTarget(target);
+  if (!sanitized) return null;
+
+  const exec = options?.exec ?? execCommand;
+  const env = options?.env ?? process.env;
+  const tmuxBinary =
+    options?.tmuxBinary !== undefined
+      ? options.tmuxBinary
+      : resolveTmuxBinary({ env, checkExecutable: options?.checkExecutable });
+
+  if (!tmuxBinary) {
+    return null;
+  }
+
+  try {
+    const { stdout } = await exec(
+      tmuxBinary,
+      ["display-message", "-p", "-t", sanitized, `#{${optionName}}`],
+      { cwd, timeout: 3000, env: buildTmuxControlEnv(env) },
+    );
+    const trimmed = stdout.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolves the auto-attach tmux session name, inspecting `@paseo_workspace_id`
+ * ONLY when an unambiguous legacy unhashed candidate exists.
+ */
+export async function resolveAutoTmuxSessionName(
+  prefix: string,
+  workspaceId: string,
+  cwd: string,
+  existingSessions: readonly TmuxSessionInfo[],
+  options?: ListTmuxSessionsOptions,
+): Promise<string> {
+  const hashedName = buildAutoTmuxSessionName(prefix, workspaceId);
+  if (existingSessions.some((session) => session.name === hashedName)) {
+    return hashedName;
+  }
+
+  const legacyName = buildLegacyAutoTmuxSessionName(prefix, workspaceId);
+  if (legacyName !== hashedName) {
+    const legacyMatches = existingSessions.filter((session) => session.name === legacyName);
+    if (legacyMatches.length === 1) {
+      const ownerId = await getTmuxSessionOption(
+        legacyMatches[0].id,
+        PASEO_TMUX_WORKSPACE_OPTION,
+        cwd,
+        options,
+      );
+      return selectAutoTmuxSessionName(prefix, workspaceId, existingSessions, ownerId);
+    }
+  }
+
   return hashedName;
 }
 
@@ -1080,6 +1184,7 @@ export function spawnPythonPty(options: SpawnPtyOptions): PtyProcess {
   let inputBroken = false;
   let inputError: string | null = null;
   let closeSent = false;
+  let forceCloseSent = false;
   let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
 
   let readySettled = false;
@@ -1197,10 +1302,40 @@ export function spawnPythonPty(options: SpawnPtyOptions): PtyProcess {
     emitExit(resolved);
   });
 
-  const requestBridgeClose = (): boolean => {
+  const requestBridgeClose = (force: boolean): boolean => {
     if (!ctrlStream || ctrlStream.destroyed || !ctrlStream.writable) {
       return false;
     }
+    if (force) {
+      if (!forceCloseSent) {
+        forceCloseSent = true;
+        closeSent = true;
+        try {
+          ctrlStream.write("FORCE_CLOSE\n", "ascii");
+        } catch {
+          return false;
+        }
+      }
+      if (watchdogTimer !== null) {
+        clearTimeout(watchdogTimer);
+        watchdogTimer = null;
+      }
+      if (!exited) {
+        watchdogTimer = setTimeout(() => {
+          watchdogTimer = null;
+          if (!exited) {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // Ignore
+            }
+          }
+        }, PYTHON_FORCE_CLOSE_WATCHDOG_MS);
+        watchdogTimer.unref?.();
+      }
+      return true;
+    }
+
     if (!closeSent) {
       closeSent = true;
       try {
@@ -1283,10 +1418,11 @@ export function spawnPythonPty(options: SpawnPtyOptions): PtyProcess {
         }
         return;
       }
-      // Delegate child-group escalation & reaping to Python bridge via `CLOSE\n` on fd 3;
-      // only fall back to direct signal delivery if fd 3 is unavailable or SIGTERM requested.
-      const sent = requestBridgeClose();
-      if (!sent || signal === "SIGTERM") {
+      // Delegate child-group escalation & reaping to Python bridge via `FORCE_CLOSE\n`
+      // (for SIGTERM/forced disposal) or `CLOSE\n` (for graceful SIGHUP); only fall back
+      // to direct signal delivery if fd 3 is unavailable.
+      const sent = requestBridgeClose(signal === "SIGTERM");
+      if (!sent) {
         try {
           child.kill(signal);
         } catch {

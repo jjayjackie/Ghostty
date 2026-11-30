@@ -51,7 +51,9 @@ import {
 } from "../server/font-discovery";
 import {
   MAX_PENDING_INPUT_BYTES,
+  PASEO_TMUX_WORKSPACE_OPTION,
   PYTHON_PTY_BRIDGE,
+  buildAutoTmuxLaunchArgs,
   buildAutoTmuxSessionName,
   buildLegacyAutoTmuxSessionName,
   buildPtyEnv,
@@ -59,6 +61,7 @@ import {
   hasTmuxSession,
   listTmuxSessions,
   loadNodePty,
+  resolveAutoTmuxSessionName,
   resolveShell,
   resolveTrustedPythonBinary,
   sanitizeTmuxAttachTarget,
@@ -538,27 +541,44 @@ describe("SessionManager", () => {
 
     await flushMicrotasks();
 
-    // Subscriber A received 2 replay frames + 1 deterministic 0-byte REPLAY_END boundary frame
-    expect(framesA.map((f) => ({ replay: f.isReplay, end: f.isReplayEnd, offset: f.offset, len: f.payload.byteLength }))).toEqual([
-      { replay: true, end: false, offset: 0, len: 6 },
-      { replay: true, end: false, offset: 6, len: 4 },
-      { replay: true, end: true, offset: 10, len: 0 },
+    // Subscriber A (fromOffset=0) received 2 historical REPLAY frames + REPLAY|REPLAY_END boundary
+    expect(
+      framesA.map((f) => ({
+        replay: f.isReplay,
+        catchup: f.isCatchup,
+        end: f.isReplayEnd,
+        offset: f.offset,
+        len: f.payload.byteLength,
+      })),
+    ).toEqual([
+      { replay: true, catchup: false, end: false, offset: 0, len: 6 },
+      { replay: true, catchup: false, end: false, offset: 6, len: 4 },
+      { replay: true, catchup: false, end: true, offset: 10, len: 0 },
     ]);
     expect(decodeFramedPayloads(framesA)).toBe("0123456789");
 
-    // Subscriber B received only [6..10) + REPLAY_END boundary
-    expect(framesB.map((f) => ({ replay: f.isReplay, end: f.isReplayEnd, offset: f.offset, len: f.payload.byteLength }))).toEqual([
-      { replay: true, end: false, offset: 6, len: 4 },
-      { replay: true, end: true, offset: 10, len: 0 },
+    // Subscriber B (fromOffset=6 > 0) received continuing CATCHUP frames + CATCHUP|REPLAY_END boundary (R3-M1)
+    expect(
+      framesB.map((f) => ({
+        replay: f.isReplay,
+        catchup: f.isCatchup,
+        end: f.isReplayEnd,
+        offset: f.offset,
+        len: f.payload.byteLength,
+      })),
+    ).toEqual([
+      { replay: false, catchup: true, end: false, offset: 6, len: 4 },
+      { replay: false, catchup: true, end: true, offset: 10, len: 0 },
     ]);
     expect(decodeFramedPayloads(framesB)).toBe("6789");
     expect(framesB[0].streamGeneration).toBeGreaterThan(framesA[0].streamGeneration);
 
-    // Live frame arrives with isReplay=false and exact offset=10
+    // Live frame arrives with isReplay=false, isCatchup=false, and exact offset=10
     proc.emitData("ABCDEF"); // total 16 -> ring retains [4..16)
     await flushMicrotasks();
     const liveA = framesA[framesA.length - 1];
     expect(liveA.isReplay).toBe(false);
+    expect(liveA.isCatchup).toBe(false);
     expect(liveA.isReplayEnd).toBe(false);
     expect(liveA.offset).toBe(10);
     expect(textDecoder.decode(liveA.payload)).toBe("ABCDEF");
@@ -719,17 +739,18 @@ describe("SessionManager", () => {
     await manager.disposeAll();
   });
 
-  it("reclaims oldest detached idle sessions at maxSessions and reserves +1 handover slot for active replaceSessionId (R2-M2, H2)", async () => {
+  it("protects recently detached sessions, counts closingProcesses toward capacity, and reclaims old detached sessions (R3-M3, H2)", async () => {
     let clock = 1000;
-    const harness = createMockPtyHarness({ autoExitOnKill: true });
+    const harness = createMockPtyHarness({ autoExitOnKill: false });
     const manager = new SessionManager({
       spawner: harness.spawner,
       maxSessions: 2,
+      minDetachedEvictionAgeMs: 30_000,
       detachedSessionTtlMs: Number.POSITIVE_INFINITY,
-      now: () => (clock += 100),
+      now: () => clock,
     });
 
-    // s1 stays detached (detachedAt=1100), s2 has an active subscriber
+    // s1 created at t=1000 (detachedAt=1000), s2 attached
     const s1 = manager.createSession({
       workspaceId: "ws-1",
       cwd: "/tmp",
@@ -737,6 +758,7 @@ describe("SessionManager", () => {
       cols: 80,
       rows: 24,
     });
+    clock += 1000;
     const s2 = manager.createSession({
       workspaceId: "ws-1",
       cwd: "/tmp",
@@ -752,7 +774,21 @@ describe("SessionManager", () => {
       push: async () => {},
     });
 
-    // Creating s3 automatically reclaims detached idle s1 (even without replaceSessionId!)
+    // At t=10_000 (only 9s detached < 30s grace), s1 MUST be protected from eviction!
+    clock = 10_000;
+    expect(() =>
+      manager.createSession({
+        workspaceId: "ws-1",
+        cwd: "/tmp",
+        shell: "/bin/sh",
+        cols: 80,
+        rows: 24,
+      }),
+    ).toThrow(/session limit reached/i);
+    expect(manager.getSession(s1.sessionId).exists).toBe(true);
+
+    // Advance past 30s grace (t=35_000) -> s1 is now eligible and reclaimed cleanly!
+    clock = 35_000;
     const s3 = manager.createSession({
       workspaceId: "ws-1",
       cwd: "/tmp",
@@ -763,8 +799,10 @@ describe("SessionManager", () => {
     expect(manager.getSession(s1.sessionId).exists).toBe(false);
     expect(manager.getSession(s2.sessionId).exists).toBe(true);
     expect(manager.getSession(s3.sessionId).exists).toBe(true);
+    // s1 is still closing (autoExitOnKill=false), so closingProcesses counts toward occupancy
+    expect(manager.closingProcessCount).toBe(1);
 
-    // Attach active subscriber to s3 too -> now ALL 2 sessions are actively attached!
+    // While s1 is still closing, creating another session (even after closing s3) is blocked when closingProcesses fill capacity!
     const ctrl3 = new AbortController();
     const done3 = manager.subscribeOutput(s3.sessionId, {
       fromOffset: 0,
@@ -772,7 +810,9 @@ describe("SessionManager", () => {
       push: async () => {},
     });
 
-    // Cannot create 3rd without replaceSessionId when all sessions are actively subscribed
+    // Close s3 too (still unexited -> 2 closingProcesses + 1 active s2 = 3 occupied >= 2)
+    expect(manager.close(s3.sessionId)).toBe(true);
+    expect(manager.closingProcessCount).toBe(2);
     expect(() =>
       manager.createSession({
         workspaceId: "ws-1",
@@ -781,7 +821,27 @@ describe("SessionManager", () => {
         cols: 80,
         rows: 24,
       }),
-    ).toThrow(/maximum concurrent/i);
+    ).toThrow(/session limit reached/i);
+
+    // Once both closing PTYs confirm exit, capacity frees up cleanly
+    harness.spawned[0].emitExit(0);
+    harness.spawned[2].emitExit(0);
+    expect(manager.closingProcessCount).toBe(0);
+
+    // Fill back to maxSessions=2 with both actively attached
+    const s4 = manager.createSession({
+      workspaceId: "ws-1",
+      cwd: "/tmp",
+      shell: "/bin/sh",
+      cols: 80,
+      rows: 24,
+    });
+    const ctrl4 = new AbortController();
+    const done4 = manager.subscribeOutput(s4.sessionId, {
+      fromOffset: 0,
+      signal: ctrl4.signal,
+      push: async () => {},
+    });
 
     // Atomic handover with replaceSessionId succeeds via +1 temporary slot
     const sReplacement = manager.createSession({
@@ -794,16 +854,21 @@ describe("SessionManager", () => {
     });
     expect(manager.sessionCount).toBe(3);
 
-    // Close replaced session -> back to capacity 2
     expect(manager.close(s2.sessionId)).toBe(true);
+    harness.spawned[1].emitExit(0);
     expect(manager.sessionCount).toBe(2);
     expect(manager.getSession(sReplacement.sessionId).exists).toBe(true);
 
     ctrl2.abort();
     ctrl3.abort();
+    ctrl4.abort();
     await expect(done2).resolves.toBeUndefined();
     await expect(done3).resolves.toBeUndefined();
-    await manager.disposeAll();
+    await expect(done4).resolves.toBeUndefined();
+    const disposePromise = manager.disposeAll(500);
+    harness.spawned[3].emitExit(0);
+    harness.spawned[4].emitExit(0);
+    expect(await disposePromise).toEqual({ closed: 2, timedOut: 0 });
   });
 
   it("enforces detach-grace lease expiration and cancels timer when subscriber re-attaches (H3)", async () => {
@@ -866,7 +931,7 @@ describe("SessionManager", () => {
     await manager.disposeAll();
   });
 
-  it("tracks closing PTYs through SIGHUP -> SIGTERM -> SIGKILL and awaits exit in disposeAll() (R2-M1)", async () => {
+  it("tracks closing PTYs through SIGHUP -> SIGTERM -> SIGKILL, confirms exit in disposeAll, and reports timedOut hung processes without untrack (R3-H2)", async () => {
     vi.useFakeTimers();
     const harness = createMockPtyHarness({ autoExitOnKill: false });
     const manager = new SessionManager({
@@ -911,13 +976,14 @@ describe("SessionManager", () => {
     harness.spawned[0].emitExit(137);
     expect(manager.closingProcessCount).toBe(0);
 
-    // s2 is mid-SIGHUP when disposeAll() runs; disposeAll awaits confirmed exit / SIGKILL deadline
+    // s2 is mid-SIGHUP when disposeAll() runs; confirmed disposal resolves with { closed: 2, timedOut: 0 }
     expect(manager.close(s2.sessionId)).toBe(true);
     expect(manager.closingProcessCount).toBe(1);
 
     const disposeState = { resolved: false };
-    const disposePromise = manager.disposeAll(2000).then(() => {
+    const disposePromise = manager.disposeAll(2000).then((res) => {
       disposeState.resolved = true;
+      return res;
     });
 
     await flushMicrotasks();
@@ -926,12 +992,39 @@ describe("SessionManager", () => {
     expect(harness.spawned[2].kills).toEqual(["SIGTERM"]);
     expect(disposeState.resolved).toBe(false);
 
-    // Advance past short SIGKILL deadline -> escalates both to SIGKILL and resolves disposeAll()
+    // Advance past SIGKILL deadline -> escalates to SIGKILL, STILL stays pending until real onExit fires!
     vi.advanceTimersByTime(400);
-    await disposePromise;
-    expect(disposeState.resolved).toBe(true);
+    await flushMicrotasks();
     expect(harness.spawned[1].kills).toEqual(["SIGHUP", "SIGTERM", "SIGKILL"]);
     expect(harness.spawned[2].kills).toEqual(["SIGTERM", "SIGKILL"]);
+    expect(disposeState.resolved).toBe(false);
+    expect(manager.closingProcessCount).toBe(2);
+
+    // Once real onExit arrives, disposeAll resolves cleanly with { closed: 2, timedOut: 0 }
+    harness.spawned[1].emitExit(137);
+    harness.spawned[2].emitExit(137);
+    expect(await disposePromise).toEqual({ closed: 2, timedOut: 0 });
+    expect(disposeState.resolved).toBe(true);
+    expect(manager.closingProcessCount).toBe(0);
+
+    // Hung process that NEVER emits onExit -> disposeAll reports timedOut: 1 and keeps tracking it!
+    const hung = manager.createSession({
+      workspaceId: "ws-hung",
+      cwd: "/tmp",
+      shell: "/bin/sh",
+      cols: 80,
+      rows: 24,
+    });
+    expect(hung.ready).toBe(true);
+
+    const hungDisposePromise = manager.disposeAll(600);
+    vi.advanceTimersByTime(600);
+    const hungResult = await hungDisposePromise;
+    expect(hungResult).toEqual({ closed: 0, timedOut: 1 });
+    expect(manager.closingProcessCount).toBe(1);
+
+    // Only cleared when real onExit eventually fires
+    harness.spawned[3].emitExit(137);
     expect(manager.closingProcessCount).toBe(0);
   });
 });
@@ -974,6 +1067,10 @@ describe("FontDiscoveryService", () => {
     await fs.writeFile(path.join(fontsDir, "FakeMono.ttf"), Buffer.from("definitely not a real font!"));
     await fs.writeFile(path.join(fontsDir, "notes.txt"), Buffer.from("not a font"));
     await fs.writeFile(path.join(fontsDir, "EmptyFont.ttf"), Buffer.alloc(0));
+    // Legitimate nested subdirectory font passes root-pinned descriptor containment (R3-M4)
+    const nestedDir = path.join(fontsDir, "nested", "sub");
+    await fs.mkdir(nestedDir, { recursive: true });
+    await fs.writeFile(path.join(nestedDir, "Iosevka-Regular.ttf"), makeFakeFontBytes("ttf", "iosevka"));
 
     const outsideFont = path.join(outsideDir, "EscapedMono.ttf");
     await fs.writeFile(outsideFont, makeFakeFontBytes("ttf", "escaped"));
@@ -1004,6 +1101,8 @@ describe("FontDiscoveryService", () => {
     expect(fakeSearch.some((f) => f.name.includes("FakeMono"))).toBe(false);
     const escapedSearch = await service.listFonts({ preferredFamily: "Escaped" });
     expect(escapedSearch.some((f) => f.name.includes("Escaped"))).toBe(false);
+    const nestedSearch = await service.listFonts({ preferredFamily: "Iosevka" });
+    expect(nestedSearch[0]?.name).toBe("Iosevka-Regular");
 
     expect(ALLOWED_FONT_EXTENSIONS.has(".ttf")).toBe(true);
     expect(ALLOWED_FONT_EXTENSIONS.has(".otf")).toBe(true);
@@ -1213,7 +1312,7 @@ describe("pty-adapter", () => {
     const hashedB = buildAutoTmuxSessionName("paseo", "workspace:alpha");
     expect(hashedA).not.toBe(hashedB);
 
-    // Legacy migration: attach unambiguous legacy name if hashed doesn't exist yet
+    // Legacy migration requires exact @paseo_workspace_id ownership (R3-M7)
     const legacyName = buildLegacyAutoTmuxSessionName("paseo", "ws-one");
     const hashedName = buildAutoTmuxSessionName("paseo", "ws-one");
     expect(legacyName).toBe("paseo-ws-one");
@@ -1222,20 +1321,92 @@ describe("pty-adapter", () => {
     // No existing sessions -> uses new hashed name
     expect(selectAutoTmuxSessionName("paseo", "ws-one", [])).toBe(hashedName);
 
-    // Legacy session exists unambiguously -> migrates / attaches legacy session
+    // Untagged legacy session MUST NOT be auto-adopted purely by name
     expect(
-      selectAutoTmuxSessionName("paseo", "ws-one", [
-        { id: "$0", name: legacyName, windows: 2, attached: false },
-      ]),
+      selectAutoTmuxSessionName(
+        "paseo",
+        "ws-one",
+        [{ id: "$0", name: legacyName, windows: 2, attached: false }],
+        null,
+      ),
+    ).toBe(hashedName);
+
+    // Legacy session tagged with a DIFFERENT workspaceId MUST NOT be adopted
+    expect(
+      selectAutoTmuxSessionName(
+        "paseo",
+        "ws-one",
+        [{ id: "$0", name: legacyName, windows: 2, attached: false }],
+        "ws-other",
+      ),
+    ).toBe(hashedName);
+
+    // Legacy session tagged with exact workspaceId IS adopted
+    expect(
+      selectAutoTmuxSessionName(
+        "paseo",
+        "ws-one",
+        [{ id: "$0", name: legacyName, windows: 2, attached: false }],
+        "ws-one",
+      ),
     ).toBe(legacyName);
 
     // Both hashed and legacy exist -> prefers new hashed session
     expect(
-      selectAutoTmuxSessionName("paseo", "ws-one", [
-        { id: "$0", name: legacyName, windows: 2, attached: false },
-        { id: "$1", name: hashedName, windows: 1, attached: true },
-      ]),
+      selectAutoTmuxSessionName(
+        "paseo",
+        "ws-one",
+        [
+          { id: "$0", name: legacyName, windows: 2, attached: false },
+          { id: "$1", name: hashedName, windows: 1, attached: true },
+        ],
+        "ws-one",
+      ),
     ).toBe(hashedName);
+
+    // resolveAutoTmuxSessionName queries tmux display-message for @paseo_workspace_id
+    const execMatchingTag: ExecCommandLike = vi.fn(async () => ({
+      stdout: "ws-one\n",
+      stderr: "",
+    }));
+    expect(
+      await resolveAutoTmuxSessionName(
+        "paseo",
+        "ws-one",
+        "/workspace",
+        [{ id: "$0", name: legacyName, windows: 1, attached: false }],
+        { exec: execMatchingTag, tmuxBinary: "/usr/bin/tmux" },
+      ),
+    ).toBe(legacyName);
+    expect(execMatchingTag).toHaveBeenCalledWith(
+      "/usr/bin/tmux",
+      ["display-message", "-p", "-t", "$0", `#{${PASEO_TMUX_WORKSPACE_OPTION}}`],
+      expect.objectContaining({ cwd: "/workspace", timeout: 3000 }),
+    );
+
+    const execUntagged: ExecCommandLike = vi.fn(async () => ({ stdout: "\n", stderr: "" }));
+    expect(
+      await resolveAutoTmuxSessionName(
+        "paseo",
+        "ws-one",
+        "/workspace",
+        [{ id: "$0", name: legacyName, windows: 1, attached: false }],
+        { exec: execUntagged, tmuxBinary: "/usr/bin/tmux" },
+      ),
+    ).toBe(hashedName);
+
+    // Auto-attach launch argv tags the tmux session atomically without shell interpolation
+    expect(buildAutoTmuxLaunchArgs(hashedName, "ws-one")).toEqual([
+      "new-session",
+      "-A",
+      "-s",
+      hashedName,
+      ";",
+      "set-option",
+      "-q",
+      PASEO_TMUX_WORKSPACE_OPTION,
+      "ws-one",
+    ]);
 
     // hasTmuxSession verification
     const okExec: ExecCommandLike = vi.fn(async () => ({ stdout: "", stderr: "" }));
@@ -1322,7 +1493,11 @@ describe("pty-adapter", () => {
   it.skipIf(process.platform === "win32")(
     "enforces cumulative input queue cap on live native node-pty when available (R2-H5)",
     async () => {
-      if (!loadNodePty()) {
+      const nativePty = loadNodePty();
+      if (process.env.CI === "true") {
+        expect(nativePty).not.toBeNull();
+      }
+      if (!nativePty) {
         return;
       }
       const proc = spawnPty({
@@ -1452,6 +1627,29 @@ describe("pty-adapter", () => {
         closeProc.onExit(resolve);
       });
       expect(closeExitCode).not.toBe(0);
+
+      // 1b. FORCE_CLOSE control message via kill("SIGTERM") reaps child ignoring both HUP & TERM via SIGKILL (~0.45s)
+      const forceProc = spawnPythonPty({
+        shell: "/bin/sh",
+        args: ["-c", "trap '' HUP TERM; printf 'force-ready\\n'; sleep 30"],
+        cwd: os.tmpdir(),
+        cols: 80,
+        rows: 24,
+      });
+      await forceProc.waitReady?.(3000);
+      await new Promise<void>((resolve) => {
+        let acc = "";
+        forceProc.onData((chunk) => {
+          acc += textDecoder.decode(chunk);
+          if (acc.includes("force-ready")) resolve();
+        });
+      });
+
+      forceProc.kill("SIGTERM"); // sends FORCE_CLOSE\n on fd 3 -> Python escalates SIGTERM -> 0.4s -> SIGKILL
+      const forceExitCode = await new Promise<number>((resolve) => {
+        forceProc.onExit(resolve);
+      });
+      expect(forceExitCode).toBe(137);
 
       // 2. Bounded post-exit drain does not hang if background grandchild keeps flooding slave_fd
       const noisyProc = spawnPythonPty({
@@ -1848,6 +2046,10 @@ describe("index.server.ts contribute()", () => {
         };
         expect(listed.sessions.map((s) => s.sessionId)).toEqual([sDirect.sessionId]);
 
+        expect(await closeHandler({ sessionId: sDirect.sessionId }, { paseo })).toEqual({
+          ok: true,
+        });
+        // Idempotent close retry after lost response still converges with { ok: true } (R3-L1)
         expect(await closeHandler({ sessionId: sDirect.sessionId }, { paseo })).toEqual({
           ok: true,
         });

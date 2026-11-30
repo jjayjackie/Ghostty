@@ -3,6 +3,7 @@ export const STREAM_FRAME_HEADER_BYTES = 24;
 export const STREAM_FLAG_REPLAY = 1;
 export const STREAM_FLAG_REPLAY_END = 2;
 export const STREAM_FLAG_GAP_RESET = 4;
+export const STREAM_FLAG_CATCHUP = 8;
 
 const MAGIC_0 = 0x47; // 'G'
 const MAGIC_1 = 0x54; // 'T'
@@ -23,6 +24,7 @@ export interface DecodedStreamFrame {
   readonly isReplay: boolean;
   readonly isReplayEnd: boolean;
   readonly isGapReset: boolean;
+  readonly isCatchup: boolean;
   readonly offset: number;
   readonly streamGeneration: number;
   readonly payload: Uint8Array;
@@ -36,6 +38,7 @@ export type ReconciledStreamFrame =
       readonly nextOffset: number;
       readonly isReplay: boolean;
       readonly isReplayEnd: boolean;
+      readonly isCatchup: boolean;
     }
   | {
       readonly kind: "gap";
@@ -140,6 +143,7 @@ export function decodeStreamFrame(
     isReplay: (flags & STREAM_FLAG_REPLAY) !== 0,
     isReplayEnd: (flags & STREAM_FLAG_REPLAY_END) !== 0,
     isGapReset: (flags & STREAM_FLAG_GAP_RESET) !== 0,
+    isCatchup: (flags & STREAM_FLAG_CATCHUP) !== 0,
     offset,
     streamGeneration,
     payload,
@@ -178,6 +182,7 @@ export function reconcileStreamFrame(
         nextOffset: safeApplied,
         isReplay: frame.isReplay,
         isReplayEnd: true,
+        isCatchup: frame.isCatchup,
       };
     }
     return { kind: "duplicate" };
@@ -191,6 +196,7 @@ export function reconcileStreamFrame(
         nextOffset: safeApplied,
         isReplay: frame.isReplay,
         isReplayEnd: true,
+        isCatchup: frame.isCatchup,
       };
     }
     return { kind: "duplicate" };
@@ -204,6 +210,7 @@ export function reconcileStreamFrame(
       nextOffset: frameEnd,
       isReplay: frame.isReplay,
       isReplayEnd: frame.isReplayEnd,
+      isCatchup: frame.isCatchup,
     };
   }
 
@@ -213,5 +220,6 @@ export function reconcileStreamFrame(
     nextOffset: frameEnd,
     isReplay: frame.isReplay,
     isReplayEnd: frame.isReplayEnd,
+    isCatchup: frame.isCatchup,
   };
 }

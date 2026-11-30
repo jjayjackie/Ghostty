@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 
+import { fork } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -16,6 +18,24 @@ const STREAM_FRAME_HEADER_BYTES = 24;
 const STREAM_FLAG_REPLAY = 1;
 const STREAM_FLAG_REPLAY_END = 2;
 const STREAM_FLAG_GAP_RESET = 4;
+const STREAM_FLAG_CATCHUP = 8;
+
+const EXPECTED_RPC_METHODS = [
+  "ghostty.session.create",
+  "ghostty.session.get",
+  "ghostty.session.list",
+  "ghostty.session.write",
+  "ghostty.session.resize",
+  "ghostty.session.close",
+  "ghostty.fonts.list",
+  "ghostty.fonts.read",
+  "ghostty.tmux.list",
+];
+
+const EXPECTED_SUBSCRIPTIONS = [
+  "ghostty.session.output",
+  "ghostty.session.status",
+];
 
 const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"]);
 
@@ -194,6 +214,7 @@ function decodeStreamFrame(bytes) {
     isReplay: (flags & STREAM_FLAG_REPLAY) !== 0,
     isReplayEnd: (flags & STREAM_FLAG_REPLAY_END) !== 0,
     isGapReset: (flags & STREAM_FLAG_GAP_RESET) !== 0,
+    isCatchup: (flags & STREAM_FLAG_CATCHUP) !== 0,
     offset,
     streamGeneration,
     payload: payloadLength > 0 ? bytes.slice(STREAM_FRAME_HEADER_BYTES) : new Uint8Array(0),
@@ -219,6 +240,7 @@ function reconcileStreamFrame(appliedOffset, frame) {
         bytes: new Uint8Array(0),
         nextOffset: safeApplied,
         isReplay: frame.isReplay,
+        isCatchup: frame.isCatchup,
         isReplayEnd: true,
       };
     }
@@ -231,6 +253,7 @@ function reconcileStreamFrame(appliedOffset, frame) {
         bytes: new Uint8Array(0),
         nextOffset: safeApplied,
         isReplay: frame.isReplay,
+        isCatchup: frame.isCatchup,
         isReplayEnd: true,
       };
     }
@@ -242,6 +265,7 @@ function reconcileStreamFrame(appliedOffset, frame) {
       bytes: frame.payload.slice(safeApplied - frameStart),
       nextOffset: frameEnd,
       isReplay: frame.isReplay,
+      isCatchup: frame.isCatchup,
       isReplayEnd: frame.isReplayEnd,
     };
   }
@@ -250,6 +274,7 @@ function reconcileStreamFrame(appliedOffset, frame) {
     bytes: frame.payload,
     nextOffset: frameEnd,
     isReplay: frame.isReplay,
+    isCatchup: frame.isCatchup,
     isReplayEnd: frame.isReplayEnd,
   };
 }
@@ -260,6 +285,18 @@ function bytesEqual(a, b) {
     if (a[i] !== b[i]) return false;
   }
   return true;
+}
+
+function withTimeout(promise, ms, label) {
+  let timer;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`Timed out after ${ms}ms waiting for ${label}`));
+    }, ms);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    clearTimeout(timer);
+  });
 }
 
 function verifyClientStaticAudit() {
@@ -464,6 +501,480 @@ function verifyMetadataConsistency() {
         pass(`paseo-plugin.json translations valid (${Object.keys(manifest.translations).join(", ")})`);
       }
     }
+  }
+}
+
+/**
+ * Forks Paseo's ACTUAL plugin-process.js subprocess over real Node advanced IPC,
+ * exercising initialize, RPC invoke, Uint8Array subscriptions, GTF\x01 framing,
+ * split multi-byte UTF-8 reconnect & STREAM_FLAG_CATCHUP, idempotent close, and clean shutdown.
+ */
+async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBinary) {
+  if (process.platform === "win32") {
+    pass("Real Paseo plugin-process.js worker IPC smoke skipped on win32");
+    return;
+  }
+
+  const { PluginFrameOpcode, encodePluginEventFrame, decodePluginFrame, assertPluginWireValue } = protocolBinary;
+
+  const workerPath = fs.realpathSync(path.join(pluginsDir, "plugin-process.js"));
+  const settingsDir = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-plugin-settings-"));
+  const tmpWorkspaceDir = fs.realpathSync(os.tmpdir());
+
+  const child = fork(workerPath, [], {
+    serialization: "advanced",
+    stdio: ["ignore", "pipe", "pipe", "ipc"],
+  });
+
+  let stderrBuf = "";
+  child.stderr?.on("data", (chunk) => {
+    stderrBuf = (stderrBuf + chunk.toString("utf8")).slice(-4096);
+  });
+
+  const pendingRequests = new Map();
+  const subscriptionListeners = new Map();
+
+  let resolveReady;
+  let rejectReady;
+  const readyPromise = new Promise((resolve, reject) => {
+    resolveReady = resolve;
+    rejectReady = reject;
+  });
+
+  const closePromise = new Promise((resolve) => {
+    child.once("close", (code, signal) => resolve({ code, signal }));
+  });
+
+  function sendSession(message) {
+    if (!child.connected) return;
+    child.send({
+      type: "paseo_frame",
+      isBinary: false,
+      data: JSON.stringify({ type: "session", message }),
+    });
+  }
+
+  child.on("message", (msg) => {
+    if (!msg || typeof msg !== "object") return;
+
+    if (msg.type === "paseo_frame" && !msg.isBinary && typeof msg.data === "string") {
+      let frame;
+      try {
+        frame = JSON.parse(msg.data);
+      } catch {
+        return;
+      }
+      if (frame.type === "hello") {
+        sendSession({
+          type: "status",
+          payload: { status: "server_info", serverId: "ci-smoke", version: PASEO_VERSION },
+        });
+      } else if (frame.type === "session" && frame.message?.type === "fetch_workspaces_request") {
+        sendSession({
+          type: "fetch_workspaces_response",
+          payload: {
+            requestId: frame.message.requestId,
+            entries: [
+              {
+                id: "ws-ipc-smoke",
+                projectId: "proj-ipc-smoke",
+                projectDisplayName: "CI Smoke",
+                projectRootPath: tmpWorkspaceDir,
+                workspaceDirectory: tmpWorkspaceDir,
+                projectKind: "directory",
+                workspaceKind: "directory",
+                name: "ci-smoke",
+                status: "done",
+                activityAt: null,
+                scripts: [],
+                gitRuntime: null,
+                githubRuntime: null,
+              },
+            ],
+            pageInfo: { nextCursor: null, prevCursor: null, hasMore: false },
+          },
+        });
+      }
+      return;
+    }
+
+    if (msg.type === "ready") {
+      resolveReady(msg);
+      return;
+    }
+
+    if (msg.type === "fatal") {
+      const err = new Error(`Paseo plugin worker fatal: ${msg.error}`);
+      rejectReady(err);
+      for (const req of pendingRequests.values()) req.reject(err);
+      pendingRequests.clear();
+      return;
+    }
+
+    if (msg.type === "result" && typeof msg.requestId === "string") {
+      const pending = pendingRequests.get(msg.requestId);
+      if (pending) {
+        pendingRequests.delete(msg.requestId);
+        pending.resolve(msg.output);
+      }
+      return;
+    }
+
+    if (msg.type === "error" && typeof msg.requestId === "string") {
+      const pending = pendingRequests.get(msg.requestId);
+      if (pending) {
+        pendingRequests.delete(msg.requestId);
+        pending.reject(new Error(msg.error || "Unknown plugin worker RPC error"));
+      }
+      return;
+    }
+
+    if (msg.type === "subscription.event" && typeof msg.subscriptionId === "string") {
+      const listener = subscriptionListeners.get(msg.subscriptionId);
+      if (listener) listener.onEvent(msg.event);
+      return;
+    }
+
+    if (msg.type === "subscription.closed" && typeof msg.subscriptionId === "string") {
+      const listener = subscriptionListeners.get(msg.subscriptionId);
+      if (listener) {
+        subscriptionListeners.delete(msg.subscriptionId);
+        listener.onClosed(msg.error);
+      }
+    }
+  });
+
+  child.once("exit", (code, signal) => {
+    const err = new Error(
+      `Paseo plugin worker exited unexpectedly (code=${code}, signal=${signal}, stderr=${stderrBuf.trim()})`,
+    );
+    rejectReady(err);
+    for (const req of pendingRequests.values()) req.reject(err);
+    pendingRequests.clear();
+  });
+
+  function invokeRpc(method, input) {
+    const requestId = randomUUID();
+    const promise = new Promise((resolve, reject) => {
+      pendingRequests.set(requestId, { resolve, reject });
+    });
+    child.send({ type: "invoke", requestId, method, input });
+    return withTimeout(promise, RUNTIME_SMOKE_TIMEOUT_MS, `worker RPC ${method}`);
+  }
+
+  async function openSubscription(method, input, handlersObj) {
+    const requestId = randomUUID();
+    const subscriptionId = randomUUID();
+    subscriptionListeners.set(subscriptionId, {
+      onEvent: handlersObj.onEvent,
+      onClosed: handlersObj.onClosed ?? (() => {}),
+    });
+    const ackPromise = new Promise((resolve, reject) => {
+      pendingRequests.set(requestId, { resolve, reject });
+    });
+    child.send({ type: "subscribe", requestId, subscriptionId, method, input });
+    try {
+      await withTimeout(ackPromise, RUNTIME_SMOKE_TIMEOUT_MS, `worker subscribe ${method}`);
+    } catch (err) {
+      subscriptionListeners.delete(subscriptionId);
+      throw err;
+    }
+    return {
+      subscriptionId,
+      unsubscribe() {
+        subscriptionListeners.delete(subscriptionId);
+        if (child.connected) {
+          child.send({ type: "unsubscribe", subscriptionId });
+        }
+      },
+    };
+  }
+
+  try {
+    child.send({
+      type: "initialize",
+      pluginId: EXPECTED_PLUGIN_ID,
+      bundle: serverBundle,
+      appVersion: PASEO_VERSION,
+      pluginDirectory: TARGET_DIR,
+      settingsDirectory: settingsDir,
+    });
+
+    const readyMsg = await withTimeout(readyPromise, RUNTIME_SMOKE_TIMEOUT_MS, "plugin-process ready");
+    for (const method of EXPECTED_RPC_METHODS) {
+      if (!Array.isArray(readyMsg.methods) || !readyMsg.methods.includes(method)) {
+        throw new Error(`plugin-process ready missing expected RPC method "${method}"`);
+      }
+    }
+    for (const sub of EXPECTED_SUBSCRIPTIONS) {
+      if (!Array.isArray(readyMsg.subscriptions) || !readyMsg.subscriptions.includes(sub)) {
+        throw new Error(`plugin-process ready missing expected subscription "${sub}"`);
+      }
+    }
+
+    // 1. Real worker IPC create -> subscribe -> write ASCII & multi-byte UTF-8 markers.
+    const created = await invokeRpc("ghostty.session.create", {
+      workspaceId: "ws-ipc-smoke",
+      cols: 80,
+      rows: 24,
+    });
+    if (!created?.ready || created.streamOffset !== 0 || created.cwd !== tmpWorkspaceDir) {
+      throw new Error(
+        `Unexpected worker createSession output: ${JSON.stringify(created)} (expected cwd=${tmpWorkspaceDir})`,
+      );
+    }
+
+    let appliedOffset = 0;
+    let sawReplayEnd = false;
+    let ipcFrames = 0;
+    let decodedText = "";
+    const rawDeliveredChunks = [];
+    const decoder1 = new TextDecoder("utf-8", { fatal: false });
+    let resolveAsciiMarker;
+    let resolveUtf8Marker;
+    let rejectSub1;
+    const asciiMarkerPromise = new Promise((resolve, reject) => {
+      resolveAsciiMarker = resolve;
+      rejectSub1 = reject;
+    });
+    const utf8MarkerPromise = new Promise((resolve, reject) => {
+      resolveUtf8Marker = resolve;
+      const prevReject = rejectSub1;
+      rejectSub1 = (err) => {
+        prevReject(err);
+        reject(err);
+      };
+    });
+
+    const sub1 = await openSubscription(
+      "ghostty.session.output",
+      { sessionId: created.sessionId, fromOffset: 0 },
+      {
+        onEvent(event) {
+          try {
+            if (!(event instanceof Uint8Array)) {
+              throw new Error(`Worker IPC subscription.event is not Uint8Array: ${Object.prototype.toString.call(event)}`);
+            }
+            assertPluginWireValue(event, "worker subscription.event");
+            const wire = encodePluginEventFrame("worker-sub-1", event);
+            const wireDecoded = decodePluginFrame(wire);
+            if (!wireDecoded || wireDecoded.opcode !== PluginFrameOpcode.Event || !bytesEqual(wireDecoded.payload, event)) {
+              throw new Error("Paseo binary Event frame mismatch on worker IPC event");
+            }
+            const gtf = decodeStreamFrame(event);
+            if (!gtf) {
+              throw new Error("Worker IPC event failed GTF\\x01 decoding");
+            }
+            const reconciled = reconcileStreamFrame(appliedOffset, gtf);
+            if (reconciled.kind === "gap") {
+              throw new Error(`Unexpected gap on worker IPC sub1: expected=${reconciled.expectedOffset}, actual=${reconciled.actualOffset}`);
+            }
+            ipcFrames += 1;
+            if (reconciled.kind === "apply") {
+              appliedOffset = reconciled.nextOffset;
+              if (reconciled.isReplayEnd) sawReplayEnd = true;
+              if (reconciled.bytes.byteLength > 0) {
+                rawDeliveredChunks.push(Buffer.from(reconciled.bytes));
+                decodedText += decoder1.decode(reconciled.bytes, { stream: true });
+                if (decodedText.includes("paseo-worker-ipc-ok")) resolveAsciiMarker();
+                if (decodedText.includes("中文🚀-utf8-ok")) resolveUtf8Marker();
+              }
+            }
+          } catch (err) {
+            rejectSub1(err);
+          }
+        },
+        onClosed(error) {
+          if (error) rejectSub1(new Error(`Worker sub1 closed with error: ${error}`));
+        },
+      },
+    );
+
+    const write1 = await invokeRpc("ghostty.session.write", {
+      sessionId: created.sessionId,
+      data: "printf '%s-%s\\n' paseo worker-ipc-ok\n",
+    });
+    if (!write1?.ok) {
+      throw new Error(`Worker write1 failed: ${JSON.stringify(write1)}`);
+    }
+    await withTimeout(asciiMarkerPromise, RUNTIME_SMOKE_TIMEOUT_MS, 'worker IPC marker "paseo-worker-ipc-ok"');
+
+    const writeUtf8 = await invokeRpc("ghostty.session.write", {
+      sessionId: created.sessionId,
+      data: "printf '%s-%s\\n' '中文🚀' utf8-ok\n",
+    });
+    if (!writeUtf8?.ok) {
+      throw new Error(`Worker writeUtf8 failed: ${JSON.stringify(writeUtf8)}`);
+    }
+    await withTimeout(utf8MarkerPromise, RUNTIME_SMOKE_TIMEOUT_MS, 'worker IPC marker "中文🚀-utf8-ok"');
+
+    if (!sawReplayEnd || appliedOffset <= 0) {
+      throw new Error(`Worker sub1 missing replay boundary or payload bytes (sawReplayEnd=${sawReplayEnd}, appliedOffset=${appliedOffset})`);
+    }
+    sub1.unsubscribe();
+
+    // 2a. Reconnect deduplication over real worker IPC (fromOffset: 0 against appliedOffset).
+    const preReconnectOffset = appliedOffset;
+    let reconnectOffset = preReconnectOffset;
+    let droppedOverlapBytes = 0;
+    let sawReconnectReplayFlag = false;
+    let sawReconnectCatchupFlag = false;
+    let resolveReconnectDone;
+    let rejectReconnectDone;
+    const reconnectDone = new Promise((resolve, reject) => {
+      resolveReconnectDone = resolve;
+      rejectReconnectDone = reject;
+    });
+
+    const sub2 = await openSubscription(
+      "ghostty.session.output",
+      { sessionId: created.sessionId, fromOffset: 0 },
+      {
+        onEvent(event) {
+          try {
+            const gtf = decodeStreamFrame(event);
+            if (!gtf) throw new Error("Worker reconnect event failed GTF\\x01 decoding");
+            if (gtf.isReplay) sawReconnectReplayFlag = true;
+            if (gtf.isCatchup) sawReconnectCatchupFlag = true;
+            const before = reconnectOffset;
+            const reconciled = reconcileStreamFrame(before, gtf);
+            if (reconciled.kind === "gap") {
+              throw new Error(`Unexpected gap on worker reconnect: expected=${reconciled.expectedOffset}, actual=${reconciled.actualOffset}`);
+            }
+            if (reconciled.kind === "duplicate") {
+              droppedOverlapBytes += gtf.payload.byteLength;
+              return;
+            }
+            if (gtf.offset < before && gtf.payload.byteLength > 0) {
+              droppedOverlapBytes += gtf.payload.byteLength - reconciled.bytes.byteLength;
+            }
+            reconnectOffset = reconciled.nextOffset;
+            if (reconciled.isReplayEnd) {
+              resolveReconnectDone();
+            }
+          } catch (err) {
+            rejectReconnectDone(err);
+          }
+        },
+        onClosed(error) {
+          if (error) rejectReconnectDone(new Error(`Worker sub2 closed with error: ${error}`));
+        },
+      },
+    );
+    await withTimeout(reconnectDone, RUNTIME_SMOKE_TIMEOUT_MS, "worker IPC reconnect replay boundary");
+    sub2.unsubscribe();
+
+    if (droppedOverlapBytes !== preReconnectOffset || !sawReconnectReplayFlag || sawReconnectCatchupFlag) {
+      throw new Error(
+        `Worker reconnect deduplication failed (droppedOverlapBytes=${droppedOverlapBytes}/${preReconnectOffset}, isReplay=${sawReconnectReplayFlag}, isCatchup=${sawReconnectCatchupFlag})`,
+      );
+    }
+
+    // 2b. Split multi-byte UTF-8 catch-up (fromOffset > 0) verifying STREAM_FLAG_CATCHUP (8)
+    //     and unbroken streaming TextDecoder assembly across a split 3-byte CJK character.
+    const allDelivered = Buffer.concat(rawDeliveredChunks);
+    const utf8MarkerBuf = Buffer.from("中文🚀-utf8-ok", "utf8");
+    const markerByteOffset = allDelivered.indexOf(utf8MarkerBuf);
+    if (markerByteOffset < 0) {
+      throw new Error("Could not locate UTF-8 marker bytes in worker delivered stream");
+    }
+    const splitOffset = markerByteOffset + 5; // Cuts directly inside 3-byte '文' (E6 96 | 87) before 4-byte '🚀'
+    const catchupDecoder = new TextDecoder("utf-8", { fatal: false });
+    let reassembledUtf8 = catchupDecoder.decode(allDelivered.subarray(markerByteOffset, splitOffset), {
+      stream: true,
+    });
+    let catchupCursor = splitOffset;
+    let sawCatchupFlag = false;
+    let sawCatchupReplayFlag = false;
+    let resolveCatchupDone;
+    let rejectCatchupDone;
+    const catchupDone = new Promise((resolve, reject) => {
+      resolveCatchupDone = resolve;
+      rejectCatchupDone = reject;
+    });
+
+    const sub3 = await openSubscription(
+      "ghostty.session.output",
+      { sessionId: created.sessionId, fromOffset: splitOffset },
+      {
+        onEvent(event) {
+          try {
+            const gtf = decodeStreamFrame(event);
+            if (!gtf) throw new Error("Worker catch-up event failed GTF\\x01 decoding");
+            if (gtf.isCatchup) sawCatchupFlag = true;
+            if (gtf.isReplay) sawCatchupReplayFlag = true;
+            const reconciled = reconcileStreamFrame(catchupCursor, gtf);
+            if (reconciled.kind === "gap") {
+              throw new Error(`Unexpected gap on worker catch-up: expected=${reconciled.expectedOffset}, actual=${reconciled.actualOffset}`);
+            }
+            if (reconciled.kind === "apply") {
+              catchupCursor = reconciled.nextOffset;
+              if (reconciled.bytes.byteLength > 0) {
+                reassembledUtf8 += catchupDecoder.decode(reconciled.bytes, { stream: true });
+              }
+              if (reconciled.isReplayEnd) {
+                resolveCatchupDone();
+              }
+            }
+          } catch (err) {
+            rejectCatchupDone(err);
+          }
+        },
+        onClosed(error) {
+          if (error) rejectCatchupDone(new Error(`Worker sub3 closed with error: ${error}`));
+        },
+      },
+    );
+    await withTimeout(catchupDone, RUNTIME_SMOKE_TIMEOUT_MS, "worker IPC STREAM_FLAG_CATCHUP boundary");
+    sub3.unsubscribe();
+    reassembledUtf8 += catchupDecoder.decode();
+
+    if (
+      !sawCatchupFlag ||
+      sawCatchupReplayFlag ||
+      !reassembledUtf8.includes("中文🚀-utf8-ok") ||
+      reassembledUtf8.includes("\uFFFD")
+    ) {
+      throw new Error(
+        `Worker UTF-8 catch-up failed (isCatchup=${sawCatchupFlag}, isReplay=${sawCatchupReplayFlag}, text=${JSON.stringify(reassembledUtf8.slice(0, 120))})`,
+      );
+    }
+
+    // 3. Idempotent close (R3-L1) + clean worker shutdown with exit code 0.
+    const close1 = await invokeRpc("ghostty.session.close", { sessionId: created.sessionId });
+    const close2 = await invokeRpc("ghostty.session.close", { sessionId: created.sessionId });
+    if (!close1?.ok || !close2?.ok) {
+      throw new Error(`Expected idempotent closeSessionRpc { ok: true }, got close1=${JSON.stringify(close1)}, close2=${JSON.stringify(close2)}`);
+    }
+
+    child.send({ type: "shutdown" });
+    const exitInfo = await withTimeout(closePromise, 10_000, "plugin-process graceful shutdown");
+    if (exitInfo.code !== 0) {
+      throw new Error(
+        `plugin-process.js exited with non-zero status (code=${exitInfo.code}, signal=${exitInfo.signal}, stderr=${stderrBuf.trim()})`,
+      );
+    }
+
+    pass(
+      `Real Paseo plugin-process.js worker IPC smoke passed (${created.backend}, ${ipcFrames} frames, ${droppedOverlapBytes}/${preReconnectOffset} reconnect bytes deduplicated, split UTF-8 "中文🚀-utf8-ok" STREAM_FLAG_CATCHUP ok, idempotent close ok, exit code 0)`,
+    );
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      try {
+        if (child.connected) child.send({ type: "shutdown" });
+      } catch {
+        // ignore
+      }
+      const settled = await Promise.race([
+        closePromise.then(() => true),
+        new Promise((resolve) => setTimeout(() => resolve(false), 2000)),
+      ]);
+      if (!settled && child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+        await closePromise;
+      }
+    }
+    fs.rmSync(settingsDir, { recursive: true, force: true });
   }
 }
 
@@ -734,103 +1245,7 @@ async function runLiveBinaryPtySmoke(serverEntryFn, protocolBinary) {
       `Paseo binary Event + GTF\\x01 PTY round-trip passed (${created.backend}, ${framedEventCount} framed chunk(s), ${appliedOffset} payload bytes, marker "paseo-ci-ok")`,
     );
 
-    // 3. Transparent reconnect deduplication: resubscribe at fromOffset=0 against appliedOffset.
-    const sub2Abort = trackAbort();
-    const preReconnectOffset = appliedOffset;
-    let reconnectOffset = preReconnectOffset;
-    let droppedOverlapBytes = 0;
-    let sawReconnectReplayEnd = false;
-    let reconnectLiveText = "";
-    const decoder2 = new TextDecoder("utf-8", { fatal: false });
-    let resolveReconnect;
-    let rejectReconnect;
-    const reconnectMarkerSeen = new Promise((resolve, reject) => {
-      resolveReconnect = resolve;
-      rejectReconnect = reject;
-    });
-
-    const timeout2 = setTimeout(() => {
-      rejectReconnect(
-        new Error(
-          `Timed out waiting for reconnect marker "paseo-reconnect-ok" (droppedOverlapBytes=${droppedOverlapBytes}/${preReconnectOffset}, sawReplayEnd=${sawReconnectReplayEnd}, liveTail=${JSON.stringify(reconnectLiveText.slice(-160))})`,
-        ),
-      );
-    }, RUNTIME_SMOKE_TIMEOUT_MS);
-
-    try {
-      const sub2Result = outputEntry.handler(
-        outputEntry.contract.input.parse({ sessionId: created.sessionId, fromOffset: 0 }),
-        {
-          paseo: mockPaseo,
-          signal: sub2Abort.signal,
-          async push(rawFrame) {
-            const gtf = decodeStreamFrame(rawFrame);
-            if (!gtf) {
-              throw new Error("Invalid GTF\\x01 frame during reconnect deduplication test");
-            }
-            const beforeOffset = reconnectOffset;
-            const reconciled = reconcileStreamFrame(beforeOffset, gtf);
-            if (reconciled.kind === "gap") {
-              throw new Error(
-                `Unexpected stream gap during reconnect: expected=${reconciled.expectedOffset}, actual=${reconciled.actualOffset}`,
-              );
-            }
-            if (reconciled.kind === "duplicate") {
-              droppedOverlapBytes += gtf.payload.byteLength;
-              return;
-            }
-            if (gtf.offset < beforeOffset && gtf.payload.byteLength > 0) {
-              droppedOverlapBytes += gtf.payload.byteLength - reconciled.bytes.byteLength;
-            }
-            reconnectOffset = reconciled.nextOffset;
-            if (reconciled.isReplayEnd) {
-              sawReconnectReplayEnd = true;
-            }
-            if (reconciled.bytes.byteLength > 0) {
-              reconnectLiveText += decoder2.decode(reconciled.bytes, { stream: true });
-              if (reconnectLiveText.includes("paseo-reconnect-ok")) {
-                resolveReconnect();
-              }
-            }
-          },
-        },
-      );
-      if (sub2Result && typeof sub2Result.then === "function") {
-        sub2Result.catch((err) => {
-          if (!sub2Abort.signal.aborted) rejectReconnect(err);
-        });
-      }
-
-      const write2 = writeEntry.contract.output.parse(
-        await writeEntry.handler(
-          writeEntry.contract.input.parse({
-            sessionId: created.sessionId,
-            data: "printf '%s-%s\\n' paseo reconnect-ok\n",
-          }),
-          { paseo: mockPaseo },
-        ),
-      );
-      if (!write2.ok) {
-        throw new Error(`writeInputRpc during reconnect failed: ${write2.error}`);
-      }
-
-      await reconnectMarkerSeen;
-    } finally {
-      clearTimeout(timeout2);
-    }
-
-    if (droppedOverlapBytes !== preReconnectOffset || !sawReconnectReplayEnd) {
-      throw new Error(
-        `Reconnect deduplication assertion failed (droppedOverlapBytes=${droppedOverlapBytes}, expected=${preReconnectOffset}, sawReconnectReplayEnd=${sawReconnectReplayEnd})`,
-      );
-    }
-    sub2Abort.abort();
-
-    pass(
-      `Transparent reconnect deduplication verified (${droppedOverlapBytes}/${preReconnectOffset} prior bytes deduplicated, 0 duplicate bytes applied, live continuation ok)`,
-    );
-
-    // 4. Multi-viewer overflow isolation: stalled slow viewer rejects with ERR_BACKPRESSURE_OVERFLOW
+    // 3. Multi-viewer overflow isolation: stalled slow viewer rejects with ERR_BACKPRESSURE_OVERFLOW
     //    while fast viewer continues cleanly and sessionStatusSub receives ZERO error events.
     const statusAbort = trackAbort();
     const fastAbort = trackAbort();
@@ -854,7 +1269,7 @@ async function runLiveBinaryPtySmoke(serverEntryFn, protocolBinary) {
       statusResult.catch(() => {});
     }
 
-    let fastOffset = reconnectOffset;
+    let fastOffset = appliedOffset;
     let fastBytesReceived = 0;
     let fastTail = "";
     const fastDecoder = new TextDecoder("utf-8", { fatal: false });
@@ -1059,6 +1474,7 @@ async function verifyPaseoCompiler() {
         const protocolBinaryPath = serverReq.resolve("@getpaseo/protocol/binary-frames/plugin");
         const protocolBinary = await import(pathToFileURL(protocolBinaryPath).href);
         await runLiveBinaryPtySmoke(serverEntryFn, protocolBinary);
+        await runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBinary);
       }
     }
   }

@@ -9,25 +9,38 @@ import {
   type WriteInputOutput,
 } from "../shared/contracts";
 import {
+  STREAM_FLAG_CATCHUP,
   STREAM_FLAG_REPLAY,
   STREAM_FLAG_REPLAY_END,
   encodeStreamFrame,
 } from "../shared/stream-frame";
-import { spawnPty, type PtyProcess, type PtySpawner } from "./pty-adapter";
+import {
+  PYTHON_CLOSE_WATCHDOG_MS,
+  PYTHON_FORCE_CLOSE_WATCHDOG_MS,
+  spawnPty,
+  type PtyProcess,
+  type PtySpawner,
+} from "./pty-adapter";
 
 export const DEFAULT_MAX_SESSIONS = 32;
 export const DEFAULT_MAX_REPLAY_BYTES = 1024 * 1024; // 1 MiB
 export const MAX_CONFIGURED_REPLAY_BYTES = 2 * 1024 * 1024; // 2 MiB
 export const DEFAULT_EXITED_SESSION_TTL_MS = 5 * 60 * 1000; // 5 minutes
 export const DEFAULT_DETACHED_SESSION_TTL_MS = 15 * 60 * 1000; // 15 minutes
+export const DEFAULT_MIN_DETACHED_EVICTION_AGE_MS = 30 * 1000; // 30 seconds
 export const DEFAULT_MAX_SUBSCRIBER_QUEUE_CHUNKS = 512;
 export const DEFAULT_MAX_SUBSCRIBER_QUEUE_BYTES = 2 * 1024 * 1024; // 2 MiB payload cap (fits full 2 MiB replay cleanly)
 export const DEFAULT_CLOSE_SIGTERM_DELAY_MS = 1500;
 export const DEFAULT_CLOSE_SIGKILL_DELAY_MS = 1500;
-export const DEFAULT_DISPOSE_TIMEOUT_MS = 3500;
+export const DEFAULT_DISPOSE_TIMEOUT_MS = 5000;
 const DISPOSE_SIGKILL_DELAY_MS = 1000;
 const REPLAY_COALESCE_THRESHOLD = 64;
 const REPLAY_COALESCE_CHUNK_BYTES = 32 * 1024;
+
+export interface DisposeAllResult {
+  readonly closed: number;
+  readonly timedOut: number;
+}
 
 export interface SessionManagerOptions {
   spawner?: PtySpawner;
@@ -35,6 +48,7 @@ export interface SessionManagerOptions {
   defaultMaxReplayBytes?: number;
   exitedSessionTtlMs?: number;
   detachedSessionTtlMs?: number;
+  minDetachedEvictionAgeMs?: number;
   maxSubscriberQueueChunks?: number;
   maxSubscriberQueueBytes?: number;
   closeSigtermDelayMs?: number;
@@ -139,6 +153,7 @@ interface ManagedSession {
   cols: number;
   rows: number;
   alive: boolean;
+  provisional: boolean;
   exitCode: number | null;
   exitedAt: number | null;
   detachedAt: number | null;
@@ -318,6 +333,7 @@ export class SessionManager {
   private readonly defaultMaxReplayBytes: number;
   private readonly exitedSessionTtlMs: number;
   private readonly detachedSessionTtlMs: number;
+  private readonly minDetachedEvictionAgeMs: number;
   private readonly maxSubscriberQueueChunks: number;
   private readonly maxSubscriberQueueBytes: number;
   private readonly closeSigtermDelayMs: number;
@@ -345,6 +361,10 @@ export class SessionManager {
             0,
             Math.floor(options?.detachedSessionTtlMs ?? DEFAULT_DETACHED_SESSION_TTL_MS),
           );
+    this.minDetachedEvictionAgeMs = Math.max(
+      0,
+      Math.floor(options?.minDetachedEvictionAgeMs ?? DEFAULT_MIN_DETACHED_EVICTION_AGE_MS),
+    );
     this.maxSubscriberQueueChunks = Math.max(
       1,
       Math.floor(options?.maxSubscriberQueueChunks ?? DEFAULT_MAX_SUBSCRIBER_QUEUE_CHUNKS),
@@ -420,6 +440,7 @@ export class SessionManager {
       cols,
       rows,
       alive: true,
+      provisional: false,
       exitCode: null,
       exitedAt: null,
       detachedAt: createdAt,
@@ -494,6 +515,7 @@ export class SessionManager {
       throw new Error("Session terminated immediately after creation");
     }
 
+    session.provisional = true;
     const readyTimeoutMs = options?.readyTimeoutMs ?? 3000;
     const earlyExitWindowMs = Math.max(0, options?.earlyExitWindowMs ?? 30);
 
@@ -518,10 +540,12 @@ export class SessionManager {
         });
       }
     } catch (err) {
+      session.provisional = false;
       this.close(created.sessionId);
       throw err;
     }
 
+    session.provisional = false;
     if (!session.alive && session.exitCode !== 0) {
       const exitCode = session.exitCode ?? 1;
       this.purgeSession(session);
@@ -704,13 +728,16 @@ export class SessionManager {
     session.outputSubscribers.add(subscriber);
     options.signal.addEventListener("abort", subscriber.onAbort, { once: true });
 
+    const isHistoricalReplay = options.fromOffset === 0;
+    const bufferedFlag = isHistoricalReplay ? STREAM_FLAG_REPLAY : STREAM_FLAG_CATCHUP;
+
     const replayChunks = coalesceReplayChunks(ringRead.chunks);
     let cursor = options.fromOffset;
     for (const chunk of replayChunks) {
       if (subscriber.closed) break;
       const endOffset = cursor + chunk.byteLength;
       const frame = encodeStreamFrame({
-        flags: STREAM_FLAG_REPLAY,
+        flags: bufferedFlag,
         offset: cursor,
         streamGeneration,
         payload: chunk,
@@ -723,14 +750,10 @@ export class SessionManager {
       cursor = endOffset;
     }
 
-    // Always emit a deterministic 0-byte replay boundary frame
+    // Always emit a deterministic 0-byte boundary frame distinguishing historical replay from catch-up
     if (!subscriber.closed) {
-      const boundaryFlags =
-        replayChunks.length > 0
-          ? STREAM_FLAG_REPLAY | STREAM_FLAG_REPLAY_END
-          : STREAM_FLAG_REPLAY_END;
       const boundaryFrame = encodeStreamFrame({
-        flags: boundaryFlags,
+        flags: bufferedFlag | STREAM_FLAG_REPLAY_END,
         offset: cursor,
         streamGeneration,
         payload: new Uint8Array(0),
@@ -785,10 +808,11 @@ export class SessionManager {
   }
 
   /**
-   * Escalates all active and already-closing PTYs to SIGTERM (+ short SIGKILL
-   * fallback) and awaits confirmed exit up to `timeoutMs`.
+   * Escalates all active and already-closing PTYs to SIGTERM (+ SIGKILL fallback)
+   * and awaits confirmed exit up to `timeoutMs`. Any process that has not yet
+   * emitted `onExit` remains tracked in `closingProcesses` until exit actually occurs.
    */
-  async disposeAll(timeoutMs: number = DEFAULT_DISPOSE_TIMEOUT_MS): Promise<void> {
+  async disposeAll(timeoutMs: number = DEFAULT_DISPOSE_TIMEOUT_MS): Promise<DisposeAllResult> {
     for (const session of this.sessions.values()) {
       this.clearSessionGcTimer(session);
       this.clearDetachTimer(session);
@@ -803,37 +827,55 @@ export class SessionManager {
     }
     this.sessions.clear();
 
-    const entries = [...this.closingProcesses];
-    for (const entry of entries) {
+    const tracked = [...this.closingProcesses];
+    for (const entry of tracked) {
       this.escalateImmediateDispose(entry);
     }
 
-    const pending = [...this.closingProcesses].map((entry) => entry.donePromise);
-    if (pending.length === 0) {
-      return;
+    const pending = tracked.filter((entry) => !entry.exited).map((entry) => entry.donePromise);
+    if (pending.length > 0) {
+      const boundedMs = Math.max(0, Math.floor(timeoutMs));
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const finish = (): void => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(finish, boundedMs);
+        timer.unref?.();
+        void Promise.all(pending).then(finish, finish);
+      });
     }
 
-    const boundedMs = Math.max(0, Math.floor(timeoutMs));
-    await new Promise<void>((resolve) => {
-      let settled = false;
-      const finish = (): void => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve();
-      };
-      const timer = setTimeout(finish, boundedMs);
-      timer.unref?.();
-      void Promise.all(pending).then(finish, finish);
-    });
+    let closed = 0;
+    let timedOut = 0;
+    for (const entry of tracked) {
+      if (entry.exited) {
+        closed++;
+      } else {
+        timedOut++;
+      }
+    }
+
+    if (timedOut > 0) {
+      console.error(
+        `[ghostty-terminal] disposeAll timed out waiting for ${timedOut} PTY process(es) to exit`,
+      );
+    }
+
+    return { closed, timedOut };
   }
 
   private enforceSessionCapacity(replaceSessionId?: string): void {
-    while (this.sessions.size >= this.maxSessions) {
-      // 1. Reclaim oldest exited session first
+    const totalOccupied = (): number => this.sessions.size + this.closingProcesses.size;
+
+    while (totalOccupied() >= this.maxSessions) {
+      // 1. Reclaim oldest exited session first (immediately reduces occupancy without closing PTY)
       let oldestExited: ManagedSession | null = null;
       for (const candidate of this.sessions.values()) {
-        if (!candidate.alive) {
+        if (!candidate.alive && !candidate.provisional) {
           if (
             oldestExited === null ||
             (candidate.exitedAt ?? candidate.createdAt) <
@@ -853,18 +895,22 @@ export class SessionManager {
       if (
         replaceSessionId !== undefined &&
         this.sessions.has(replaceSessionId) &&
-        this.sessions.size < this.maxSessions + 1
+        totalOccupied() < this.maxSessions + 1
       ) {
         return;
       }
 
-      // 3. Reclaim oldest detached idle session (excluding any replaceSessionId target)
+      // 3. Reclaim oldest detached idle session older than `minDetachedEvictionAgeMs`
+      //    (protects recently detached & provisional sessions from premature eviction)
+      const now = this.now();
       let oldestDetached: ManagedSession | null = null;
       for (const candidate of this.sessions.values()) {
         if (
           candidate.alive &&
+          !candidate.provisional &&
           candidate.outputSubscribers.size === 0 &&
           candidate.detachedAt !== null &&
+          now - candidate.detachedAt >= this.minDetachedEvictionAgeMs &&
           candidate.sessionId !== replaceSessionId
         ) {
           if (
@@ -878,11 +924,17 @@ export class SessionManager {
 
       if (oldestDetached) {
         this.close(oldestDetached.sessionId);
+        // If closing transitioned the evicted session into `closingProcesses` asynchronously
+        // (and live `sessions.size` is now below `maxSessions` while total occupancy is `<= maxSessions`),
+        // allow this single replacement creation to proceed without evicting another session.
+        if (this.sessions.size < this.maxSessions && totalOccupied() <= this.maxSessions) {
+          return;
+        }
         continue;
       }
 
       throw new Error(
-        `Maximum concurrent terminal sessions (${this.maxSessions}) reached`,
+        "Session limit reached; end an idle terminal or wait for closing sessions to exit",
       );
     }
   }
@@ -934,6 +986,28 @@ export class SessionManager {
 
     if (entry.exited) return;
 
+    // For `python-pty`, `kill("SIGHUP")` sends `CLOSE\n` on fd 3 and lets the Python
+    // bridge own its full child-group escalation (`SIGHUP -> 0.8s -> SIGTERM -> 0.8s -> SIGKILL`
+    // + `waitpid`). Give it the full watchdog window before sending last-resort SIGKILL.
+    if (pty.backend === "python-pty") {
+      const watchdogDelay = Math.max(
+        this.closeSigtermDelayMs + this.closeSigkillDelayMs,
+        PYTHON_CLOSE_WATCHDOG_MS,
+      );
+      const killTimer = setTimeout(() => {
+        entry.timers.delete(killTimer);
+        if (entry.exited) return;
+        try {
+          pty.kill("SIGKILL");
+        } catch {
+          // Ignore
+        }
+      }, watchdogDelay);
+      killTimer.unref?.();
+      entry.timers.add(killTimer);
+      return;
+    }
+
     const termTimer = setTimeout(() => {
       entry.timers.delete(termTimer);
       if (entry.exited) return;
@@ -975,7 +1049,12 @@ export class SessionManager {
 
     if (entry.exited) return;
 
-    const killDelay = Math.min(this.closeSigkillDelayMs, DISPOSE_SIGKILL_DELAY_MS);
+    // For `python-pty`, `kill("SIGTERM")` sends `FORCE_CLOSE\n` (0.4s SIGTERM -> SIGKILL
+    // on child process group + waitpid), so keep last-resort SIGKILL past Python's reaper window.
+    const killDelay =
+      entry.pty.backend === "python-pty"
+        ? Math.max(this.closeSigkillDelayMs, PYTHON_FORCE_CLOSE_WATCHDOG_MS)
+        : Math.min(this.closeSigkillDelayMs, DISPOSE_SIGKILL_DELAY_MS);
     const killTimer = setTimeout(() => {
       entry.timers.delete(killTimer);
       if (entry.exited) return;
@@ -984,7 +1063,8 @@ export class SessionManager {
       } catch {
         // Ignore
       }
-      this.finishClosingProcess(entry);
+      // Do NOT remove `entry` from `closingProcesses` here — it remains tracked until
+      // its actual `onExit` callback fires.
     }, killDelay);
     killTimer.unref?.();
     entry.timers.add(killTimer);

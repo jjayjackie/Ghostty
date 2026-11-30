@@ -26,6 +26,7 @@ import {
   decodeStreamFrame,
   encodeStreamFrame,
   reconcileStreamFrame,
+  STREAM_FLAG_CATCHUP,
   STREAM_FLAG_GAP_RESET,
   STREAM_FLAG_REPLAY,
   STREAM_FLAG_REPLAY_END,
@@ -500,7 +501,10 @@ describe("shared/stream-frame", () => {
     const payload = new Uint8Array([0x1b, 0x5b, 0x33, 0x32, 0x6d, 0x4f, 0x4b]);
     const largeOffset = Number.MAX_SAFE_INTEGER - 1024;
     const flags =
-      STREAM_FLAG_REPLAY | STREAM_FLAG_REPLAY_END | STREAM_FLAG_GAP_RESET;
+      STREAM_FLAG_REPLAY |
+      STREAM_FLAG_REPLAY_END |
+      STREAM_FLAG_GAP_RESET |
+      STREAM_FLAG_CATCHUP;
 
     const encoded = encodeStreamFrame({
       flags,
@@ -526,6 +530,7 @@ describe("shared/stream-frame", () => {
     expect(decoded?.isReplay).toBe(true);
     expect(decoded?.isReplayEnd).toBe(true);
     expect(decoded?.isGapReset).toBe(true);
+    expect(decoded?.isCatchup).toBe(true);
     expect(decoded?.offset).toBe(largeOffset);
     expect(decoded?.streamGeneration).toBe(42);
     expect(Array.from(decoded?.payload ?? [])).toEqual(Array.from(payload));
@@ -638,6 +643,7 @@ describe("shared/stream-frame", () => {
       expect(r1.nextOffset).toBe(5);
       expect(r1.isReplay).toBe(false);
       expect(r1.isReplayEnd).toBe(false);
+      expect(r1.isCatchup).toBe(false);
     }
 
     // Full duplicate (e.g. transparent reconnect re-sending 0..5)
@@ -658,43 +664,66 @@ describe("shared/stream-frame", () => {
       expect(rOverlap.nextOffset).toBe(9);
       expect(rOverlap.isReplay).toBe(true);
       expect(rOverlap.isReplayEnd).toBe(false);
+      expect(rOverlap.isCatchup).toBe(false);
     }
 
-    // Zero-byte STREAM_FLAG_REPLAY_END boundary at exact appliedOffset (9)
-    const rReplayEnd = reconcileStreamFrame(
+    // Catch-up continuation preserves isCatchup=true while keeping isReplay=false
+    const rCatchup = reconcileStreamFrame(
       9,
-      makeDecoded(9, "", STREAM_FLAG_REPLAY | STREAM_FLAG_REPLAY_END, 2),
+      makeDecoded(9, "sync", STREAM_FLAG_CATCHUP, 2),
+    );
+    expect(rCatchup.kind).toBe("apply");
+    if (rCatchup.kind === "apply") {
+      expect(decoder.decode(rCatchup.bytes)).toBe("sync");
+      expect(rCatchup.nextOffset).toBe(13);
+      expect(rCatchup.isReplay).toBe(false);
+      expect(rCatchup.isReplayEnd).toBe(false);
+      expect(rCatchup.isCatchup).toBe(true);
+    }
+
+    // Zero-byte STREAM_FLAG_REPLAY_END boundary at exact appliedOffset (13)
+    const rReplayEnd = reconcileStreamFrame(
+      13,
+      makeDecoded(
+        13,
+        "",
+        STREAM_FLAG_CATCHUP | STREAM_FLAG_REPLAY_END,
+        2,
+      ),
     );
     expect(rReplayEnd.kind).toBe("apply");
     if (rReplayEnd.kind === "apply") {
       expect(rReplayEnd.bytes.byteLength).toBe(0);
-      expect(rReplayEnd.nextOffset).toBe(9);
-      expect(rReplayEnd.isReplay).toBe(true);
+      expect(rReplayEnd.nextOffset).toBe(13);
+      expect(rReplayEnd.isReplay).toBe(false);
       expect(rReplayEnd.isReplayEnd).toBe(true);
+      expect(rReplayEnd.isCatchup).toBe(true);
     }
 
     // Zero-byte frame without STREAM_FLAG_REPLAY_END is ignored as duplicate
-    expect(reconcileStreamFrame(9, makeDecoded(9, "", 0, 2))).toEqual({
+    expect(reconcileStreamFrame(13, makeDecoded(13, "", 0, 2))).toEqual({
       kind: "duplicate",
     });
 
     // Combined replay+end covering exact cursor boundary delivers 0 duplicate bytes while signaling isReplayEnd
     const rDupEnd = reconcileStreamFrame(
-      9,
-      makeDecoded(5, "5678", STREAM_FLAG_REPLAY | STREAM_FLAG_REPLAY_END, 3),
+      13,
+      makeDecoded(9, "sync", STREAM_FLAG_REPLAY | STREAM_FLAG_REPLAY_END, 3),
     );
     expect(rDupEnd.kind).toBe("apply");
     if (rDupEnd.kind === "apply") {
       expect(rDupEnd.bytes.byteLength).toBe(0);
-      expect(rDupEnd.nextOffset).toBe(9);
+      expect(rDupEnd.nextOffset).toBe(13);
+      expect(rDupEnd.isReplay).toBe(true);
       expect(rDupEnd.isReplayEnd).toBe(true);
+      expect(rDupEnd.isCatchup).toBe(false);
     }
 
-    // Confirmed forward gap (client at 9, frame starts at 20)
-    const rGap = reconcileStreamFrame(9, makeDecoded(20, "after-gap", 0, 3));
+    // Confirmed forward gap (client at 13, frame starts at 20)
+    const rGap = reconcileStreamFrame(13, makeDecoded(20, "after-gap", 0, 3));
     expect(rGap).toEqual({
       kind: "gap",
-      expectedOffset: 9,
+      expectedOffset: 13,
       actualOffset: 20,
     });
   });
