@@ -297,9 +297,11 @@ export class FontDiscoveryService {
    * - requires an existing regular file within `maxFontBytes`
    */
   async validateCustomFontPath(rawPath: string): Promise<ValidatedFontFile | null> {
-    if (typeof rawPath !== "string") return null;
+    if (typeof rawPath !== "string" || FORBIDDEN_PATH_CHAR_PATTERN.test(rawPath)) {
+      return null;
+    }
     const trimmed = rawPath.trim();
-    if (trimmed.length === 0 || FORBIDDEN_PATH_CHAR_PATTERN.test(trimmed)) {
+    if (trimmed.length === 0) {
       return null;
     }
 

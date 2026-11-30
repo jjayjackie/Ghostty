@@ -456,8 +456,8 @@ describe("SessionManager", () => {
 
     for (let i = 0; i < 6; i++) {
       proc.emitData(`c${i}`);
+      await flushMicrotasks(2);
     }
-    await flushMicrotasks();
 
     // Fast subscriber received every chunk immediately without waiting for slow subscriber
     expect(fastReceived).toEqual(["c0", "c1", "c2", "c3", "c4", "c5"]);

@@ -334,9 +334,11 @@ function resolveValidatedExecutable(
   env: NodeJS.ProcessEnv,
   checkExecutable: (filePath: string) => boolean,
 ): string | null {
-  if (typeof rawCandidate !== "string") return null;
+  if (typeof rawCandidate !== "string" || FORBIDDEN_PATH_CHAR_PATTERN.test(rawCandidate)) {
+    return null;
+  }
   const trimmed = rawCandidate.trim();
-  if (!trimmed || FORBIDDEN_PATH_CHAR_PATTERN.test(trimmed)) {
+  if (!trimmed) {
     return null;
   }
   if (path.isAbsolute(trimmed)) {
@@ -413,6 +415,9 @@ export function buildPtyEnv(options?: BuildPtyEnvOptions): Record<string, string
  * argument or shell injection when attaching or creating tmux sessions.
  */
 export function sanitizeTmuxSessionName(name: string): string | null {
+  if (FORBIDDEN_PATH_CHAR_PATTERN.test(name)) {
+    return null;
+  }
   const trimmed = name.trim();
   if (
     trimmed.length === 0 ||

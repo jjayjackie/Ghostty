@@ -49,7 +49,7 @@ function parseRgbChannel(token: string): number | null {
   }
   if (trimmed.endsWith("%")) {
     const pct = Number.parseFloat(trimmed.slice(0, -1));
-    return Number.isFinite(pct) ? clampByte(pct * 2.55) : null;
+    return Number.isFinite(pct) ? clampByte((pct * 255) / 100) : null;
   }
   const num = Number.parseFloat(trimmed);
   return Number.isFinite(num) ? clampByte(num) : null;
