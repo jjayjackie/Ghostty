@@ -116,14 +116,16 @@ export interface TerminalConnectInfo {
 }
 
 export interface FeedFrameOptions {
-  readonly isReplay: boolean;
+  readonly suppressReplies?: boolean;
+  readonly isReplay?: boolean;
   readonly isCatchup?: boolean;
-  readonly isReplayEnd: boolean;
+  readonly isReplayEnd?: boolean;
 }
 
 export interface GhosttyWebTerminalHandle {
   feedFrame(payload: Uint8Array, opts: FeedFrameOptions): void;
   feedOutput(chunk: Uint8Array): void;
+  setAllowAutoReplies(allow: boolean): void;
   notifyConnected(shell: string): void;
   notifyDisconnected(): void;
   notifyExit(code: number): void;
@@ -157,6 +159,8 @@ export interface GhosttyWebTerminalCanvasProps {
 }
 
 export const MAX_PENDING_OUTPUT_BYTES = 512 * 1024;
+export const VT_FULL_RESET_SEQUENCE =
+  "\x1bc\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l";
 
 const DIV_ELEMENT_TAG: string = "div";
 
@@ -688,6 +692,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
   const ptyCallbacksRef = useRef<PtyCallbacks | null>(null);
   const ptyConnectedRef = useRef<boolean>(false);
   const applyingReplayChunkRef = useRef<boolean>(false);
+  const allowAutoRepliesRef = useRef<boolean>(true);
   const decoderRef = useRef<Utf8StreamDecoder>(createUtf8StreamDecoder());
   const pendingChunksRef = useRef<PendingOutputEntry[]>([]);
   const pendingBytesRef = useRef<number>(0);
@@ -814,11 +819,14 @@ export const GhosttyWebTerminalCanvas = forwardRef<
   };
 
   /**
-   * R3-M1: Only suppress emulator replies for historical replay (isReplay && !isCatchup).
-   * Continuing catch-up frames (isCatchup === true) preserve live TUI query replies.
+   * R4-M1: Explicit reply suppression derived from renderer reconstruction state
+   * and server primary-viewer ownership (falling back to isReplay && !isCatchup).
    */
   const applyFrame = (payload: Uint8Array, opts: FeedFrameOptions) => {
-    const suppressReplies = opts.isReplay && !opts.isCatchup;
+    const suppressReplies =
+      opts.suppressReplies !== undefined
+        ? opts.suppressReplies
+        : Boolean(opts.isReplay && !opts.isCatchup);
     const callbacks = ptyCallbacksRef.current;
     if (!callbacks?.onData) {
       if (payload.byteLength > 0) {
@@ -849,10 +857,14 @@ export const GhosttyWebTerminalCanvas = forwardRef<
           return;
         }
         applyFrame(chunk, {
+          suppressReplies: false,
           isReplay: false,
           isCatchup: false,
           isReplayEnd: false,
         });
+      },
+      setAllowAutoReplies(allow: boolean): void {
+        allowAutoRepliesRef.current = allow;
       },
       notifyConnected(shell: string): void {
         ptyConnectedRef.current = true;
@@ -886,10 +898,15 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         if (callbacks?.onData) {
           applyingReplayChunkRef.current = true;
           try {
-            callbacks.onData("\x1bc");
+            callbacks.onData(VT_FULL_RESET_SEQUENCE);
           } finally {
             applyingReplayChunkRef.current = false;
           }
+        }
+        try {
+          resttyRef.current?.setMouseMode("auto");
+        } catch {
+          // Ignore mouse mode reset before runtime initialization completes.
         }
         resttyRef.current?.clearScreen();
       },
@@ -1042,6 +1059,9 @@ export const GhosttyWebTerminalCanvas = forwardRef<
             return false;
           }
           if (applyingReplayChunkRef.current) {
+            return false;
+          }
+          if (!allowAutoRepliesRef.current && isTerminalAutoReply(data)) {
             return false;
           }
           return onSendInputRef.current(data);

@@ -2,13 +2,15 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 
 const ROOT = process.cwd();
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const SVG_MAX_BYTES = 64 * 1024;
-const MAX_PNG_DIMENSION = 16384;
-const MAX_DECODED_PNG_BYTES = 64 * 1024 * 1024;
+export const MAX_PNG_DIMENSION = 16384;
+export const MAX_DECODED_PNG_BYTES = 64 * 1024 * 1024;
+const KNOWN_CRITICAL_PNG_CHUNKS = new Set(["IHDR", "PLTE", "IDAT", "IEND"]);
 const EXTERNAL_HREF = /\s(?:href|xlink:href)\s*=\s*(?:(["'])(.*?)\1|([^\s>]+))/gi;
 
 const CRC32_TABLE = (() => {
@@ -116,14 +118,22 @@ function expectedDecodedPngBytes(width, height, bitDepth, colorType, interlace) 
   throw new Error(`Unsupported PNG interlace method ${interlace}`);
 }
 
-function validateScanlineFilters(inflated, width, height, bitDepth, colorType, interlace) {
+function validateScanlineFilters(
+  inflated,
+  width,
+  height,
+  bitDepth,
+  colorType,
+  interlace,
+  labelPrefix = "",
+) {
   const channels = getPngChannels(colorType, bitDepth);
   if (interlace === 0) {
     const scanlineBytes = 1 + Math.ceil((width * channels * bitDepth) / 8);
     for (let y = 0; y < height; y += 1) {
       const filterType = inflated[y * scanlineBytes];
       if (filterType > 4) {
-        throw new Error(`Invalid PNG scanline filter byte ${filterType} at row ${y}`);
+        throw new Error(`${labelPrefix}Invalid PNG scanline filter byte ${filterType} at row ${y}`);
       }
     }
     return;
@@ -141,19 +151,44 @@ function validateScanlineFilters(inflated, width, height, bitDepth, colorType, i
     for (let y = 0; y < passH; y += 1) {
       const filterType = inflated[cursor + y * scanlineBytes];
       if (filterType > 4) {
-        throw new Error(`Invalid PNG scanline filter byte ${filterType} at Adam7 pass ${passIdx} row ${y}`);
+        throw new Error(
+          `${labelPrefix}Invalid PNG scanline filter byte ${filterType} at Adam7 pass ${passIdx} row ${y}`,
+        );
       }
     }
     cursor += passH * scanlineBytes;
   }
 }
 
-function readAndValidatePng(buf, checkIhdrDimensions) {
-  if (buf.length < 8 || !buf.subarray(0, 8).equals(PNG_SIGNATURE)) {
-    return null;
+function isAsciiLetterByte(byte) {
+  return (byte >= 0x41 && byte <= 0x5a) || (byte >= 0x61 && byte <= 0x7a);
+}
+
+function hasPngSignature(buf) {
+  return buf.length >= 8 && buf.subarray(0, 8).equals(PNG_SIGNATURE);
+}
+
+export function validatePngBuffer(input, rules = {}) {
+  const buf = Buffer.isBuffer(input)
+    ? input
+    : Buffer.from(input.buffer, input.byteOffset, input.byteLength);
+  const labelPrefix = rules && typeof rules === "object" && rules.label ? `${rules.label}: ` : "";
+  const maxDimension =
+    rules && typeof rules === "object" && rules.maxDimension !== undefined
+      ? rules.maxDimension
+      : MAX_PNG_DIMENSION;
+  const maxDecodedBytes =
+    rules && typeof rules === "object" && rules.maxDecodedBytes !== undefined
+      ? rules.maxDecodedBytes
+      : MAX_DECODED_PNG_BYTES;
+  const checkDimensions =
+    typeof rules === "function" ? rules : rules && typeof rules === "object" ? rules.checkDimensions : undefined;
+
+  if (!hasPngSignature(buf)) {
+    throw new Error(`${labelPrefix}Missing or invalid PNG signature`);
   }
   if (buf.length < 33) {
-    throw new Error("Truncated PNG file (shorter than minimum valid PNG)");
+    throw new Error(`${labelPrefix}Truncated PNG file (shorter than minimum valid PNG)`);
   }
 
   let offset = 8;
@@ -173,32 +208,52 @@ function readAndValidatePng(buf, checkIhdrDimensions) {
 
   while (offset < buf.length) {
     if (offset + 12 > buf.length) {
-      throw new Error(`Truncated PNG chunk header at byte ${offset}`);
+      throw new Error(`${labelPrefix}Truncated PNG chunk header at byte ${offset}`);
     }
     const length = buf.readUInt32BE(offset);
-    const type = buf.toString("ascii", offset + 4, offset + 8);
-    if (!/^[A-Za-z]{4}$/.test(type)) {
-      throw new Error(`Invalid PNG chunk type "${type}"`);
+    if (length > 0x7fffffff) {
+      throw new Error(`${labelPrefix}PNG chunk length ${length} exceeds 2^31 - 1 at byte ${offset}`);
     }
+
+    const b0 = buf[offset + 4];
+    const b1 = buf[offset + 5];
+    const b2 = buf[offset + 6];
+    const b3 = buf[offset + 7];
+    if (
+      !isAsciiLetterByte(b0) ||
+      !isAsciiLetterByte(b1) ||
+      !isAsciiLetterByte(b2) ||
+      !isAsciiLetterByte(b3)
+    ) {
+      const hexBytes = [b0, b1, b2, b3]
+        .map((b) => `0x${b.toString(16).padStart(2, "0")}`)
+        .join(" ");
+      throw new Error(`${labelPrefix}Invalid PNG chunk type bytes [${hexBytes}] at byte ${offset}`);
+    }
+    const type = String.fromCharCode(b0, b1, b2, b3);
+    const isCriticalChunk = (b0 & 0x20) === 0;
+
     const dataStart = offset + 8;
     const dataEnd = dataStart + length;
     const crcEnd = dataEnd + 4;
     if (crcEnd > buf.length) {
-      throw new Error(`Truncated PNG chunk "${type}" (expected ${crcEnd} bytes, got ${buf.length})`);
+      throw new Error(
+        `${labelPrefix}Truncated PNG chunk "${type}" (expected ${crcEnd} bytes, got ${buf.length})`,
+      );
     }
 
     const expectedCrc = buf.readUInt32BE(dataEnd);
     const actualCrc = crc32(buf.subarray(offset + 4, dataEnd));
     if (actualCrc !== expectedCrc) {
       throw new Error(
-        `CRC32 mismatch in PNG chunk "${type}" (expected 0x${expectedCrc.toString(16)}, got 0x${actualCrc.toString(16)})`,
+        `${labelPrefix}CRC32 mismatch in PNG chunk "${type}" (expected 0x${expectedCrc.toString(16)}, got 0x${actualCrc.toString(16)})`,
       );
     }
 
     const data = buf.subarray(dataStart, dataEnd);
     if (chunkCount === 0) {
       if (type !== "IHDR" || length !== 13) {
-        throw new Error("First PNG chunk must be a 13-byte IHDR");
+        throw new Error(`${labelPrefix}First PNG chunk must be a 13-byte IHDR`);
       }
       width = data.readUInt32BE(0);
       height = data.readUInt32BE(4);
@@ -208,53 +263,59 @@ function readAndValidatePng(buf, checkIhdrDimensions) {
       const filter = data[11];
       interlace = data[12];
       if (width === 0 || height === 0) {
-        throw new Error(`Invalid PNG dimensions ${width}x${height}`);
+        throw new Error(`${labelPrefix}Invalid PNG dimensions ${width}x${height}`);
       }
-      if (width > MAX_PNG_DIMENSION || height > MAX_PNG_DIMENSION) {
-        throw new Error(`PNG dimensions ${width}x${height} exceed maximum ${MAX_PNG_DIMENSION}px`);
+      if (width > maxDimension || height > maxDimension) {
+        throw new Error(
+          `${labelPrefix}PNG dimensions ${width}x${height} exceed maximum ${maxDimension}px`,
+        );
       }
       if (compression !== 0 || filter !== 0) {
-        throw new Error(`Unsupported PNG compression/filter (${compression}/${filter})`);
+        throw new Error(`${labelPrefix}Unsupported PNG compression/filter (${compression}/${filter})`);
       }
       // Enforce caller-specific dimension/aspect bounds and hard decoded byte ceiling BEFORE inflating IDAT.
-      if (checkIhdrDimensions) {
-        checkIhdrDimensions(width, height);
+      if (checkDimensions) {
+        checkDimensions(width, height);
       }
       expectedBytes = expectedDecodedPngBytes(width, height, bitDepth, colorType, interlace);
-      if (!Number.isSafeInteger(expectedBytes) || expectedBytes > MAX_DECODED_PNG_BYTES) {
+      if (!Number.isSafeInteger(expectedBytes) || expectedBytes > maxDecodedBytes) {
         throw new Error(
-          `Decoded PNG byte size ${expectedBytes} exceeds maximum ${MAX_DECODED_PNG_BYTES} bytes`,
+          `${labelPrefix}Decoded PNG byte size ${expectedBytes} exceeds maximum ${maxDecodedBytes} bytes`,
         );
       }
       sawIhdr = true;
+    } else if (isCriticalChunk && !KNOWN_CRITICAL_PNG_CHUNKS.has(type)) {
+      throw new Error(`${labelPrefix}Unknown critical PNG chunk "${type}"`);
     } else if (type === "IHDR") {
-      throw new Error("Duplicate IHDR chunk");
+      throw new Error(`${labelPrefix}Duplicate IHDR chunk`);
     } else if (type === "PLTE") {
       if (sawPlte) {
-        throw new Error("Duplicate PLTE chunk");
+        throw new Error(`${labelPrefix}Duplicate PLTE chunk`);
       }
       if (sawIdat) {
-        throw new Error("PLTE chunk must appear before IDAT");
+        throw new Error(`${labelPrefix}PLTE chunk must appear before IDAT`);
       }
       if (colorType === 0 || colorType === 4) {
-        throw new Error(`PLTE chunk is forbidden for grayscale PNG (colorType=${colorType})`);
+        throw new Error(
+          `${labelPrefix}PLTE chunk is forbidden for grayscale PNG (colorType=${colorType})`,
+        );
       }
       if (length === 0 || length > 768 || length % 3 !== 0) {
-        throw new Error(`Invalid PLTE chunk length ${length}`);
+        throw new Error(`${labelPrefix}Invalid PLTE chunk length ${length}`);
       }
       if (colorType === 3) {
         const entries = length / 3;
         const maxEntries = 1 << bitDepth;
         if (entries > maxEntries) {
           throw new Error(
-            `PLTE chunk has ${entries} entries, exceeding maximum ${maxEntries} for ${bitDepth}-bit indexed PNG`,
+            `${labelPrefix}PLTE chunk has ${entries} entries, exceeding maximum ${maxEntries} for ${bitDepth}-bit indexed PNG`,
           );
         }
       }
       sawPlte = true;
     } else if (type === "IDAT") {
       if (idatClosed) {
-        throw new Error("Non-consecutive IDAT chunk");
+        throw new Error(`${labelPrefix}Non-consecutive IDAT chunk`);
       }
       sawIdat = true;
       idatChunks.push(data);
@@ -263,7 +324,7 @@ function readAndValidatePng(buf, checkIhdrDimensions) {
         idatClosed = true;
       }
       if (length !== 0) {
-        throw new Error(`IEND chunk must have length 0 (got ${length})`);
+        throw new Error(`${labelPrefix}IEND chunk must have length 0 (got ${length})`);
       }
       sawIend = true;
       offset = crcEnd;
@@ -277,26 +338,26 @@ function readAndValidatePng(buf, checkIhdrDimensions) {
     chunkCount += 1;
   }
 
-  if (!sawIhdr) throw new Error("Missing IHDR chunk");
-  if (!sawIend) throw new Error("Missing IEND chunk");
+  if (!sawIhdr) throw new Error(`${labelPrefix}Missing IHDR chunk`);
+  if (!sawIend) throw new Error(`${labelPrefix}Missing IEND chunk`);
   if (offset !== buf.length) {
-    throw new Error(`Unexpected ${buf.length - offset} trailing byte(s) after IEND`);
+    throw new Error(`${labelPrefix}Unexpected ${buf.length - offset} trailing byte(s) after IEND`);
   }
   if (colorType === 3 && !sawPlte) {
-    throw new Error("Indexed PNG (colorType=3) is missing required PLTE chunk");
+    throw new Error(`${labelPrefix}Indexed PNG (colorType=3) is missing required PLTE chunk`);
   }
-  if (idatChunks.length === 0) throw new Error("Missing IDAT chunks");
+  if (idatChunks.length === 0) throw new Error(`${labelPrefix}Missing IDAT chunks`);
 
   const inflated = zlib.inflateSync(Buffer.concat(idatChunks), {
     maxOutputLength: expectedBytes + 1,
   });
   if (inflated.length !== expectedBytes) {
     throw new Error(
-      `Decoded IDAT length ${inflated.length} does not match expected ${expectedBytes} bytes for ${width}x${height} (bitDepth=${bitDepth}, colorType=${colorType}, interlace=${interlace})`,
+      `${labelPrefix}Decoded IDAT length ${inflated.length} does not match expected ${expectedBytes} bytes for ${width}x${height} (bitDepth=${bitDepth}, colorType=${colorType}, interlace=${interlace})`,
     );
   }
 
-  validateScanlineFilters(inflated, width, height, bitDepth, colorType, interlace);
+  validateScanlineFilters(inflated, width, height, bitDepth, colorType, interlace, labelPrefix);
 
   return {
     format: "png",
@@ -377,7 +438,10 @@ function readWebpDimensions(buf) {
 }
 
 function readImageDimensions(buf, checkIhdrDimensions) {
-  return readAndValidatePng(buf, checkIhdrDimensions) ?? readJpegDimensions(buf) ?? readWebpDimensions(buf);
+  if (hasPngSignature(buf)) {
+    return validatePngBuffer(buf, { checkDimensions: checkIhdrDimensions });
+  }
+  return readJpegDimensions(buf) ?? readWebpDimensions(buf);
 }
 
 function fallbackFindSvgIconProblem(svg) {
@@ -471,16 +535,16 @@ function verifyIconAsset(manifest) {
   }
 
   const buf = fs.readFileSync(iconPath);
-  let dims;
-  try {
-    dims = readAndValidatePng(buf, assertIconDimensions);
-  } catch (err) {
-    fail(`${iconRel}: ${err instanceof Error ? err.message : String(err)}`);
+  if (!hasPngSignature(buf)) {
+    fail(`${iconRel} does not have valid PNG magic bytes`);
     return;
   }
 
-  if (!dims) {
-    fail(`${iconRel} does not have valid PNG magic bytes`);
+  let dims;
+  try {
+    dims = validatePngBuffer(buf, { checkDimensions: assertIconDimensions });
+  } catch (err) {
+    fail(`${iconRel}: ${err instanceof Error ? err.message : String(err)}`);
     return;
   }
 
@@ -597,4 +661,18 @@ async function main() {
   console.log("\nAll asset verification checks passed.");
 }
 
-await main();
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  const selfPath = fileURLToPath(import.meta.url);
+  const argvPath = path.resolve(process.argv[1]);
+  if (argvPath === selfPath) return true;
+  try {
+    return fs.realpathSync(argvPath) === fs.realpathSync(selfPath);
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule()) {
+  await main();
+}

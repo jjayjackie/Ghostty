@@ -76,6 +76,9 @@ export type PtyBackend = z.output<typeof PtyBackendSchema>;
 export const FontKindSchema = z.enum(["primary", "symbol", "cjk", "emoji"]);
 export type FontKind = z.output<typeof FontKindSchema>;
 
+export const StreamSubscribeModeSchema = z.enum(["reconstruct", "continue"]);
+export type StreamSubscribeMode = z.output<typeof StreamSubscribeModeSchema>;
+
 export const GhosttySettingsSchema = z.object({
   renderer: GhosttyRendererSchema.default("auto"),
   themeMode: GhosttyThemeModeSchema.default("paseo"),
@@ -279,6 +282,7 @@ export const sessionOutputSub = defineSubscription({
   input: z.object({
     sessionId: z.string().min(1),
     fromOffset: z.number().int().min(0).default(0),
+    mode: StreamSubscribeModeSchema.default("reconstruct"),
   }),
   event: z.instanceof(Uint8Array),
 });

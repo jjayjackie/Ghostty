@@ -28,8 +28,11 @@ import {
   reconcileStreamFrame,
   STREAM_FLAG_CATCHUP,
   STREAM_FLAG_GAP_RESET,
+  STREAM_FLAG_PRIMARY_VIEWER,
   STREAM_FLAG_REPLAY,
   STREAM_FLAG_REPLAY_END,
+  STREAM_FLAG_SESSION_ALIVE,
+  STREAM_FLAG_SESSION_EXITED,
   STREAM_FRAME_HEADER_BYTES,
 } from "../shared/stream-frame";
 import {
@@ -376,13 +379,23 @@ describe("shared/contracts", () => {
     expect(sessionOutputSub.input.parse({ sessionId: "s-1" })).toEqual({
       sessionId: "s-1",
       fromOffset: 0,
+      mode: "reconstruct",
     });
     expect(
-      sessionOutputSub.input.parse({ sessionId: "s-1", fromOffset: 2048 }),
+      sessionOutputSub.input.parse({
+        sessionId: "s-1",
+        fromOffset: 2048,
+        mode: "continue",
+      }),
     ).toEqual({
       sessionId: "s-1",
       fromOffset: 2048,
+      mode: "continue",
     });
+    expect(
+      sessionOutputSub.input.safeParse({ sessionId: "s-1", mode: "unknown" })
+        .success,
+    ).toBe(false);
     expect(
       sessionOutputSub.input.safeParse({ sessionId: "s-1", fromOffset: -1 })
         .success,
@@ -504,7 +517,10 @@ describe("shared/stream-frame", () => {
       STREAM_FLAG_REPLAY |
       STREAM_FLAG_REPLAY_END |
       STREAM_FLAG_GAP_RESET |
-      STREAM_FLAG_CATCHUP;
+      STREAM_FLAG_CATCHUP |
+      STREAM_FLAG_SESSION_ALIVE |
+      STREAM_FLAG_SESSION_EXITED |
+      STREAM_FLAG_PRIMARY_VIEWER;
 
     const encoded = encodeStreamFrame({
       flags,
@@ -531,6 +547,9 @@ describe("shared/stream-frame", () => {
     expect(decoded?.isReplayEnd).toBe(true);
     expect(decoded?.isGapReset).toBe(true);
     expect(decoded?.isCatchup).toBe(true);
+    expect(decoded?.isSessionAlive).toBe(true);
+    expect(decoded?.isSessionExited).toBe(true);
+    expect(decoded?.isPrimaryViewer).toBe(true);
     expect(decoded?.offset).toBe(largeOffset);
     expect(decoded?.streamGeneration).toBe(42);
     expect(Array.from(decoded?.payload ?? [])).toEqual(Array.from(payload));
@@ -681,13 +700,16 @@ describe("shared/stream-frame", () => {
       expect(rCatchup.isCatchup).toBe(true);
     }
 
-    // Zero-byte STREAM_FLAG_REPLAY_END boundary at exact appliedOffset (13)
+    // Zero-byte STREAM_FLAG_REPLAY_END boundary carrying ALIVE + PRIMARY_VIEWER flags at exact appliedOffset (13)
     const rReplayEnd = reconcileStreamFrame(
       13,
       makeDecoded(
         13,
         "",
-        STREAM_FLAG_CATCHUP | STREAM_FLAG_REPLAY_END,
+        STREAM_FLAG_CATCHUP |
+          STREAM_FLAG_REPLAY_END |
+          STREAM_FLAG_SESSION_ALIVE |
+          STREAM_FLAG_PRIMARY_VIEWER,
         2,
       ),
     );
@@ -698,17 +720,75 @@ describe("shared/stream-frame", () => {
       expect(rReplayEnd.isReplay).toBe(false);
       expect(rReplayEnd.isReplayEnd).toBe(true);
       expect(rReplayEnd.isCatchup).toBe(true);
+      expect(rReplayEnd.isSessionAlive).toBe(true);
+      expect(rReplayEnd.isSessionExited).toBe(false);
+      expect(rReplayEnd.isPrimaryViewer).toBe(true);
     }
 
-    // Zero-byte frame without STREAM_FLAG_REPLAY_END is ignored as duplicate
+    // Zero-byte ordered STREAM_FLAG_SESSION_EXITED control frame at exact appliedOffset (13)
+    const rExited = reconcileStreamFrame(
+      13,
+      makeDecoded(13, "", STREAM_FLAG_SESSION_EXITED, 2),
+    );
+    expect(rExited.kind).toBe("apply");
+    if (rExited.kind === "apply") {
+      expect(rExited.bytes.byteLength).toBe(0);
+      expect(rExited.nextOffset).toBe(13);
+      expect(rExited.isSessionExited).toBe(true);
+      expect(rExited.isSessionAlive).toBe(false);
+      expect(rExited.isPrimaryViewer).toBe(false);
+    }
+
+    // Zero-byte mid-stream primary-viewer promotion frame propagates cleanly
+    const rPrimary = reconcileStreamFrame(
+      13,
+      makeDecoded(
+        13,
+        "",
+        STREAM_FLAG_SESSION_ALIVE | STREAM_FLAG_PRIMARY_VIEWER,
+        2,
+      ),
+    );
+    expect(rPrimary.kind).toBe("apply");
+    if (rPrimary.kind === "apply") {
+      expect(rPrimary.bytes.byteLength).toBe(0);
+      expect(rPrimary.nextOffset).toBe(13);
+      expect(rPrimary.isSessionAlive).toBe(true);
+      expect(rPrimary.isPrimaryViewer).toBe(true);
+    }
+
+    // Zero-byte frame without control flags is ignored as duplicate
     expect(reconcileStreamFrame(13, makeDecoded(13, "", 0, 2))).toEqual({
       kind: "duplicate",
     });
 
-    // Combined replay+end covering exact cursor boundary delivers 0 duplicate bytes while signaling isReplayEnd
+    // Replayed duplicate payload frame carrying ALIVE+PRIMARY_VIEWER (without REPLAY_END/EXITED) stays deduplicated
+    expect(
+      reconcileStreamFrame(
+        13,
+        makeDecoded(
+          9,
+          "sync",
+          STREAM_FLAG_REPLAY |
+            STREAM_FLAG_SESSION_ALIVE |
+            STREAM_FLAG_PRIMARY_VIEWER,
+          3,
+        ),
+      ),
+    ).toEqual({ kind: "duplicate" });
+
+    // Combined replay+end covering exact cursor boundary delivers 0 duplicate bytes while signaling isReplayEnd + flags
     const rDupEnd = reconcileStreamFrame(
       13,
-      makeDecoded(9, "sync", STREAM_FLAG_REPLAY | STREAM_FLAG_REPLAY_END, 3),
+      makeDecoded(
+        9,
+        "sync",
+        STREAM_FLAG_REPLAY |
+          STREAM_FLAG_REPLAY_END |
+          STREAM_FLAG_SESSION_ALIVE |
+          STREAM_FLAG_PRIMARY_VIEWER,
+        3,
+      ),
     );
     expect(rDupEnd.kind).toBe("apply");
     if (rDupEnd.kind === "apply") {
@@ -717,6 +797,9 @@ describe("shared/stream-frame", () => {
       expect(rDupEnd.isReplay).toBe(true);
       expect(rDupEnd.isReplayEnd).toBe(true);
       expect(rDupEnd.isCatchup).toBe(false);
+      expect(rDupEnd.isSessionAlive).toBe(true);
+      expect(rDupEnd.isSessionExited).toBe(false);
+      expect(rDupEnd.isPrimaryViewer).toBe(true);
     }
 
     // Confirmed forward gap (client at 13, frame starts at 20)

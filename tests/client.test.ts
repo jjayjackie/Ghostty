@@ -53,6 +53,7 @@ import {
   detectSettingsFieldConflicts,
 } from "../client/settings-screen";
 import {
+  computeSuppressReplies,
   createResyncTracker,
   createStagedHandoverBuffer,
   MAX_STAGED_HANDOVER_BYTES,
@@ -69,6 +70,7 @@ import {
   mapMacOptionKeyToMetaSequence,
   MAX_PENDING_OUTPUT_BYTES,
   resolveGhosttyTheme,
+  VT_FULL_RESET_SEQUENCE,
   type LocalFontBuffer,
   type WebElementLike,
   type WebEventTargetLike,
@@ -80,8 +82,11 @@ import {
   encodeStreamFrame,
   reconcileStreamFrame,
   STREAM_FLAG_CATCHUP,
+  STREAM_FLAG_PRIMARY_VIEWER,
   STREAM_FLAG_REPLAY,
   STREAM_FLAG_REPLAY_END,
+  STREAM_FLAG_SESSION_ALIVE,
+  STREAM_FLAG_SESSION_EXITED,
 } from "../shared/stream-frame";
 import type { PaseoThemePaletteInput } from "../shared/themes";
 
@@ -801,8 +806,23 @@ describe("client/web.ts pure helpers", () => {
   });
 });
 
-describe("client/terminal-panel.tsx Round 3 coordinators and UTF-8 reconnect dedup", () => {
-  it("stages GTF\\x01 frames in createStagedHandoverBuffer, enforces MAX_STAGED_HANDOVER_BYTES, commits in order, and supports discard without touching active state", () => {
+describe("client/terminal-panel.tsx Round 3/4 coordinators and UTF-8 reconnect dedup", () => {
+  it("computes reply suppression from reconstruction state and primary-viewer ownership, and exports VT_FULL_RESET_SEQUENCE", () => {
+    expect(computeSuppressReplies(true, true)).toBe(true);
+    expect(computeSuppressReplies(true, false)).toBe(true);
+    expect(computeSuppressReplies(false, false)).toBe(true);
+    expect(computeSuppressReplies(false, true)).toBe(false);
+
+    expect(VT_FULL_RESET_SEQUENCE.startsWith("\x1bc")).toBe(true);
+    expect(VT_FULL_RESET_SEQUENCE).toContain("\x1b[?1049l");
+    expect(VT_FULL_RESET_SEQUENCE).toContain("\x1b[?1000l");
+    expect(VT_FULL_RESET_SEQUENCE).toContain("\x1b[?1002l");
+    expect(VT_FULL_RESET_SEQUENCE).toContain("\x1b[?1003l");
+    expect(VT_FULL_RESET_SEQUENCE).toContain("\x1b[?1006l");
+    expect(VT_FULL_RESET_SEQUENCE).toContain("\x1b[?2004l");
+  });
+
+  it("stages GTF\\x01 frames in createStagedHandoverBuffer, requires SESSION_ALIVE on REPLAY_END, handles SESSION_EXITED, enforces MAX_STAGED_HANDOVER_BYTES, and isolates aborts", () => {
     expect(MAX_STAGED_HANDOVER_BYTES).toBe(512 * 1024);
 
     const enc = new TextEncoder();
@@ -813,7 +833,7 @@ describe("client/terminal-panel.tsx Round 3 coordinators and UTF-8 reconnect ded
     expect(
       buf.pushRawFrame(
         encodeStreamFrame({
-          flags: STREAM_FLAG_REPLAY,
+          flags: STREAM_FLAG_REPLAY | STREAM_FLAG_PRIMARY_VIEWER,
           offset: 0,
           streamGeneration: 1,
           payload: enc.encode("prompt$ "),
@@ -821,7 +841,7 @@ describe("client/terminal-panel.tsx Round 3 coordinators and UTF-8 reconnect ded
       ),
     ).toEqual({ kind: "staged", canCommit: false, overflowed: false });
 
-    // Live alone is not enough before STREAM_FLAG_REPLAY_END arrives
+    // Live alone is not enough before ordered REPLAY_END | SESSION_ALIVE arrives
     expect(buf.markLive()).toBe(false);
     expect(buf.canCommit()).toBe(false);
 
@@ -829,7 +849,7 @@ describe("client/terminal-panel.tsx Round 3 coordinators and UTF-8 reconnect ded
     expect(
       buf.pushRawFrame(
         encodeStreamFrame({
-          flags: STREAM_FLAG_REPLAY,
+          flags: STREAM_FLAG_REPLAY | STREAM_FLAG_PRIMARY_VIEWER,
           offset: 0,
           streamGeneration: 1,
           payload: enc.encode("prompt$ "),
@@ -842,11 +862,15 @@ describe("client/terminal-panel.tsx Round 3 coordinators and UTF-8 reconnect ded
       overflowed: false,
     });
 
-    // Zero-byte STREAM_FLAG_REPLAY_END unlocks commit once live
+    // Zero-byte STREAM_FLAG_REPLAY_END | STREAM_FLAG_SESSION_ALIVE unlocks commit once live
     expect(
       buf.pushRawFrame(
         encodeStreamFrame({
-          flags: STREAM_FLAG_REPLAY | STREAM_FLAG_REPLAY_END,
+          flags:
+            STREAM_FLAG_REPLAY |
+            STREAM_FLAG_REPLAY_END |
+            STREAM_FLAG_SESSION_ALIVE |
+            STREAM_FLAG_PRIMARY_VIEWER,
           offset: 8,
           streamGeneration: 1,
           payload: new Uint8Array(0),
@@ -858,7 +882,7 @@ describe("client/terminal-panel.tsx Round 3 coordinators and UTF-8 reconnect ded
     expect(
       buf.pushRawFrame(
         encodeStreamFrame({
-          flags: 0,
+          flags: STREAM_FLAG_PRIMARY_VIEWER,
           offset: 8,
           streamGeneration: 1,
           payload: enc.encode("ok\n"),
@@ -870,11 +894,44 @@ describe("client/terminal-panel.tsx Round 3 coordinators and UTF-8 reconnect ded
     expect(drained.appliedOffset).toBe(11);
     expect(drained.overflowed).toBe(false);
     expect(drained.totalBytes).toBe(11);
+    expect(drained.isPrimaryViewer).toBe(true);
     expect(drained.frames.map((f) => dec.decode(f.bytes))).toEqual([
       "prompt$ ",
       "ok\n",
     ]);
     expect(buf.drain().frames).toEqual([]);
+
+    // REPLAY_END without SESSION_ALIVE (or explicit SESSION_EXITED) returns kind="exited" and blocks commit
+    const exitedBuf = createStagedHandoverBuffer(1024, 0);
+    exitedBuf.markLive();
+    expect(
+      exitedBuf.pushRawFrame(
+        encodeStreamFrame({
+          flags: STREAM_FLAG_REPLAY | STREAM_FLAG_REPLAY_END,
+          offset: 0,
+          streamGeneration: 1,
+          payload: new Uint8Array(0),
+        }),
+      ),
+    ).toEqual({ kind: "exited", canCommit: false, overflowed: false });
+    expect(exitedBuf.canCommit()).toBe(false);
+
+    const explicitExitBuf = createStagedHandoverBuffer(1024, 0);
+    explicitExitBuf.markLive();
+    expect(
+      explicitExitBuf.pushRawFrame(
+        encodeStreamFrame({
+          flags:
+            STREAM_FLAG_REPLAY |
+            STREAM_FLAG_REPLAY_END |
+            STREAM_FLAG_SESSION_EXITED,
+          offset: 0,
+          streamGeneration: 1,
+          payload: new Uint8Array(0),
+        }),
+      ),
+    ).toEqual({ kind: "exited", canCommit: false, overflowed: false });
+    expect(explicitExitBuf.canCommit()).toBe(false);
 
     // Bounded cap drops oldest staged frames and flags overflowed=true
     const bounded = createStagedHandoverBuffer(10, 0);
@@ -919,11 +976,11 @@ describe("client/terminal-panel.tsx Round 3 coordinators and UTF-8 reconnect ded
         }),
       ),
     ).toEqual({ kind: "gap", canCommit: false, overflowed: false });
-    provisional.drain(); // discard provisional buffer on abort
+    provisional.drain();
     expect(activeState).toEqual({ sessionId: "active-1", appliedOffset: 42 });
   });
 
-  it("tracks per-nonce deduplication, forward-progress resets, and exhaustion in createResyncTracker", () => {
+  it("tracks per-nonce deduplication, advancing-gap retry exhaustion via setRequestedOffset, and deliveredBytes progress resets in createResyncTracker", () => {
     const tracker = createResyncTracker(2);
 
     expect(tracker.evaluateRecovery("s1", 1, "plain error")).toEqual({
@@ -946,41 +1003,45 @@ describe("client/terminal-panel.tsx Round 3 coordinators and UTF-8 reconnect ded
     ).toEqual({ action: "duplicate" });
     expect(tracker.getAttempts()).toBe(1);
 
-    // Same offset + NEW nonce -> allowed recovery (attempt 2)
-    expect(
-      tracker.evaluateRecovery("s1", 2, "ERR_BACKPRESSURE_OVERFLOW:100"),
-    ).toEqual({
+    // Advancing requested offset via setRequestedOffset MUST NOT reset attempts
+    tracker.setRequestedOffset(200);
+    expect(tracker.getAttempts()).toBe(1);
+
+    // Zero-byte recordProgress MUST NOT reset attempts
+    expect(tracker.recordProgress(250, 0)).toBe(false);
+    expect(tracker.getAttempts()).toBe(1);
+
+    // Second advancing gap with new nonce -> attempt 2
+    expect(tracker.evaluateRecovery("s1", 2, "ERR_OFFSET_GAP:300")).toEqual({
       action: "recover",
-      recovery: { kind: "overflow", nextOffset: 100 },
+      recovery: { kind: "offset_gap", nextOffset: 300 },
     });
+    tracker.setRequestedOffset(300);
     expect(tracker.getAttempts()).toBe(2);
 
-    // Exhausted at maxAttempts -> transitions cleanly to exhausted instead of stalling
-    expect(
-      tracker.evaluateRecovery("s1", 3, "ERR_BACKPRESSURE_OVERFLOW:100"),
-    ).toEqual({
+    // Third advancing gap hits exhaustion cleanly instead of looping infinitely
+    expect(tracker.evaluateRecovery("s1", 3, "ERR_OFFSET_GAP:400")).toEqual({
       action: "exhausted",
-      message: "ERR_BACKPRESSURE_OVERFLOW:100",
+      message: "ERR_OFFSET_GAP:400",
     });
     expect(tracker.getAttempts()).toBe(2);
 
-    // Non-progress does not reset attempts; >0 forward byte progress resets to 0
-    expect(tracker.recordProgress(0)).toBe(false);
-    expect(tracker.getAttempts()).toBe(2);
-    expect(tracker.recordProgress(128)).toBe(true);
+    // Actual >0 delivered bytes advancing past requested offset resets attempts to 0
+    expect(tracker.recordProgress(300, 10)).toBe(false);
+    expect(tracker.recordProgress(310, 10)).toBe(true);
     expect(tracker.getAttempts()).toBe(0);
-    expect(tracker.recordProgress(128)).toBe(false);
+    expect(tracker.recordProgress(310, 10)).toBe(false);
 
-    expect(tracker.evaluateRecovery("s1", 4, "ERR_OFFSET_GAP:256")).toEqual({
+    expect(tracker.evaluateRecovery("s1", 4, "ERR_OFFSET_GAP:450")).toEqual({
       action: "recover",
-      recovery: { kind: "offset_gap", nextOffset: 256 },
+      recovery: { kind: "offset_gap", nextOffset: 450 },
     });
     expect(tracker.getAttempts()).toBe(1);
 
     tracker.reset(500);
     expect(tracker.getAttempts()).toBe(0);
-    expect(tracker.recordProgress(500)).toBe(false);
-    expect(tracker.recordProgress(501)).toBe(true);
+    expect(tracker.recordProgress(500, 1)).toBe(false);
+    expect(tracker.recordProgress(501, 1)).toBe(true);
   });
 
   it("reconstructs split multi-byte UTF-8 across transparent reconnect + catch-up with zero U+FFFD or duplicates", () => {

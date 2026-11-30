@@ -6,12 +6,16 @@ import {
   type PtyBackend,
   type SessionStatusEvent,
   type SessionSummary,
+  type StreamSubscribeMode,
   type WriteInputOutput,
 } from "../shared/contracts";
 import {
   STREAM_FLAG_CATCHUP,
+  STREAM_FLAG_PRIMARY_VIEWER,
   STREAM_FLAG_REPLAY,
   STREAM_FLAG_REPLAY_END,
+  STREAM_FLAG_SESSION_ALIVE,
+  STREAM_FLAG_SESSION_EXITED,
   encodeStreamFrame,
 } from "../shared/stream-frame";
 import {
@@ -28,6 +32,7 @@ export const MAX_CONFIGURED_REPLAY_BYTES = 2 * 1024 * 1024; // 2 MiB
 export const DEFAULT_EXITED_SESSION_TTL_MS = 5 * 60 * 1000; // 5 minutes
 export const DEFAULT_DETACHED_SESSION_TTL_MS = 15 * 60 * 1000; // 15 minutes
 export const DEFAULT_MIN_DETACHED_EVICTION_AGE_MS = 30 * 1000; // 30 seconds
+export const DEFAULT_EVICTION_WAIT_TIMEOUT_MS = 2500; // 2.5 seconds
 export const DEFAULT_MAX_SUBSCRIBER_QUEUE_CHUNKS = 512;
 export const DEFAULT_MAX_SUBSCRIBER_QUEUE_BYTES = 2 * 1024 * 1024; // 2 MiB payload cap (fits full 2 MiB replay cleanly)
 export const DEFAULT_CLOSE_SIGTERM_DELAY_MS = 1500;
@@ -49,6 +54,7 @@ export interface SessionManagerOptions {
   exitedSessionTtlMs?: number;
   detachedSessionTtlMs?: number;
   minDetachedEvictionAgeMs?: number;
+  evictionWaitTimeoutMs?: number;
   maxSubscriberQueueChunks?: number;
   maxSubscriberQueueBytes?: number;
   closeSigtermDelayMs?: number;
@@ -77,6 +83,7 @@ export interface CreateSessionReadyOptions {
 
 export interface SubscribeOutputOptions {
   fromOffset: number;
+  mode?: StreamSubscribeMode;
   push: (chunk: Uint8Array) => Promise<void>;
   signal: AbortSignal;
 }
@@ -105,10 +112,13 @@ interface QueuedStreamFrame {
 }
 
 interface OutputSubscriber {
+  readonly id: number;
   readonly streamGeneration: number;
   queue: QueuedStreamFrame[];
   queuedBytes: number;
   lastDeliveredOffset: number;
+  enqueuedEndOffset: number;
+  initializing: boolean;
   draining: boolean;
   closed: boolean;
   settled: boolean;
@@ -150,6 +160,7 @@ interface ManagedSession {
   readonly replayBuffer: ReplayRingBuffer;
   readonly outputSubscribers: Set<OutputSubscriber>;
   readonly statusSubscribers: Set<StatusSubscriber>;
+  primarySubscriberId: number | null;
   cols: number;
   rows: number;
   alive: boolean;
@@ -334,6 +345,7 @@ export class SessionManager {
   private readonly exitedSessionTtlMs: number;
   private readonly detachedSessionTtlMs: number;
   private readonly minDetachedEvictionAgeMs: number;
+  private readonly evictionWaitTimeoutMs: number;
   private readonly maxSubscriberQueueChunks: number;
   private readonly maxSubscriberQueueBytes: number;
   private readonly closeSigtermDelayMs: number;
@@ -341,6 +353,10 @@ export class SessionManager {
   private readonly now: () => number;
   private readonly sessions = new Map<string, ManagedSession>();
   private readonly closingProcesses = new Set<ClosingProcessEntry>();
+  private readonly disposeWaiters = new Set<() => void>();
+  private createAdmissionTail: Promise<void> = Promise.resolve();
+  private disposed = false;
+  private nextSubscriberId = 0;
   private nextStreamGeneration = 0;
 
   constructor(options?: SessionManagerOptions) {
@@ -365,6 +381,10 @@ export class SessionManager {
       0,
       Math.floor(options?.minDetachedEvictionAgeMs ?? DEFAULT_MIN_DETACHED_EVICTION_AGE_MS),
     );
+    this.evictionWaitTimeoutMs = Math.max(
+      0,
+      Math.floor(options?.evictionWaitTimeoutMs ?? DEFAULT_EVICTION_WAIT_TIMEOUT_MS),
+    );
     this.maxSubscriberQueueChunks = Math.max(
       1,
       Math.floor(options?.maxSubscriberQueueChunks ?? DEFAULT_MAX_SUBSCRIBER_QUEUE_CHUNKS),
@@ -384,6 +404,10 @@ export class SessionManager {
     this.now = options?.now ?? (() => Date.now());
   }
 
+  get isDisposed(): boolean {
+    return this.disposed;
+  }
+
   get sessionCount(): number {
     return this.sessions.size;
   }
@@ -400,9 +424,141 @@ export class SessionManager {
     return this.closingProcesses.size;
   }
 
-  createSession(params: CreateSessionParams): CreateSessionOutput {
-    this.enforceSessionCapacity(params.replaceSessionId);
+  async createSession(params: CreateSessionParams): Promise<CreateSessionOutput> {
+    const { created } = await this.admitAndSpawnSession(params, false);
+    return created;
+  }
 
+  /**
+   * Spawns a session and verifies startup readiness before returning:
+   * - serializes capacity admission and awaits single-victim exit before spawning (R4-M5)
+   * - blocks late creates synchronously on `disposed` before & after `waitReady()` (R4-M4)
+   * - awaits backend `waitReady()` (e.g. Python bridge `O_CLOEXEC` exec handshake)
+   * - rejects ANY exit (including exit code 0!) occurring before readiness settles (R4-H1)
+   */
+  async createSessionReady(
+    params: CreateSessionParams,
+    options?: CreateSessionReadyOptions,
+  ): Promise<CreateSessionOutput> {
+    const { created, session } = await this.admitAndSpawnSession(params, true);
+
+    const readyTimeoutMs = options?.readyTimeoutMs ?? 3000;
+    const earlyExitWindowMs = Math.max(0, options?.earlyExitWindowMs ?? 30);
+
+    try {
+      if (typeof session.pty.waitReady === "function") {
+        await session.pty.waitReady(readyTimeoutMs);
+      }
+
+      if (this.disposed || !this.sessions.has(created.sessionId)) {
+        this.terminateLateOrOrphanedSession(session);
+        throw new Error(
+          this.disposed ? "Plugin is shutting down" : "Session closed before startup completed",
+        );
+      }
+
+      if (earlyExitWindowMs > 0 && session.alive) {
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          let timer: ReturnType<typeof setTimeout> | null = null;
+          let disposeWatch: () => void = () => {};
+          let disposeShutdownWatch: () => void = () => {};
+          const finish = (): void => {
+            if (settled) return;
+            settled = true;
+            if (timer !== null) {
+              clearTimeout(timer);
+              timer = null;
+            }
+            disposeWatch();
+            disposeShutdownWatch();
+            resolve();
+          };
+          timer = setTimeout(finish, earlyExitWindowMs);
+          timer.unref?.();
+          disposeWatch = session.pty.onExit(() => finish());
+          disposeShutdownWatch = this.registerDisposeWaiter(finish);
+        });
+      }
+    } catch (err) {
+      session.provisional = false;
+      if (this.sessions.has(created.sessionId)) {
+        this.close(created.sessionId);
+      } else {
+        this.terminateLateOrOrphanedSession(session);
+      }
+      throw err;
+    }
+
+    session.provisional = false;
+
+    if (this.disposed || !this.sessions.has(created.sessionId)) {
+      this.terminateLateOrOrphanedSession(session);
+      throw new Error(
+        this.disposed ? "Plugin is shutting down" : "Session closed before startup completed",
+      );
+    }
+
+    // R4-H1: Reject ANY exit (including exit code 0!) occurring before readiness settles.
+    if (!session.alive) {
+      const exitCode = session.exitCode ?? 0;
+      this.purgeSession(session);
+      if (params.tmuxSession) {
+        throw new Error(
+          `Failed to attach tmux session ${params.tmuxSession} (exit code ${exitCode})`,
+        );
+      }
+      throw new Error(`Shell exited immediately with code ${exitCode}`);
+    }
+
+    return {
+      ...created,
+      ready: true,
+    };
+  }
+
+  private async runSerializedAdmission<T>(fn: () => Promise<T>): Promise<T> {
+    const previous = this.createAdmissionTail;
+    let release!: () => void;
+    this.createAdmissionTail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
+  private async admitAndSpawnSession(
+    params: CreateSessionParams,
+    provisional: boolean,
+  ): Promise<{ readonly created: CreateSessionOutput; readonly session: ManagedSession }> {
+    if (this.disposed) {
+      throw new Error("Plugin is shutting down");
+    }
+
+    return this.runSerializedAdmission(async () => {
+      if (this.disposed) {
+        throw new Error("Plugin is shutting down");
+      }
+
+      await this.ensureCapacityForCreate(params.replaceSessionId);
+
+      // R4-M4: Synchronous disposal check immediately before invoking spawner(...)
+      if (this.disposed) {
+        throw new Error("Plugin is shutting down");
+      }
+
+      return this.spawnAndRegisterSession(params, provisional);
+    });
+  }
+
+  private spawnAndRegisterSession(
+    params: CreateSessionParams,
+    provisional: boolean,
+  ): { readonly created: CreateSessionOutput; readonly session: ManagedSession } {
     const cols = Math.min(500, Math.max(10, Math.floor(params.cols)));
     const rows = Math.min(200, Math.max(4, Math.floor(params.rows)));
     const maxReplayBytes =
@@ -437,10 +593,11 @@ export class SessionManager {
       replayBuffer: new ReplayRingBuffer(maxReplayBytes),
       outputSubscribers: new Set(),
       statusSubscribers: new Set(),
+      primarySubscriberId: null,
       cols,
       rows,
       alive: true,
-      provisional: false,
+      provisional,
       exitCode: null,
       exitedAt: null,
       detachedAt: createdAt,
@@ -458,8 +615,10 @@ export class SessionManager {
       const chunkEndOffset = chunkOffset + safeChunk.byteLength;
 
       for (const subscriber of [...session.outputSubscribers]) {
+        const primaryFlag =
+          session.primarySubscriberId === subscriber.id ? STREAM_FLAG_PRIMARY_VIEWER : 0;
         const frame = encodeStreamFrame({
-          flags: 0,
+          flags: primaryFlag,
           offset: chunkOffset,
           streamGeneration: subscriber.streamGeneration,
           payload: safeChunk,
@@ -479,6 +638,26 @@ export class SessionManager {
       session.exitedAt = this.now();
       session.detachedAt = null;
       this.clearDetachTimer(session);
+
+      // R4-H1: Enqueue an ordered 0-byte STREAM_FLAG_SESSION_EXITED control frame
+      // on every active output subscriber right after the final live output bytes.
+      const exitOffset = session.replayBuffer.endOffset;
+      for (const subscriber of [...session.outputSubscribers]) {
+        const primaryFlag =
+          session.primarySubscriberId === subscriber.id ? STREAM_FLAG_PRIMARY_VIEWER : 0;
+        const exitFrame = encodeStreamFrame({
+          flags: STREAM_FLAG_SESSION_EXITED | primaryFlag,
+          offset: exitOffset,
+          streamGeneration: subscriber.streamGeneration,
+          payload: new Uint8Array(0),
+        });
+        this.enqueueOutputFrame(session, subscriber, {
+          frame: exitFrame,
+          payloadBytes: 0,
+          endOffset: exitOffset,
+        });
+      }
+
       this.broadcastStatus(session, { type: "exit", exitCode });
       this.scheduleSessionGc(session);
     });
@@ -487,79 +666,17 @@ export class SessionManager {
     this.scheduleDetachTimer(session);
 
     return {
-      sessionId,
-      cwd: session.cwd,
-      shell: session.shell,
-      backend: session.backend,
-      createdAt: session.createdAt,
-      tmuxSession: session.tmuxSession,
-      streamOffset: 0,
-      ready: true,
-    };
-  }
-
-  /**
-   * Spawns a session and verifies startup readiness before returning:
-   * - awaits backend `waitReady()` (e.g. Python bridge `O_CLOEXEC` exec handshake)
-   * - observes a brief early-exit window so immediate non-zero failures (vanished
-   *   tmux attach targets or broken shell binaries) clean up and reject cleanly
-   *   without disrupting any previous working session during atomic handover.
-   */
-  async createSessionReady(
-    params: CreateSessionParams,
-    options?: CreateSessionReadyOptions,
-  ): Promise<CreateSessionOutput> {
-    const created = this.createSession(params);
-    const session = this.sessions.get(created.sessionId);
-    if (!session) {
-      throw new Error("Session terminated immediately after creation");
-    }
-
-    session.provisional = true;
-    const readyTimeoutMs = options?.readyTimeoutMs ?? 3000;
-    const earlyExitWindowMs = Math.max(0, options?.earlyExitWindowMs ?? 30);
-
-    try {
-      if (typeof session.pty.waitReady === "function") {
-        await session.pty.waitReady(readyTimeoutMs);
-      }
-
-      if (earlyExitWindowMs > 0 && session.alive) {
-        await new Promise<void>((resolve) => {
-          let settled = false;
-          const finish = (): void => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            disposeWatch();
-            resolve();
-          };
-          const disposeWatch = session.pty.onExit(() => finish());
-          const timer = setTimeout(finish, earlyExitWindowMs);
-          timer.unref?.();
-        });
-      }
-    } catch (err) {
-      session.provisional = false;
-      this.close(created.sessionId);
-      throw err;
-    }
-
-    session.provisional = false;
-    if (!session.alive && session.exitCode !== 0) {
-      const exitCode = session.exitCode ?? 1;
-      this.purgeSession(session);
-      if (params.tmuxSession) {
-        throw new Error(
-          `Failed to attach tmux session ${params.tmuxSession} (exit code ${exitCode})`,
-        );
-      }
-      throw new Error(`Shell exited immediately with code ${exitCode}`);
-    }
-
-    return {
-      ...created,
-      ready: true,
+      session,
+      created: {
+        sessionId,
+        cwd: session.cwd,
+        shell: session.shell,
+        backend: session.backend,
+        createdAt: session.createdAt,
+        tmuxSession: session.tmuxSession,
+        streamOffset: 0,
+        ready: true,
+      },
     };
   }
 
@@ -649,8 +766,12 @@ export class SessionManager {
   }
 
   close(sessionId: string): boolean {
+    return this.closeSessionInternal(sessionId) !== undefined;
+  }
+
+  private closeSessionInternal(sessionId: string): ClosingProcessEntry | null | undefined {
     const session = this.sessions.get(sessionId);
-    if (!session) return false;
+    if (!session) return undefined;
 
     this.sessions.delete(sessionId);
     this.clearSessionGcTimer(session);
@@ -661,10 +782,10 @@ export class SessionManager {
 
     if (session.alive) {
       session.alive = false;
-      this.beginProcessShutdown(session.pty, false);
+      return this.beginProcessShutdown(session.pty, false);
     }
 
-    return true;
+    return null;
   }
 
   /**
@@ -674,9 +795,13 @@ export class SessionManager {
    * - Throws synchronously if the session does not exist or `fromOffset` is out
    *   of `[startOffset, endOffset]` (`ERR_OFFSET_GAP:<startOffset>`), refusing
    *   the subscription immediately.
-   * - Emits replay chunks with `STREAM_FLAG_REPLAY`, followed unconditionally
-   *   by a 0-byte `STREAM_FLAG_REPLAY_END` boundary frame, then live frames
-   *   (`flags: 0`).
+   * - Honors explicit `mode` (`"reconstruct"` -> `STREAM_FLAG_REPLAY`;
+   *   `"continue"` -> `STREAM_FLAG_CATCHUP`), followed unconditionally by a
+   *   0-byte `STREAM_FLAG_REPLAY_END` boundary frame carrying ordered
+   *   `STREAM_FLAG_SESSION_ALIVE` or `STREAM_FLAG_SESSION_EXITED` (R4-H1).
+   * - Designates a single primary reply-owning viewer per PTY via
+   *   `STREAM_FLAG_PRIMARY_VIEWER`, automatically promoting the next active
+   *   subscriber with a 0-byte promotion frame on primary detach/overflow (R4-M1).
    * - On overflow, ONLY this slow subscriber is detached and rejected with
    *   `ERR_BACKPRESSURE_OVERFLOW:<lastDeliveredOffset>` — never affecting
    *   healthy viewers or broadcasting a session-wide status error.
@@ -699,7 +824,9 @@ export class SessionManager {
     session.detachedAt = null;
     this.clearDetachTimer(session);
 
+    const subscriberId = ++this.nextSubscriberId;
     const streamGeneration = (++this.nextStreamGeneration >>> 0) || 1;
+    const mode: StreamSubscribeMode = options.mode ?? "reconstruct";
 
     let resolveLifecycle!: () => void;
     let rejectLifecycle!: (error: Error) => void;
@@ -709,10 +836,13 @@ export class SessionManager {
     });
 
     const subscriber: OutputSubscriber = {
+      id: subscriberId,
       streamGeneration,
       queue: [],
       queuedBytes: 0,
       lastDeliveredOffset: options.fromOffset,
+      enqueuedEndOffset: options.fromOffset,
+      initializing: true,
       draining: false,
       closed: false,
       settled: false,
@@ -726,18 +856,23 @@ export class SessionManager {
     };
 
     session.outputSubscribers.add(subscriber);
+    if (session.primarySubscriberId === null) {
+      session.primarySubscriberId = subscriber.id;
+    }
     options.signal.addEventListener("abort", subscriber.onAbort, { once: true });
 
-    const isHistoricalReplay = options.fromOffset === 0;
-    const bufferedFlag = isHistoricalReplay ? STREAM_FLAG_REPLAY : STREAM_FLAG_CATCHUP;
+    // R4-M1: Honor explicit mode regardless of fromOffset (0 vs > 0).
+    const bufferedFlag = mode === "continue" ? STREAM_FLAG_CATCHUP : STREAM_FLAG_REPLAY;
 
     const replayChunks = coalesceReplayChunks(ringRead.chunks);
     let cursor = options.fromOffset;
     for (const chunk of replayChunks) {
       if (subscriber.closed) break;
       const endOffset = cursor + chunk.byteLength;
+      const primaryFlag =
+        session.primarySubscriberId === subscriber.id ? STREAM_FLAG_PRIMARY_VIEWER : 0;
       const frame = encodeStreamFrame({
-        flags: bufferedFlag,
+        flags: bufferedFlag | primaryFlag,
         offset: cursor,
         streamGeneration,
         payload: chunk,
@@ -750,19 +885,28 @@ export class SessionManager {
       cursor = endOffset;
     }
 
-    // Always emit a deterministic 0-byte boundary frame distinguishing historical replay from catch-up
+    // Always emit a deterministic 0-byte boundary frame carrying explicit mode flag,
+    // ordered alive/exited session state (R4-H1), and primary viewer designation (R4-M1).
     if (!subscriber.closed) {
+      const stateFlag = session.alive
+        ? STREAM_FLAG_SESSION_ALIVE
+        : STREAM_FLAG_SESSION_EXITED;
+      const primaryFlag =
+        session.primarySubscriberId === subscriber.id ? STREAM_FLAG_PRIMARY_VIEWER : 0;
       const boundaryFrame = encodeStreamFrame({
-        flags: bufferedFlag | STREAM_FLAG_REPLAY_END,
+        flags: bufferedFlag | STREAM_FLAG_REPLAY_END | stateFlag | primaryFlag,
         offset: cursor,
         streamGeneration,
         payload: new Uint8Array(0),
       });
+      subscriber.initializing = false;
       this.enqueueOutputFrame(session, subscriber, {
         frame: boundaryFrame,
         payloadBytes: 0,
         endOffset: cursor,
       });
+    } else {
+      subscriber.initializing = false;
     }
 
     return lifecyclePromise;
@@ -808,11 +952,19 @@ export class SessionManager {
   }
 
   /**
-   * Escalates all active and already-closing PTYs to SIGTERM (+ SIGKILL fallback)
+   * Synchronously marks the manager as disposed (blocking all late creates),
+   * escalates all active and already-closing PTYs to SIGTERM (+ SIGKILL fallback),
    * and awaits confirmed exit up to `timeoutMs`. Any process that has not yet
    * emitted `onExit` remains tracked in `closingProcesses` until exit actually occurs.
    */
   async disposeAll(timeoutMs: number = DEFAULT_DISPOSE_TIMEOUT_MS): Promise<DisposeAllResult> {
+    // R4-M4: Set disposed synchronously BEFORE any await so concurrent creates cannot spawn.
+    this.disposed = true;
+    for (const wake of [...this.disposeWaiters]) {
+      wake();
+    }
+    this.disposeWaiters.clear();
+
     for (const session of this.sessions.values()) {
       this.clearSessionGcTimer(session);
       this.clearDetachTimer(session);
@@ -868,11 +1020,99 @@ export class SessionManager {
     return { closed, timedOut };
   }
 
-  private enforceSessionCapacity(replaceSessionId?: string): void {
-    const totalOccupied = (): number => this.sessions.size + this.closingProcesses.size;
+  private registerDisposeWaiter(wake: () => void): () => void {
+    if (this.disposed) {
+      wake();
+      return () => {};
+    }
+    this.disposeWaiters.add(wake);
+    return () => {
+      this.disposeWaiters.delete(wake);
+    };
+  }
 
-    while (totalOccupied() >= this.maxSessions) {
-      // 1. Reclaim oldest exited session first (immediately reduces occupancy without closing PTY)
+  private findClosingEntry(pty: PtyProcess): ClosingProcessEntry | null {
+    for (const entry of this.closingProcesses) {
+      if (entry.pty === pty) {
+        return entry;
+      }
+    }
+    return null;
+  }
+
+  private terminateLateOrOrphanedSession(session: ManagedSession): void {
+    if (this.sessions.get(session.sessionId) === session) {
+      this.sessions.delete(session.sessionId);
+    }
+    this.clearSessionGcTimer(session);
+    this.clearDetachTimer(session);
+    this.detachAllSubscribers(session);
+    session.disposeDataListener();
+    session.disposeExitListener();
+
+    const existingEntry = this.findClosingEntry(session.pty);
+    if (existingEntry !== null) {
+      return;
+    }
+    if (session.alive) {
+      session.alive = false;
+      this.beginProcessShutdown(session.pty, true);
+    }
+  }
+
+  private async waitForClosingEntry(
+    entry: ClosingProcessEntry,
+    timeoutMs: number,
+  ): Promise<void> {
+    if (entry.exited || this.disposed) return;
+    const boundedMs = Math.max(0, Math.floor(timeoutMs));
+    if (boundedMs === 0) return;
+
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      let disposeShutdownWatch: () => void = () => {};
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        disposeShutdownWatch();
+        resolve();
+      };
+      timer = setTimeout(finish, boundedMs);
+      timer.unref?.();
+      disposeShutdownWatch = this.registerDisposeWaiter(finish);
+      void entry.donePromise.then(finish, finish);
+    });
+  }
+
+  /**
+   * R4-M5: Decides admission BEFORE evicting any detached shell:
+   * 1. Computes `effectiveLimit = maxSessions + (canUseHandoverSlot ? 1 : 0)`.
+   * 2. Purges already-exited non-provisional sessions (0 live processes).
+   * 3. Admits immediately if `sessions.size + closingProcesses.size < effectiveLimit`.
+   * 4. Rejects immediately WITHOUT closing any session if `closingProcesses.size >= effectiveLimit`,
+   *    if evicting 1 session could not free a slot, or if no eligible detached victim exists.
+   * 5. Otherwise closes THAT ONE selected victim, awaits its confirmed exit (bounded wait),
+   *    re-checks disposal and capacity, and rejects cleanly without evicting a second session
+   *    if still full.
+   */
+  private async ensureCapacityForCreate(replaceSessionId?: string): Promise<void> {
+    if (this.disposed) {
+      throw new Error("Plugin is shutting down");
+    }
+
+    const totalOccupied = (): number => this.sessions.size + this.closingProcesses.size;
+    const canUseHandoverSlot = (): boolean =>
+      replaceSessionId !== undefined && this.sessions.has(replaceSessionId);
+    const effectiveLimit = (): number =>
+      this.maxSessions + (canUseHandoverSlot() ? 1 : 0);
+
+    // 1. Purge already-exited non-provisional sessions first (0 live processes).
+    while (totalOccupied() >= effectiveLimit()) {
       let oldestExited: ManagedSession | null = null;
       for (const candidate of this.sessions.values()) {
         if (!candidate.alive && !candidate.provisional) {
@@ -885,54 +1125,68 @@ export class SessionManager {
           }
         }
       }
-
-      if (oldestExited) {
-        this.purgeSession(oldestExited);
-        continue;
+      if (!oldestExited) {
+        break;
       }
+      this.purgeSession(oldestExited);
+    }
 
-      // 2. Allow strictly +1 temporary handover slot when atomically replacing an existing session
+    // 2. Admit immediately if under effective limit.
+    if (totalOccupied() < effectiveLimit()) {
+      return;
+    }
+
+    // 3. Reject immediately WITHOUT closing any session if closingProcesses alone
+    //    fill capacity or evicting a single session could not open a real slot.
+    if (
+      this.closingProcesses.size >= effectiveLimit() ||
+      totalOccupied() - 1 >= effectiveLimit()
+    ) {
+      throw new Error(
+        "Session limit reached; end an idle terminal or wait for closing sessions to exit",
+      );
+    }
+
+    // 4. Select a single eligible detached victim (older than minDetachedEvictionAgeMs,
+    //    non-provisional, detached, and not the replaceSessionId handover source).
+    const now = this.now();
+    let oldestDetached: ManagedSession | null = null;
+    for (const candidate of this.sessions.values()) {
       if (
-        replaceSessionId !== undefined &&
-        this.sessions.has(replaceSessionId) &&
-        totalOccupied() < this.maxSessions + 1
+        candidate.alive &&
+        !candidate.provisional &&
+        candidate.outputSubscribers.size === 0 &&
+        candidate.detachedAt !== null &&
+        now - candidate.detachedAt >= this.minDetachedEvictionAgeMs &&
+        candidate.sessionId !== replaceSessionId
       ) {
-        return;
-      }
-
-      // 3. Reclaim oldest detached idle session older than `minDetachedEvictionAgeMs`
-      //    (protects recently detached & provisional sessions from premature eviction)
-      const now = this.now();
-      let oldestDetached: ManagedSession | null = null;
-      for (const candidate of this.sessions.values()) {
         if (
-          candidate.alive &&
-          !candidate.provisional &&
-          candidate.outputSubscribers.size === 0 &&
-          candidate.detachedAt !== null &&
-          now - candidate.detachedAt >= this.minDetachedEvictionAgeMs &&
-          candidate.sessionId !== replaceSessionId
+          oldestDetached === null ||
+          candidate.detachedAt < (oldestDetached.detachedAt ?? Number.POSITIVE_INFINITY)
         ) {
-          if (
-            oldestDetached === null ||
-            candidate.detachedAt < (oldestDetached.detachedAt ?? Number.POSITIVE_INFINITY)
-          ) {
-            oldestDetached = candidate;
-          }
+          oldestDetached = candidate;
         }
       }
+    }
 
-      if (oldestDetached) {
-        this.close(oldestDetached.sessionId);
-        // If closing transitioned the evicted session into `closingProcesses` asynchronously
-        // (and live `sessions.size` is now below `maxSessions` while total occupancy is `<= maxSessions`),
-        // allow this single replacement creation to proceed without evicting another session.
-        if (this.sessions.size < this.maxSessions && totalOccupied() <= this.maxSessions) {
-          return;
-        }
-        continue;
-      }
+    if (!oldestDetached) {
+      throw new Error(
+        "Session limit reached; end an idle terminal or wait for closing sessions to exit",
+      );
+    }
 
+    // 5. Close THAT ONE selected victim and await its confirmed exit (bounded wait).
+    const closingEntry = this.closeSessionInternal(oldestDetached.sessionId);
+    if (closingEntry && !closingEntry.exited) {
+      await this.waitForClosingEntry(closingEntry, this.evictionWaitTimeoutMs);
+    }
+
+    // 6. Re-check disposal and capacity; never evict a second session if still full.
+    if (this.disposed) {
+      throw new Error("Plugin is shutting down");
+    }
+
+    if (totalOccupied() >= effectiveLimit()) {
       throw new Error(
         "Session limit reached; end an idle terminal or wait for closing sessions to exit",
       );
@@ -971,11 +1225,11 @@ export class SessionManager {
     entry.resolveDone();
   }
 
-  private beginProcessShutdown(pty: PtyProcess, immediate: boolean): void {
+  private beginProcessShutdown(pty: PtyProcess, immediate: boolean): ClosingProcessEntry {
     const entry = this.trackClosingProcess(pty);
     if (immediate) {
       this.escalateImmediateDispose(entry);
-      return;
+      return entry;
     }
 
     try {
@@ -984,7 +1238,7 @@ export class SessionManager {
       // Ignore if already dead
     }
 
-    if (entry.exited) return;
+    if (entry.exited) return entry;
 
     // For `python-pty`, `kill("SIGHUP")` sends `CLOSE\n` on fd 3 and lets the Python
     // bridge own its full child-group escalation (`SIGHUP -> 0.8s -> SIGTERM -> 0.8s -> SIGKILL`
@@ -1005,7 +1259,7 @@ export class SessionManager {
       }, watchdogDelay);
       killTimer.unref?.();
       entry.timers.add(killTimer);
-      return;
+      return entry;
     }
 
     const termTimer = setTimeout(() => {
@@ -1032,6 +1286,7 @@ export class SessionManager {
     }, this.closeSigtermDelayMs);
     termTimer.unref?.();
     entry.timers.add(termTimer);
+    return entry;
   }
 
   private escalateImmediateDispose(entry: ClosingProcessEntry): void {
@@ -1154,6 +1409,7 @@ export class SessionManager {
 
     subscriber.queue.push(item);
     subscriber.queuedBytes += item.payloadBytes;
+    subscriber.enqueuedEndOffset = item.endOffset;
 
     if (!subscriber.draining) {
       void this.drainOutputSubscriber(session, subscriber);
@@ -1229,6 +1485,33 @@ export class SessionManager {
     }
   }
 
+  private promoteNextPrimarySubscriber(session: ManagedSession): void {
+    const nextPrimary = session.outputSubscribers.values().next().value;
+    if (!nextPrimary) {
+      session.primarySubscriberId = null;
+      return;
+    }
+    session.primarySubscriberId = nextPrimary.id;
+    if (nextPrimary.initializing || nextPrimary.closed || nextPrimary.signal.aborted) {
+      return;
+    }
+    // Use `nextPrimary.enqueuedEndOffset` (NOT `session.replayBuffer.endOffset`) so
+    // overflow-triggered promotion mid-broadcast emits the 0-byte promotion frame at
+    // the exact monotonic offset preceding the still-unencoded current broadcast chunk!
+    const offset = nextPrimary.enqueuedEndOffset;
+    const promotionFrame = encodeStreamFrame({
+      flags: STREAM_FLAG_PRIMARY_VIEWER,
+      offset,
+      streamGeneration: nextPrimary.streamGeneration,
+      payload: new Uint8Array(0),
+    });
+    this.enqueueOutputFrame(session, nextPrimary, {
+      frame: promotionFrame,
+      payloadBytes: 0,
+      endOffset: offset,
+    });
+  }
+
   private detachOutputSubscriber(
     session: ManagedSession,
     subscriber: OutputSubscriber,
@@ -1250,6 +1533,11 @@ export class SessionManager {
       }
     }
 
+    const wasPrimary = session.primarySubscriberId === subscriber.id;
+    if (wasPrimary) {
+      this.promoteNextPrimarySubscriber(session);
+    }
+
     if (
       this.sessions.get(session.sessionId) === session &&
       session.alive &&
@@ -1269,6 +1557,8 @@ export class SessionManager {
   }
 
   private detachAllSubscribers(session: ManagedSession): void {
+    // Clear primary owner first so tearing down all subscribers emits zero promotion frames.
+    session.primarySubscriberId = null;
     for (const sub of [...session.outputSubscribers]) {
       this.detachOutputSubscriber(session, sub, null);
     }

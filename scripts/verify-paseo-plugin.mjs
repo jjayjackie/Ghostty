@@ -19,6 +19,9 @@ const STREAM_FLAG_REPLAY = 1;
 const STREAM_FLAG_REPLAY_END = 2;
 const STREAM_FLAG_GAP_RESET = 4;
 const STREAM_FLAG_CATCHUP = 8;
+const STREAM_FLAG_SESSION_ALIVE = 16;
+const STREAM_FLAG_SESSION_EXITED = 32;
+const STREAM_FLAG_PRIMARY_VIEWER = 64;
 
 const EXPECTED_RPC_METHODS = [
   "ghostty.session.create",
@@ -215,6 +218,9 @@ function decodeStreamFrame(bytes) {
     isReplayEnd: (flags & STREAM_FLAG_REPLAY_END) !== 0,
     isGapReset: (flags & STREAM_FLAG_GAP_RESET) !== 0,
     isCatchup: (flags & STREAM_FLAG_CATCHUP) !== 0,
+    isSessionAlive: (flags & STREAM_FLAG_SESSION_ALIVE) !== 0,
+    isSessionExited: (flags & STREAM_FLAG_SESSION_EXITED) !== 0,
+    isPrimaryViewer: (flags & STREAM_FLAG_PRIMARY_VIEWER) !== 0,
     offset,
     streamGeneration,
     payload: payloadLength > 0 ? bytes.slice(STREAM_FRAME_HEADER_BYTES) : new Uint8Array(0),
@@ -234,27 +240,38 @@ function reconcileStreamFrame(appliedOffset, frame) {
     return { kind: "gap", expectedOffset: safeApplied, actualOffset: frameStart };
   }
   if (frameLength === 0) {
-    if (frame.isReplayEnd && frameStart === safeApplied) {
+    const hasControlSignal =
+      frame.isReplayEnd ||
+      frame.isSessionExited ||
+      frame.isSessionAlive ||
+      frame.isPrimaryViewer;
+    if (hasControlSignal && frameStart === safeApplied) {
       return {
         kind: "apply",
         bytes: new Uint8Array(0),
         nextOffset: safeApplied,
         isReplay: frame.isReplay,
+        isReplayEnd: frame.isReplayEnd,
         isCatchup: frame.isCatchup,
-        isReplayEnd: true,
+        isSessionAlive: frame.isSessionAlive,
+        isSessionExited: frame.isSessionExited,
+        isPrimaryViewer: frame.isPrimaryViewer,
       };
     }
     return { kind: "duplicate" };
   }
   if (frameEnd <= safeApplied) {
-    if (frame.isReplayEnd && frameEnd === safeApplied) {
+    if (frameEnd === safeApplied && (frame.isReplayEnd || frame.isSessionExited)) {
       return {
         kind: "apply",
         bytes: new Uint8Array(0),
         nextOffset: safeApplied,
         isReplay: frame.isReplay,
+        isReplayEnd: frame.isReplayEnd,
         isCatchup: frame.isCatchup,
-        isReplayEnd: true,
+        isSessionAlive: frame.isSessionAlive,
+        isSessionExited: frame.isSessionExited,
+        isPrimaryViewer: frame.isPrimaryViewer,
       };
     }
     return { kind: "duplicate" };
@@ -265,8 +282,11 @@ function reconcileStreamFrame(appliedOffset, frame) {
       bytes: frame.payload.slice(safeApplied - frameStart),
       nextOffset: frameEnd,
       isReplay: frame.isReplay,
-      isCatchup: frame.isCatchup,
       isReplayEnd: frame.isReplayEnd,
+      isCatchup: frame.isCatchup,
+      isSessionAlive: frame.isSessionAlive,
+      isSessionExited: frame.isSessionExited,
+      isPrimaryViewer: frame.isPrimaryViewer,
     };
   }
   return {
@@ -274,8 +294,11 @@ function reconcileStreamFrame(appliedOffset, frame) {
     bytes: frame.payload,
     nextOffset: frameEnd,
     isReplay: frame.isReplay,
-    isCatchup: frame.isCatchup,
     isReplayEnd: frame.isReplayEnd,
+    isCatchup: frame.isCatchup,
+    isSessionAlive: frame.isSessionAlive,
+    isSessionExited: frame.isSessionExited,
+    isPrimaryViewer: frame.isPrimaryViewer,
   };
 }
 
@@ -726,7 +749,8 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
       }
     }
 
-    // 1. Real worker IPC create -> subscribe -> write ASCII & multi-byte UTF-8 markers.
+    // 1. Real worker IPC create -> subscribe (mode: "reconstruct") -> verify initial
+    //    REPLAY_END | SESSION_ALIVE | PRIMARY_VIEWER boundary -> write ASCII & multi-byte UTF-8 markers.
     const created = await invokeRpc("ghostty.session.create", {
       workspaceId: "ws-ipc-smoke",
       cols: 80,
@@ -739,7 +763,7 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
     }
 
     let appliedOffset = 0;
-    let sawReplayEnd = false;
+    let sub1Boundary = null;
     let ipcFrames = 0;
     let decodedText = "";
     const rawDeliveredChunks = [];
@@ -762,7 +786,7 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
 
     const sub1 = await openSubscription(
       "ghostty.session.output",
-      { sessionId: created.sessionId, fromOffset: 0 },
+      { sessionId: created.sessionId, fromOffset: 0, mode: "reconstruct" },
       {
         onEvent(event) {
           try {
@@ -786,7 +810,14 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
             ipcFrames += 1;
             if (reconciled.kind === "apply") {
               appliedOffset = reconciled.nextOffset;
-              if (reconciled.isReplayEnd) sawReplayEnd = true;
+              if (reconciled.isReplayEnd && !sub1Boundary) {
+                sub1Boundary = {
+                  isReplayEnd: reconciled.isReplayEnd,
+                  isSessionAlive: reconciled.isSessionAlive,
+                  isSessionExited: reconciled.isSessionExited,
+                  isPrimaryViewer: reconciled.isPrimaryViewer,
+                };
+              }
               if (reconciled.bytes.byteLength > 0) {
                 rawDeliveredChunks.push(Buffer.from(reconciled.bytes));
                 decodedText += decoder1.decode(reconciled.bytes, { stream: true });
@@ -822,17 +853,121 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
     }
     await withTimeout(utf8MarkerPromise, RUNTIME_SMOKE_TIMEOUT_MS, 'worker IPC marker "中文🚀-utf8-ok"');
 
-    if (!sawReplayEnd || appliedOffset <= 0) {
-      throw new Error(`Worker sub1 missing replay boundary or payload bytes (sawReplayEnd=${sawReplayEnd}, appliedOffset=${appliedOffset})`);
+    if (
+      !sub1Boundary ||
+      !sub1Boundary.isReplayEnd ||
+      !sub1Boundary.isSessionAlive ||
+      sub1Boundary.isSessionExited ||
+      !sub1Boundary.isPrimaryViewer ||
+      appliedOffset <= 0
+    ) {
+      throw new Error(
+        `Worker sub1 initial boundary mismatch (boundary=${JSON.stringify(sub1Boundary)}, appliedOffset=${appliedOffset})`,
+      );
     }
-    sub1.unsubscribe();
 
-    // 2a. Reconnect deduplication over real worker IPC (fromOffset: 0 against appliedOffset).
+    // 1b. Multi-viewer STREAM_FLAG_PRIMARY_VIEWER designation & promotion over real worker IPC:
+    //     attach viewer 2 while viewer 1 (sub1) is active -> verify viewer 2 is NOT primary ->
+    //     unsubscribe viewer 1 -> verify viewer 2 receives STREAM_FLAG_PRIMARY_VIEWER promotion.
+    const secondaryStartOffset = appliedOffset;
+    let secondaryOffset = secondaryStartOffset;
+    let secondaryBoundary = null;
+    let sawPrimaryBeforeUnsub = false;
+    let unsubscribedPrimary = false;
+    let secondaryPromoted = false;
+    let resolveSecondaryBoundary;
+    let rejectSecondaryBoundary;
+    const secondaryBoundaryPromise = new Promise((resolve, reject) => {
+      resolveSecondaryBoundary = resolve;
+      rejectSecondaryBoundary = reject;
+    });
+    let resolveSecondaryPromoted;
+    let rejectSecondaryPromoted;
+    const secondaryPromotedPromise = new Promise((resolve, reject) => {
+      resolveSecondaryPromoted = resolve;
+      rejectSecondaryPromoted = reject;
+    });
+
+    const subSecondary = await openSubscription(
+      "ghostty.session.output",
+      { sessionId: created.sessionId, fromOffset: secondaryStartOffset, mode: "continue" },
+      {
+        onEvent(event) {
+          try {
+            if (!(event instanceof Uint8Array)) {
+              throw new Error(`Worker secondary event is not Uint8Array: ${Object.prototype.toString.call(event)}`);
+            }
+            const gtf = decodeStreamFrame(event);
+            if (!gtf) throw new Error("Worker secondary event failed GTF\\x01 decoding");
+            const reconciled = reconcileStreamFrame(secondaryOffset, gtf);
+            if (reconciled.kind === "gap") {
+              throw new Error(
+                `Unexpected gap on worker secondary viewer: expected=${reconciled.expectedOffset}, actual=${reconciled.actualOffset}`,
+              );
+            }
+            if (reconciled.kind === "apply") {
+              secondaryOffset = reconciled.nextOffset;
+              if (!unsubscribedPrimary && reconciled.isPrimaryViewer) {
+                sawPrimaryBeforeUnsub = true;
+              }
+              if (reconciled.isReplayEnd && !secondaryBoundary) {
+                secondaryBoundary = {
+                  isReplayEnd: reconciled.isReplayEnd,
+                  isSessionAlive: reconciled.isSessionAlive,
+                  isSessionExited: reconciled.isSessionExited,
+                  isPrimaryViewer: reconciled.isPrimaryViewer,
+                };
+                resolveSecondaryBoundary();
+              }
+              if (unsubscribedPrimary && reconciled.isPrimaryViewer) {
+                secondaryPromoted = true;
+                resolveSecondaryPromoted();
+              }
+            }
+          } catch (err) {
+            rejectSecondaryBoundary(err);
+            rejectSecondaryPromoted(err);
+          }
+        },
+        onClosed(error) {
+          if (error) {
+            const err = new Error(`Worker subSecondary closed with error: ${error}`);
+            rejectSecondaryBoundary(err);
+            rejectSecondaryPromoted(err);
+          }
+        },
+      },
+    );
+
+    await withTimeout(secondaryBoundaryPromise, RUNTIME_SMOKE_TIMEOUT_MS, "worker IPC secondary viewer boundary");
+    if (
+      !secondaryBoundary ||
+      !secondaryBoundary.isReplayEnd ||
+      !secondaryBoundary.isSessionAlive ||
+      secondaryBoundary.isSessionExited ||
+      secondaryBoundary.isPrimaryViewer ||
+      sawPrimaryBeforeUnsub
+    ) {
+      throw new Error(
+        `Worker secondary viewer boundary mismatch (boundary=${JSON.stringify(secondaryBoundary)}, sawPrimaryBeforeUnsub=${sawPrimaryBeforeUnsub})`,
+      );
+    }
+
+    unsubscribedPrimary = true;
     const preReconnectOffset = appliedOffset;
+    sub1.unsubscribe();
+    await withTimeout(secondaryPromotedPromise, RUNTIME_SMOKE_TIMEOUT_MS, "worker IPC secondary viewer primary promotion");
+    if (!secondaryPromoted) {
+      throw new Error("Worker secondary viewer did not receive STREAM_FLAG_PRIMARY_VIEWER promotion");
+    }
+    subSecondary.unsubscribe();
+
+    // 2a. Reconnect deduplication over real worker IPC (fromOffset: 0, mode: "reconstruct" against preReconnectOffset).
     let reconnectOffset = preReconnectOffset;
     let droppedOverlapBytes = 0;
     let sawReconnectReplayFlag = false;
     let sawReconnectCatchupFlag = false;
+    let reconnectBoundary = null;
     let resolveReconnectDone;
     let rejectReconnectDone;
     const reconnectDone = new Promise((resolve, reject) => {
@@ -842,7 +977,7 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
 
     const sub2 = await openSubscription(
       "ghostty.session.output",
-      { sessionId: created.sessionId, fromOffset: 0 },
+      { sessionId: created.sessionId, fromOffset: 0, mode: "reconstruct" },
       {
         onEvent(event) {
           try {
@@ -864,6 +999,12 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
             }
             reconnectOffset = reconciled.nextOffset;
             if (reconciled.isReplayEnd) {
+              reconnectBoundary = {
+                isReplayEnd: reconciled.isReplayEnd,
+                isSessionAlive: reconciled.isSessionAlive,
+                isSessionExited: reconciled.isSessionExited,
+                isPrimaryViewer: reconciled.isPrimaryViewer,
+              };
               resolveReconnectDone();
             }
           } catch (err) {
@@ -878,13 +1019,20 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
     await withTimeout(reconnectDone, RUNTIME_SMOKE_TIMEOUT_MS, "worker IPC reconnect replay boundary");
     sub2.unsubscribe();
 
-    if (droppedOverlapBytes !== preReconnectOffset || !sawReconnectReplayFlag || sawReconnectCatchupFlag) {
+    if (
+      droppedOverlapBytes !== preReconnectOffset ||
+      !sawReconnectReplayFlag ||
+      sawReconnectCatchupFlag ||
+      !reconnectBoundary?.isSessionAlive ||
+      reconnectBoundary.isSessionExited ||
+      !reconnectBoundary.isPrimaryViewer
+    ) {
       throw new Error(
-        `Worker reconnect deduplication failed (droppedOverlapBytes=${droppedOverlapBytes}/${preReconnectOffset}, isReplay=${sawReconnectReplayFlag}, isCatchup=${sawReconnectCatchupFlag})`,
+        `Worker reconnect deduplication failed (droppedOverlapBytes=${droppedOverlapBytes}/${preReconnectOffset}, isReplay=${sawReconnectReplayFlag}, isCatchup=${sawReconnectCatchupFlag}, boundary=${JSON.stringify(reconnectBoundary)})`,
       );
     }
 
-    // 2b. Split multi-byte UTF-8 catch-up (fromOffset > 0) verifying STREAM_FLAG_CATCHUP (8)
+    // 2b. Split multi-byte UTF-8 catch-up (fromOffset > 0, mode: "continue") verifying STREAM_FLAG_CATCHUP (8)
     //     and unbroken streaming TextDecoder assembly across a split 3-byte CJK character.
     const allDelivered = Buffer.concat(rawDeliveredChunks);
     const utf8MarkerBuf = Buffer.from("中文🚀-utf8-ok", "utf8");
@@ -900,6 +1048,7 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
     let catchupCursor = splitOffset;
     let sawCatchupFlag = false;
     let sawCatchupReplayFlag = false;
+    let catchupBoundary = null;
     let resolveCatchupDone;
     let rejectCatchupDone;
     const catchupDone = new Promise((resolve, reject) => {
@@ -909,7 +1058,7 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
 
     const sub3 = await openSubscription(
       "ghostty.session.output",
-      { sessionId: created.sessionId, fromOffset: splitOffset },
+      { sessionId: created.sessionId, fromOffset: splitOffset, mode: "continue" },
       {
         onEvent(event) {
           try {
@@ -927,6 +1076,12 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
                 reassembledUtf8 += catchupDecoder.decode(reconciled.bytes, { stream: true });
               }
               if (reconciled.isReplayEnd) {
+                catchupBoundary = {
+                  isReplayEnd: reconciled.isReplayEnd,
+                  isSessionAlive: reconciled.isSessionAlive,
+                  isSessionExited: reconciled.isSessionExited,
+                  isPrimaryViewer: reconciled.isPrimaryViewer,
+                };
                 resolveCatchupDone();
               }
             }
@@ -946,12 +1101,168 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
     if (
       !sawCatchupFlag ||
       sawCatchupReplayFlag ||
+      !catchupBoundary?.isSessionAlive ||
+      catchupBoundary.isSessionExited ||
+      !catchupBoundary.isPrimaryViewer ||
       !reassembledUtf8.includes("中文🚀-utf8-ok") ||
       reassembledUtf8.includes("\uFFFD")
     ) {
       throw new Error(
-        `Worker UTF-8 catch-up failed (isCatchup=${sawCatchupFlag}, isReplay=${sawCatchupReplayFlag}, text=${JSON.stringify(reassembledUtf8.slice(0, 120))})`,
+        `Worker UTF-8 catch-up failed (isCatchup=${sawCatchupFlag}, isReplay=${sawCatchupReplayFlag}, boundary=${JSON.stringify(catchupBoundary)}, text=${JSON.stringify(reassembledUtf8.slice(0, 120))})`,
       );
+    }
+
+    // 2c. Ordered STREAM_FLAG_SESSION_EXITED on live PTY exit + post-exit boundary over real worker IPC.
+    let exitCursor = catchupCursor;
+    let exitBoundary = null;
+    let exitText = "";
+    let sawFinalMarker = false;
+    let sawFinalMarkerBeforeExitFlag = false;
+    let sawExitedFlag = false;
+    const exitDecoder = new TextDecoder("utf-8", { fatal: false });
+    let resolveExitBoundary;
+    let rejectExitBoundary;
+    const exitBoundaryPromise = new Promise((resolve, reject) => {
+      resolveExitBoundary = resolve;
+      rejectExitBoundary = reject;
+    });
+    let resolveExitFlag;
+    let rejectExitFlag;
+    const exitFlagPromise = new Promise((resolve, reject) => {
+      resolveExitFlag = resolve;
+      rejectExitFlag = reject;
+    });
+
+    const subExit = await openSubscription(
+      "ghostty.session.output",
+      { sessionId: created.sessionId, fromOffset: catchupCursor, mode: "continue" },
+      {
+        onEvent(event) {
+          try {
+            const gtf = decodeStreamFrame(event);
+            if (!gtf) throw new Error("Worker exit-watch event failed GTF\\x01 decoding");
+            const reconciled = reconcileStreamFrame(exitCursor, gtf);
+            if (reconciled.kind === "gap") {
+              throw new Error(
+                `Unexpected gap on worker exit-watch: expected=${reconciled.expectedOffset}, actual=${reconciled.actualOffset}`,
+              );
+            }
+            if (reconciled.kind === "apply") {
+              exitCursor = reconciled.nextOffset;
+              if (reconciled.isReplayEnd && !exitBoundary) {
+                exitBoundary = {
+                  isReplayEnd: reconciled.isReplayEnd,
+                  isSessionAlive: reconciled.isSessionAlive,
+                  isSessionExited: reconciled.isSessionExited,
+                  isPrimaryViewer: reconciled.isPrimaryViewer,
+                };
+                resolveExitBoundary();
+              }
+              if (reconciled.bytes.byteLength > 0) {
+                exitText += exitDecoder.decode(reconciled.bytes, { stream: true });
+                if (exitText.includes("worker-final-exit-ok")) {
+                  sawFinalMarker = true;
+                }
+              }
+              if (reconciled.isSessionExited) {
+                sawExitedFlag = true;
+                sawFinalMarkerBeforeExitFlag = sawFinalMarker;
+                resolveExitFlag();
+              }
+            }
+          } catch (err) {
+            rejectExitBoundary(err);
+            rejectExitFlag(err);
+          }
+        },
+        onClosed(error) {
+          if (error) {
+            const err = new Error(`Worker subExit closed with error: ${error}`);
+            rejectExitBoundary(err);
+            rejectExitFlag(err);
+          }
+        },
+      },
+    );
+    await withTimeout(exitBoundaryPromise, RUNTIME_SMOKE_TIMEOUT_MS, "worker IPC exit-watch live boundary");
+    if (
+      !exitBoundary?.isReplayEnd ||
+      !exitBoundary.isSessionAlive ||
+      exitBoundary.isSessionExited ||
+      !exitBoundary.isPrimaryViewer
+    ) {
+      throw new Error(`Worker exit-watch boundary mismatch: ${JSON.stringify(exitBoundary)}`);
+    }
+
+    const writeExit = await invokeRpc("ghostty.session.write", {
+      sessionId: created.sessionId,
+      data: "printf '%s-%s\\n' worker-final exit-ok; exit 0\n",
+    });
+    if (!writeExit?.ok) {
+      throw new Error(`Worker writeExit failed: ${JSON.stringify(writeExit)}`);
+    }
+    await withTimeout(exitFlagPromise, RUNTIME_SMOKE_TIMEOUT_MS, "worker IPC ordered STREAM_FLAG_SESSION_EXITED");
+    subExit.unsubscribe();
+
+    if (!sawExitedFlag || !sawFinalMarkerBeforeExitFlag) {
+      throw new Error(
+        `Worker ordered exit frame check failed (sawExitedFlag=${sawExitedFlag}, sawFinalMarkerBeforeExitFlag=${sawFinalMarkerBeforeExitFlag}, exitText=${JSON.stringify(exitText.slice(-160))})`,
+      );
+    }
+
+    // Verify subscribing after exit delivers REPLAY_END | SESSION_EXITED (not SESSION_ALIVE).
+    let postExitCursor = 0;
+    let postExitBoundary = null;
+    let resolvePostExitBoundary;
+    let rejectPostExitBoundary;
+    const postExitBoundaryPromise = new Promise((resolve, reject) => {
+      resolvePostExitBoundary = resolve;
+      rejectPostExitBoundary = reject;
+    });
+    const subPostExit = await openSubscription(
+      "ghostty.session.output",
+      { sessionId: created.sessionId, fromOffset: 0, mode: "reconstruct" },
+      {
+        onEvent(event) {
+          try {
+            const gtf = decodeStreamFrame(event);
+            if (!gtf) throw new Error("Worker post-exit event failed GTF\\x01 decoding");
+            const reconciled = reconcileStreamFrame(postExitCursor, gtf);
+            if (reconciled.kind === "gap") {
+              throw new Error(
+                `Unexpected gap on worker post-exit sub: expected=${reconciled.expectedOffset}, actual=${reconciled.actualOffset}`,
+              );
+            }
+            if (reconciled.kind === "apply") {
+              postExitCursor = reconciled.nextOffset;
+              if (reconciled.isReplayEnd) {
+                postExitBoundary = {
+                  isReplayEnd: reconciled.isReplayEnd,
+                  isSessionAlive: reconciled.isSessionAlive,
+                  isSessionExited: reconciled.isSessionExited,
+                  isPrimaryViewer: reconciled.isPrimaryViewer,
+                };
+                resolvePostExitBoundary();
+              }
+            }
+          } catch (err) {
+            rejectPostExitBoundary(err);
+          }
+        },
+        onClosed(error) {
+          if (error) rejectPostExitBoundary(new Error(`Worker subPostExit closed with error: ${error}`));
+        },
+      },
+    );
+    await withTimeout(postExitBoundaryPromise, RUNTIME_SMOKE_TIMEOUT_MS, "worker IPC post-exit boundary");
+    subPostExit.unsubscribe();
+    if (
+      !postExitBoundary?.isReplayEnd ||
+      postExitBoundary.isSessionAlive ||
+      !postExitBoundary.isSessionExited ||
+      !postExitBoundary.isPrimaryViewer
+    ) {
+      throw new Error(`Worker post-exit boundary mismatch: ${JSON.stringify(postExitBoundary)}`);
     }
 
     // 3. Idempotent close (R3-L1) + clean worker shutdown with exit code 0.
@@ -970,7 +1281,7 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
     }
 
     pass(
-      `Real Paseo plugin-process.js worker IPC smoke passed (${created.backend}, ${ipcFrames} frames, ${droppedOverlapBytes}/${preReconnectOffset} reconnect bytes deduplicated, split UTF-8 "中文🚀-utf8-ok" STREAM_FLAG_CATCHUP ok, idempotent close ok, exit code 0)`,
+      `Real Paseo plugin-process.js worker IPC smoke passed (${created.backend}, ${ipcFrames} frames, REPLAY_END|SESSION_ALIVE|PRIMARY_VIEWER ok, primary promotion ok, ${droppedOverlapBytes}/${preReconnectOffset} reconnect bytes deduplicated, split UTF-8 "中文🚀-utf8-ok" STREAM_FLAG_CATCHUP ok, ordered STREAM_FLAG_SESSION_EXITED ok, idempotent close ok, exit code 0)`,
     );
   } finally {
     if (child.exitCode === null && child.signalCode === null) {
@@ -1158,7 +1469,7 @@ async function runLiveBinaryPtySmoke(serverEntryFn, protocolBinary) {
     let appliedOffset = 0;
     let receivedText = "";
     let framedEventCount = 0;
-    let sawReplayEnd = false;
+    let sub1Boundary = null;
     let resolveMarker;
     let rejectMarker;
     const markerSeen = new Promise((resolve, reject) => {
@@ -1176,7 +1487,11 @@ async function runLiveBinaryPtySmoke(serverEntryFn, protocolBinary) {
 
     try {
       const sub1Result = outputEntry.handler(
-        outputEntry.contract.input.parse({ sessionId: created.sessionId, fromOffset: 0 }),
+        outputEntry.contract.input.parse({
+          sessionId: created.sessionId,
+          fromOffset: 0,
+          mode: "reconstruct",
+        }),
         {
           paseo: mockPaseo,
           signal: sub1Abort.signal,
@@ -1212,8 +1527,13 @@ async function runLiveBinaryPtySmoke(serverEntryFn, protocolBinary) {
             framedEventCount += 1;
             if (reconciled.kind === "apply") {
               appliedOffset = reconciled.nextOffset;
-              if (reconciled.isReplayEnd) {
-                sawReplayEnd = true;
+              if (reconciled.isReplayEnd && !sub1Boundary) {
+                sub1Boundary = {
+                  isReplayEnd: reconciled.isReplayEnd,
+                  isSessionAlive: reconciled.isSessionAlive,
+                  isSessionExited: reconciled.isSessionExited,
+                  isPrimaryViewer: reconciled.isPrimaryViewer,
+                };
               }
               if (reconciled.bytes.byteLength > 0) {
                 receivedText += decoder1.decode(reconciled.bytes, { stream: true });
@@ -1250,8 +1570,16 @@ async function runLiveBinaryPtySmoke(serverEntryFn, protocolBinary) {
       clearTimeout(timeout1);
     }
 
-    if (!sawReplayEnd || appliedOffset <= 0) {
-      throw new Error(`Expected replay boundary and >0 applied bytes (sawReplayEnd=${sawReplayEnd}, appliedOffset=${appliedOffset})`);
+    if (
+      !sub1Boundary?.isReplayEnd ||
+      !sub1Boundary.isSessionAlive ||
+      sub1Boundary.isSessionExited ||
+      !sub1Boundary.isPrimaryViewer ||
+      appliedOffset <= 0
+    ) {
+      throw new Error(
+        `Expected REPLAY_END|SESSION_ALIVE|PRIMARY_VIEWER boundary and >0 applied bytes (boundary=${JSON.stringify(sub1Boundary)}, appliedOffset=${appliedOffset})`,
+      );
     }
     sub1Abort.abort();
 
@@ -1259,8 +1587,10 @@ async function runLiveBinaryPtySmoke(serverEntryFn, protocolBinary) {
       `Paseo binary Event + GTF\\x01 PTY round-trip passed (${created.backend}, ${framedEventCount} framed chunk(s), ${appliedOffset} payload bytes, marker "paseo-ci-ok")`,
     );
 
-    // 3. Multi-viewer overflow isolation: stalled slow viewer rejects with ERR_BACKPRESSURE_OVERFLOW
-    //    while fast viewer continues cleanly and sessionStatusSub receives ZERO error events.
+    // 3. Multi-viewer overflow isolation & overflow-triggered primary promotion:
+    //    attach slow viewer FIRST (primary) and fast viewer SECOND (secondary),
+    //    burst >3 MiB so slow viewer rejects with ERR_BACKPRESSURE_OVERFLOW while
+    //    fast viewer is promoted to primary, continues cleanly, and sessionStatusSub receives ZERO errors.
     const statusAbort = trackAbort();
     const fastAbort = trackAbort();
     const slowAbort = trackAbort();
@@ -1286,6 +1616,8 @@ async function runLiveBinaryPtySmoke(serverEntryFn, protocolBinary) {
     let fastOffset = appliedOffset;
     let fastBytesReceived = 0;
     let fastTail = "";
+    let fastBoundary = null;
+    let fastPromotedToPrimary = false;
     const fastDecoder = new TextDecoder("utf-8", { fatal: false });
     let resolveFastDone;
     let rejectFastDone;
@@ -1294,48 +1626,17 @@ async function runLiveBinaryPtySmoke(serverEntryFn, protocolBinary) {
       rejectFastDone = reject;
     });
 
-    const fastResult = outputEntry.handler(
-      outputEntry.contract.input.parse({ sessionId: created.sessionId, fromOffset: fastOffset }),
-      {
-        paseo: mockPaseo,
-        signal: fastAbort.signal,
-        async push(rawFrame) {
-          const gtf = decodeStreamFrame(rawFrame);
-          if (!gtf) {
-            throw new Error("Invalid GTF\\x01 frame on fast viewer during overflow test");
-          }
-          const reconciled = reconcileStreamFrame(fastOffset, gtf);
-          if (reconciled.kind === "gap") {
-            throw new Error(
-              `Fast viewer hit unexpected gap: expected=${reconciled.expectedOffset}, actual=${reconciled.actualOffset}`,
-            );
-          }
-          if (reconciled.kind === "apply") {
-            fastOffset = reconciled.nextOffset;
-            if (reconciled.bytes.byteLength > 0) {
-              fastBytesReceived += reconciled.bytes.byteLength;
-              fastTail = (fastTail + fastDecoder.decode(reconciled.bytes, { stream: true })).slice(-256);
-              if (fastTail.includes("fast-viewer-alive")) {
-                resolveFastDone();
-              }
-            }
-          }
-        },
-      },
-    );
-    if (fastResult && typeof fastResult.then === "function") {
-      fastResult.catch((err) => {
-        if (!fastAbort.signal.aborted) rejectFastDone(err);
-      });
-    }
-
-    // Slow viewer blocks indefinitely on its first push until slowAbort fires.
+    // Attach slow viewer FIRST (primary) — blocks indefinitely on its first push until slowAbort fires.
     let resolveSlowRejected;
     const slowRejected = new Promise((resolve) => {
       resolveSlowRejected = resolve;
     });
     const slowResult = outputEntry.handler(
-      outputEntry.contract.input.parse({ sessionId: created.sessionId, fromOffset: fastOffset }),
+      outputEntry.contract.input.parse({
+        sessionId: created.sessionId,
+        fromOffset: fastOffset,
+        mode: "continue",
+      }),
       {
         paseo: mockPaseo,
         signal: slowAbort.signal,
@@ -1357,6 +1658,57 @@ async function runLiveBinaryPtySmoke(serverEntryFn, protocolBinary) {
       () => resolveSlowRejected({ rejected: false, message: "resolved unexpectedly" }),
       (err) => resolveSlowRejected({ rejected: true, message: err instanceof Error ? err.message : String(err) }),
     );
+
+    // Attach fast viewer SECOND (starts secondary; gets promoted to primary when slow viewer overflows).
+    const fastResult = outputEntry.handler(
+      outputEntry.contract.input.parse({
+        sessionId: created.sessionId,
+        fromOffset: fastOffset,
+        mode: "continue",
+      }),
+      {
+        paseo: mockPaseo,
+        signal: fastAbort.signal,
+        async push(rawFrame) {
+          const gtf = decodeStreamFrame(rawFrame);
+          if (!gtf) {
+            throw new Error("Invalid GTF\\x01 frame on fast viewer during overflow test");
+          }
+          const reconciled = reconcileStreamFrame(fastOffset, gtf);
+          if (reconciled.kind === "gap") {
+            throw new Error(
+              `Fast viewer hit unexpected gap: expected=${reconciled.expectedOffset}, actual=${reconciled.actualOffset}`,
+            );
+          }
+          if (reconciled.kind === "apply") {
+            fastOffset = reconciled.nextOffset;
+            if (reconciled.isReplayEnd && !fastBoundary) {
+              fastBoundary = {
+                isReplayEnd: reconciled.isReplayEnd,
+                isSessionAlive: reconciled.isSessionAlive,
+                isSessionExited: reconciled.isSessionExited,
+                isPrimaryViewer: reconciled.isPrimaryViewer,
+              };
+            }
+            if (reconciled.isPrimaryViewer) {
+              fastPromotedToPrimary = true;
+            }
+            if (reconciled.bytes.byteLength > 0) {
+              fastBytesReceived += reconciled.bytes.byteLength;
+              fastTail = (fastTail + fastDecoder.decode(reconciled.bytes, { stream: true })).slice(-256);
+              if (fastTail.includes("fast-viewer-alive")) {
+                resolveFastDone();
+              }
+            }
+          }
+        },
+      },
+    );
+    if (fastResult && typeof fastResult.then === "function") {
+      fastResult.catch((err) => {
+        if (!fastAbort.signal.aborted) rejectFastDone(err);
+      });
+    }
 
     // Emit >3 MiB of ASCII output (exceeding the 2 MiB per-subscriber queue cap) followed by marker.
     const burstWrite = writeEntry.contract.output.parse(
@@ -1397,13 +1749,23 @@ async function runLiveBinaryPtySmoke(serverEntryFn, protocolBinary) {
         `Slow viewer overflow leaked status error(s) to sessionStatusSub: ${JSON.stringify(statusErrors)}`,
       );
     }
+    if (
+      !fastBoundary?.isReplayEnd ||
+      !fastBoundary.isSessionAlive ||
+      fastBoundary.isPrimaryViewer ||
+      !fastPromotedToPrimary
+    ) {
+      throw new Error(
+        `Expected fast viewer to start secondary and be promoted on slow-viewer overflow (boundary=${JSON.stringify(fastBoundary)}, promoted=${fastPromotedToPrimary})`,
+      );
+    }
 
     statusAbort.abort();
     fastAbort.abort();
     slowAbort.abort();
 
     pass(
-      `Multi-viewer overflow isolation verified (slow rejected with "${slowOutcome.message}", fast received ${fastBytesReceived} uninterrupted bytes + "fast-viewer-alive", 0 status errors broadcast)`,
+      `Multi-viewer overflow isolation & primary promotion verified (slow rejected with "${slowOutcome.message}", fast promoted to primary and received ${fastBytesReceived} uninterrupted bytes + "fast-viewer-alive", 0 status errors broadcast)`,
     );
 
     const closeResult = closeEntry.contract.output.parse(

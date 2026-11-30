@@ -58,6 +58,17 @@ export interface TmuxSessionListResult {
   sessions: TmuxSessionInfo[];
 }
 
+export type AutoTmuxSessionAction =
+  | {
+      readonly mode: "attach";
+      readonly sessionId: string;
+      readonly sessionName: string;
+    }
+  | {
+      readonly mode: "create";
+      readonly sessionName: string;
+    };
+
 export type ExecCommandLike = (
   command: string,
   args: string[],
@@ -105,6 +116,7 @@ const textEncoder = new TextEncoder();
 const DEFAULT_SHELL_CANDIDATES = ["/bin/zsh", "/bin/bash", "/bin/sh"] as const;
 const SIMPLE_COMMAND_NAME_PATTERN = /^[a-zA-Z0-9._-]+$/;
 const TMUX_SESSION_NAME_PATTERN = /^[a-zA-Z0-9._-]+$/;
+const TMUX_SESSION_ID_PATTERN = /^\$[0-9]+$/;
 const TMUX_ATTACH_TARGET_PATTERN = /^(\$[0-9]+|[a-zA-Z0-9._-]+)$/;
 const MAX_TMUX_SESSION_NAME_LENGTH = 128;
 const FORBIDDEN_PATH_CHAR_PATTERN = /[\0\r\n]/;
@@ -769,16 +781,39 @@ export function buildAutoTmuxSessionName(prefix: string, workspaceId: string): s
 }
 
 /**
- * Builds tmux argv for auto-attached workspace sessions, tagging the session
- * atomically with `@paseo_workspace_id` so future auto-attach checks never
- * confuse untagged or colliding sessions across workspaces.
+ * Builds tmux argv for an auto-tmux action resolved by `resolveAutoTmuxSession`:
+ * - `"attach"` attaches strictly by immutable `$N` session ID (`attach-session -t $N`)
+ *   without mutating or retagging the session.
+ * - `"create"` launches create-only `new-session -s <name>` (NO `-A` flag!) and
+ *   tags the newly created session with `@paseo_workspace_id`, preventing silent
+ *   attachment or retagging of a colliding foreign session.
  */
-export function buildAutoTmuxLaunchArgs(sessionName: string, workspaceId: string): string[] {
+export function buildAutoTmuxLaunchArgs(
+  action: AutoTmuxSessionAction,
+  workspaceId: string,
+): string[] {
+  if (FORBIDDEN_PATH_CHAR_PATTERN.test(workspaceId) || workspaceId.trim().length === 0) {
+    throw new Error("Invalid workspaceId for tmux session tagging");
+  }
+
+  if (action.mode === "attach") {
+    if (!TMUX_SESSION_ID_PATTERN.test(action.sessionId)) {
+      throw new Error(
+        `Invalid verified tmux session ID for attach: ${action.sessionId}`,
+      );
+    }
+    return ["attach-session", "-t", action.sessionId];
+  }
+
+  const sanitizedName = sanitizeTmuxSessionName(action.sessionName);
+  if (!sanitizedName || sanitizedName !== action.sessionName) {
+    throw new Error(`Invalid tmux session name for create: ${action.sessionName}`);
+  }
+
   return [
     "new-session",
-    "-A",
     "-s",
-    sessionName,
+    sanitizedName,
     ";",
     "set-option",
     "-q",
@@ -787,32 +822,122 @@ export function buildAutoTmuxLaunchArgs(sessionName: string, workspaceId: string
   ];
 }
 
+interface RankedAutoTmuxCandidate {
+  readonly session: TmuxSessionInfo;
+  readonly priority: number;
+  readonly suffixNum: number;
+}
+
+function getAutoTmuxCandidates(
+  hashedName: string,
+  legacyName: string,
+  existingSessions: readonly TmuxSessionInfo[],
+): RankedAutoTmuxCandidate[] {
+  const candidates: RankedAutoTmuxCandidate[] = [];
+  const suffixPrefix = `${hashedName}-`;
+
+  for (const session of existingSessions) {
+    if (!TMUX_SESSION_ID_PATTERN.test(session.id)) {
+      continue;
+    }
+    if (session.name === hashedName) {
+      candidates.push({ session, priority: 0, suffixNum: 1 });
+      continue;
+    }
+    if (session.name.startsWith(suffixPrefix)) {
+      const rest = session.name.slice(suffixPrefix.length);
+      if (/^[2-9][0-9]*$/.test(rest)) {
+        const suffixNum = Number.parseInt(rest, 10);
+        if (Number.isSafeInteger(suffixNum) && suffixNum >= 2) {
+          candidates.push({ session, priority: 1, suffixNum });
+          continue;
+        }
+      }
+    }
+    if (legacyName !== hashedName && session.name === legacyName) {
+      candidates.push({ session, priority: 2, suffixNum: 0 });
+    }
+  }
+
+  candidates.sort((a, b) => {
+    if (a.priority !== b.priority) return a.priority - b.priority;
+    if (a.suffixNum !== b.suffixNum) return a.suffixNum - b.suffixNum;
+    return a.session.id.localeCompare(b.session.id);
+  });
+
+  return candidates;
+}
+
+function pickAvailableAutoTmuxSessionName(
+  hashedName: string,
+  existingSessions: readonly TmuxSessionInfo[],
+): string {
+  const usedNames = new Set(existingSessions.map((session) => session.name));
+  if (!usedNames.has(hashedName)) {
+    return hashedName;
+  }
+
+  for (let suffix = 2; suffix < 10_000; suffix++) {
+    const suffixText = `-${suffix}`;
+    const base = hashedName.slice(
+      0,
+      Math.max(1, MAX_TMUX_SESSION_NAME_LENGTH - suffixText.length),
+    );
+    const candidate = `${base}${suffixText}`;
+    if (!usedNames.has(candidate)) {
+      return candidate;
+    }
+  }
+
+  const fallbackSuffix = `-${crypto.randomBytes(4).toString("hex")}`;
+  return `${hashedName.slice(0, Math.max(1, MAX_TMUX_SESSION_NAME_LENGTH - fallbackSuffix.length))}${fallbackSuffix}`;
+}
+
 /**
- * Chooses the auto-attach tmux session name requiring exact `@paseo_workspace_id`
- * ownership before adopting a legacy unhashed session:
- * 1. If the hashed session name already exists, reuse it.
- * 2. Else if an unambiguous legacy unhashed session exists AND its
- *    `@paseo_workspace_id` option matches the exact `workspaceId`, adopt it.
- * 3. Otherwise create/attach the collision-resistant hashed session name.
+ * Pure decision function for auto-tmux ownership:
+ * 1. Inspects all existing sessions matching the hashed name, suffixed hashed
+ *    names (`<hashed>-2`, ...), or legacy unhashed name (in priority order).
+ * 2. If any candidate's `@paseo_workspace_id` matches `workspaceId` exactly,
+ *    returns `{ mode: "attach", sessionId, sessionName }` (immutable `$N` ID).
+ * 3. Otherwise picks the first unused session name (`<hashed>`, `<hashed>-2`, ...)
+ *    and returns `{ mode: "create", sessionName }` for create-only launch.
  */
-export function selectAutoTmuxSessionName(
+export function selectAutoTmuxSession(
   prefix: string,
   workspaceId: string,
   existingSessions: readonly TmuxSessionInfo[],
-  legacyOwnerWorkspaceId?: string | null,
-): string {
+  ownerWorkspaceBySessionId:
+    | ReadonlyMap<string, string | null>
+    | Readonly<Record<string, string | null | undefined>>,
+): AutoTmuxSessionAction {
   const hashedName = buildAutoTmuxSessionName(prefix, workspaceId);
-  if (existingSessions.some((session) => session.name === hashedName)) {
-    return hashedName;
-  }
   const legacyName = buildLegacyAutoTmuxSessionName(prefix, workspaceId);
-  if (legacyName !== hashedName) {
-    const legacyMatches = existingSessions.filter((session) => session.name === legacyName);
-    if (legacyMatches.length === 1 && legacyOwnerWorkspaceId === workspaceId) {
-      return legacyName;
+  const candidates = getAutoTmuxCandidates(hashedName, legacyName, existingSessions);
+
+  const lookupOwner = (sessionId: string): string | null => {
+    if (ownerWorkspaceBySessionId instanceof Map) {
+      return (ownerWorkspaceBySessionId as ReadonlyMap<string, string | null>).get(sessionId) ?? null;
+    }
+    const record = ownerWorkspaceBySessionId as Readonly<
+      Record<string, string | null | undefined>
+    >;
+    return record[sessionId] ?? null;
+  };
+
+  for (const candidate of candidates) {
+    if (lookupOwner(candidate.session.id) === workspaceId) {
+      return {
+        mode: "attach",
+        sessionId: candidate.session.id,
+        sessionName: candidate.session.name,
+      };
     }
   }
-  return hashedName;
+
+  return {
+    mode: "create",
+    sessionName: pickAvailableAutoTmuxSessionName(hashedName, existingSessions),
+  };
 }
 
 /**
@@ -853,36 +978,43 @@ export async function getTmuxSessionOption(
 }
 
 /**
- * Resolves the auto-attach tmux session name, inspecting `@paseo_workspace_id`
- * ONLY when an unambiguous legacy unhashed candidate exists.
+ * Resolves the auto-tmux action by verifying `@paseo_workspace_id` ownership on
+ * BOTH hashed (including suffixed) AND legacy candidate sessions:
+ * - Returns `{ mode: "attach", sessionId, sessionName }` strictly by verified
+ *   `$N` session ID when an existing session is owned by `workspaceId`.
+ * - Returns `{ mode: "create", sessionName }` with a non-colliding session name
+ *   when no existing session owns `workspaceId`.
  */
-export async function resolveAutoTmuxSessionName(
+export async function resolveAutoTmuxSession(
   prefix: string,
   workspaceId: string,
   cwd: string,
   existingSessions: readonly TmuxSessionInfo[],
   options?: ListTmuxSessionsOptions,
-): Promise<string> {
+): Promise<AutoTmuxSessionAction> {
   const hashedName = buildAutoTmuxSessionName(prefix, workspaceId);
-  if (existingSessions.some((session) => session.name === hashedName)) {
-    return hashedName;
-  }
-
   const legacyName = buildLegacyAutoTmuxSessionName(prefix, workspaceId);
-  if (legacyName !== hashedName) {
-    const legacyMatches = existingSessions.filter((session) => session.name === legacyName);
-    if (legacyMatches.length === 1) {
-      const ownerId = await getTmuxSessionOption(
-        legacyMatches[0].id,
-        PASEO_TMUX_WORKSPACE_OPTION,
-        cwd,
-        options,
-      );
-      return selectAutoTmuxSessionName(prefix, workspaceId, existingSessions, ownerId);
+  const candidates = getAutoTmuxCandidates(hashedName, legacyName, existingSessions);
+  const ownerMap = new Map<string, string | null>();
+
+  for (const candidate of candidates) {
+    const ownerId = await getTmuxSessionOption(
+      candidate.session.id,
+      PASEO_TMUX_WORKSPACE_OPTION,
+      cwd,
+      options,
+    );
+    ownerMap.set(candidate.session.id, ownerId);
+    if (ownerId === workspaceId) {
+      return {
+        mode: "attach",
+        sessionId: candidate.session.id,
+        sessionName: candidate.session.name,
+      };
     }
   }
 
-  return hashedName;
+  return selectAutoTmuxSession(prefix, workspaceId, existingSessions, ownerMap);
 }
 
 /**

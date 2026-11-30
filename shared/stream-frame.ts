@@ -4,6 +4,9 @@ export const STREAM_FLAG_REPLAY = 1;
 export const STREAM_FLAG_REPLAY_END = 2;
 export const STREAM_FLAG_GAP_RESET = 4;
 export const STREAM_FLAG_CATCHUP = 8;
+export const STREAM_FLAG_SESSION_ALIVE = 16;
+export const STREAM_FLAG_SESSION_EXITED = 32;
+export const STREAM_FLAG_PRIMARY_VIEWER = 64;
 
 const MAGIC_0 = 0x47; // 'G'
 const MAGIC_1 = 0x54; // 'T'
@@ -25,6 +28,9 @@ export interface DecodedStreamFrame {
   readonly isReplayEnd: boolean;
   readonly isGapReset: boolean;
   readonly isCatchup: boolean;
+  readonly isSessionAlive: boolean;
+  readonly isSessionExited: boolean;
+  readonly isPrimaryViewer: boolean;
   readonly offset: number;
   readonly streamGeneration: number;
   readonly payload: Uint8Array;
@@ -39,6 +45,9 @@ export type ReconciledStreamFrame =
       readonly isReplay: boolean;
       readonly isReplayEnd: boolean;
       readonly isCatchup: boolean;
+      readonly isSessionAlive: boolean;
+      readonly isSessionExited: boolean;
+      readonly isPrimaryViewer: boolean;
     }
   | {
       readonly kind: "gap";
@@ -144,6 +153,9 @@ export function decodeStreamFrame(
     isReplayEnd: (flags & STREAM_FLAG_REPLAY_END) !== 0,
     isGapReset: (flags & STREAM_FLAG_GAP_RESET) !== 0,
     isCatchup: (flags & STREAM_FLAG_CATCHUP) !== 0,
+    isSessionAlive: (flags & STREAM_FLAG_SESSION_ALIVE) !== 0,
+    isSessionExited: (flags & STREAM_FLAG_SESSION_EXITED) !== 0,
+    isPrimaryViewer: (flags & STREAM_FLAG_PRIMARY_VIEWER) !== 0,
     offset,
     streamGeneration,
     payload,
@@ -175,28 +187,42 @@ export function reconcileStreamFrame(
   }
 
   if (frameLength === 0) {
-    if (frame.isReplayEnd && frameStart === safeApplied) {
+    const hasControlSignal =
+      frame.isReplayEnd ||
+      frame.isSessionExited ||
+      frame.isSessionAlive ||
+      frame.isPrimaryViewer;
+    if (hasControlSignal && frameStart === safeApplied) {
       return {
         kind: "apply",
         bytes: new Uint8Array(0),
         nextOffset: safeApplied,
         isReplay: frame.isReplay,
-        isReplayEnd: true,
+        isReplayEnd: frame.isReplayEnd,
         isCatchup: frame.isCatchup,
+        isSessionAlive: frame.isSessionAlive,
+        isSessionExited: frame.isSessionExited,
+        isPrimaryViewer: frame.isPrimaryViewer,
       };
     }
     return { kind: "duplicate" };
   }
 
   if (frameEnd <= safeApplied) {
-    if (frame.isReplayEnd && frameEnd === safeApplied) {
+    if (
+      frameEnd === safeApplied &&
+      (frame.isReplayEnd || frame.isSessionExited)
+    ) {
       return {
         kind: "apply",
         bytes: new Uint8Array(0),
         nextOffset: safeApplied,
         isReplay: frame.isReplay,
-        isReplayEnd: true,
+        isReplayEnd: frame.isReplayEnd,
         isCatchup: frame.isCatchup,
+        isSessionAlive: frame.isSessionAlive,
+        isSessionExited: frame.isSessionExited,
+        isPrimaryViewer: frame.isPrimaryViewer,
       };
     }
     return { kind: "duplicate" };
@@ -211,6 +237,9 @@ export function reconcileStreamFrame(
       isReplay: frame.isReplay,
       isReplayEnd: frame.isReplayEnd,
       isCatchup: frame.isCatchup,
+      isSessionAlive: frame.isSessionAlive,
+      isSessionExited: frame.isSessionExited,
+      isPrimaryViewer: frame.isPrimaryViewer,
     };
   }
 
@@ -221,5 +250,8 @@ export function reconcileStreamFrame(
     isReplay: frame.isReplay,
     isReplayEnd: frame.isReplayEnd,
     isCatchup: frame.isCatchup,
+    isSessionAlive: frame.isSessionAlive,
+    isSessionExited: frame.isSessionExited,
+    isPrimaryViewer: frame.isPrimaryViewer,
   };
 }

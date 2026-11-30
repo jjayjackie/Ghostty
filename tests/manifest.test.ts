@@ -3,10 +3,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 import { describe, expect, it } from "vitest";
+import {
+  validatePngBuffer,
+  type DecodedPngInfo,
+} from "../scripts/verify-assets.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const MAX_PNG_DIMENSION = 16384;
-const MAX_DECODED_PNG_BYTES = 64 * 1024 * 1024;
 const PNG_SIGNATURE = Buffer.from([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
 ]);
@@ -22,16 +24,6 @@ const CRC32_TABLE = (() => {
   }
   return table;
 })();
-
-const ADAM7_PASSES: readonly (readonly [number, number, number, number])[] = [
-  [0, 0, 8, 8],
-  [4, 0, 8, 8],
-  [0, 4, 4, 8],
-  [2, 0, 4, 4],
-  [0, 2, 2, 4],
-  [1, 0, 2, 2],
-  [0, 1, 1, 2],
-];
 
 interface PluginManifest {
   id: string;
@@ -56,14 +48,6 @@ interface PackageJson {
   devDependencies: Record<string, string>;
 }
 
-interface DecodedPngInfo {
-  width: number;
-  height: number;
-  bitDepth: number;
-  colorType: number;
-  chunkCount: number;
-}
-
 function crc32(bytes: Uint8Array): number {
   let c = 0xffffffff;
   for (let i = 0; i < bytes.length; i += 1) {
@@ -72,13 +56,16 @@ function crc32(bytes: Uint8Array): number {
   return (c ^ 0xffffffff) >>> 0;
 }
 
-function buildPngChunk(type: string, data: Buffer): Buffer {
-  const typeBuf = Buffer.from(type, "ascii");
+function buildRawPngChunk(typeBytes: Buffer, data: Buffer): Buffer {
   const lenBuf = Buffer.alloc(4);
   lenBuf.writeUInt32BE(data.length, 0);
   const crcBuf = Buffer.alloc(4);
-  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
-  return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
+  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBytes, data])), 0);
+  return Buffer.concat([lenBuf, typeBytes, data, crcBuf]);
+}
+
+function buildPngChunk(type: string, data: Buffer): Buffer {
+  return buildRawPngChunk(Buffer.from(type, "ascii"), data);
 }
 
 function buildIhdrData(
@@ -97,289 +84,6 @@ function buildIhdrData(
   ihdr[11] = 0;
   ihdr[12] = interlace;
   return ihdr;
-}
-
-function getPngChannels(colorType: number, bitDepth: number): number {
-  switch (colorType) {
-    case 0:
-      if (![1, 2, 4, 8, 16].includes(bitDepth)) {
-        throw new Error(`Invalid bitDepth ${bitDepth} for grayscale PNG`);
-      }
-      return 1;
-    case 2:
-      if (![8, 16].includes(bitDepth)) {
-        throw new Error(`Invalid bitDepth ${bitDepth} for RGB PNG`);
-      }
-      return 3;
-    case 3:
-      if (![1, 2, 4, 8].includes(bitDepth)) {
-        throw new Error(`Invalid bitDepth ${bitDepth} for indexed PNG`);
-      }
-      return 1;
-    case 4:
-      if (![8, 16].includes(bitDepth)) {
-        throw new Error(`Invalid bitDepth ${bitDepth} for grayscale+alpha PNG`);
-      }
-      return 2;
-    case 6:
-      if (![8, 16].includes(bitDepth)) {
-        throw new Error(`Invalid bitDepth ${bitDepth} for RGBA PNG`);
-      }
-      return 4;
-    default:
-      throw new Error(`Unsupported PNG colorType ${colorType}`);
-  }
-}
-
-function expectedDecodedPngBytes(
-  width: number,
-  height: number,
-  bitDepth: number,
-  colorType: number,
-  interlace: number,
-): number {
-  const channels = getPngChannels(colorType, bitDepth);
-  if (interlace === 0) {
-    return height * (1 + Math.ceil((width * channels * bitDepth) / 8));
-  }
-  if (interlace === 1) {
-    let total = 0;
-    for (const [x0, y0, dx, dy] of ADAM7_PASSES) {
-      const passW = width > x0 ? Math.ceil((width - x0) / dx) : 0;
-      const passH = height > y0 ? Math.ceil((height - y0) / dy) : 0;
-      if (passW > 0 && passH > 0) {
-        total += passH * (1 + Math.ceil((passW * channels * bitDepth) / 8));
-      }
-    }
-    return total;
-  }
-  throw new Error(`Unsupported PNG interlace method ${interlace}`);
-}
-
-function validateScanlineFilters(
-  inflated: Buffer,
-  width: number,
-  height: number,
-  bitDepth: number,
-  colorType: number,
-  interlace: number,
-  label: string,
-): void {
-  const channels = getPngChannels(colorType, bitDepth);
-  if (interlace === 0) {
-    const scanlineBytes = 1 + Math.ceil((width * channels * bitDepth) / 8);
-    for (let y = 0; y < height; y += 1) {
-      const filterType = inflated[y * scanlineBytes];
-      if (filterType > 4) {
-        throw new Error(
-          `${label}: invalid PNG scanline filter byte ${filterType} at row ${y}`,
-        );
-      }
-    }
-    return;
-  }
-
-  let cursor = 0;
-  for (let pass = 0; pass < ADAM7_PASSES.length; pass += 1) {
-    const [x0, y0, dx, dy] = ADAM7_PASSES[pass];
-    const passW = width > x0 ? Math.ceil((width - x0) / dx) : 0;
-    const passH = height > y0 ? Math.ceil((height - y0) / dy) : 0;
-    if (passW === 0 || passH === 0) {
-      continue;
-    }
-    const scanlineBytes = 1 + Math.ceil((passW * channels * bitDepth) / 8);
-    for (let y = 0; y < passH; y += 1) {
-      const filterType = inflated[cursor + y * scanlineBytes];
-      if (filterType > 4) {
-        throw new Error(
-          `${label}: invalid PNG scanline filter byte ${filterType} at Adam7 pass ${pass} row ${y}`,
-        );
-      }
-    }
-    cursor += passH * scanlineBytes;
-  }
-}
-
-function validatePngBuffer(buf: Buffer, label: string): DecodedPngInfo {
-  if (buf.length < 33 || !buf.subarray(0, 8).equals(PNG_SIGNATURE)) {
-    throw new Error(`${label}: missing or invalid PNG signature`);
-  }
-
-  let offset = 8;
-  let chunkCount = 0;
-  let width = 0;
-  let height = 0;
-  let bitDepth = 0;
-  let colorType = 0;
-  let interlace = 0;
-  let expectedBytes = 0;
-  let sawIhdr = false;
-  let sawPlte = false;
-  let sawIdat = false;
-  let idatClosed = false;
-  let sawIend = false;
-  const idatChunks: Buffer[] = [];
-
-  while (offset < buf.length) {
-    if (offset + 12 > buf.length) {
-      throw new Error(`${label}: truncated PNG chunk header at byte ${offset}`);
-    }
-    const length = buf.readUInt32BE(offset);
-    const type = buf.toString("ascii", offset + 4, offset + 8);
-    if (!/^[A-Za-z]{4}$/.test(type)) {
-      throw new Error(`${label}: invalid PNG chunk type "${type}"`);
-    }
-    const dataStart = offset + 8;
-    const dataEnd = dataStart + length;
-    const crcEnd = dataEnd + 4;
-    if (crcEnd > buf.length) {
-      throw new Error(
-        `${label}: truncated PNG chunk "${type}" (expected ${crcEnd} bytes, got ${buf.length})`,
-      );
-    }
-
-    const expectedCrc = buf.readUInt32BE(dataEnd);
-    const actualCrc = crc32(buf.subarray(offset + 4, dataEnd));
-    if (actualCrc !== expectedCrc) {
-      throw new Error(
-        `${label}: CRC32 mismatch in chunk "${type}" (expected 0x${expectedCrc.toString(16)}, got 0x${actualCrc.toString(16)})`,
-      );
-    }
-
-    const data = buf.subarray(dataStart, dataEnd);
-    if (chunkCount === 0) {
-      if (type !== "IHDR" || length !== 13) {
-        throw new Error(`${label}: first PNG chunk must be 13-byte IHDR`);
-      }
-      width = data.readUInt32BE(0);
-      height = data.readUInt32BE(4);
-      bitDepth = data[8];
-      colorType = data[9];
-      const compression = data[10];
-      const filter = data[11];
-      interlace = data[12];
-      if (width === 0 || height === 0) {
-        throw new Error(`${label}: invalid PNG dimensions ${width}x${height}`);
-      }
-      if (width > MAX_PNG_DIMENSION || height > MAX_PNG_DIMENSION) {
-        throw new Error(
-          `${label}: PNG dimensions ${width}x${height} exceed maximum ${MAX_PNG_DIMENSION}px`,
-        );
-      }
-      if (compression !== 0 || filter !== 0) {
-        throw new Error(
-          `${label}: unsupported PNG compression/filter (${compression}/${filter})`,
-        );
-      }
-      // Validate IHDR colorType, bitDepth, interlace, and hard decoded byte ceiling BEFORE decompressing IDAT.
-      expectedBytes = expectedDecodedPngBytes(
-        width,
-        height,
-        bitDepth,
-        colorType,
-        interlace,
-      );
-      if (
-        !Number.isSafeInteger(expectedBytes) ||
-        expectedBytes > MAX_DECODED_PNG_BYTES
-      ) {
-        throw new Error(
-          `${label}: decoded PNG byte size ${expectedBytes} exceeds maximum ${MAX_DECODED_PNG_BYTES} bytes`,
-        );
-      }
-      sawIhdr = true;
-    } else if (type === "IHDR") {
-      throw new Error(`${label}: duplicate IHDR chunk`);
-    } else if (type === "PLTE") {
-      if (sawPlte) {
-        throw new Error(`${label}: duplicate PLTE chunk`);
-      }
-      if (sawIdat) {
-        throw new Error(`${label}: PLTE chunk must appear before IDAT`);
-      }
-      if (colorType === 0 || colorType === 4) {
-        throw new Error(
-          `${label}: PLTE chunk is forbidden for grayscale PNG (colorType=${colorType})`,
-        );
-      }
-      if (length === 0 || length > 768 || length % 3 !== 0) {
-        throw new Error(`${label}: invalid PLTE chunk length ${length}`);
-      }
-      if (colorType === 3) {
-        const entries = length / 3;
-        const maxEntries = 1 << bitDepth;
-        if (entries > maxEntries) {
-          throw new Error(
-            `${label}: PLTE chunk has ${entries} entries, exceeding maximum ${maxEntries} for ${bitDepth}-bit indexed PNG`,
-          );
-        }
-      }
-      sawPlte = true;
-    } else if (type === "IDAT") {
-      if (idatClosed) {
-        throw new Error(`${label}: non-consecutive IDAT chunk`);
-      }
-      sawIdat = true;
-      idatChunks.push(data);
-    } else if (type === "IEND") {
-      if (sawIdat) {
-        idatClosed = true;
-      }
-      if (length !== 0) {
-        throw new Error(`${label}: IEND chunk must have length 0`);
-      }
-      sawIend = true;
-      offset = crcEnd;
-      chunkCount += 1;
-      break;
-    } else if (sawIdat) {
-      idatClosed = true;
-    }
-
-    offset = crcEnd;
-    chunkCount += 1;
-  }
-
-  if (!sawIhdr) {
-    throw new Error(`${label}: missing IHDR chunk`);
-  }
-  if (!sawIend) {
-    throw new Error(`${label}: missing IEND chunk`);
-  }
-  if (offset !== buf.length) {
-    throw new Error(
-      `${label}: unexpected ${buf.length - offset} trailing bytes after IEND`,
-    );
-  }
-  if (colorType === 3 && !sawPlte) {
-    throw new Error(
-      `${label}: indexed PNG (colorType=3) is missing required PLTE chunk`,
-    );
-  }
-  if (idatChunks.length === 0) {
-    throw new Error(`${label}: missing IDAT chunks`);
-  }
-
-  const inflated = zlib.inflateSync(Buffer.concat(idatChunks), {
-    maxOutputLength: expectedBytes + 1,
-  });
-  if (inflated.length !== expectedBytes) {
-    throw new Error(
-      `${label}: decoded IDAT length ${inflated.length} does not match expected ${expectedBytes} bytes for ${width}x${height} (depth=${bitDepth}, colorType=${colorType})`,
-    );
-  }
-
-  validateScanlineFilters(
-    inflated,
-    width,
-    height,
-    bitDepth,
-    colorType,
-    interlace,
-    label,
-  );
-
-  return { width, height, bitDepth, colorType, chunkCount };
 }
 
 function readJson<T>(relativePath: string): T {
@@ -403,7 +107,7 @@ function readPngInfo(relativePath: string): DecodedPngInfo {
   const fullPath = path.join(ROOT, relativePath);
   expect(fs.existsSync(fullPath), `${relativePath} exists`).toBe(true);
   const buf = fs.readFileSync(fullPath);
-  return validatePngBuffer(buf, relativePath);
+  return validatePngBuffer(buf, { label: relativePath });
 }
 
 function stripMarkdownCode(markdown: string): string {
@@ -561,20 +265,107 @@ describe("assets PNG integrity, CRC32, IDAT decode, filters, and dimensions", ()
     }
   });
 
-  it("rejects truncated, CRC-corrupted, missing-PLTE indexed, and invalid-filter PNG buffers", () => {
+  it("rejects malformed PNGs via production validatePngBuffer (critical chunks, raw type bytes, PLTE, IDAT, filters, bombs)", () => {
     const iconPath = path.join(ROOT, manifest.icon as string);
     const valid = fs.readFileSync(iconPath);
 
+    // Non-PNG signature must be rejected.
+    expect(() =>
+      validatePngBuffer(
+        Buffer.from("not-a-valid-png-file-payload-1234567890"),
+        { label: "bad-sig.png" },
+      ),
+    ).toThrow(/missing or invalid PNG signature/i);
+
     const truncated = valid.subarray(0, valid.length - 16);
-    expect(() => validatePngBuffer(truncated, "truncated.png")).toThrow(
-      /truncated|missing IEND/i,
-    );
+    expect(() =>
+      validatePngBuffer(truncated, { label: "truncated.png" }),
+    ).toThrow(/truncated|missing IEND/i);
 
     const corrupted = Buffer.from(valid);
     corrupted[16] ^= 0x01;
-    expect(() => validatePngBuffer(corrupted, "corrupted.png")).toThrow(
-      /CRC32 mismatch/i,
+    expect(() =>
+      validatePngBuffer(corrupted, { label: "corrupted.png" }),
+    ).toThrow(/CRC32 mismatch/i);
+
+    const rgbIhdr = buildPngChunk("IHDR", buildIhdrData(1, 1, 8, 2));
+    const validRgbIdat = buildPngChunk(
+      "IDAT",
+      zlib.deflateSync(Buffer.from([0, 0x10, 0x20, 0x30])),
     );
+    const iend = buildPngChunk("IEND", Buffer.alloc(0));
+
+    // Ancillary chunk (lowercase first byte: tEXt) with valid CRC is permitted before IDAT.
+    const validWithAncillary = Buffer.concat([
+      PNG_SIGNATURE,
+      rgbIhdr,
+      buildPngChunk("tEXt", Buffer.from("Comment\0ok", "ascii")),
+      validRgbIdat,
+      iend,
+    ]);
+    expect(
+      validatePngBuffer(validWithAncillary, { label: "ancillary-ok.png" }),
+    ).toMatchObject({
+      format: "png",
+      width: 1,
+      height: 1,
+      bitDepth: 8,
+      colorType: 2,
+      chunkCount: 4,
+    });
+
+    // Unknown critical chunk (bit 5 of byte 0 == 0, e.g. FAKE / ABCD) with valid CRC MUST be rejected.
+    const unknownCriticalBeforeIdat = Buffer.concat([
+      PNG_SIGNATURE,
+      rgbIhdr,
+      buildPngChunk("FAKE", Buffer.from([1, 2, 3, 4])),
+      validRgbIdat,
+      iend,
+    ]);
+    expect(() =>
+      validatePngBuffer(unknownCriticalBeforeIdat, {
+        label: "unknown-critical-fake.png",
+      }),
+    ).toThrow(/unknown critical PNG chunk "FAKE"/i);
+
+    const unknownCriticalAfterIdat = Buffer.concat([
+      PNG_SIGNATURE,
+      rgbIhdr,
+      validRgbIdat,
+      buildPngChunk("ABCD", Buffer.alloc(0)),
+      iend,
+    ]);
+    expect(() =>
+      validatePngBuffer(unknownCriticalAfterIdat, {
+        label: "unknown-critical-abcd.png",
+      }),
+    ).toThrow(/unknown critical PNG chunk "ABCD"/i);
+
+    // Invalid raw chunk type bytes (ASCII digit 0x31 -> "A1BC") with valid CRC MUST be rejected.
+    const digitTypeChunkPng = Buffer.concat([
+      PNG_SIGNATURE,
+      rgbIhdr,
+      buildRawPngChunk(Buffer.from([0x41, 0x31, 0x42, 0x43]), Buffer.alloc(0)),
+      validRgbIdat,
+      iend,
+    ]);
+    expect(() =>
+      validatePngBuffer(digitTypeChunkPng, { label: "digit-chunk-type.png" }),
+    ).toThrow(/invalid PNG chunk type bytes/i);
+
+    // Non-ASCII high-bit chunk type byte (0xC1 would become 'A' under Buffer.toString("ascii")) MUST be rejected.
+    const nonAsciiTypeChunkPng = Buffer.concat([
+      PNG_SIGNATURE,
+      rgbIhdr,
+      buildRawPngChunk(Buffer.from([0xc1, 0x42, 0x43, 0x44]), Buffer.alloc(0)),
+      validRgbIdat,
+      iend,
+    ]);
+    expect(() =>
+      validatePngBuffer(nonAsciiTypeChunkPng, {
+        label: "non-ascii-chunk-type.png",
+      }),
+    ).toThrow(/invalid PNG chunk type bytes/i);
 
     // Indexed PNG (colorType=3) missing PLTE must be rejected.
     const indexedIdat = buildPngChunk(
@@ -582,7 +373,6 @@ describe("assets PNG integrity, CRC32, IDAT decode, filters, and dimensions", ()
       zlib.deflateSync(Buffer.from([0, 0])),
     );
     const indexedIhdr = buildPngChunk("IHDR", buildIhdrData(1, 1, 8, 3));
-    const iend = buildPngChunk("IEND", Buffer.alloc(0));
     const indexedMissingPlte = Buffer.concat([
       PNG_SIGNATURE,
       indexedIhdr,
@@ -590,7 +380,7 @@ describe("assets PNG integrity, CRC32, IDAT decode, filters, and dimensions", ()
       iend,
     ]);
     expect(() =>
-      validatePngBuffer(indexedMissingPlte, "indexed-no-plte.png"),
+      validatePngBuffer(indexedMissingPlte, { label: "indexed-no-plte.png" }),
     ).toThrow(/missing required PLTE/i);
 
     // Adding a valid 3-byte PLTE chunk before IDAT makes the exact same indexed PNG pass.
@@ -602,7 +392,10 @@ describe("assets PNG integrity, CRC32, IDAT decode, filters, and dimensions", ()
       indexedIdat,
       iend,
     ]);
-    expect(validatePngBuffer(indexedValid, "indexed-valid.png")).toMatchObject({
+    expect(
+      validatePngBuffer(indexedValid, { label: "indexed-valid.png" }),
+    ).toMatchObject({
+      format: "png",
       width: 1,
       height: 1,
       bitDepth: 8,
@@ -610,7 +403,6 @@ describe("assets PNG integrity, CRC32, IDAT decode, filters, and dimensions", ()
     });
 
     // RGB PNG with valid CRC and exact inflated byte count, but invalid scanline filter byte 5.
-    const rgbIhdr = buildPngChunk("IHDR", buildIhdrData(1, 1, 8, 2));
     const badFilterIdat = buildPngChunk(
       "IDAT",
       zlib.deflateSync(Buffer.from([5, 0x10, 0x20, 0x30])),
@@ -621,9 +413,9 @@ describe("assets PNG integrity, CRC32, IDAT decode, filters, and dimensions", ()
       badFilterIdat,
       iend,
     ]);
-    expect(() => validatePngBuffer(badFilterPng, "bad-filter.png")).toThrow(
-      /invalid PNG scanline filter byte 5/i,
-    );
+    expect(() =>
+      validatePngBuffer(badFilterPng, { label: "bad-filter.png" }),
+    ).toThrow(/invalid PNG scanline filter byte 5/i);
 
     // Duplicate PLTE chunk must be rejected.
     const duplicatePltePng = Buffer.concat([
@@ -635,7 +427,7 @@ describe("assets PNG integrity, CRC32, IDAT decode, filters, and dimensions", ()
       iend,
     ]);
     expect(() =>
-      validatePngBuffer(duplicatePltePng, "duplicate-plte.png"),
+      validatePngBuffer(duplicatePltePng, { label: "duplicate-plte.png" }),
     ).toThrow(/duplicate PLTE/i);
 
     // PLTE is forbidden for grayscale PNGs (colorType=0).
@@ -647,9 +439,9 @@ describe("assets PNG integrity, CRC32, IDAT decode, filters, and dimensions", ()
       indexedIdat,
       iend,
     ]);
-    expect(() => validatePngBuffer(grayPltePng, "gray-plte.png")).toThrow(
-      /forbidden for grayscale/i,
-    );
+    expect(() =>
+      validatePngBuffer(grayPltePng, { label: "gray-plte.png" }),
+    ).toThrow(/forbidden for grayscale/i);
 
     // Indexed PNG PLTE with more entries than 1 << bitDepth must be rejected (2-bit max 4 entries).
     const indexed2BitIhdr = buildPngChunk("IHDR", buildIhdrData(1, 1, 2, 3));
@@ -662,7 +454,9 @@ describe("assets PNG integrity, CRC32, IDAT decode, filters, and dimensions", ()
       iend,
     ]);
     expect(() =>
-      validatePngBuffer(indexedOversizedPltePng, "indexed-oversized-plte.png"),
+      validatePngBuffer(indexedOversizedPltePng, {
+        label: "indexed-oversized-plte.png",
+      }),
     ).toThrow(/exceeding maximum 4/i);
 
     // Non-consecutive IDAT chunks separated by a tEXt chunk must be rejected.
@@ -677,7 +471,9 @@ describe("assets PNG integrity, CRC32, IDAT decode, filters, and dimensions", ()
       iend,
     ]);
     expect(() =>
-      validatePngBuffer(nonConsecutiveIdatPng, "non-consecutive-idat.png"),
+      validatePngBuffer(nonConsecutiveIdatPng, {
+        label: "non-consecutive-idat.png",
+      }),
     ).toThrow(/non-consecutive IDAT/i);
 
     // Oversized IHDR dimension bomb must be rejected BEFORE calling zlib.inflateSync.
@@ -690,7 +486,25 @@ describe("assets PNG integrity, CRC32, IDAT decode, filters, and dimensions", ()
       iend,
     ]);
     expect(() =>
-      validatePngBuffer(dimensionBombPng, "dimension-bomb.png"),
+      validatePngBuffer(dimensionBombPng, { label: "dimension-bomb.png" }),
     ).toThrow(/exceeds maximum/i);
+
+    // Caller checkDimensions rule must enforce geometry before decompressing invalid IDAT.
+    const corruptIdatAfterBadDims = Buffer.concat([
+      PNG_SIGNATURE,
+      rgbIhdr,
+      buildPngChunk("IDAT", Buffer.from([0xff, 0xff, 0xff, 0xff])),
+      iend,
+    ]);
+    expect(() =>
+      validatePngBuffer(corruptIdatAfterBadDims, {
+        label: "bad-dims-pre-inflate.png",
+        checkDimensions(w, h) {
+          if (w < 256 || h < 256) {
+            throw new Error(`custom dimension rule failed (${w}x${h})`);
+          }
+        },
+      }),
+    ).toThrow(/custom dimension rule failed \(1x1\)/i);
   });
 });

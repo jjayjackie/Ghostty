@@ -61,12 +61,12 @@ import {
   hasTmuxSession,
   listTmuxSessions,
   loadNodePty,
-  resolveAutoTmuxSessionName,
+  resolveAutoTmuxSession,
   resolveShell,
   resolveTrustedPythonBinary,
   sanitizeTmuxAttachTarget,
   sanitizeTmuxSessionName,
-  selectAutoTmuxSessionName,
+  selectAutoTmuxSession,
   spawnPty,
   spawnPythonPty,
   type ExecCommandLike,
@@ -364,14 +364,14 @@ describe("SessionManager", () => {
       now: () => (clock += 10),
     });
 
-    const s1 = manager.createSession({
+    const s1 = await manager.createSession({
       workspaceId: "ws-a",
       cwd: "/repo/a",
       shell: "/bin/zsh",
       cols: 120,
       rows: 36,
     });
-    const s2 = manager.createSession({
+    const s2 = await manager.createSession({
       workspaceId: "ws-b",
       cwd: "/repo/b",
       shell: "/bin/bash",
@@ -439,7 +439,7 @@ describe("SessionManager", () => {
     await manager.disposeAll();
   });
 
-  it("verifies startup readiness and rejects/cleans up failed or early-exiting sessions (R2-H1)", async () => {
+  it("verifies startup readiness and rejects/cleans up failed or early-exiting sessions including exit code 0 (R2-H1, R4-H1)", async () => {
     // 1. waitReady rejection cleans up session
     const failingReady = createMockPtyHarness({
       autoExitOnKill: true,
@@ -492,17 +492,42 @@ describe("SessionManager", () => {
       ),
     ).rejects.toThrow(/failed to attach tmux session \$9/i);
     expect(manager2.sessionCount).toBe(0);
-  });
 
-  it("emits GTF\\x01 framed replay/boundary/live output, deduplicates transparent reconnects, and throws synchronous ERR_OFFSET_GAP (R2-H2, R2-M3)", async () => {
-    const harness = createMockPtyHarness({ autoExitOnKill: true });
-    const manager = new SessionManager({
-      spawner: harness.spawner,
-      defaultMaxReplayBytes: 12,
+    // 3. R4-H1: Even exitCode === 0 before readiness settles MUST reject and purge session!
+    const earlyExitZero = createMockPtyHarness({
+      onSpawn: (ctrl) => {
+        setTimeout(() => ctrl.emitExit(0), 5);
+      },
+    });
+    const manager3 = new SessionManager({
+      spawner: earlyExitZero.spawner,
       detachedSessionTtlMs: Number.POSITIVE_INFINITY,
     });
 
-    const created = manager.createSession({
+    await expect(
+      manager3.createSessionReady(
+        {
+          workspaceId: "ws-1",
+          cwd: "/tmp",
+          shell: "/bin/sh",
+          cols: 80,
+          rows: 24,
+        },
+        { earlyExitWindowMs: 60 },
+      ),
+    ).rejects.toThrow(/exited immediately with code 0/i);
+    expect(manager3.sessionCount).toBe(0);
+  });
+
+  it("emits GTF\\x01 framed output with explicit mode, single primary viewer promotion, and ordered alive/exited flags (R2-H2, R4-H1, R4-M1)", async () => {
+    const harness = createMockPtyHarness({ autoExitOnKill: true });
+    const manager = new SessionManager({
+      spawner: harness.spawner,
+      defaultMaxReplayBytes: 24,
+      detachedSessionTtlMs: Number.POSITIVE_INFINITY,
+    });
+
+    const created = await manager.createSession({
       workspaceId: "ws-1",
       cwd: "/tmp",
       shell: "/bin/sh",
@@ -514,10 +539,12 @@ describe("SessionManager", () => {
     proc.emitData("012345"); // [0..6)
     proc.emitData("6789"); // [0..10)
 
+    // Viewer A (primary): mode="reconstruct", fromOffset=0
     const framesA: DecodedStreamFrame[] = [];
     const ctrlA = new AbortController();
     const doneA = manager.subscribeOutput(created.sessionId, {
       fromOffset: 0,
+      mode: "reconstruct",
       signal: ctrlA.signal,
       push: async (raw) => {
         const decoded = decodeStreamFrame(raw);
@@ -526,11 +553,12 @@ describe("SessionManager", () => {
       },
     });
 
-    // Subscriber B resumes at exact offset 6
+    // Viewer B (secondary): explicit mode="continue" at fromOffset=0 -> MUST emit CATCHUP, NOT REPLAY!
     const framesB: DecodedStreamFrame[] = [];
     const ctrlB = new AbortController();
     const doneB = manager.subscribeOutput(created.sessionId, {
-      fromOffset: 6,
+      fromOffset: 0,
+      mode: "continue",
       signal: ctrlB.signal,
       push: async (raw) => {
         const decoded = decodeStreamFrame(raw);
@@ -539,58 +567,118 @@ describe("SessionManager", () => {
       },
     });
 
+    // Viewer C (secondary): explicit mode="reconstruct" at fromOffset=6 (>0) -> MUST emit REPLAY, NOT CATCHUP!
+    const framesC: DecodedStreamFrame[] = [];
+    const ctrlC = new AbortController();
+    const doneC = manager.subscribeOutput(created.sessionId, {
+      fromOffset: 6,
+      mode: "reconstruct",
+      signal: ctrlC.signal,
+      push: async (raw) => {
+        const decoded = decodeStreamFrame(raw);
+        expect(decoded).not.toBeNull();
+        framesC.push(decoded!);
+      },
+    });
+
     await flushMicrotasks();
 
-    // Subscriber A (fromOffset=0) received 2 historical REPLAY frames + REPLAY|REPLAY_END boundary
+    // Viewer A: REPLAY + boundary carries REPLAY | REPLAY_END | SESSION_ALIVE | PRIMARY_VIEWER
     expect(
       framesA.map((f) => ({
         replay: f.isReplay,
         catchup: f.isCatchup,
         end: f.isReplayEnd,
+        alive: f.isSessionAlive,
+        exited: f.isSessionExited,
+        primary: f.isPrimaryViewer,
         offset: f.offset,
         len: f.payload.byteLength,
       })),
     ).toEqual([
-      { replay: true, catchup: false, end: false, offset: 0, len: 6 },
-      { replay: true, catchup: false, end: false, offset: 6, len: 4 },
-      { replay: true, catchup: false, end: true, offset: 10, len: 0 },
+      { replay: true, catchup: false, end: false, alive: false, exited: false, primary: true, offset: 0, len: 6 },
+      { replay: true, catchup: false, end: false, alive: false, exited: false, primary: true, offset: 6, len: 4 },
+      { replay: true, catchup: false, end: true, alive: true, exited: false, primary: true, offset: 10, len: 0 },
     ]);
     expect(decodeFramedPayloads(framesA)).toBe("0123456789");
 
-    // Subscriber B (fromOffset=6 > 0) received continuing CATCHUP frames + CATCHUP|REPLAY_END boundary (R3-M1)
+    // Viewer B: mode="continue" with fromOffset=0 -> CATCHUP + primary=false
     expect(
       framesB.map((f) => ({
         replay: f.isReplay,
         catchup: f.isCatchup,
         end: f.isReplayEnd,
+        alive: f.isSessionAlive,
+        exited: f.isSessionExited,
+        primary: f.isPrimaryViewer,
         offset: f.offset,
         len: f.payload.byteLength,
       })),
     ).toEqual([
-      { replay: false, catchup: true, end: false, offset: 6, len: 4 },
-      { replay: false, catchup: true, end: true, offset: 10, len: 0 },
+      { replay: false, catchup: true, end: false, alive: false, exited: false, primary: false, offset: 0, len: 6 },
+      { replay: false, catchup: true, end: false, alive: false, exited: false, primary: false, offset: 6, len: 4 },
+      { replay: false, catchup: true, end: true, alive: true, exited: false, primary: false, offset: 10, len: 0 },
     ]);
-    expect(decodeFramedPayloads(framesB)).toBe("6789");
+
+    // Viewer C: mode="reconstruct" with fromOffset=6 -> REPLAY + primary=false
+    expect(
+      framesC.map((f) => ({
+        replay: f.isReplay,
+        catchup: f.isCatchup,
+        end: f.isReplayEnd,
+        alive: f.isSessionAlive,
+        primary: f.isPrimaryViewer,
+        offset: f.offset,
+        len: f.payload.byteLength,
+      })),
+    ).toEqual([
+      { replay: true, catchup: false, end: false, alive: false, primary: false, offset: 6, len: 4 },
+      { replay: true, catchup: false, end: true, alive: true, primary: false, offset: 10, len: 0 },
+    ]);
     expect(framesB[0].streamGeneration).toBeGreaterThan(framesA[0].streamGeneration);
 
-    // Live frame arrives with isReplay=false, isCatchup=false, and exact offset=10
-    proc.emitData("ABCDEF"); // total 16 -> ring retains [4..16)
+    // Live frame: ONLY Viewer A has isPrimaryViewer=true; Viewers B & C have isPrimaryViewer=false
+    proc.emitData("ABCDEF"); // [10..16)
     await flushMicrotasks();
     const liveA = framesA[framesA.length - 1];
-    expect(liveA.isReplay).toBe(false);
-    expect(liveA.isCatchup).toBe(false);
-    expect(liveA.isReplayEnd).toBe(false);
+    const liveB = framesB[framesB.length - 1];
+    const liveC = framesC[framesC.length - 1];
+    expect(liveA.isPrimaryViewer).toBe(true);
+    expect(liveB.isPrimaryViewer).toBe(false);
+    expect(liveC.isPrimaryViewer).toBe(false);
     expect(liveA.offset).toBe(10);
     expect(textDecoder.decode(liveA.payload)).toBe("ABCDEF");
-    expect(decodeFramedPayloads(framesA)).toBe("0123456789ABCDEF");
 
-    // Simulate transparent reconnect re-requesting fromOffset=4 when client already applied up to 16:
-    // reconcileStreamFrame deduplicates ALL already-applied replay bytes!
-    const reconnectState = { appliedOffset: 16 };
+    // Primary Viewer A detaches -> Viewer B is immediately promoted via a 0-byte STREAM_FLAG_PRIMARY_VIEWER frame!
+    ctrlA.abort();
+    await expect(doneA).resolves.toBeUndefined();
+    await flushMicrotasks();
+
+    const promotionFrame = framesB[framesB.length - 1];
+    expect(promotionFrame.payload.byteLength).toBe(0);
+    expect(promotionFrame.offset).toBe(16);
+    expect(promotionFrame.isPrimaryViewer).toBe(true);
+    expect(promotionFrame.isReplayEnd).toBe(false);
+    expect(promotionFrame.isSessionExited).toBe(false);
+    expect(reconcileStreamFrame(16, promotionFrame)).toMatchObject({
+      kind: "apply",
+      nextOffset: 16,
+      isPrimaryViewer: true,
+    });
+
+    // Subsequent live bytes go to Viewer B with isPrimaryViewer=true and Viewer C with isPrimaryViewer=false
+    proc.emitData("!"); // [16..17)
+    await flushMicrotasks();
+    expect(framesB[framesB.length - 1].isPrimaryViewer).toBe(true);
+    expect(framesC[framesC.length - 1].isPrimaryViewer).toBe(false);
+
+    // Simulate transparent reconnect deduplication
+    const reconnectState = { appliedOffset: 17 };
     const reconnectApplied: Uint8Array[] = [];
     const reconnectCtrl = new AbortController();
     const reconnectDone = manager.subscribeOutput(created.sessionId, {
-      fromOffset: 4,
+      fromOffset: 0,
+      mode: "reconstruct",
       signal: reconnectCtrl.signal,
       push: async (raw) => {
         const decoded = decodeStreamFrame(raw)!;
@@ -605,16 +693,17 @@ describe("SessionManager", () => {
     });
     await flushMicrotasks();
     expect(decodeChunks(reconnectApplied)).toBe("");
-    proc.emitData("!");
-    await flushMicrotasks();
-    expect(decodeChunks(reconnectApplied)).toBe("!");
-    expect(reconnectState.appliedOffset).toBe(17);
 
-    // Stale fromOffset=0 (< startOffset=5) throws SYNCHRONOUSLY with ERR_OFFSET_GAP:5
+    // Push past 24-byte ring buffer to trigger ERR_OFFSET_GAP on stale offset=0
+    proc.emitData("0123456789"); // [17..27) -> ring retains [3..27)
+    await flushMicrotasks();
+    expect(decodeChunks(reconnectApplied)).toBe("0123456789");
+
     let gapErr: Error | null = null;
     try {
       void manager.subscribeOutput(created.sessionId, {
         fromOffset: 0,
+        mode: "reconstruct",
         signal: new AbortController().signal,
         push: async () => {},
       });
@@ -625,15 +714,50 @@ describe("SessionManager", () => {
     expect(gapErr?.message).toContain(STREAM_ERROR_OFFSET_GAP_PREFIX);
     expect(parseStreamRecoveryError(gapErr!.message)).toEqual({
       kind: "offset_gap",
-      nextOffset: 5,
+      nextOffset: 3,
     });
 
-    ctrlA.abort();
+    // R4-H1: Live exit enqueues an ordered 0-byte STREAM_FLAG_SESSION_EXITED frame right after final bytes
+    proc.emitData("BYE"); // [27..30) -> ring retains [6..30)
+    proc.emitExit(0);
+    await flushMicrotasks();
+
+    const tailB = framesB.slice(-2);
+    expect(textDecoder.decode(tailB[0].payload)).toBe("BYE");
+    expect(tailB[0].offset).toBe(27);
+    expect(tailB[0].isSessionExited).toBe(false);
+    expect(tailB[1].payload.byteLength).toBe(0);
+    expect(tailB[1].offset).toBe(30);
+    expect(tailB[1].isSessionExited).toBe(true);
+    expect(tailB[1].isSessionAlive).toBe(false);
+    expect(tailB[1].isPrimaryViewer).toBe(true);
+
+    // New subscriber attaching to an ALREADY-exited session gets REPLAY_END | SESSION_EXITED (not SESSION_ALIVE)
+    const exitedFrames: DecodedStreamFrame[] = [];
+    const exitedCtrl = new AbortController();
+    const exitedDone = manager.subscribeOutput(created.sessionId, {
+      fromOffset: 6,
+      mode: "reconstruct",
+      signal: exitedCtrl.signal,
+      push: async (raw) => {
+        exitedFrames.push(decodeStreamFrame(raw)!);
+      },
+    });
+    await flushMicrotasks();
+    const exitedBoundary = exitedFrames[exitedFrames.length - 1];
+    expect(exitedBoundary.isReplayEnd).toBe(true);
+    expect(exitedBoundary.isSessionExited).toBe(true);
+    expect(exitedBoundary.isSessionAlive).toBe(false);
+    expect(exitedBoundary.offset).toBe(30);
+
     ctrlB.abort();
+    ctrlC.abort();
     reconnectCtrl.abort();
-    await expect(doneA).resolves.toBeUndefined();
+    exitedCtrl.abort();
     await expect(doneB).resolves.toBeUndefined();
+    await expect(doneC).resolves.toBeUndefined();
     await expect(reconnectDone).resolves.toBeUndefined();
+    await expect(exitedDone).resolves.toBeUndefined();
     await manager.disposeAll();
   });
 
@@ -647,7 +771,7 @@ describe("SessionManager", () => {
       detachedSessionTtlMs: Number.POSITIVE_INFINITY,
     });
 
-    const created = manager.createSession({
+    const created = await manager.createSession({
       workspaceId: "ws-bp",
       cwd: "/tmp",
       shell: "/bin/sh",
@@ -662,6 +786,7 @@ describe("SessionManager", () => {
     });
     const slowPayloads: string[] = [];
     const fastPayloads: string[] = [];
+    const fastFrames: DecodedStreamFrame[] = [];
     const statusEvents: SessionStatusEvent[] = [];
 
     const slowCtrl = new AbortController();
@@ -688,11 +813,18 @@ describe("SessionManager", () => {
       },
     });
 
+    const fastState = { appliedOffset: 0 };
     const fastDone = manager.subscribeOutput(created.sessionId, {
       fromOffset: 0,
       signal: fastCtrl.signal,
       push: async (raw) => {
         const frame = decodeStreamFrame(raw)!;
+        const reconciled = reconcileStreamFrame(fastState.appliedOffset, frame);
+        expect(reconciled.kind).toBe("apply");
+        if (reconciled.kind === "apply") {
+          fastState.appliedOffset = reconciled.nextOffset;
+        }
+        fastFrames.push(frame);
         if (frame.payload.byteLength > 0) {
           fastPayloads.push(textDecoder.decode(frame.payload));
         }
@@ -706,14 +838,18 @@ describe("SessionManager", () => {
 
     // Let initial 0-byte REPLAY_END boundary frames drain first
     await flushMicrotasks(4);
+    expect(fastFrames[0].isPrimaryViewer).toBe(false);
 
     for (let i = 0; i < 5; i++) {
       proc.emitData(`c${i}`);
       await flushMicrotasks(2);
     }
 
-    // Fast viewer receives ALL 5 live payloads completely unbroken
+    // Fast viewer receives ALL 5 live payloads completely unbroken AND was promoted to primary
+    // when primary slow viewer overflowed!
     expect(fastPayloads).toEqual(["c0", "c1", "c2", "c3", "c4"]);
+    expect(fastFrames.some((f) => f.payload.byteLength === 0 && f.isPrimaryViewer && !f.isReplayEnd)).toBe(true);
+    expect(fastFrames[fastFrames.length - 1].isPrimaryViewer).toBe(true);
 
     // Slow viewer rejected with its exact lastDeliveredOffset (0, since c0 push is still stalled)
     const slowOutcome = await slowResultPromise;
@@ -739,19 +875,20 @@ describe("SessionManager", () => {
     await manager.disposeAll();
   });
 
-  it("protects recently detached sessions, counts closingProcesses toward capacity, and reclaims old detached sessions (R3-M3, H2)", async () => {
+  it("decides admission BEFORE evicting detached shells, awaits single victim exit, and preserves bystanders on rejection (R3-M3, R4-M5)", async () => {
     let clock = 1000;
     const harness = createMockPtyHarness({ autoExitOnKill: false });
     const manager = new SessionManager({
       spawner: harness.spawner,
       maxSessions: 2,
       minDetachedEvictionAgeMs: 30_000,
+      evictionWaitTimeoutMs: 40,
       detachedSessionTtlMs: Number.POSITIVE_INFINITY,
       now: () => clock,
     });
 
     // s1 created at t=1000 (detachedAt=1000), s2 attached
-    const s1 = manager.createSession({
+    const s1 = await manager.createSession({
       workspaceId: "ws-1",
       cwd: "/tmp",
       shell: "/bin/sh",
@@ -759,7 +896,7 @@ describe("SessionManager", () => {
       rows: 24,
     });
     clock += 1000;
-    const s2 = manager.createSession({
+    const s2 = await manager.createSession({
       workspaceId: "ws-1",
       cwd: "/tmp",
       shell: "/bin/sh",
@@ -776,7 +913,7 @@ describe("SessionManager", () => {
 
     // At t=10_000 (only 9s detached < 30s grace), s1 MUST be protected from eviction!
     clock = 10_000;
-    expect(() =>
+    await expect(
       manager.createSession({
         workspaceId: "ws-1",
         cwd: "/tmp",
@@ -784,36 +921,42 @@ describe("SessionManager", () => {
         cols: 80,
         rows: 24,
       }),
-    ).toThrow(/session limit reached/i);
+    ).rejects.toThrow(/session limit reached/i);
     expect(manager.getSession(s1.sessionId).exists).toBe(true);
+    expect(harness.spawned[0].kills).toEqual([]);
 
-    // Advance past 30s grace (t=35_000) -> s1 is now eligible and reclaimed cleanly!
+    // Advance past 30s grace (t=35_000): s1 is eligible, createSession closes s1 and AWAITS its exit!
     clock = 35_000;
-    const s3 = manager.createSession({
+    const createS3Promise = manager.createSession({
       workspaceId: "ws-1",
       cwd: "/tmp",
       shell: "/bin/sh",
       cols: 80,
       rows: 24,
     });
+    await flushMicrotasks();
+    // s1 was closed (SIGHUP) and createSession is waiting for its confirmed exit before spawning s3
     expect(manager.getSession(s1.sessionId).exists).toBe(false);
+    expect(manager.closingProcessCount).toBe(1);
+    expect(harness.spawned).toHaveLength(2);
+
+    // Confirm s1 exit -> slot opens -> s3 spawns cleanly!
+    harness.spawned[0].emitExit(0);
+    const s3 = await createS3Promise;
+    expect(manager.closingProcessCount).toBe(0);
     expect(manager.getSession(s2.sessionId).exists).toBe(true);
     expect(manager.getSession(s3.sessionId).exists).toBe(true);
-    // s1 is still closing (autoExitOnKill=false), so closingProcesses counts toward occupancy
-    expect(manager.closingProcessCount).toBe(1);
+    expect(harness.spawned).toHaveLength(3);
 
-    // While s1 is still closing, creating another session (even after closing s3) is blocked when closingProcesses fill capacity!
-    const ctrl3 = new AbortController();
-    const done3 = manager.subscribeOutput(s3.sessionId, {
-      fromOffset: 0,
-      signal: ctrl3.signal,
-      push: async () => {},
-    });
+    // R4-M5: If TWO old detached sessions exist and the first victim refuses to exit in time,
+    // createSession rejects cleanly WITHOUT evicting the second detached session!
+    ctrl2.abort();
+    await expect(done2).resolves.toBeUndefined();
+    clock = 100_000; // Both s2 (detached at 35_000) and s3 (detached at 35_000) are old enough
 
-    // Close s3 too (still unexited -> 2 closingProcesses + 1 active s2 = 3 occupied >= 2)
-    expect(manager.close(s3.sessionId)).toBe(true);
-    expect(manager.closingProcessCount).toBe(2);
-    expect(() =>
+    // s3 was created at t=35_000, s2 detached at t=35_000 -> oldestDetached is whichever comes first (s2).
+    // Neither exits on kill -> waits evictionWaitTimeoutMs (40ms) -> rejects without touching s3!
+    await expect(
       manager.createSession({
         workspaceId: "ws-1",
         cwd: "/tmp",
@@ -821,15 +964,84 @@ describe("SessionManager", () => {
         cols: 80,
         rows: 24,
       }),
-    ).toThrow(/session limit reached/i);
+    ).rejects.toThrow(/session limit reached/i);
+    expect(manager.closingProcessCount).toBe(1);
+    expect(manager.getSession(s3.sessionId).exists).toBe(true);
+    expect(harness.spawned[2].kills).toEqual([]);
 
-    // Once both closing PTYs confirm exit, capacity frees up cleanly
-    harness.spawned[0].emitExit(0);
-    harness.spawned[2].emitExit(0);
+    // R4-M5: When closingProcesses already fill capacity (2 hung processes >= maxSessions=2),
+    // a new create MUST reject immediately WITHOUT closing any remaining detached session!
+    // First create another hung closing process by attaching s4 via handover? No, close s3 after adding a 2nd closing.
+    // Let's test directly on a dedicated manager with maxSessions=2 where 2 closingProcesses + 1 detached would exist,
+    // or close nothing: with s2 still closing (1) + s3 active (1) = 2 occupied >= 2.
+    // Actually let's confirm s3 (detached old) is NOT evicted when closingProcesses already occupy 2 slots:
+    const guardHarness = createMockPtyHarness({ autoExitOnKill: false });
+    let guardClock = 1000;
+    const guardManager = new SessionManager({
+      spawner: guardHarness.spawner,
+      maxSessions: 2,
+      minDetachedEvictionAgeMs: 1000,
+      evictionWaitTimeoutMs: 40,
+      detachedSessionTtlMs: Number.POSITIVE_INFINITY,
+      now: () => guardClock,
+    });
+    const g1 = await guardManager.createSession({
+      workspaceId: "ws-g",
+      cwd: "/tmp",
+      shell: "/bin/sh",
+      cols: 80,
+      rows: 24,
+    });
+    const g2 = await guardManager.createSession({
+      workspaceId: "ws-g",
+      cwd: "/tmp",
+      shell: "/bin/sh",
+      cols: 80,
+      rows: 24,
+    });
+    // Use handover slot (+1) to create g3, then close g1 and g2 (both stay in closingProcesses = 2!)
+    const g3 = await guardManager.createSession({
+      workspaceId: "ws-g",
+      cwd: "/tmp",
+      shell: "/bin/sh",
+      cols: 80,
+      rows: 24,
+      replaceSessionId: g1.sessionId,
+    });
+    expect(guardManager.close(g1.sessionId)).toBe(true);
+    expect(guardManager.close(g2.sessionId)).toBe(true);
+    expect(guardManager.closingProcessCount).toBe(2);
+    guardClock = 50_000; // g3 is detached and old enough to evict, EXCEPT closingProcesses (2) >= maxSessions (2)!
+    await expect(
+      guardManager.createSession({
+        workspaceId: "ws-g",
+        cwd: "/tmp",
+        shell: "/bin/sh",
+        cols: 80,
+        rows: 24,
+      }),
+    ).rejects.toThrow(/session limit reached/i);
+    // g3 MUST remain completely untouched!
+    expect(guardManager.getSession(g3.sessionId).exists).toBe(true);
+    expect(guardHarness.spawned[2].kills).toEqual([]);
+
+    const guardDispose = guardManager.disposeAll(500);
+    guardHarness.spawned[0].emitExit(0);
+    guardHarness.spawned[1].emitExit(0);
+    guardHarness.spawned[2].emitExit(0);
+    expect(await guardDispose).toEqual({ closed: 3, timedOut: 0 });
+
+    // Confirm s2 exit on main manager -> frees slot -> fill back to maxSessions=2 and test +1 handover slot!
+    harness.spawned[1].emitExit(0);
     expect(manager.closingProcessCount).toBe(0);
 
-    // Fill back to maxSessions=2 with both actively attached
-    const s4 = manager.createSession({
+    const ctrl3 = new AbortController();
+    const done3 = manager.subscribeOutput(s3.sessionId, {
+      fromOffset: 0,
+      signal: ctrl3.signal,
+      push: async () => {},
+    });
+    const s4 = await manager.createSession({
       workspaceId: "ws-1",
       cwd: "/tmp",
       shell: "/bin/sh",
@@ -844,25 +1056,23 @@ describe("SessionManager", () => {
     });
 
     // Atomic handover with replaceSessionId succeeds via +1 temporary slot
-    const sReplacement = manager.createSession({
+    const sReplacement = await manager.createSession({
       workspaceId: "ws-1",
       cwd: "/tmp",
       shell: "/bin/sh",
       cols: 80,
       rows: 24,
-      replaceSessionId: s2.sessionId,
+      replaceSessionId: s3.sessionId,
     });
     expect(manager.sessionCount).toBe(3);
 
-    expect(manager.close(s2.sessionId)).toBe(true);
-    harness.spawned[1].emitExit(0);
+    expect(manager.close(s3.sessionId)).toBe(true);
+    harness.spawned[2].emitExit(0);
     expect(manager.sessionCount).toBe(2);
     expect(manager.getSession(sReplacement.sessionId).exists).toBe(true);
 
-    ctrl2.abort();
     ctrl3.abort();
     ctrl4.abort();
-    await expect(done2).resolves.toBeUndefined();
     await expect(done3).resolves.toBeUndefined();
     await expect(done4).resolves.toBeUndefined();
     const disposePromise = manager.disposeAll(500);
@@ -879,7 +1089,7 @@ describe("SessionManager", () => {
       detachedSessionTtlMs: 1000,
     });
 
-    const abandoned = manager.createSession({
+    const abandoned = await manager.createSession({
       workspaceId: "ws-lease",
       cwd: "/tmp",
       shell: "/bin/sh",
@@ -891,7 +1101,7 @@ describe("SessionManager", () => {
     vi.advanceTimersByTime(2);
     expect(manager.getSession(abandoned.sessionId).exists).toBe(false);
 
-    const active = manager.createSession({
+    const active = await manager.createSession({
       workspaceId: "ws-lease",
       cwd: "/tmp",
       shell: "/bin/sh",
@@ -941,21 +1151,21 @@ describe("SessionManager", () => {
       closeSigkillDelayMs: 400,
     });
 
-    const s1 = manager.createSession({
+    const s1 = await manager.createSession({
       workspaceId: "ws-1",
       cwd: "/tmp",
       shell: "/bin/sh",
       cols: 80,
       rows: 24,
     });
-    const s2 = manager.createSession({
+    const s2 = await manager.createSession({
       workspaceId: "ws-1",
       cwd: "/tmp",
       shell: "/bin/sh",
       cols: 80,
       rows: 24,
     });
-    const s3 = manager.createSession({
+    const s3 = await manager.createSession({
       workspaceId: "ws-1",
       cwd: "/tmp",
       shell: "/bin/sh",
@@ -985,6 +1195,7 @@ describe("SessionManager", () => {
       disposeState.resolved = true;
       return res;
     });
+    expect(manager.isDisposed).toBe(true);
 
     await flushMicrotasks();
     expect(manager.sessionCount).toBe(0);
@@ -1007,8 +1218,15 @@ describe("SessionManager", () => {
     expect(disposeState.resolved).toBe(true);
     expect(manager.closingProcessCount).toBe(0);
 
-    // Hung process that NEVER emits onExit -> disposeAll reports timedOut: 1 and keeps tracking it!
-    const hung = manager.createSession({
+    // Hung process that NEVER emits onExit (on fresh manager) -> disposeAll reports timedOut: 1 and keeps tracking it!
+    const hungHarness = createMockPtyHarness({ autoExitOnKill: false });
+    const hungManager = new SessionManager({
+      spawner: hungHarness.spawner,
+      detachedSessionTtlMs: Number.POSITIVE_INFINITY,
+      closeSigtermDelayMs: 500,
+      closeSigkillDelayMs: 400,
+    });
+    const hung = await hungManager.createSession({
       workspaceId: "ws-hung",
       cwd: "/tmp",
       shell: "/bin/sh",
@@ -1017,15 +1235,124 @@ describe("SessionManager", () => {
     });
     expect(hung.ready).toBe(true);
 
-    const hungDisposePromise = manager.disposeAll(600);
+    const hungDisposePromise = hungManager.disposeAll(600);
     vi.advanceTimersByTime(600);
     const hungResult = await hungDisposePromise;
     expect(hungResult).toEqual({ closed: 0, timedOut: 1 });
-    expect(manager.closingProcessCount).toBe(1);
+    expect(hungManager.closingProcessCount).toBe(1);
 
     // Only cleared when real onExit eventually fires
-    harness.spawned[3].emitExit(137);
-    expect(manager.closingProcessCount).toBe(0);
+    hungHarness.spawned[0].emitExit(137);
+    expect(hungManager.closingProcessCount).toBe(0);
+  });
+
+  it("blocks late creates synchronously on disposeAll() at spawn boundary and after waitReady() without leaking a PTY (R4-M4)", async () => {
+    // 1. Late create after synchronous disposeAll() invocation is rejected before spawner runs
+    const harness1 = createMockPtyHarness({ autoExitOnKill: true });
+    const manager1 = new SessionManager({
+      spawner: harness1.spawner,
+      detachedSessionTtlMs: Number.POSITIVE_INFINITY,
+    });
+    const dispose1 = manager1.disposeAll();
+    expect(manager1.isDisposed).toBe(true);
+    await expect(
+      manager1.createSession({
+        workspaceId: "ws-late",
+        cwd: "/tmp",
+        shell: "/bin/sh",
+        cols: 80,
+        rows: 24,
+      }),
+    ).rejects.toThrow(/shutting down/i);
+    await expect(
+      manager1.createSessionReady({
+        workspaceId: "ws-late",
+        cwd: "/tmp",
+        shell: "/bin/sh",
+        cols: 80,
+        rows: 24,
+      }),
+    ).rejects.toThrow(/shutting down/i);
+    expect(harness1.spawned).toHaveLength(0);
+    await dispose1;
+
+    // 2. disposeAll() racing while createSessionReady() is paused in waitReady():
+    //    rejects cleanly and terminates the PTY with zero leaked sessions!
+    let resolveReady!: () => void;
+    const readyGate = new Promise<void>((resolve) => {
+      resolveReady = resolve;
+    });
+    const harness2 = createMockPtyHarness({
+      autoExitOnKill: false,
+      waitReadyImpl: () => readyGate,
+    });
+    const manager2 = new SessionManager({
+      spawner: harness2.spawner,
+      detachedSessionTtlMs: Number.POSITIVE_INFINITY,
+    });
+
+    const pendingCreate = manager2.createSessionReady(
+      {
+        workspaceId: "ws-race",
+        cwd: "/tmp",
+        shell: "/bin/sh",
+        cols: 80,
+        rows: 24,
+      },
+      { earlyExitWindowMs: 50 },
+    );
+
+    await flushMicrotasks();
+    expect(harness2.spawned).toHaveLength(1);
+
+    const dispose2 = manager2.disposeAll(500);
+    expect(manager2.isDisposed).toBe(true);
+    expect(harness2.spawned[0].kills).toEqual(["SIGTERM"]);
+
+    // Now waitReady settles -> createSessionReady MUST reject and leave zero active sessions
+    resolveReady();
+    await expect(pendingCreate).rejects.toThrow(/shutting down/i);
+    expect(manager2.sessionCount).toBe(0);
+
+    harness2.spawned[0].emitExit(143);
+    expect(await dispose2).toEqual({ closed: 1, timedOut: 0 });
+    expect(manager2.closingProcessCount).toBe(0);
+
+    // 3. disposeAll() racing while createSession() is waiting for a single victim's exit
+    //    wakes up immediately, rejects, and NEVER invokes spawner for the late create!
+    let clock3 = 1000;
+    const harness3 = createMockPtyHarness({ autoExitOnKill: false });
+    const manager3 = new SessionManager({
+      spawner: harness3.spawner,
+      maxSessions: 1,
+      minDetachedEvictionAgeMs: 1000,
+      evictionWaitTimeoutMs: 5000,
+      detachedSessionTtlMs: Number.POSITIVE_INFINITY,
+      now: () => clock3,
+    });
+    await manager3.createSession({
+      workspaceId: "ws-v",
+      cwd: "/tmp",
+      shell: "/bin/sh",
+      cols: 80,
+      rows: 24,
+    });
+    clock3 = 50_000;
+    const waitingCreate = manager3.createSession({
+      workspaceId: "ws-v",
+      cwd: "/tmp",
+      shell: "/bin/sh",
+      cols: 80,
+      rows: 24,
+    });
+    await flushMicrotasks();
+    expect(harness3.spawned).toHaveLength(1);
+
+    const dispose3 = manager3.disposeAll(500);
+    await expect(waitingCreate).rejects.toThrow(/shutting down/i);
+    expect(harness3.spawned).toHaveLength(1); // Late create never spawned!
+    harness3.spawned[0].emitExit(143);
+    expect(await dispose3).toEqual({ closed: 1, timedOut: 0 });
   });
 });
 
@@ -1239,6 +1566,120 @@ describe("FontDiscoveryService", () => {
     await expect(service.readFontById(id, revision)).rejects.toThrow(/changed after discovery/i);
     expect(service.hasFontId(id)).toBe(false);
   });
+
+  it.skipIf(process.platform === "win32")(
+    "enforces descriptor-relative O_NOFOLLOW traversal on BOTH Linux /proc/self/fd and macOS python3 -I -S openat(dir_fd) against intermediate directory symlink swaps (R4-M6)",
+    async () => {
+      const verifyDirFdEngine = async (usePosixDirFdHelper: boolean | undefined) => {
+        const subRoot = await fs.mkdtemp(path.join(tmpRoot, "dirfd-case-"));
+        const caseFonts = path.join(subRoot, "fonts");
+        const caseOutside = path.join(subRoot, "outside");
+        const caseHome = path.join(subRoot, "home");
+        const nestedSub = path.join(caseFonts, "nested", "sub");
+        const customParent = path.join(caseHome, "Library", "Fonts", "custom-dir");
+
+        await fs.mkdir(nestedSub, { recursive: true });
+        await fs.mkdir(caseOutside, { recursive: true });
+        await fs.mkdir(customParent, { recursive: true });
+
+        const swapPayload = makeFakeFontBytes("ttf", "nested-swap-mono-payload");
+        const swapFontPath = path.join(nestedSub, "SwapMono.ttf");
+        await fs.writeFile(swapFontPath, swapPayload);
+
+        const outsideFontPath = path.join(caseOutside, "OutsideMono.ttf");
+        await fs.writeFile(outsideFontPath, makeFakeFontBytes("ttf", "outside-secret-font"));
+        await fs.symlink(caseOutside, path.join(caseFonts, "symlink-dir"));
+        await fs.symlink(outsideFontPath, path.join(caseFonts, "SymlinkFont.ttf"));
+
+        const customPayload = makeFakeFontBytes("otf", "custom-dirfd-otf-payload");
+        const customFontPath = path.join(customParent, "CustomSwapMono.otf");
+        await fs.writeFile(customFontPath, customPayload);
+
+        // Also place a FIFO in caseFonts to ensure dirfd scanner/inspector never blocks
+        const fifoPath = path.join(caseFonts, "DirFdFifo.ttf");
+        execFileSync("mkfifo", [fifoPath]);
+
+        const service = new FontDiscoveryService({
+          fontDirs: [caseFonts],
+          homeDir: caseHome,
+          scanCacheTtlMs: 0,
+          usePosixDirFdHelper,
+        });
+
+        // 1. Discover legitimate nested font while rejecting symlinks & FIFOs
+        const listed = await service.listFonts({ preferredFamily: "SwapMono" });
+        if (usePosixDirFdHelper === true || process.platform === "darwin") {
+          expect(service.lastTraversalMode).toBe("posix-python-dirfd");
+        } else if (process.platform === "linux") {
+          expect(service.lastTraversalMode).toBe("linux-proc-dirfd");
+        }
+        expect(listed).toHaveLength(1);
+        expect(listed[0].name).toBe("SwapMono");
+        expect(await service.validateCustomFontPath(fifoPath)).toBeNull();
+
+        // 2. Read succeeds before swap
+        const beforeBytes = await service.readFontById(listed[0].id, listed[0].revision);
+        expect(Array.from(beforeBytes)).toEqual(Array.from(swapPayload));
+
+        // 3. Intermediate directory symlink swap preserving the EXACT SAME (dev, ino, size, mtimeNs)!
+        const movedSub = path.join(caseOutside, "moved-sub");
+        await fs.rename(nestedSub, movedSub);
+        await fs.symlink(movedSub, nestedSub);
+
+        // readFontById MUST fail with parent-directory symlink rejection (O_DIRECTORY | O_NOFOLLOW)
+        // EVEN THOUGH the moved file retains identical (dev, ino, size, mtimeNs)!
+        await expect(service.readFontById(listed[0].id, listed[0].revision)).rejects.toThrow(
+          /symlink|rejected|accessible/i,
+        );
+        expect(service.hasFontId(listed[0].id)).toBe(false);
+
+        // Subsequent scan MUST also refuse to traverse the symlinked intermediate directory
+        service.invalidateCache();
+        const afterSwapList = await service.listFonts({ preferredFamily: "SwapMono" });
+        expect(afterSwapList.some((f) => f.name === "SwapMono")).toBe(false);
+
+        // 4. Custom font path also enforces component-by-component O_NOFOLLOW on readFontById
+        const customList = await service.listFonts({ customFontPath });
+        expect(customList[0]?.name).toBe("CustomSwapMono");
+        const customBytes = await service.readFontById(
+          customList[0].id,
+          customList[0].revision,
+        );
+        expect(Array.from(customBytes)).toEqual(Array.from(customPayload));
+
+        const movedCustomParent = path.join(caseOutside, "moved-custom-dir");
+        await fs.rename(customParent, movedCustomParent);
+        await fs.symlink(movedCustomParent, customParent);
+        await expect(
+          service.readFontById(customList[0].id, customList[0].revision),
+        ).rejects.toThrow(/symlink|rejected|accessible/i);
+        expect(service.hasFontId(customList[0].id)).toBe(false);
+
+        // 5. Verify maxScannedEntries cap under the dirfd engine
+        for (let i = 0; i < 4; i++) {
+          await fs.writeFile(
+            path.join(caseFonts, `Cap${i}Mono.ttf`),
+            makeFakeFontBytes("ttf", `cap-${i}`),
+          );
+        }
+        const capped = new FontDiscoveryService({
+          fontDirs: [caseFonts],
+          homeDir: caseHome,
+          maxScannedEntries: 2,
+          scanCacheTtlMs: 0,
+          usePosixDirFdHelper,
+        });
+        await capped.listFonts();
+        expect(capped.lastScannedEntryCount).toBe(2);
+      };
+
+      // Exercise the default platform engine (Linux /proc/self/fd on Ubuntu, Python openat on macOS)
+      await verifyDirFdEngine(undefined);
+      // ALWAYS exercise the macOS python3 -I -S openat(dir_fd) engine directly in CI (even on Ubuntu!)
+      await verifyDirFdEngine(true);
+    },
+    15000,
+  );
 });
 
 describe("pty-adapter", () => {
@@ -1295,7 +1736,7 @@ describe("pty-adapter", () => {
     ).toBe(4096);
   });
 
-  it("sanitizes tmux targets, checks hasTmuxSession, and migrates legacy auto-attach sessions (R2-H1, R2-L1)", async () => {
+  it("sanitizes tmux targets, checks ownership on hashed & legacy candidates, attaches strictly by $N ID, and creates without -A (R2-H1, R4-M7)", async () => {
     expect(sanitizeTmuxSessionName("paseo-main_1.0")).toBe("paseo-main_1.0");
     expect(sanitizeTmuxSessionName("foo; rm -rf /")).toBeNull();
     expect(sanitizeTmuxSessionName("valid\n")).toBeNull();
@@ -1312,95 +1753,193 @@ describe("pty-adapter", () => {
     const hashedB = buildAutoTmuxSessionName("paseo", "workspace:alpha");
     expect(hashedA).not.toBe(hashedB);
 
-    // Legacy migration requires exact @paseo_workspace_id ownership (R3-M7)
     const legacyName = buildLegacyAutoTmuxSessionName("paseo", "ws-one");
     const hashedName = buildAutoTmuxSessionName("paseo", "ws-one");
     expect(legacyName).toBe("paseo-ws-one");
     expect(hashedName).not.toBe(legacyName);
 
-    // No existing sessions -> uses new hashed name
-    expect(selectAutoTmuxSessionName("paseo", "ws-one", [])).toBe(hashedName);
+    // 1. No existing sessions -> create-only with hashedName
+    expect(selectAutoTmuxSession("paseo", "ws-one", [], {})).toEqual({
+      mode: "create",
+      sessionName: hashedName,
+    });
 
-    // Untagged legacy session MUST NOT be auto-adopted purely by name
+    // 2. Untagged or foreign legacy session MUST NOT be attached or retagged
     expect(
-      selectAutoTmuxSessionName(
+      selectAutoTmuxSession(
         "paseo",
         "ws-one",
         [{ id: "$0", name: legacyName, windows: 2, attached: false }],
-        null,
+        { $0: null },
       ),
-    ).toBe(hashedName);
-
-    // Legacy session tagged with a DIFFERENT workspaceId MUST NOT be adopted
+    ).toEqual({
+      mode: "create",
+      sessionName: hashedName,
+    });
     expect(
-      selectAutoTmuxSessionName(
+      selectAutoTmuxSession(
         "paseo",
         "ws-one",
         [{ id: "$0", name: legacyName, windows: 2, attached: false }],
-        "ws-other",
+        { $0: "ws-other" },
       ),
-    ).toBe(hashedName);
+    ).toEqual({
+      mode: "create",
+      sessionName: hashedName,
+    });
 
-    // Legacy session tagged with exact workspaceId IS adopted
+    // 3. Verified legacy session owned by exact workspaceId attaches strictly by immutable $0 ID
     expect(
-      selectAutoTmuxSessionName(
+      selectAutoTmuxSession(
         "paseo",
         "ws-one",
         [{ id: "$0", name: legacyName, windows: 2, attached: false }],
-        "ws-one",
+        { $0: "ws-one" },
       ),
-    ).toBe(legacyName);
+    ).toEqual({
+      mode: "attach",
+      sessionId: "$0",
+      sessionName: legacyName,
+    });
 
-    // Both hashed and legacy exist -> prefers new hashed session
+    // 4. R4-M7: Foreign/untagged session colliding on the HASHED name MUST NOT be attached or retagged;
+    //    instead picks a unique non-colliding suffixed name (`-2`, `-3`, ...) for create-only launch!
     expect(
-      selectAutoTmuxSessionName(
+      selectAutoTmuxSession(
+        "paseo",
+        "ws-one",
+        [{ id: "$1", name: hashedName, windows: 1, attached: false }],
+        { $1: null },
+      ),
+    ).toEqual({
+      mode: "create",
+      sessionName: `${hashedName}-2`,
+    });
+
+    expect(
+      selectAutoTmuxSession(
+        "paseo",
+        "ws-one",
+        [
+          { id: "$1", name: hashedName, windows: 1, attached: false },
+          { id: "$2", name: `${hashedName}-2`, windows: 1, attached: false },
+        ],
+        { $1: "ws-other", $2: null },
+      ),
+    ).toEqual({
+      mode: "create",
+      sessionName: `${hashedName}-3`,
+    });
+
+    // 5. Verified hashed (or suffixed hashed) session attaches strictly by its immutable $N ID
+    expect(
+      selectAutoTmuxSession(
         "paseo",
         "ws-one",
         [
           { id: "$0", name: legacyName, windows: 2, attached: false },
           { id: "$1", name: hashedName, windows: 1, attached: true },
         ],
-        "ws-one",
+        { $0: "ws-one", $1: "ws-one" },
       ),
-    ).toBe(hashedName);
+    ).toEqual({
+      mode: "attach",
+      sessionId: "$1",
+      sessionName: hashedName,
+    });
 
-    // resolveAutoTmuxSessionName queries tmux display-message for @paseo_workspace_id
-    const execMatchingTag: ExecCommandLike = vi.fn(async () => ({
+    expect(
+      selectAutoTmuxSession(
+        "paseo",
+        "ws-one",
+        [
+          { id: "$1", name: hashedName, windows: 1, attached: false },
+          { id: "$2", name: `${hashedName}-2`, windows: 1, attached: false },
+        ],
+        { $1: "ws-foreign", $2: "ws-one" },
+      ),
+    ).toEqual({
+      mode: "attach",
+      sessionId: "$2",
+      sessionName: `${hashedName}-2`,
+    });
+
+    // 6. resolveAutoTmuxSession queries @paseo_workspace_id on BOTH hashed AND legacy candidates
+    const execVerifiedHashed: ExecCommandLike = vi.fn(async (_cmd, args) => {
+      const target = args[3];
+      return { stdout: target === "$7" ? "ws-one\n" : "\n", stderr: "" };
+    });
+    expect(
+      await resolveAutoTmuxSession(
+        "paseo",
+        "ws-one",
+        "/workspace",
+        [{ id: "$7", name: hashedName, windows: 1, attached: false }],
+        { exec: execVerifiedHashed, tmuxBinary: "/usr/bin/tmux" },
+      ),
+    ).toEqual({
+      mode: "attach",
+      sessionId: "$7",
+      sessionName: hashedName,
+    });
+    expect(execVerifiedHashed).toHaveBeenCalledWith(
+      "/usr/bin/tmux",
+      ["display-message", "-p", "-t", "$7", `#{${PASEO_TMUX_WORKSPACE_OPTION}}`],
+      expect.objectContaining({ cwd: "/workspace", timeout: 3000 }),
+    );
+
+    const execForeignHashed: ExecCommandLike = vi.fn(async () => ({
+      stdout: "ws-other\n",
+      stderr: "",
+    }));
+    expect(
+      await resolveAutoTmuxSession(
+        "paseo",
+        "ws-one",
+        "/workspace",
+        [{ id: "$7", name: hashedName, windows: 1, attached: false }],
+        { exec: execForeignHashed, tmuxBinary: "/usr/bin/tmux" },
+      ),
+    ).toEqual({
+      mode: "create",
+      sessionName: `${hashedName}-2`,
+    });
+
+    const execVerifiedLegacy: ExecCommandLike = vi.fn(async () => ({
       stdout: "ws-one\n",
       stderr: "",
     }));
     expect(
-      await resolveAutoTmuxSessionName(
+      await resolveAutoTmuxSession(
         "paseo",
         "ws-one",
         "/workspace",
         [{ id: "$0", name: legacyName, windows: 1, attached: false }],
-        { exec: execMatchingTag, tmuxBinary: "/usr/bin/tmux" },
+        { exec: execVerifiedLegacy, tmuxBinary: "/usr/bin/tmux" },
       ),
-    ).toBe(legacyName);
-    expect(execMatchingTag).toHaveBeenCalledWith(
-      "/usr/bin/tmux",
-      ["display-message", "-p", "-t", "$0", `#{${PASEO_TMUX_WORKSPACE_OPTION}}`],
-      expect.objectContaining({ cwd: "/workspace", timeout: 3000 }),
-    );
+    ).toEqual({
+      mode: "attach",
+      sessionId: "$0",
+      sessionName: legacyName,
+    });
 
-    const execUntagged: ExecCommandLike = vi.fn(async () => ({ stdout: "\n", stderr: "" }));
+    // 7. buildAutoTmuxLaunchArgs: attach uses immutable $N without retagging; create omits -A!
     expect(
-      await resolveAutoTmuxSessionName(
-        "paseo",
+      buildAutoTmuxLaunchArgs(
+        { mode: "attach", sessionId: "$7", sessionName: hashedName },
         "ws-one",
-        "/workspace",
-        [{ id: "$0", name: legacyName, windows: 1, attached: false }],
-        { exec: execUntagged, tmuxBinary: "/usr/bin/tmux" },
       ),
-    ).toBe(hashedName);
+    ).toEqual(["attach-session", "-t", "$7"]);
 
-    // Auto-attach launch argv tags the tmux session atomically without shell interpolation
-    expect(buildAutoTmuxLaunchArgs(hashedName, "ws-one")).toEqual([
+    const createArgs = buildAutoTmuxLaunchArgs(
+      { mode: "create", sessionName: `${hashedName}-2` },
+      "ws-one",
+    );
+    expect(createArgs).not.toContain("-A");
+    expect(createArgs).toEqual([
       "new-session",
-      "-A",
       "-s",
-      hashedName,
+      `${hashedName}-2`,
       ";",
       "set-option",
       "-q",
@@ -1989,7 +2528,7 @@ describe("index.server.ts contribute()", () => {
         const statusEvents: SessionStatusEvent[] = [];
 
         const outputReturn = outputSubHandler(
-          { sessionId: sDirect.sessionId, fromOffset: 0 },
+          { sessionId: sDirect.sessionId, fromOffset: 0, mode: "reconstruct" },
           {
             paseo,
             push: async (raw) => {
@@ -2015,8 +2554,14 @@ describe("index.server.ts contribute()", () => {
 
         await flushMicrotasks();
         expect(statusEvents[0]?.type).toBe("connected");
-        // Always emits deterministic replay boundary frame
-        expect(receivedFrames.some((f) => f.isReplayEnd)).toBe(true);
+        // Always emits deterministic replay boundary frame with ordered ALIVE & PRIMARY_VIEWER flags
+        const boundary = receivedFrames.find((f) => f.isReplayEnd);
+        expect(boundary).toBeDefined();
+        expect(boundary?.isReplay).toBe(true);
+        expect(boundary?.isCatchup).toBe(false);
+        expect(boundary?.isSessionAlive).toBe(true);
+        expect(boundary?.isSessionExited).toBe(false);
+        expect(boundary?.isPrimaryViewer).toBe(true);
 
         expect(
           await writeHandler({ sessionId: sDirect.sessionId, data: "echo ok\n" }, { paseo }),
@@ -2071,6 +2616,11 @@ describe("index.server.ts contribute()", () => {
           exists: false,
         });
         expect(mock.unsubscribeSpy).toHaveBeenCalledTimes(1);
+
+        // R4-M4: createSessionRpc after cleanup() rejects synchronously at the disposal boundary
+        await expect(
+          createHandler({ workspaceId: "ws-direct", cols: 80, rows: 24 }, { paseo }),
+        ).rejects.toThrow(/shutting down/i);
       } catch (err) {
         await cleanup();
         throw err;
@@ -2078,4 +2628,49 @@ describe("index.server.ts contribute()", () => {
     },
     15000,
   );
+
+  it("rejects in-flight createSessionRpc when cleanup() runs mid-workspace-refresh without spawning a PTY (R4-M4)", async () => {
+    const mock = createMockServerHarness({
+      ...DEFAULT_GHOSTTY_SETTINGS,
+      defaultShell: "/bin/sh",
+    });
+    const cleanup = contribute(mock.server);
+
+    let resolveRefresh!: () => void;
+    const refreshGate = new Promise<void>((resolve) => {
+      resolveRefresh = resolve;
+    });
+    const slowPaseo = {
+      workspaces: {
+        ref() {
+          return {
+            async refresh() {
+              await refreshGate;
+              return { workspaceDirectory: tmpDir, projectRootPath: tmpDir };
+            },
+          };
+        },
+      },
+    } as unknown as PluginHandlerContext["paseo"];
+
+    const createHandler = mock.rpcHandlers.get(createSessionRpc.name)!;
+    const listHandler = mock.rpcHandlers.get(listSessionsRpc.name)!;
+
+    const pendingCreate = createHandler(
+      { workspaceId: "ws-slow", cols: 80, rows: 24 },
+      { paseo: slowPaseo },
+    );
+
+    // Invoke cleanup() while createSessionRpc is suspended on workspace.refresh()
+    const cleanupPromise = cleanup();
+    resolveRefresh();
+
+    await expect(pendingCreate).rejects.toThrow(/shutting down/i);
+    await cleanupPromise;
+
+    const listed = (await listHandler({}, { paseo: slowPaseo })) as {
+      sessions: unknown[];
+    };
+    expect(listed.sessions).toEqual([]);
+  });
 });

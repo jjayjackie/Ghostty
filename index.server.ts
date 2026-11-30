@@ -26,7 +26,7 @@ import {
   buildTmuxControlEnv,
   hasTmuxSession,
   listTmuxSessions,
-  resolveAutoTmuxSessionName,
+  resolveAutoTmuxSession,
   resolveShell,
   resolveTmuxBinary,
   sanitizeTmuxAttachTarget,
@@ -106,11 +106,20 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
     return currentSettings;
   }
 
+  function assertNotDisposed(): void {
+    if (sessionManager.isDisposed) {
+      throw new Error("Plugin is shutting down");
+    }
+  }
+
   server.handle(createSessionRpc, async (input, { paseo }) => {
+    assertNotDisposed();
+
     const [cwd, settings] = await Promise.all([
       resolveWorkspaceCwd(paseo, input.workspaceId),
       readCurrentSettings(),
     ]);
+    assertNotDisposed();
 
     const maxReplayBytes = scrollbackMbToReplayBytes(settings.scrollbackMb);
     const requestedAttachTarget = input.tmuxAttachTarget;
@@ -133,6 +142,7 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
         throw new Error("tmux is not installed or could not be found on PATH");
       }
       const exists = await hasTmuxSession(sanitizedTarget, cwd, { tmuxBinary });
+      assertNotDisposed();
       if (!exists) {
         throw new Error(
           `Failed to attach tmux session ${sanitizedTarget}: session not found`,
@@ -147,17 +157,19 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
       const tmuxBinary = resolveTmuxBinary();
       if (tmuxBinary) {
         const listed = await listTmuxSessions(cwd, { tmuxBinary });
-        const autoSession = await resolveAutoTmuxSessionName(
+        assertNotDisposed();
+        const autoAction = await resolveAutoTmuxSession(
           settings.tmuxSessionPrefix,
           input.workspaceId,
           cwd,
           listed.sessions,
           { tmuxBinary },
         );
+        assertNotDisposed();
         shell = tmuxBinary;
-        args = buildAutoTmuxLaunchArgs(autoSession, input.workspaceId);
+        args = buildAutoTmuxLaunchArgs(autoAction, input.workspaceId);
         env = buildTmuxControlEnv();
-        tmuxSession = autoSession;
+        tmuxSession = autoAction.sessionName;
         earlyExitWindowMs = 120;
       } else {
         shell = resolveShell(settings.defaultShell);
@@ -169,6 +181,8 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
       args = getInteractiveShellArgs(shell);
       env = buildPtyEnv();
     }
+
+    assertNotDisposed();
 
     return sessionManager.createSessionReady(
       {
@@ -222,6 +236,7 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
   server.handle(sessionOutputSub, (input, { push, signal }) => {
     return sessionManager.subscribeOutput(input.sessionId, {
       fromOffset: input.fromOffset,
+      mode: input.mode,
       push,
       signal,
     });
@@ -255,10 +270,13 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
   });
 
   return async () => {
+    // R4-M4: Initiate disposeAll() synchronously BEFORE awaiting unsubscribeSettings()
+    // so `sessionManager.isDisposed` immediately blocks any concurrent `createSessionRpc`.
+    const disposePromise = sessionManager.disposeAll();
     try {
       await unsubscribeSettings();
     } finally {
-      await sessionManager.disposeAll();
+      await disposePromise;
     }
   };
 }

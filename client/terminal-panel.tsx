@@ -15,6 +15,7 @@ import {
   GhosttyTabStateSchema,
   closeSessionRpc,
   createSessionRpc,
+  formatStreamRecoveryError,
   getSessionRpc,
   ghosttySettings,
   listFontsRpc,
@@ -31,6 +32,7 @@ import {
   type PtyBackend,
   type SessionStatusEvent,
   type StreamRecoveryError,
+  type StreamSubscribeMode,
   type TmuxSessionInfo,
 } from "../shared/contracts";
 import { decodeStreamFrame, reconcileStreamFrame } from "../shared/stream-frame";
@@ -76,6 +78,17 @@ interface ProvisionalHandoverTarget {
   readonly tmuxName?: string;
 }
 
+interface PendingHandoverFlush {
+  readonly sessionId: string;
+  readonly shell: string;
+  readonly cols: number;
+  readonly rows: number;
+  readonly frames: readonly StagedHandoverFrame[];
+  readonly appliedOffset: number;
+  readonly overflowed: boolean;
+  readonly isPrimaryViewer: boolean;
+}
+
 interface CachedFontEntry {
   readonly data: Uint8Array;
   readonly name: string;
@@ -87,10 +100,11 @@ export interface StagedHandoverFrame {
   readonly isReplay: boolean;
   readonly isCatchup: boolean;
   readonly isReplayEnd: boolean;
+  readonly isPrimaryViewer: boolean;
 }
 
 export interface StagedHandoverPushResult {
-  readonly kind: "invalid" | "duplicate" | "staged" | "gap";
+  readonly kind: "invalid" | "duplicate" | "staged" | "gap" | "exited";
   readonly canCommit: boolean;
   readonly overflowed: boolean;
 }
@@ -100,6 +114,7 @@ export interface StagedHandoverDrainResult {
   readonly appliedOffset: number;
   readonly overflowed: boolean;
   readonly totalBytes: number;
+  readonly isPrimaryViewer: boolean;
 }
 
 export interface StagedHandoverBuffer {
@@ -116,7 +131,8 @@ export type ResyncDecision =
   | { readonly action: "recover"; readonly recovery: StreamRecoveryError };
 
 export interface ResyncTracker {
-  recordProgress(newAppliedOffset: number): boolean;
+  recordProgress(newAppliedOffset: number, deliveredBytes?: number): boolean;
+  setRequestedOffset(nextOffset: number): void;
   evaluateRecovery(
     sessionId: string,
     subNonce: number,
@@ -127,6 +143,7 @@ export interface ResyncTracker {
 }
 
 export const MAX_STAGED_HANDOVER_BYTES = 512 * 1024;
+export const HANDOVER_TIMEOUT_MS = 10_000;
 
 const MAX_FONT_CACHE_BYTES = 32 * 1024 * 1024;
 const FONT_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -134,9 +151,22 @@ const MAX_CONSECUTIVE_RESYNC_ATTEMPTS = 5;
 const INPUT_ERROR_TOAST_COOLDOWN_MS = 3000;
 
 /**
- * R3-H1: Bounded staging buffer for provisional handover subscriptions.
+ * R4-M1: Pure reply-suppression decision combining local renderer
+ * reconstruction state with server-assigned primary-viewer ownership.
+ */
+export function computeSuppressReplies(
+  isReconstructing: boolean,
+  isPrimaryViewer: boolean,
+): boolean {
+  return isReconstructing || !isPrimaryViewer;
+}
+
+/**
+ * R3-H1 + R4-H1: Bounded staging buffer for provisional handover subscriptions.
  * Holds incoming GTF\x01 frames off-screen without touching the active terminal
- * until BOTH live subscription status AND STREAM_FLAG_REPLAY_END are observed.
+ * until BOTH live subscription status AND an ordered
+ * STREAM_FLAG_REPLAY_END | STREAM_FLAG_SESSION_ALIVE boundary (with
+ * isSessionExited === false) are observed on the same output stream.
  */
 export function createStagedHandoverBuffer(
   maxBytes: number = MAX_STAGED_HANDOVER_BYTES,
@@ -149,10 +179,12 @@ export function createStagedHandoverBuffer(
       ? initialOffset
       : 0;
   let isLive = false;
-  let replayEndReceived = false;
+  let replayEndAlive = false;
+  let sessionExited = false;
   let overflowed = false;
+  let lastPrimaryViewer = false;
 
-  const canCommit = (): boolean => isLive && replayEndReceived;
+  const canCommit = (): boolean => isLive && replayEndAlive && !sessionExited;
 
   return {
     markLive(): boolean {
@@ -160,6 +192,10 @@ export function createStagedHandoverBuffer(
       return canCommit();
     },
     pushRawFrame(rawChunk: Uint8Array): StagedHandoverPushResult {
+      if (sessionExited) {
+        return { kind: "exited", canCommit: false, overflowed };
+      }
+
       const frame = decodeStreamFrame(rawChunk);
       if (!frame) {
         return { kind: "invalid", canCommit: canCommit(), overflowed };
@@ -174,8 +210,19 @@ export function createStagedHandoverBuffer(
       }
 
       appliedOffset = reconciled.nextOffset;
-      if (reconciled.isReplayEnd) {
-        replayEndReceived = true;
+      lastPrimaryViewer = reconciled.isPrimaryViewer;
+
+      if (
+        reconciled.isSessionExited ||
+        (reconciled.isReplayEnd && !reconciled.isSessionAlive)
+      ) {
+        sessionExited = true;
+        replayEndAlive = false;
+        return { kind: "exited", canCommit: false, overflowed };
+      }
+
+      if (reconciled.isReplayEnd && reconciled.isSessionAlive) {
+        replayEndAlive = true;
       }
 
       if (reconciled.bytes.byteLength > 0) {
@@ -184,7 +231,10 @@ export function createStagedHandoverBuffer(
           frames.length = 0;
           totalBytes = 0;
         } else {
-          while (totalBytes + reconciled.bytes.byteLength > maxBytes && frames.length > 0) {
+          while (
+            totalBytes + reconciled.bytes.byteLength > maxBytes &&
+            frames.length > 0
+          ) {
             overflowed = true;
             const dropped = frames.shift();
             if (dropped) {
@@ -196,6 +246,7 @@ export function createStagedHandoverBuffer(
             isReplay: reconciled.isReplay,
             isCatchup: reconciled.isCatchup,
             isReplayEnd: reconciled.isReplayEnd,
+            isPrimaryViewer: reconciled.isPrimaryViewer,
           });
           totalBytes += reconciled.bytes.byteLength;
         }
@@ -211,6 +262,7 @@ export function createStagedHandoverBuffer(
         appliedOffset,
         overflowed,
         totalBytes,
+        isPrimaryViewer: lastPrimaryViewer,
       };
       totalBytes = 0;
       return snapshot;
@@ -219,11 +271,13 @@ export function createStagedHandoverBuffer(
 }
 
 /**
- * R3-M2: Per-nonce overflow/gap recovery tracker.
+ * R3-M2 + R4-M3: Per-nonce overflow/gap recovery tracker.
  * Includes subNonce in deduplication keys so repeated overflows at the same
- * byte offset across new subscription nonces are never silently dropped, resets
- * retry count whenever > 0 forward bytes are applied, and signals exhaustion
- * cleanly so the UI leaves Resyncing state.
+ * byte offset across new subscription nonces are never silently dropped,
+ * separates requested offset advancement (setRequestedOffset, which preserves
+ * attempts) from actual delivered byte progress (recordProgress, which resets
+ * attempts only on > 0 forward payload bytes), and signals exhaustion cleanly
+ * so the UI leaves Resyncing state.
  */
 export function createResyncTracker(
   maxAttempts: number = MAX_CONSECUTIVE_RESYNC_ATTEMPTS,
@@ -233,7 +287,10 @@ export function createResyncTracker(
   let lastProgressOffset = 0;
 
   return {
-    recordProgress(newAppliedOffset: number): boolean {
+    recordProgress(newAppliedOffset: number, deliveredBytes?: number): boolean {
+      if (deliveredBytes !== undefined && deliveredBytes <= 0) {
+        return false;
+      }
       if (newAppliedOffset > lastProgressOffset) {
         lastProgressOffset = newAppliedOffset;
         attempts = 0;
@@ -241,6 +298,11 @@ export function createResyncTracker(
         return true;
       }
       return false;
+    },
+    setRequestedOffset(nextOffset: number): void {
+      if (Number.isSafeInteger(nextOffset) && nextOffset >= 0) {
+        lastProgressOffset = nextOffset;
+      }
     },
     evaluateRecovery(
       sessionId: string,
@@ -431,6 +493,7 @@ interface GhosttySessionSubscriberProps {
   readonly sessionGen: number;
   readonly subNonce: number;
   readonly fromOffset: number;
+  readonly mode: StreamSubscribeMode;
   readonly onOutput: (
     sessionId: string,
     sessionGen: number,
@@ -466,6 +529,7 @@ function GhosttySessionSubscriber({
   sessionGen,
   subNonce,
   fromOffset,
+  mode,
   onOutput,
   onStatus,
   onOutputSubscriptionError,
@@ -473,8 +537,8 @@ function GhosttySessionSubscriber({
   onStatusSubscriptionError,
 }: GhosttySessionSubscriberProps) {
   const outputInput = useMemo(
-    () => ({ sessionId, fromOffset }),
-    [sessionId, fromOffset],
+    () => ({ sessionId, fromOffset, mode }),
+    [sessionId, fromOffset, mode],
   );
   const statusInput = useMemo(() => ({ sessionId }), [sessionId]);
 
@@ -563,7 +627,7 @@ function ProvisionalSessionSubscriber({
   onClosed,
 }: ProvisionalSessionSubscriberProps) {
   const outputInput = useMemo(
-    () => ({ sessionId, fromOffset }),
+    () => ({ sessionId, fromOffset, mode: "reconstruct" as const }),
     [fromOffset, sessionId],
   );
   const statusInput = useMemo(() => ({ sessionId }), [sessionId]);
@@ -720,15 +784,20 @@ export function GhosttyTerminalPanel({
     createResyncTracker(MAX_CONSECUTIVE_RESYNC_ATTEMPTS),
   );
   const isResyncingRef = useRef<boolean>(false);
+  const isReconstructingRef = useRef<boolean>(true);
+  const isPrimaryViewerRef = useRef<boolean>(false);
   const lastInputErrorToastAtRef = useRef<number>(0);
 
   const handoverIdRef = useRef<number>(0);
   const provisionalTargetRef = useRef<ProvisionalHandoverTarget | null>(null);
   const provisionalBufferRef = useRef<StagedHandoverBuffer | null>(null);
+  const pendingHandoverFlushRef = useRef<PendingHandoverFlush | null>(null);
 
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [activeSessionGen, setActiveSessionGen] = useState<number>(0);
   const [streamFromOffset, setStreamFromOffset] = useState<number>(0);
+  const [streamMode, setStreamMode] =
+    useState<StreamSubscribeMode>("reconstruct");
   const [resubscribeNonce, setResubscribeNonce] = useState<number>(0);
   const [provisionalTarget, setProvisionalTarget] =
     useState<ProvisionalHandoverTarget | null>(null);
@@ -798,6 +867,9 @@ export function GhosttyTerminalPanel({
     [closeSession, t, toast],
   );
 
+  const abortProvisionalHandoverRef = useRef(abortProvisionalHandover);
+  abortProvisionalHandoverRef.current = abortProvisionalHandover;
+
   const cancelActiveProvisionalHandover = useCallback(() => {
     const target = provisionalTargetRef.current;
     if (target) {
@@ -805,10 +877,32 @@ export function GhosttyTerminalPanel({
     }
   }, [abortProvisionalHandover]);
 
+  /**
+   * R4-H1: Explicit handover deadline timer so a stalled provisional session
+   * aborts cleanly, closes only the provisional PTY, and leaves the active
+   * terminal untouched.
+   */
+  useEffect(() => {
+    if (!provisionalTarget) {
+      return;
+    }
+    const { handoverId } = provisionalTarget;
+    const timer = setTimeout(() => {
+      abortProvisionalHandoverRef.current(
+        handoverId,
+        "Timed out waiting for replacement session",
+      );
+    }, HANDOVER_TIMEOUT_MS);
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [provisionalTarget]);
+
   useEffect(() => {
     return () => {
       bootstrapAttemptRef.current += 1;
       fontRequestGenRef.current += 1;
+      pendingHandoverFlushRef.current = null;
       const pending = provisionalTargetRef.current;
       provisionalTargetRef.current = null;
       provisionalBufferRef.current = null;
@@ -909,9 +1003,11 @@ export function GhosttyTerminalPanel({
   );
 
   /**
-   * R3-M2 + R2-H3: Per-nonce overflow/gap recovery.
+   * R3-M2 + R2-H3 + R4-M1 + R4-M3: Per-nonce overflow/gap recovery.
    * - Overflow resumes cleanly at appliedOffsetRef.current without resetting the emulator.
-   * - Confirmed gap resets the emulator, jumps to startOffset, and shows historyGap.
+   * - Confirmed gap resets the emulator, jumps to startOffset via setRequestedOffset
+   *   (without resetting retry attempts until real payload bytes arrive), marks
+   *   local reconstruction active, and shows historyGap.
    * - Exhausting max retries without byte progress clears Resyncing and shows error + manual Retry.
    */
   const triggerStreamRecovery = useCallback(
@@ -947,13 +1043,19 @@ export function GhosttyTerminalPanel({
       setResyncExhausted(false);
 
       if (decision.recovery.kind === "offset_gap") {
+        terminalRef.current?.setAllowAutoReplies(false);
         terminalRef.current?.resetForReplay();
         appliedOffsetRef.current = decision.recovery.nextOffset;
-        resyncTrackerRef.current.recordProgress(decision.recovery.nextOffset);
+        resyncTrackerRef.current.setRequestedOffset(
+          decision.recovery.nextOffset,
+        );
+        isReconstructingRef.current = true;
         setHistoryGapNotice(true);
         setStreamFromOffset(decision.recovery.nextOffset);
+        setStreamMode("reconstruct");
       } else {
         setStreamFromOffset(appliedOffsetRef.current);
+        setStreamMode(isReconstructingRef.current ? "reconstruct" : "continue");
       }
 
       bumpSubNonce();
@@ -974,6 +1076,7 @@ export function GhosttyTerminalPanel({
     setStatusMessage(null);
     setConnectionStatus("connected");
     setStreamFromOffset(appliedOffsetRef.current);
+    setStreamMode(isReconstructingRef.current ? "reconstruct" : "continue");
     bumpSubNonce();
   }, [bumpSubNonce]);
 
@@ -997,6 +1100,8 @@ export function GhosttyTerminalPanel({
 
         appliedOffsetRef.current = startOffset;
         resyncTrackerRef.current.reset(startOffset);
+        isReconstructingRef.current = true;
+        terminalRef.current?.setAllowAutoReplies(false);
         terminalRef.current?.resetDecoder();
 
         if (info.exists && info.alive) {
@@ -1008,6 +1113,7 @@ export function GhosttyTerminalPanel({
         }
 
         setStreamFromOffset(startOffset);
+        setStreamMode("reconstruct");
         bumpSubNonce();
         setSuspendingForReload(false);
       } catch {
@@ -1019,8 +1125,11 @@ export function GhosttyTerminalPanel({
         }
         appliedOffsetRef.current = 0;
         resyncTrackerRef.current.reset(0);
+        isReconstructingRef.current = true;
+        terminalRef.current?.setAllowAutoReplies(false);
         terminalRef.current?.resetDecoder();
         setStreamFromOffset(0);
+        setStreamMode("reconstruct");
         bumpSubNonce();
         setSuspendingForReload(false);
       }
@@ -1058,10 +1167,13 @@ export function GhosttyTerminalPanel({
               activeSessionIdRef.current = savedSessionId;
               appliedOffsetRef.current = startOffset;
               resyncTrackerRef.current.reset(startOffset);
+              isReconstructingRef.current = true;
+              terminalRef.current?.setAllowAutoReplies(false);
               terminalRef.current?.resetDecoder();
 
               setActiveSessionGen(nextGen);
               setStreamFromOffset(startOffset);
+              setStreamMode("reconstruct");
               bumpSubNonce();
               setActiveSessionId(savedSessionId);
               setSuspendingForReload(false);
@@ -1122,10 +1234,13 @@ export function GhosttyTerminalPanel({
         };
         appliedOffsetRef.current = created.streamOffset;
         resyncTrackerRef.current.reset(created.streamOffset);
+        isReconstructingRef.current = true;
+        terminalRef.current?.setAllowAutoReplies(false);
         terminalRef.current?.resetDecoder();
 
         setActiveSessionGen(nextGen);
         setStreamFromOffset(created.streamOffset);
+        setStreamMode("reconstruct");
         bumpSubNonce();
         setActiveSessionId(created.sessionId);
         setSuspendingForReload(false);
@@ -1177,6 +1292,69 @@ export function GhosttyTerminalPanel({
         return;
       }
 
+      const pendingHandover = pendingHandoverFlushRef.current;
+      if (
+        pendingHandover &&
+        pendingHandover.sessionId === activeSessionIdRef.current
+      ) {
+        pendingHandoverFlushRef.current = null;
+        const cols = clampInt(info.cols, 10, 500);
+        const rows = clampInt(info.rows, 4, 200);
+        gridSizeRef.current = { cols, rows };
+        setGridSize({ cols, rows });
+
+        if (pendingHandover.overflowed) {
+          isReconstructingRef.current = true;
+          setStreamMode("reconstruct");
+          void reattachActiveSessionAfterReload(
+            pendingHandover.sessionId,
+            info,
+          );
+          return;
+        }
+
+        terminalRef.current?.resetDecoder();
+        terminalRef.current?.setAllowAutoReplies(false);
+        terminalRef.current?.notifyConnected(pendingHandover.shell);
+
+        for (const frame of pendingHandover.frames) {
+          terminalRef.current?.feedFrame(frame.bytes, {
+            suppressReplies: true,
+            isReplay: frame.isReplay,
+            isCatchup: frame.isCatchup,
+            isReplayEnd: frame.isReplayEnd,
+          });
+        }
+
+        appliedOffsetRef.current = pendingHandover.appliedOffset;
+        resyncTrackerRef.current.reset(pendingHandover.appliedOffset);
+        isReconstructingRef.current = false;
+        isPrimaryViewerRef.current = pendingHandover.isPrimaryViewer;
+        terminalRef.current?.setAllowAutoReplies(
+          pendingHandover.isPrimaryViewer,
+        );
+
+        if (pendingHandover.cols !== cols || pendingHandover.rows !== rows) {
+          lastSentSizeRef.current = {
+            sessionId: pendingHandover.sessionId,
+            cols,
+            rows,
+          };
+          void resizeSession({
+            sessionId: pendingHandover.sessionId,
+            cols,
+            rows,
+          }).catch(() => undefined);
+        }
+
+        setStreamFromOffset(pendingHandover.appliedOffset);
+        setStreamMode("continue");
+        bumpSubNonce();
+        setSuspendingForReload(false);
+        terminalRef.current?.focus();
+        return;
+      }
+
       const existingActiveId = activeSessionIdRef.current;
       if (existingActiveId) {
         void reattachActiveSessionAfterReload(existingActiveId, info);
@@ -1185,7 +1363,12 @@ export function GhosttyTerminalPanel({
 
       void bootstrapSession(info);
     },
-    [bootstrapSession, reattachActiveSessionAfterReload],
+    [
+      bootstrapSession,
+      bumpSubNonce,
+      reattachActiveSessionAfterReload,
+      resizeSession,
+    ],
   );
 
   const handleSendInput = useCallback(
@@ -1245,8 +1428,12 @@ export function GhosttyTerminalPanel({
   );
 
   /**
-   * R3-H1: Atomic commit of a verified provisional session once BOTH
-   * status === "live" AND STREAM_FLAG_REPLAY_END are received off-screen.
+   * R3-H1 + R4-H1 + R4-M2: Atomic commit of a verified provisional session once
+   * BOTH status === "live" AND STREAM_FLAG_REPLAY_END | STREAM_FLAG_SESSION_ALIVE
+   * are received off-screen. Remounts a brand-new pristine Restty instance
+   * (zero leaked alt-screen / mouse-tracking / bracketed-paste modes), flushes
+   * staged frames cleanly into the fresh instance, then attaches steady-state
+   * "continue" streaming from the staged offset while closing the old PTY.
    */
   const commitProvisionalHandover = useCallback(
     (handoverId: number) => {
@@ -1263,9 +1450,6 @@ export function GhosttyTerminalPanel({
       provisionalBufferRef.current = null;
       setProvisionalTarget(null);
 
-      terminalRef.current?.resetDecoder();
-      terminalRef.current?.clearScreen();
-
       const nextGen = ++sessionGenRef.current;
       activeSessionIdRef.current = target.sessionId;
       lastSentSizeRef.current = {
@@ -1278,17 +1462,25 @@ export function GhosttyTerminalPanel({
       appliedOffsetRef.current = nextOffset;
       resyncTrackerRef.current.reset(nextOffset);
       isResyncingRef.current = false;
+      isReconstructingRef.current = true;
+      isPrimaryViewerRef.current = staged.isPrimaryViewer;
 
-      if (!staged.overflowed) {
-        for (const frame of staged.frames) {
-          terminalRef.current?.feedFrame(frame.bytes, {
-            isReplay: frame.isReplay,
-            isCatchup: frame.isCatchup,
-            isReplayEnd: frame.isReplayEnd,
-          });
-        }
-      }
+      pendingHandoverFlushRef.current = {
+        sessionId: target.sessionId,
+        shell: target.shell,
+        cols: target.cols,
+        rows: target.rows,
+        frames: staged.overflowed ? [] : staged.frames,
+        appliedOffset: nextOffset,
+        overflowed: staged.overflowed,
+        isPrimaryViewer: staged.isPrimaryViewer,
+      };
 
+      rendererReadyRef.current = false;
+      setRendererReady(false);
+      setSuspendingForReload(true);
+      setRendererError(null);
+      setGpuBackend("");
       setIsResyncing(false);
       setResyncExhausted(false);
       setHistoryGapNotice(false);
@@ -1297,7 +1489,7 @@ export function GhosttyTerminalPanel({
       setStatusMessage(null);
       setActiveSessionGen(nextGen);
       setStreamFromOffset(nextOffset);
-      bumpSubNonce();
+      setStreamMode(staged.overflowed ? "reconstruct" : "continue");
       setActiveSessionId(target.sessionId);
       setConnectionStatus("connected");
       setShellLabel(basenameFromPath(target.shell));
@@ -1310,8 +1502,7 @@ export function GhosttyTerminalPanel({
         ...tabStateRef.current,
         sessionId: target.sessionId,
       });
-      terminalRef.current?.notifyConnected(target.shell);
-      terminalRef.current?.focus();
+      setRendererEpoch((n) => n + 1);
 
       if (previousSessionId && previousSessionId !== target.sessionId) {
         void closeSession({ sessionId: previousSessionId }).catch(
@@ -1327,7 +1518,7 @@ export function GhosttyTerminalPanel({
         toast.show(t("status.restarted"), { variant: "info" });
       }
     },
-    [bumpSubNonce, closeSession, setTabState, t, tab, toast],
+    [closeSession, setTabState, t, tab, toast],
   );
 
   const handleProvisionalLive = useCallback(
@@ -1354,6 +1545,13 @@ export function GhosttyTerminalPanel({
       const res = buffer.pushRawFrame(rawChunk);
       if (res.kind === "gap") {
         abortProvisionalHandover(handoverId, "Stream gap during startup");
+        return;
+      }
+      if (res.kind === "exited") {
+        abortProvisionalHandover(
+          handoverId,
+          "Replacement session exited before becoming ready",
+        );
         return;
       }
       if (res.canCommit) {
@@ -1399,10 +1597,13 @@ export function GhosttyTerminalPanel({
   );
 
   /**
-   * R2-H2 + R3-M1 + R3-M2: Decode GTF\x01 framed binary chunks, guard against
-   * stale session/subscription generations, deduplicate overlapping bytes,
-   * reset resync retry counter strictly on > 0 byte progress, and propagate
-   * isReplay / isCatchup / isReplayEnd deterministically to restty.
+   * R2-H2 + R3-M1 + R3-M2 + R4-M1 + R4-M3: Decode GTF\x01 framed binary chunks,
+   * guard against stale session/subscription generations, deduplicate overlapping
+   * bytes, route detected gaps through bounded triggerStreamRecovery, reset
+   * resync retry counter strictly on > 0 delivered payload bytes, track
+   * server-designated primary-viewer ownership (including 0-byte promotion
+   * frames), and derive reply suppression from local reconstruction state +
+   * primary-viewer ownership.
    */
   const handleOutputChunk = useCallback(
     (
@@ -1430,32 +1631,66 @@ export function GhosttyTerminalPanel({
       }
 
       if (reconciled.kind === "gap") {
-        terminalRef.current?.resetForReplay();
-        appliedOffsetRef.current = reconciled.actualOffset;
-        resyncTrackerRef.current.recordProgress(reconciled.actualOffset);
-        setHistoryGapNotice(true);
-        setStreamFromOffset(reconciled.actualOffset);
-        bumpSubNonce();
+        triggerStreamRecovery(
+          sessionId,
+          subNonce,
+          formatStreamRecoveryError("offset_gap", reconciled.actualOffset),
+        );
         return;
       }
 
       appliedOffsetRef.current = reconciled.nextOffset;
-      if (resyncTrackerRef.current.recordProgress(reconciled.nextOffset)) {
+      isPrimaryViewerRef.current = reconciled.isPrimaryViewer;
+
+      if (
+        reconciled.bytes.byteLength > 0 &&
+        resyncTrackerRef.current.recordProgress(
+          reconciled.nextOffset,
+          reconciled.bytes.byteLength,
+        )
+      ) {
         setResyncExhausted(false);
       }
 
-      if (isResyncingRef.current) {
+      if (
+        isResyncingRef.current &&
+        (reconciled.bytes.byteLength > 0 || reconciled.isReplayEnd)
+      ) {
         isResyncingRef.current = false;
         setIsResyncing(false);
       }
 
+      const suppressReplies = computeSuppressReplies(
+        isReconstructingRef.current,
+        reconciled.isPrimaryViewer,
+      );
+      terminalRef.current?.setAllowAutoReplies(!suppressReplies);
+
       terminalRef.current?.feedFrame(reconciled.bytes, {
+        suppressReplies,
         isReplay: reconciled.isReplay,
         isCatchup: reconciled.isCatchup,
         isReplayEnd: reconciled.isReplayEnd,
       });
+
+      if (reconciled.isReplayEnd) {
+        isReconstructingRef.current = false;
+        terminalRef.current?.setAllowAutoReplies(reconciled.isPrimaryViewer);
+      }
+
+      if (
+        reconciled.isSessionExited &&
+        connectionStatusRef.current !== "exited" &&
+        connectionStatusRef.current !== "ended"
+      ) {
+        isResyncingRef.current = false;
+        setIsResyncing(false);
+        setResyncExhausted(false);
+        setConnectionStatus("exited");
+        tab.setModified(false);
+      }
     },
-    [bumpSubNonce],
+    [tab, triggerStreamRecovery],
   );
 
   const handleStatusEvent = useCallback(
@@ -1558,6 +1793,7 @@ export function GhosttyTerminalPanel({
           }
           if (info.exists && info.alive) {
             setStreamFromOffset(appliedOffsetRef.current);
+            setStreamMode(isReconstructingRef.current ? "reconstruct" : "continue");
             bumpSubNonce();
             return;
           }
@@ -1617,10 +1853,13 @@ export function GhosttyTerminalPanel({
   const handleRendererReady = useCallback((backend: string) => {
     setGpuBackend(backend);
     setRendererError(null);
+    rendererReadyRef.current = true;
     setRendererReady(true);
   }, []);
 
   const handleRendererError = useCallback((backend: string) => {
+    pendingHandoverFlushRef.current = null;
+    rendererReadyRef.current = false;
     setRendererReady(false);
     setSuspendingForReload(false);
     setRendererError(backend.trim() || "none");
@@ -1714,8 +1953,8 @@ export function GhosttyTerminalPanel({
         }
 
         // Starting fresh when there is no active working session to protect.
-        terminalRef.current?.resetDecoder();
-        terminalRef.current?.clearScreen();
+        terminalRef.current?.setAllowAutoReplies(false);
+        terminalRef.current?.resetForReplay();
 
         const nextGen = ++sessionGenRef.current;
         activeSessionIdRef.current = created.sessionId;
@@ -1727,6 +1966,7 @@ export function GhosttyTerminalPanel({
         appliedOffsetRef.current = created.streamOffset;
         resyncTrackerRef.current.reset(created.streamOffset);
         isResyncingRef.current = false;
+        isReconstructingRef.current = true;
 
         setIsResyncing(false);
         setResyncExhausted(false);
@@ -1736,6 +1976,7 @@ export function GhosttyTerminalPanel({
         setStatusMessage(null);
         setActiveSessionGen(nextGen);
         setStreamFromOffset(created.streamOffset);
+        setStreamMode("reconstruct");
         bumpSubNonce();
         setActiveSessionId(created.sessionId);
         setConnectionStatus("connected");
@@ -1833,11 +2074,13 @@ export function GhosttyTerminalPanel({
 
       bootstrapAttemptRef.current += 1;
       sessionGenRef.current += 1;
+      pendingHandoverFlushRef.current = null;
       activeSessionIdRef.current = null;
       lastSentSizeRef.current = null;
       appliedOffsetRef.current = 0;
       resyncTrackerRef.current.reset(0);
       isResyncingRef.current = false;
+      isReconstructingRef.current = true;
 
       setIsResyncing(false);
       setResyncExhausted(false);
@@ -1878,6 +2121,8 @@ export function GhosttyTerminalPanel({
    */
   const handleReloadRenderer = useCallback(() => {
     cancelActiveProvisionalHandover();
+    pendingHandoverFlushRef.current = null;
+    rendererReadyRef.current = false;
     setRendererReady(false);
     setSuspendingForReload(true);
     setRendererError(null);
@@ -1886,7 +2131,9 @@ export function GhosttyTerminalPanel({
     setGpuBackend("");
     appliedOffsetRef.current = 0;
     resyncTrackerRef.current.reset(0);
+    isReconstructingRef.current = true;
     setStreamFromOffset(0);
+    setStreamMode("reconstruct");
     setRendererEpoch((n) => n + 1);
   }, [cancelActiveProvisionalHandover]);
 
@@ -2101,6 +2348,7 @@ export function GhosttyTerminalPanel({
           sessionGen={activeSessionGen}
           subNonce={resubscribeNonce}
           fromOffset={streamFromOffset}
+          mode={streamMode}
           onOutput={handleOutputChunk}
           onStatus={handleStatusEvent}
           onOutputSubscriptionError={handleOutputSubscriptionError}

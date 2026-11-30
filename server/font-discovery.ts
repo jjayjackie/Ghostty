@@ -1,9 +1,11 @@
+import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import fs, { type FileHandle } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { FontDescriptor, FontKind } from "../shared/contracts";
+import { resolveTrustedPythonBinary } from "./pty-adapter";
 
 export const ALLOWED_FONT_EXTENSIONS: ReadonlySet<string> = new Set([".ttf", ".otf", ".ttc"]);
 export const MAX_FONT_FILE_BYTES = 24 * 1024 * 1024; // 24 MiB (below Paseo's 32 MiB Relay cap)
@@ -14,6 +16,8 @@ export const DEFAULT_SCAN_CACHE_TTL_MS = 15_000;
 
 const DEFAULT_MAX_SCAN_DEPTH = 4;
 const DEFAULT_MAX_ALLOWLIST_ENTRIES = 256;
+const PYTHON_READ_TIMEOUT_MS = 15_000;
+const PYTHON_SCAN_MAX_STDOUT_BYTES = 8 * 1024 * 1024;
 const FORBIDDEN_PATH_CHAR_PATTERN = /[\0\r\n]/;
 const OPAQUE_FONT_ID_PATTERN = /^[a-f0-9]{24}$/;
 const OPEN_NOFOLLOW_FLAGS =
@@ -24,11 +28,30 @@ const OPEN_DIR_FLAGS =
   fsConstants.O_RDONLY |
   (fsConstants.O_DIRECTORY ?? 0) |
   (fsConstants.O_NONBLOCK ?? 0);
+const OPEN_DIR_NOFOLLOW_FLAGS =
+  fsConstants.O_RDONLY |
+  (fsConstants.O_DIRECTORY ?? 0) |
+  (fsConstants.O_NOFOLLOW ?? 0) |
+  (fsConstants.O_NONBLOCK ?? 0);
+
+export type FontTraversalMode = "linux-proc-dirfd" | "posix-python-dirfd" | "fallback";
+
+interface BigIntFileStat {
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly size: bigint;
+  readonly mtimeMs: bigint;
+  readonly mtimeNs: bigint;
+  isFile(): boolean;
+  isDirectory(): boolean;
+}
 
 interface PinnedFontRoot {
   readonly canonicalRoot: string;
   readonly dev: number;
   readonly ino: number;
+  readonly devStr: string;
+  readonly inoStr: string;
 }
 
 export interface FontDiscoveryOptions {
@@ -42,6 +65,16 @@ export interface FontDiscoveryOptions {
   scanCacheTtlMs?: number;
   maxAllowlistEntries?: number;
   now?: () => number;
+  /**
+   * Forces use of the trusted `python3 -I -S` `openat(dir_fd)` helper (default:
+   * enabled on macOS, optional on Linux for direct CI verification of the macOS
+   * `dir_fd` code path).
+   */
+  usePosixDirFdHelper?: boolean;
+  /**
+   * Optional trusted absolute `python3` binary override for tests.
+   */
+  pythonBinary?: string;
 }
 
 export interface ListFontsOptions {
@@ -58,8 +91,17 @@ export interface ValidatedFontFile {
   readonly bytes: number;
   readonly dev: number;
   readonly ino: number;
+  readonly devStr: string;
+  readonly inoStr: string;
   readonly mtimeMs: number;
+  readonly mtimeNs: string;
   readonly revision: string;
+  readonly rootPath: string | null;
+  readonly rootDev: number | null;
+  readonly rootIno: number | null;
+  readonly rootDevStr: string | null;
+  readonly rootInoStr: string | null;
+  readonly relativeSegments: readonly string[];
 }
 
 interface RegisteredFont {
@@ -70,9 +112,443 @@ interface RegisteredFont {
   readonly bytes: number;
   readonly dev: number;
   readonly ino: number;
+  readonly devStr: string;
+  readonly inoStr: string;
   readonly mtimeMs: number;
+  readonly mtimeNs: string;
   readonly revision: string;
+  readonly rootPath: string | null;
+  readonly rootDev: number | null;
+  readonly rootIno: number | null;
+  readonly rootDevStr: string | null;
+  readonly rootInoStr: string | null;
+  readonly relativeSegments: readonly string[];
 }
+
+interface PythonScannedEntry {
+  readonly rootPath: string;
+  readonly rootDev: string;
+  readonly rootIno: string;
+  readonly relativePath: string;
+  readonly relativeSegments: string[];
+  readonly path: string;
+  readonly name: string;
+  readonly extension: string;
+  readonly bytes: number;
+  readonly dev: string;
+  readonly ino: string;
+  readonly mtimeNs: string;
+  readonly mtimeMs: number;
+  readonly magicVerified: boolean;
+}
+
+interface PythonScanResponse {
+  readonly scannedEntries: number;
+  readonly files: PythonScannedEntry[];
+}
+
+interface PythonInspectResponse {
+  readonly ok: boolean;
+  readonly relativeSegments?: string[];
+  readonly path?: string;
+  readonly name?: string;
+  readonly extension?: string;
+  readonly bytes?: number;
+  readonly dev?: string;
+  readonly ino?: string;
+  readonly mtimeNs?: string;
+  readonly mtimeMs?: number;
+  readonly magicVerified?: boolean;
+}
+
+/**
+ * Self-contained POSIX `openat(dir_fd)` font directory scanner executed under
+ * `python3 -I -S -u -c` with `cwd: "/"`.
+ *
+ * Walks EVERY directory component from `'/'` down to each canonical root AND
+ * every descendant directory/file strictly via `os.open(..., dir_fd=cur_fd)`
+ * with `O_NOFOLLOW | O_NONBLOCK`, verifying regular file status, size bounds,
+ * and 4-byte font magic headers on the exact opened file descriptor.
+ */
+export const PYTHON_FONT_SCAN_HELPER = [
+  "import json, os, stat, sys, time",
+  "MIN_BYTES = 12",
+  "ALLOWED_EXTS = {'.ttf', '.otf', '.ttc'}",
+  "MAGIC_HEADERS = (b'\\x00\\x01\\x00\\x00', b'OTTO', b'ttcf', b'true', b'typ1')",
+  "DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK",
+  "FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK",
+  "max_font_bytes = max(MIN_BYTES, int(sys.argv[1]))",
+  "max_depth = max(0, int(sys.argv[2]))",
+  "max_entries = max(1, int(sys.argv[3]))",
+  "max_duration_sec = max(0.001, int(sys.argv[4]) / 1000.0)",
+  "font_dirs = sys.argv[5:]",
+  "deadline = time.monotonic() + max_duration_sec",
+  "scanned_entries = 0",
+  "visited_dirs = set()",
+  "seen_paths = set()",
+  "discovered = []",
+  "def budget_exhausted():",
+  "    return scanned_entries >= max_entries or time.monotonic() >= deadline",
+  "def is_safe_segment(seg):",
+  "    return bool(seg) and seg not in ('.', '..') and '/' not in seg and '\\x00' not in seg and '\\r' not in seg and '\\n' not in seg",
+  "def read_exact_pread(fd, total):",
+  "    buf = bytearray()",
+  "    offset = 0",
+  "    while offset < total:",
+  "        chunk = os.pread(fd, min(65536, total - offset), offset)",
+  "        if not chunk:",
+  "            return None",
+  "        buf.extend(chunk)",
+  "        offset += len(chunk)",
+  "    return buf",
+  "def open_canonical_dir_nofollow(canonical_path):",
+  "    if not canonical_path or not canonical_path.startswith('/') or '\\x00' in canonical_path or '\\r' in canonical_path or '\\n' in canonical_path:",
+  "        raise OSError('invalid canonical path')",
+  "    cur_fd = os.open('/', DIR_FLAGS)",
+  "    try:",
+  "        parts = [p for p in canonical_path.split('/') if p]",
+  "        for seg in parts:",
+  "            if not is_safe_segment(seg):",
+  "                raise OSError('invalid path segment')",
+  "            nxt_fd = os.open(seg, DIR_FLAGS, dir_fd=cur_fd)",
+  "            os.close(cur_fd)",
+  "            cur_fd = nxt_fd",
+  "        st = os.fstat(cur_fd)",
+  "        if not stat.S_ISDIR(st.st_mode):",
+  "            raise OSError('not a directory')",
+  "        return cur_fd, st",
+  "    except Exception:",
+  "        try:",
+  "            os.close(cur_fd)",
+  "        except OSError:",
+  "            pass",
+  "        raise",
+  "def iter_dir_names(dir_fd):",
+  "    if os.scandir in os.supports_fd:",
+  "        with os.scandir(dir_fd) as it:",
+  "            for entry in it:",
+  "                yield entry.name",
+  "    else:",
+  "        for name in os.listdir(dir_fd):",
+  "            yield name",
+  "def walk(cur_fd, rel_segments, canonical_root, root_dev, root_ino, depth):",
+  "    global scanned_entries",
+  "    if depth > max_depth or budget_exhausted():",
+  "        return",
+  "    try:",
+  "        cur_st = os.fstat(cur_fd)",
+  "    except OSError:",
+  "        return",
+  "    if not stat.S_ISDIR(cur_st.st_mode):",
+  "        return",
+  "    dir_key = (cur_st.st_dev, cur_st.st_ino)",
+  "    if dir_key in visited_dirs:",
+  "        return",
+  "    visited_dirs.add(dir_key)",
+  "    child_dirs = []",
+  "    try:",
+  "        for name in iter_dir_names(cur_fd):",
+  "            if budget_exhausted():",
+  "                break",
+  "            scanned_entries += 1",
+  "            if not is_safe_segment(name) or name.startswith('.'):",
+  "                continue",
+  "            try:",
+  "                st = os.stat(name, dir_fd=cur_fd, follow_symlinks=False)",
+  "            except OSError:",
+  "                continue",
+  "            if stat.S_ISLNK(st.st_mode):",
+  "                continue",
+  "            if stat.S_ISDIR(st.st_mode):",
+  "                child_dirs.append(name)",
+  "                continue",
+  "            if not stat.S_ISREG(st.st_mode):",
+  "                continue",
+  "            base, ext = os.path.splitext(name)",
+  "            ext_l = ext.lower()",
+  "            if ext_l not in ALLOWED_EXTS:",
+  "                continue",
+  "            try:",
+  "                file_fd = os.open(name, FILE_FLAGS, dir_fd=cur_fd)",
+  "            except OSError:",
+  "                continue",
+  "            try:",
+  "                fst = os.fstat(file_fd)",
+  "                if not stat.S_ISREG(fst.st_mode):",
+  "                    continue",
+  "                if fst.st_size < MIN_BYTES or fst.st_size > max_font_bytes:",
+  "                    continue",
+  "                hdr = read_exact_pread(file_fd, MIN_BYTES)",
+  "                if hdr is None or len(hdr) < MIN_BYTES or bytes(hdr[:4]) not in MAGIC_HEADERS:",
+  "                    continue",
+  "                rel_segs = rel_segments + [name]",
+  "                full_path = os.path.join(canonical_root, *rel_segs)",
+  "                if full_path in seen_paths:",
+  "                    continue",
+  "                seen_paths.add(full_path)",
+  "                discovered.append({",
+  "                    'rootPath': canonical_root,",
+  "                    'rootDev': str(root_dev),",
+  "                    'rootIno': str(root_ino),",
+  "                    'relativePath': '/'.join(rel_segs),",
+  "                    'relativeSegments': rel_segs,",
+  "                    'path': full_path,",
+  "                    'name': base,",
+  "                    'extension': ext_l,",
+  "                    'bytes': fst.st_size,",
+  "                    'dev': str(fst.st_dev),",
+  "                    'ino': str(fst.st_ino),",
+  "                    'mtimeNs': str(fst.st_mtime_ns),",
+  "                    'mtimeMs': int(fst.st_mtime_ns // 1000000),",
+  "                    'magicVerified': True,",
+  "                })",
+  "            except OSError:",
+  "                continue",
+  "            finally:",
+  "                try:",
+  "                    os.close(file_fd)",
+  "                except OSError:",
+  "                    pass",
+  "    except OSError:",
+  "        pass",
+  "    child_dirs.sort()",
+  "    for child_name in child_dirs:",
+  "        if budget_exhausted():",
+  "            break",
+  "        try:",
+  "            child_fd = os.open(child_name, DIR_FLAGS, dir_fd=cur_fd)",
+  "        except OSError:",
+  "            continue",
+  "        try:",
+  "            walk(child_fd, rel_segments + [child_name], canonical_root, root_dev, root_ino, depth + 1)",
+  "        finally:",
+  "            try:",
+  "                os.close(child_fd)",
+  "            except OSError:",
+  "                pass",
+  "for raw_dir in font_dirs:",
+  "    if budget_exhausted():",
+  "        break",
+  "    try:",
+  "        canonical_root = os.path.realpath(raw_dir)",
+  "        root_fd, root_st = open_canonical_dir_nofollow(canonical_root)",
+  "    except OSError:",
+  "        continue",
+  "    try:",
+  "        walk(root_fd, [], canonical_root, root_st.st_dev, root_st.st_ino, 0)",
+  "    finally:",
+  "        try:",
+  "            os.close(root_fd)",
+  "        except OSError:",
+  "            pass",
+  "sys.stdout.write(json.dumps({'scannedEntries': scanned_entries, 'files': discovered}))",
+  "sys.stdout.flush()",
+].join("\n");
+
+/**
+ * Self-contained POSIX `openat(dir_fd)` single-file inspector for canonical
+ * `customFontPath` validation under `python3 -I -S -u -c`.
+ */
+export const PYTHON_FONT_INSPECT_HELPER = [
+  "import json, os, stat, sys",
+  "MIN_BYTES = 12",
+  "ALLOWED_EXTS = {'.ttf', '.otf', '.ttc'}",
+  "MAGIC_HEADERS = (b'\\x00\\x01\\x00\\x00', b'OTTO', b'ttcf', b'true', b'typ1')",
+  "DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK",
+  "FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK",
+  "def reject():",
+  "    sys.stdout.write(json.dumps({'ok': False}))",
+  "    sys.stdout.flush()",
+  "    sys.exit(0)",
+  "canonical_path = sys.argv[1]",
+  "max_font_bytes = max(MIN_BYTES, int(sys.argv[2]))",
+  "if not canonical_path or not canonical_path.startswith('/') or '\\x00' in canonical_path or '\\r' in canonical_path or '\\n' in canonical_path:",
+  "    reject()",
+  "parts = [p for p in canonical_path.split('/') if p]",
+  "if not parts:",
+  "    reject()",
+  "for seg in parts:",
+  "    if not seg or seg in ('.', '..') or '/' in seg or '\\x00' in seg:",
+  "        reject()",
+  "filename = parts[-1]",
+  "base, ext = os.path.splitext(filename)",
+  "ext_l = ext.lower()",
+  "if ext_l not in ALLOWED_EXTS:",
+  "    reject()",
+  "cur_fd = -1",
+  "file_fd = -1",
+  "try:",
+  "    cur_fd = os.open('/', DIR_FLAGS)",
+  "    for seg in parts[:-1]:",
+  "        nxt_fd = os.open(seg, DIR_FLAGS, dir_fd=cur_fd)",
+  "        os.close(cur_fd)",
+  "        cur_fd = nxt_fd",
+  "    file_fd = os.open(filename, FILE_FLAGS, dir_fd=cur_fd)",
+  "    os.close(cur_fd)",
+  "    cur_fd = -1",
+  "    fst = os.fstat(file_fd)",
+  "    if not stat.S_ISREG(fst.st_mode):",
+  "        reject()",
+  "    if fst.st_size < MIN_BYTES or fst.st_size > max_font_bytes:",
+  "        reject()",
+  "    buf = bytearray()",
+  "    offset = 0",
+  "    while offset < MIN_BYTES:",
+  "        chunk = os.pread(file_fd, MIN_BYTES - offset, offset)",
+  "        if not chunk:",
+  "            reject()",
+  "        buf.extend(chunk)",
+  "        offset += len(chunk)",
+  "    if bytes(buf[:4]) not in MAGIC_HEADERS:",
+  "        reject()",
+  "    sys.stdout.write(json.dumps({",
+  "        'ok': True,",
+  "        'relativeSegments': parts,",
+  "        'path': canonical_path,",
+  "        'name': base,",
+  "        'extension': ext_l,",
+  "        'bytes': fst.st_size,",
+  "        'dev': str(fst.st_dev),",
+  "        'ino': str(fst.st_ino),",
+  "        'mtimeNs': str(fst.st_mtime_ns),",
+  "        'mtimeMs': int(fst.st_mtime_ns // 1000000),",
+  "        'magicVerified': True,",
+  "    }))",
+  "    sys.stdout.flush()",
+  "except OSError:",
+  "    reject()",
+  "finally:",
+  "    for fd in (file_fd, cur_fd):",
+  "        if fd >= 0:",
+  "            try:",
+  "                os.close(fd)",
+  "            except OSError:",
+  "                pass",
+].join("\n");
+
+/**
+ * Self-contained POSIX `openat(dir_fd)` font reader executed under
+ * `python3 -I -S -u -c` with `cwd: "/"`.
+ *
+ * Opens the pinned root (or `'/'` for custom paths) and walks EVERY path
+ * component with `O_DIRECTORY | O_NOFOLLOW` + final `O_NOFOLLOW | O_NONBLOCK`,
+ * verifies pre-read `fstat` matches `(dev, ino, size, mtime_ns)`, reads exact
+ * bounded bytes, verifies post-read `fstat` and magic header, then writes raw
+ * bytes to stdout.
+ */
+export const PYTHON_FONT_READ_HELPER = [
+  "import json, os, stat, sys",
+  "MIN_BYTES = 12",
+  "ALLOWED_EXTS = {'.ttf', '.otf', '.ttc'}",
+  "MAGIC_HEADERS = (b'\\x00\\x01\\x00\\x00', b'OTTO', b'ttcf', b'true', b'typ1')",
+  "DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK",
+  "FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK",
+  "def fail(code, msg):",
+  "    sys.stderr.write(f'ERR:{code}:{msg}\\n')",
+  "    sys.stderr.flush()",
+  "    sys.exit(code)",
+  "def is_safe_segment(seg):",
+  "    return isinstance(seg, str) and bool(seg) and seg not in ('.', '..') and '/' not in seg and '\\x00' not in seg and '\\r' not in seg and '\\n' not in seg",
+  "def open_canonical_dir_nofollow(canonical_path):",
+  "    if not isinstance(canonical_path, str) or not canonical_path.startswith('/') or '\\x00' in canonical_path or '\\r' in canonical_path or '\\n' in canonical_path:",
+  "        raise OSError('invalid root path')",
+  "    cur_fd = os.open('/', DIR_FLAGS)",
+  "    try:",
+  "        parts = [p for p in canonical_path.split('/') if p]",
+  "        for seg in parts:",
+  "            if not is_safe_segment(seg):",
+  "                raise OSError('invalid root segment')",
+  "            nxt_fd = os.open(seg, DIR_FLAGS, dir_fd=cur_fd)",
+  "            os.close(cur_fd)",
+  "            cur_fd = nxt_fd",
+  "        st = os.fstat(cur_fd)",
+  "        if not stat.S_ISDIR(st.st_mode):",
+  "            raise OSError('root is not a directory')",
+  "        return cur_fd, st",
+  "    except Exception:",
+  "        try:",
+  "            os.close(cur_fd)",
+  "        except OSError:",
+  "            pass",
+  "        raise",
+  "req = json.loads(sys.argv[1])",
+  "root_path = req.get('rootPath')",
+  "root_dev = req.get('rootDev')",
+  "root_ino = req.get('rootIno')",
+  "rel_segments = req.get('relativeSegments')",
+  "expected_dev = str(req['expectedDev'])",
+  "expected_ino = str(req['expectedIno'])",
+  "expected_bytes = int(req['expectedBytes'])",
+  "expected_mtime_ns = str(req['expectedMtimeNs'])",
+  "max_font_bytes = max(MIN_BYTES, int(req['maxFontBytes']))",
+  "if not isinstance(rel_segments, list) or len(rel_segments) == 0:",
+  "    fail(2, 'Invalid font path segments')",
+  "for seg in rel_segments:",
+  "    if not is_safe_segment(seg):",
+  "        fail(2, 'Invalid font path segment')",
+  "_, ext = os.path.splitext(rel_segments[-1])",
+  "if ext.lower() not in ALLOWED_EXTS:",
+  "    fail(3, 'Registered font has a disallowed extension')",
+  "if expected_bytes < MIN_BYTES or expected_bytes > max_font_bytes:",
+  "    fail(4, 'Registered font exceeds maximum allowed size')",
+  "cur_fd = -1",
+  "file_fd = -1",
+  "try:",
+  "    if root_path is not None:",
+  "        try:",
+  "            cur_fd, root_st = open_canonical_dir_nofollow(root_path)",
+  "        except OSError:",
+  "            fail(10, 'Registered font root is no longer accessible')",
+  "        if str(root_st.st_dev) != str(root_dev) or str(root_st.st_ino) != str(root_ino):",
+  "            fail(10, 'Registered font root changed after discovery')",
+  "    else:",
+  "        try:",
+  "            cur_fd = os.open('/', DIR_FLAGS)",
+  "        except OSError:",
+  "            fail(10, 'Registered font root is no longer accessible')",
+  "    for seg in rel_segments[:-1]:",
+  "        try:",
+  "            nxt_fd = os.open(seg, DIR_FLAGS, dir_fd=cur_fd)",
+  "        except OSError:",
+  "            fail(11, 'Registered font parent directory rejected or replaced by symlink')",
+  "        os.close(cur_fd)",
+  "        cur_fd = nxt_fd",
+  "    try:",
+  "        file_fd = os.open(rel_segments[-1], FILE_FLAGS, dir_fd=cur_fd)",
+  "    except OSError:",
+  "        fail(12, 'Registered font file is no longer accessible')",
+  "    os.close(cur_fd)",
+  "    cur_fd = -1",
+  "    fst = os.fstat(file_fd)",
+  "    if not stat.S_ISREG(fst.st_mode):",
+  "        fail(13, 'Registered font is not a regular file')",
+  "    if fst.st_size < MIN_BYTES or fst.st_size > max_font_bytes:",
+  "        fail(14, 'Registered font exceeds maximum allowed size')",
+  "    if str(fst.st_dev) != expected_dev or str(fst.st_ino) != expected_ino or fst.st_size != expected_bytes or str(fst.st_mtime_ns) != expected_mtime_ns:",
+  "        fail(15, 'Registered font file changed after discovery')",
+  "    buf = bytearray()",
+  "    offset = 0",
+  "    while offset < expected_bytes:",
+  "        chunk = os.pread(file_fd, min(65536, expected_bytes - offset), offset)",
+  "        if not chunk:",
+  "            fail(16, 'Registered font file was truncated during read')",
+  "        buf.extend(chunk)",
+  "        offset += len(chunk)",
+  "    post = os.fstat(file_fd)",
+  "    if not stat.S_ISREG(post.st_mode) or str(post.st_dev) != expected_dev or str(post.st_ino) != expected_ino or post.st_size != expected_bytes or str(post.st_mtime_ns) != expected_mtime_ns:",
+  "        fail(17, 'Registered font file changed during read')",
+  "    if len(buf) < MIN_BYTES or bytes(buf[:4]) not in MAGIC_HEADERS:",
+  "        fail(18, 'Registered font file failed magic header validation')",
+  "    sys.stdout.buffer.write(buf)",
+  "    sys.stdout.buffer.flush()",
+  "finally:",
+  "    for fd in (file_fd, cur_fd):",
+  "        if fd >= 0:",
+  "            try:",
+  "                os.close(fd)",
+  "            except OSError:",
+  "                pass",
+].join("\n");
 
 const PRIMARY_FAMILY_PRIORITIES: readonly string[] = [
   "jetbrainsmono",
@@ -224,14 +700,38 @@ export function getDefaultFontDirectories(
   ];
 }
 
+function isSafePathSegment(segment: string): boolean {
+  return (
+    segment.length > 0 &&
+    segment !== "." &&
+    segment !== ".." &&
+    !segment.includes("/") &&
+    !segment.includes("\\") &&
+    !FORBIDDEN_PATH_CHAR_PATTERN.test(segment)
+  );
+}
+
+function splitPosixSegments(canonicalPath: string): string[] | null {
+  if (!canonicalPath.startsWith("/") || FORBIDDEN_PATH_CHAR_PATTERN.test(canonicalPath)) {
+    return null;
+  }
+  const parts = canonicalPath.split("/").filter((part) => part.length > 0);
+  for (const part of parts) {
+    if (!isSafePathSegment(part)) {
+      return null;
+    }
+  }
+  return parts;
+}
+
 function createOpaqueFontId(canonicalPath: string): string {
   return crypto.createHash("sha256").update(canonicalPath, "utf8").digest("hex").slice(0, 24);
 }
 
-function createFontRevision(dev: number, ino: number, size: number, mtimeMs: number): string {
+function createFontRevision(devStr: string, inoStr: string, size: number, mtimeNs: string): string {
   return crypto
     .createHash("sha256")
-    .update(`${dev}:${ino}:${size}:${mtimeMs}`, "utf8")
+    .update(`${devStr}:${inoStr}:${size}:${mtimeNs}`, "utf8")
     .digest("hex")
     .slice(0, 16);
 }
@@ -329,6 +829,111 @@ function selectBestCandidate(
   return best;
 }
 
+function parseHelperErrorMessage(stderrText: string, fallback: string): string {
+  for (const rawLine of stderrText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.startsWith("ERR:")) {
+      const firstColon = line.indexOf(":");
+      const secondColon = line.indexOf(":", firstColon + 1);
+      if (secondColon !== -1) {
+        const msg = line.slice(secondColon + 1).trim();
+        if (msg.length > 0) {
+          return msg;
+        }
+      }
+    }
+  }
+  return fallback;
+}
+
+function runTrustedPythonHelper(options: {
+  pythonBinary: string;
+  script: string;
+  args: readonly string[];
+  maxStdoutBytes: number;
+  timeoutMs: number;
+}): Promise<{ readonly stdout: Uint8Array; readonly stderr: string; readonly exitCode: number }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(
+      options.pythonBinary,
+      ["-I", "-S", "-u", "-c", options.script, ...options.args],
+      {
+        cwd: "/",
+        env: {
+          PATH: "/usr/bin:/bin",
+          LANG: process.env.LANG && process.env.LANG.trim().length > 0 ? process.env.LANG : "en_US.UTF-8",
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+
+    const stdoutChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBuf = "";
+    let settled = false;
+    let exceededCap = false;
+
+    const finishReject = (err: Error): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    };
+
+    const finishResolve = (exitCode: number): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const out = new Uint8Array(stdoutBytes);
+      let offset = 0;
+      for (const chunk of stdoutChunks) {
+        out.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      resolve({ stdout: out, stderr: stderrBuf, exitCode });
+    };
+
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Ignore
+      }
+      finishReject(new Error("Font discovery helper timed out"));
+    }, Math.max(250, options.timeoutMs));
+    timer.unref?.();
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (settled || exceededCap) return;
+      stdoutBytes += chunk.byteLength;
+      if (stdoutBytes > options.maxStdoutBytes) {
+        exceededCap = true;
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Ignore
+        }
+        finishReject(new Error("Font discovery helper output exceeded maximum size cap"));
+        return;
+      }
+      stdoutChunks.push(chunk);
+    });
+
+    child.stderr?.on("data", (chunk: Buffer | string) => {
+      const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      stderrBuf = (stderrBuf + text).slice(-4096);
+    });
+
+    child.on("error", (err) => {
+      finishReject(err);
+    });
+
+    child.on("close", (code) => {
+      finishResolve(typeof code === "number" ? code : 1);
+    });
+  });
+}
+
 export class FontDiscoveryService {
   private readonly fontDirs: readonly string[];
   private readonly homeDir: string;
@@ -339,12 +944,15 @@ export class FontDiscoveryService {
   private readonly scanCacheTtlMs: number;
   private readonly maxAllowlistEntries: number;
   private readonly now: () => number;
+  private readonly usePosixDirFdHelperOption: boolean | undefined;
+  private readonly pythonBinaryOverride: string | undefined;
   private readonly allowlist = new Map<string, RegisteredFont>();
   private inflightScan: Promise<ValidatedFontFile[]> | null = null;
   private cachedScan: { readonly files: ValidatedFontFile[]; readonly expiresAt: number } | null =
     null;
   private completedScans = 0;
   private lastScannedEntries = 0;
+  private lastMode: FontTraversalMode | null = null;
 
   constructor(options?: FontDiscoveryOptions) {
     this.homeDir = options?.homeDir ?? os.homedir();
@@ -374,6 +982,8 @@ export class FontDiscoveryService {
       Math.floor(options?.maxAllowlistEntries ?? DEFAULT_MAX_ALLOWLIST_ENTRIES),
     );
     this.now = options?.now ?? (() => Date.now());
+    this.usePosixDirFdHelperOption = options?.usePosixDirFdHelper;
+    this.pythonBinaryOverride = options?.pythonBinary;
   }
 
   get allowlistSize(): number {
@@ -388,6 +998,10 @@ export class FontDiscoveryService {
     return this.lastScannedEntries;
   }
 
+  get lastTraversalMode(): FontTraversalMode | null {
+    return this.lastMode;
+  }
+
   hasFontId(id: string): boolean {
     return this.allowlist.has(id);
   }
@@ -400,6 +1014,29 @@ export class FontDiscoveryService {
     this.cachedScan = null;
   }
 
+  private tryResolvePythonBinary(): string | null {
+    if (process.platform === "win32") {
+      return null;
+    }
+    try {
+      return resolveTrustedPythonBinary({
+        overridePath: this.pythonBinaryOverride,
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  private shouldUsePosixPythonDirFd(): string | null {
+    if (this.usePosixDirFdHelperOption === false) {
+      return null;
+    }
+    if (this.usePosixDirFdHelperOption === true || process.platform === "darwin") {
+      return this.tryResolvePythonBinary();
+    }
+    return null;
+  }
+
   /**
    * Strictly validates a host-configured custom font path:
    * - rejects NUL/CR/LF before trimming
@@ -407,8 +1044,9 @@ export class FontDiscoveryService {
    * - expands leading `~/` to homeDir
    * - requires an absolute path with `.ttf`/`.otf`/`.ttc` extension on both
    *   lexical path and resolved `realpath`
-   * - opens with `O_RDONLY | O_NOFOLLOW`, checks `fstat().isFile()`, size cap,
-   *   and real font magic header bytes (`00 01 00 00`, `OTTO`, `ttcf`, `true`, `typ1`)
+   * - traverses EVERY parent directory component with `O_DIRECTORY | O_NOFOLLOW`
+   *   and opens the file with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, verifying
+   *   regular file status, size bounds, and real font magic header bytes
    */
   async validateCustomFontPath(rawPath: string): Promise<ValidatedFontFile | null> {
     if (typeof rawPath !== "string" || FORBIDDEN_PATH_CHAR_PATTERN.test(rawPath)) {
@@ -445,14 +1083,41 @@ export class FontDiscoveryService {
       return null;
     }
 
-    return this.inspectFontCandidate(expanded, null);
+    let canonicalPath: string;
+    try {
+      canonicalPath = await fs.realpath(expanded);
+    } catch {
+      return null;
+    }
+
+    const realExt = path.extname(canonicalPath).toLowerCase();
+    if (!ALLOWED_FONT_EXTENSIONS.has(realExt)) {
+      return null;
+    }
+
+    const pythonBinary = this.shouldUsePosixPythonDirFd();
+    if (pythonBinary) {
+      const inspected = await this.inspectCustomFontViaPythonDirFd(pythonBinary, canonicalPath);
+      if (inspected !== undefined) {
+        return inspected;
+      }
+    }
+
+    if (process.platform === "linux") {
+      const inspected = await this.inspectCustomFontViaLinuxProcFd(canonicalPath);
+      if (inspected !== undefined) {
+        return inspected;
+      }
+    }
+
+    return this.inspectFontCandidateFallback(canonicalPath, null);
   }
 
   /**
    * Discovers local fonts across the four roles (`primary`, `symbol`, `cjk`,
    * `emoji`), registers them in the internal opaque-ID allowlist bound to
-   * `(dev, ino, size, mtimeMs, revision)`, and returns their descriptors without
-   * exposing filesystem paths.
+   * `(dev, ino, size, mtimeNs, rootPath, relativeSegments, revision)`, and
+   * returns their descriptors without exposing filesystem paths.
    */
   async listFonts(options?: ListFontsOptions): Promise<FontDescriptor[]> {
     const candidates = await this.getScannedCandidates();
@@ -469,8 +1134,17 @@ export class FontDiscoveryService {
         bytes: file.bytes,
         dev: file.dev,
         ino: file.ino,
+        devStr: file.devStr,
+        inoStr: file.inoStr,
         mtimeMs: file.mtimeMs,
+        mtimeNs: file.mtimeNs,
         revision: file.revision,
+        rootPath: file.rootPath,
+        rootDev: file.rootDev,
+        rootIno: file.rootIno,
+        rootDevStr: file.rootDevStr,
+        rootInoStr: file.rootInoStr,
+        relativeSegments: file.relativeSegments,
       });
       descriptors.push({
         id: file.id,
@@ -554,9 +1228,10 @@ export class FontDiscoveryService {
 
   /**
    * Reads raw font bytes strictly for a previously discovered, allowlisted
-   * opaque font ID via a single `O_RDONLY | O_NOFOLLOW` descriptor, verifying
-   * `fstat()` identity `(dev, ino, size, mtimeMs)`, optional `expectedRevision`,
-   * size cap, and font magic header on the exact same open file descriptor.
+   * opaque font ID via component-by-component `dir_fd` `O_NOFOLLOW` traversal
+   * (on macOS via trusted `python3 -I -S` `openat(dir_fd)`, on Linux via
+   * `/proc/self/fd`), verifying `fstat()` identity `(dev, ino, size, mtimeNs)`,
+   * optional `expectedRevision`, size cap, post-read `fstat()`, and magic header.
    */
   async readFontById(id: string, expectedRevision?: string): Promise<Uint8Array> {
     if (typeof id !== "string" || !OPAQUE_FONT_ID_PATTERN.test(id)) {
@@ -578,74 +1253,26 @@ export class FontDiscoveryService {
       throw new Error("Registered font has a disallowed extension");
     }
 
-    let handle: FileHandle;
-    try {
-      handle = await fs.open(entry.path, OPEN_NOFOLLOW_FLAGS);
-    } catch {
-      this.allowlist.delete(id);
-      throw new Error("Registered font file is no longer accessible");
+    const pythonBinary = this.shouldUsePosixPythonDirFd();
+    if (pythonBinary && entry.relativeSegments.length > 0) {
+      return this.readFontByIdViaPythonDirFd(pythonBinary, id, entry);
     }
 
-    try {
-      const stat = await handle.stat();
-      if (!stat.isFile()) {
-        this.allowlist.delete(id);
-        throw new Error("Registered font is not a regular file");
+    if (process.platform === "linux" && entry.relativeSegments.length > 0) {
+      const procAvailable = await fs
+        .access("/proc/self/fd", fsConstants.R_OK)
+        .then(() => true)
+        .catch(() => false);
+      if (procAvailable) {
+        return this.readFontByIdViaLinuxProcFd(id, entry);
       }
-      if (stat.size < MIN_FONT_FILE_BYTES || stat.size > this.maxFontBytes) {
-        this.allowlist.delete(id);
-        throw new Error("Registered font exceeds maximum allowed size");
+      const fallbackPython = this.tryResolvePythonBinary();
+      if (fallbackPython) {
+        return this.readFontByIdViaPythonDirFd(fallbackPython, id, entry);
       }
-
-      const currentMtime = Math.trunc(stat.mtimeMs);
-      if (
-        stat.dev !== entry.dev ||
-        stat.ino !== entry.ino ||
-        stat.size !== entry.bytes ||
-        currentMtime !== entry.mtimeMs
-      ) {
-        this.allowlist.delete(id);
-        throw new Error("Registered font file changed after discovery");
-      }
-
-      const out = new Uint8Array(entry.bytes);
-      let offset = 0;
-      while (offset < entry.bytes) {
-        const { bytesRead } = await handle.read(
-          out,
-          offset,
-          entry.bytes - offset,
-          offset,
-        );
-        if (bytesRead <= 0) {
-          this.allowlist.delete(id);
-          throw new Error("Registered font file was truncated during read");
-        }
-        offset += bytesRead;
-      }
-
-      // Post-read fstat check detects concurrent in-place overwrites during the read
-      const postStat = await handle.stat();
-      if (
-        !postStat.isFile() ||
-        postStat.dev !== entry.dev ||
-        postStat.ino !== entry.ino ||
-        postStat.size !== entry.bytes ||
-        Math.trunc(postStat.mtimeMs) !== entry.mtimeMs
-      ) {
-        this.allowlist.delete(id);
-        throw new Error("Registered font file changed during read");
-      }
-
-      if (!hasValidFontMagicHeader(out)) {
-        this.allowlist.delete(id);
-        throw new Error("Registered font file failed magic header validation");
-      }
-
-      return out;
-    } finally {
-      await handle.close();
     }
+
+    return this.readFontByIdFallback(id, entry);
   }
 
   private async getScannedCandidates(): Promise<ValidatedFontFile[]> {
@@ -691,6 +1318,791 @@ export class FontDiscoveryService {
     }
   }
 
+  private async scanFontDirectories(): Promise<ValidatedFontFile[]> {
+    const pythonBinary = this.shouldUsePosixPythonDirFd();
+    if (pythonBinary) {
+      try {
+        const result = await this.scanFontDirectoriesViaPythonDirFd(pythonBinary);
+        this.lastMode = "posix-python-dirfd";
+        return result;
+      } catch {
+        // Fall through to Linux procfs or fallback if helper execution fails unexpectedly
+      }
+    }
+
+    if (process.platform === "linux") {
+      const procAvailable = await fs
+        .access("/proc/self/fd", fsConstants.R_OK)
+        .then(() => true)
+        .catch(() => false);
+      if (procAvailable) {
+        this.lastMode = "linux-proc-dirfd";
+        return this.scanFontDirectoriesViaLinuxProcFd();
+      }
+      const fallbackPython = this.tryResolvePythonBinary();
+      if (fallbackPython) {
+        try {
+          const result = await this.scanFontDirectoriesViaPythonDirFd(fallbackPython);
+          this.lastMode = "posix-python-dirfd";
+          return result;
+        } catch {
+          // Fall through to generic Node fs fallback
+        }
+      }
+    }
+
+    this.lastMode = "fallback";
+    return this.scanFontDirectoriesFallback();
+  }
+
+  private async scanFontDirectoriesViaPythonDirFd(
+    pythonBinary: string,
+  ): Promise<ValidatedFontFile[]> {
+    const result = await runTrustedPythonHelper({
+      pythonBinary,
+      script: PYTHON_FONT_SCAN_HELPER,
+      args: [
+        String(this.maxFontBytes),
+        String(this.maxScanDepth),
+        String(this.maxScannedEntries),
+        String(this.maxScanDurationMs),
+        ...this.fontDirs,
+      ],
+      maxStdoutBytes: PYTHON_SCAN_MAX_STDOUT_BYTES,
+      timeoutMs: this.maxScanDurationMs + 5000,
+    });
+
+    if (result.exitCode !== 0) {
+      throw new Error(
+        `Python dirfd font scanner failed (code=${result.exitCode}): ${result.stderr.trim()}`,
+      );
+    }
+
+    const parsed = JSON.parse(
+      new TextDecoder("utf-8").decode(result.stdout),
+    ) as PythonScanResponse;
+
+    this.lastScannedEntries =
+      typeof parsed.scannedEntries === "number" && Number.isFinite(parsed.scannedEntries)
+        ? parsed.scannedEntries
+        : 0;
+
+    const discovered: ValidatedFontFile[] = [];
+    const seenPaths = new Set<string>();
+    const rawFiles = Array.isArray(parsed.files) ? parsed.files : [];
+
+    for (const item of rawFiles) {
+      if (
+        !item ||
+        !item.magicVerified ||
+        typeof item.path !== "string" ||
+        typeof item.rootPath !== "string" ||
+        typeof item.name !== "string" ||
+        typeof item.extension !== "string" ||
+        !ALLOWED_FONT_EXTENSIONS.has(item.extension.toLowerCase()) ||
+        !Array.isArray(item.relativeSegments) ||
+        item.relativeSegments.length === 0 ||
+        !item.relativeSegments.every((seg) => typeof seg === "string" && isSafePathSegment(seg))
+      ) {
+        continue;
+      }
+
+      if (
+        typeof item.bytes !== "number" ||
+        item.bytes < MIN_FONT_FILE_BYTES ||
+        item.bytes > this.maxFontBytes
+      ) {
+        continue;
+      }
+
+      const normalizedName = normalizeFontToken(item.name);
+      if (normalizedName.length === 0 || seenPaths.has(item.path)) {
+        continue;
+      }
+      seenPaths.add(item.path);
+
+      const devStr = String(item.dev);
+      const inoStr = String(item.ino);
+      const mtimeNs = String(item.mtimeNs);
+      const rootDevStr = String(item.rootDev);
+      const rootInoStr = String(item.rootIno);
+
+      discovered.push({
+        id: createOpaqueFontId(item.path),
+        path: item.path,
+        name: item.name,
+        normalizedName,
+        extension: item.extension.toLowerCase(),
+        bytes: item.bytes,
+        dev: Number(devStr),
+        ino: Number(inoStr),
+        devStr,
+        inoStr,
+        mtimeMs: Math.trunc(item.mtimeMs),
+        mtimeNs,
+        revision: createFontRevision(devStr, inoStr, item.bytes, mtimeNs),
+        rootPath: item.rootPath,
+        rootDev: Number(rootDevStr),
+        rootIno: Number(rootInoStr),
+        rootDevStr,
+        rootInoStr,
+        relativeSegments: [...item.relativeSegments],
+      });
+    }
+
+    return discovered;
+  }
+
+  private async inspectCustomFontViaPythonDirFd(
+    pythonBinary: string,
+    canonicalPath: string,
+  ): Promise<ValidatedFontFile | null | undefined> {
+    try {
+      const result = await runTrustedPythonHelper({
+        pythonBinary,
+        script: PYTHON_FONT_INSPECT_HELPER,
+        args: [canonicalPath, String(this.maxFontBytes)],
+        maxStdoutBytes: 64 * 1024,
+        timeoutMs: 5000,
+      });
+
+      if (result.exitCode !== 0) {
+        return null;
+      }
+
+      const parsed = JSON.parse(
+        new TextDecoder("utf-8").decode(result.stdout),
+      ) as PythonInspectResponse;
+
+      if (
+        !parsed.ok ||
+        !parsed.magicVerified ||
+        typeof parsed.path !== "string" ||
+        typeof parsed.name !== "string" ||
+        typeof parsed.extension !== "string" ||
+        typeof parsed.bytes !== "number" ||
+        !Array.isArray(parsed.relativeSegments) ||
+        parsed.relativeSegments.length === 0
+      ) {
+        return null;
+      }
+
+      const normalizedName = normalizeFontToken(parsed.name);
+      if (normalizedName.length === 0) {
+        return null;
+      }
+
+      const devStr = String(parsed.dev);
+      const inoStr = String(parsed.ino);
+      const mtimeNs = String(parsed.mtimeNs);
+
+      return {
+        id: createOpaqueFontId(parsed.path),
+        path: parsed.path,
+        name: parsed.name,
+        normalizedName,
+        extension: parsed.extension.toLowerCase(),
+        bytes: parsed.bytes,
+        dev: Number(devStr),
+        ino: Number(inoStr),
+        devStr,
+        inoStr,
+        mtimeMs: Math.trunc(parsed.mtimeMs ?? 0),
+        mtimeNs,
+        revision: createFontRevision(devStr, inoStr, parsed.bytes, mtimeNs),
+        rootPath: null,
+        rootDev: null,
+        rootIno: null,
+        rootDevStr: null,
+        rootInoStr: null,
+        relativeSegments: [...parsed.relativeSegments],
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async readFontByIdViaPythonDirFd(
+    pythonBinary: string,
+    id: string,
+    entry: RegisteredFont,
+  ): Promise<Uint8Array> {
+    const requestPayload = JSON.stringify({
+      rootPath: entry.rootPath,
+      rootDev: entry.rootDevStr,
+      rootIno: entry.rootInoStr,
+      relativeSegments: entry.relativeSegments,
+      expectedDev: entry.devStr,
+      expectedIno: entry.inoStr,
+      expectedBytes: entry.bytes,
+      expectedMtimeNs: entry.mtimeNs,
+      maxFontBytes: this.maxFontBytes,
+    });
+
+    let result: { readonly stdout: Uint8Array; readonly stderr: string; readonly exitCode: number };
+    try {
+      result = await runTrustedPythonHelper({
+        pythonBinary,
+        script: PYTHON_FONT_READ_HELPER,
+        args: [requestPayload],
+        maxStdoutBytes: entry.bytes,
+        timeoutMs: PYTHON_READ_TIMEOUT_MS,
+      });
+    } catch (err) {
+      this.allowlist.delete(id);
+      throw err instanceof Error
+        ? err
+        : new Error("Registered font file is no longer accessible");
+    }
+
+    if (result.exitCode !== 0) {
+      this.allowlist.delete(id);
+      throw new Error(
+        parseHelperErrorMessage(
+          result.stderr,
+          "Registered font file is no longer accessible",
+        ),
+      );
+    }
+
+    if (result.stdout.byteLength !== entry.bytes) {
+      this.allowlist.delete(id);
+      throw new Error("Registered font file was truncated during read");
+    }
+
+    if (!hasValidFontMagicHeader(result.stdout)) {
+      this.allowlist.delete(id);
+      throw new Error("Registered font file failed magic header validation");
+    }
+
+    return result.stdout;
+  }
+
+  private async openCanonicalDirViaLinuxProcFd(
+    canonicalPath: string,
+  ): Promise<{ readonly handle: FileHandle; readonly stat: BigIntFileStat } | null> {
+    const segments = splitPosixSegments(canonicalPath);
+    if (segments === null) {
+      return null;
+    }
+
+    let curHandle: FileHandle;
+    try {
+      curHandle = await fs.open("/", OPEN_DIR_NOFOLLOW_FLAGS);
+    } catch {
+      return null;
+    }
+
+    try {
+      for (const seg of segments) {
+        const nextHandle = await fs.open(
+          `/proc/self/fd/${curHandle.fd}/${seg}`,
+          OPEN_DIR_NOFOLLOW_FLAGS,
+        );
+        const prev = curHandle;
+        curHandle = nextHandle;
+        await prev.close().catch(() => {});
+      }
+
+      const stat = await curHandle.stat({ bigint: true });
+      if (!stat.isDirectory()) {
+        await curHandle.close().catch(() => {});
+        return null;
+      }
+
+      const resolvedProcPath = await fs
+        .readlink(`/proc/self/fd/${curHandle.fd}`)
+        .catch(() => null);
+      if (resolvedProcPath === null || resolvedProcPath !== canonicalPath) {
+        await curHandle.close().catch(() => {});
+        return null;
+      }
+
+      return { handle: curHandle, stat };
+    } catch {
+      await curHandle.close().catch(() => {});
+      return null;
+    }
+  }
+
+  private async inspectCustomFontViaLinuxProcFd(
+    canonicalPath: string,
+  ): Promise<ValidatedFontFile | null | undefined> {
+    const segments = splitPosixSegments(canonicalPath);
+    if (segments === null || segments.length === 0) {
+      return null;
+    }
+
+    const procAvailable = await fs
+      .access("/proc/self/fd", fsConstants.R_OK)
+      .then(() => true)
+      .catch(() => false);
+    if (!procAvailable) {
+      return undefined;
+    }
+
+    let curHandle: FileHandle;
+    try {
+      curHandle = await fs.open("/", OPEN_DIR_NOFOLLOW_FLAGS);
+    } catch {
+      return null;
+    }
+
+    let fileHandle: FileHandle | null = null;
+    try {
+      for (let i = 0; i < segments.length - 1; i++) {
+        const nextHandle = await fs.open(
+          `/proc/self/fd/${curHandle.fd}/${segments[i]}`,
+          OPEN_DIR_NOFOLLOW_FLAGS,
+        );
+        const prev = curHandle;
+        curHandle = nextHandle;
+        await prev.close().catch(() => {});
+      }
+
+      const filename = segments[segments.length - 1];
+      fileHandle = await fs.open(`/proc/self/fd/${curHandle.fd}/${filename}`, OPEN_NOFOLLOW_FLAGS);
+      const prevDir = curHandle;
+      curHandle = fileHandle;
+      await prevDir.close().catch(() => {});
+
+      const stat = await fileHandle.stat({ bigint: true });
+      const size = Number(stat.size);
+      if (!stat.isFile() || size < MIN_FONT_FILE_BYTES || size > this.maxFontBytes) {
+        return null;
+      }
+
+      const header = new Uint8Array(MIN_FONT_FILE_BYTES);
+      const { bytesRead } = await fileHandle.read(header, 0, MIN_FONT_FILE_BYTES, 0);
+      if (bytesRead < MIN_FONT_FILE_BYTES || !hasValidFontMagicHeader(header)) {
+        return null;
+      }
+
+      const ext = path.extname(filename).toLowerCase();
+      const baseName = path.basename(filename, path.extname(filename));
+      const normalizedName = normalizeFontToken(baseName);
+      if (normalizedName.length === 0) {
+        return null;
+      }
+
+      const devStr = stat.dev.toString();
+      const inoStr = stat.ino.toString();
+      const mtimeNs = stat.mtimeNs.toString();
+      const mtimeMs = Number(stat.mtimeMs);
+
+      return {
+        id: createOpaqueFontId(canonicalPath),
+        path: canonicalPath,
+        name: baseName,
+        normalizedName,
+        extension: ext,
+        bytes: size,
+        dev: Number(stat.dev),
+        ino: Number(stat.ino),
+        devStr,
+        inoStr,
+        mtimeMs,
+        mtimeNs,
+        revision: createFontRevision(devStr, inoStr, size, mtimeNs),
+        rootPath: null,
+        rootDev: null,
+        rootIno: null,
+        rootDevStr: null,
+        rootInoStr: null,
+        relativeSegments: segments,
+      };
+    } catch {
+      return null;
+    } finally {
+      if (fileHandle !== null) {
+        await fileHandle.close().catch(() => {});
+      } else {
+        await curHandle.close().catch(() => {});
+      }
+    }
+  }
+
+  private async scanFontDirectoriesViaLinuxProcFd(): Promise<ValidatedFontFile[]> {
+    const startedAt = this.now();
+    const visitedDirs = new Set<string>();
+    const seenFiles = new Set<string>();
+    const discovered: ValidatedFontFile[] = [];
+    let scannedEntries = 0;
+
+    const budgetExhausted = (): boolean =>
+      scannedEntries >= this.maxScannedEntries ||
+      this.now() - startedAt >= this.maxScanDurationMs;
+
+    const walk = async (
+      dirHandle: FileHandle,
+      relativeSegments: readonly string[],
+      pinnedRoot: PinnedFontRoot,
+      depth: number,
+    ): Promise<void> => {
+      if (depth > this.maxScanDepth || budgetExhausted()) {
+        return;
+      }
+
+      const dirStat = await dirHandle.stat({ bigint: true }).catch(() => null);
+      if (!dirStat || !dirStat.isDirectory()) {
+        return;
+      }
+
+      const dirKey = `${dirStat.dev.toString()}:${dirStat.ino.toString()}`;
+      if (visitedDirs.has(dirKey)) {
+        return;
+      }
+      visitedDirs.add(dirKey);
+
+      const dirStream = await fs.opendir(`/proc/self/fd/${dirHandle.fd}`).catch(() => null);
+      if (!dirStream) {
+        return;
+      }
+
+      const childDirNames: string[] = [];
+      try {
+        for await (const entry of dirStream) {
+          if (budgetExhausted()) {
+            break;
+          }
+          scannedEntries++;
+
+          if (entry.name.startsWith(".") || !isSafePathSegment(entry.name)) {
+            continue;
+          }
+
+          if (entry.isSymbolicLink()) {
+            continue;
+          }
+
+          if (entry.isDirectory()) {
+            childDirNames.push(entry.name);
+            continue;
+          }
+
+          if (!entry.isFile()) {
+            const lst = await fs
+              .lstat(`/proc/self/fd/${dirHandle.fd}/${entry.name}`)
+              .catch(() => null);
+            if (!lst || lst.isSymbolicLink()) {
+              continue;
+            }
+            if (lst.isDirectory()) {
+              childDirNames.push(entry.name);
+              continue;
+            }
+            if (!lst.isFile()) {
+              continue;
+            }
+          }
+
+          const ext = path.extname(entry.name).toLowerCase();
+          if (!ALLOWED_FONT_EXTENSIONS.has(ext)) {
+            continue;
+          }
+
+          const fileHandle = await fs
+            .open(`/proc/self/fd/${dirHandle.fd}/${entry.name}`, OPEN_NOFOLLOW_FLAGS)
+            .catch(() => null);
+          if (!fileHandle) {
+            continue;
+          }
+
+          try {
+            const fileStat = await fileHandle.stat({ bigint: true });
+            const size = Number(fileStat.size);
+            if (
+              !fileStat.isFile() ||
+              size < MIN_FONT_FILE_BYTES ||
+              size > this.maxFontBytes
+            ) {
+              continue;
+            }
+
+            // Verify the opened descriptor's kernel path remains strictly under canonicalRoot.
+            const procPath = await fs
+              .readlink(`/proc/self/fd/${fileHandle.fd}`)
+              .catch(() => null);
+            if (
+              procPath === null ||
+              procPath.endsWith(" (deleted)") ||
+              !isPathInsideRoot(procPath, pinnedRoot.canonicalRoot)
+            ) {
+              continue;
+            }
+
+            const header = new Uint8Array(MIN_FONT_FILE_BYTES);
+            const { bytesRead } = await fileHandle.read(header, 0, MIN_FONT_FILE_BYTES, 0);
+            if (bytesRead < MIN_FONT_FILE_BYTES || !hasValidFontMagicHeader(header)) {
+              continue;
+            }
+
+            const relSegs = [...relativeSegments, entry.name];
+            const canonicalPath = path.join(pinnedRoot.canonicalRoot, ...relSegs);
+            if (seenFiles.has(canonicalPath)) {
+              continue;
+            }
+
+            const baseName = path.basename(entry.name, path.extname(entry.name));
+            const normalizedName = normalizeFontToken(baseName);
+            if (normalizedName.length === 0) {
+              continue;
+            }
+
+            const devStr = fileStat.dev.toString();
+            const inoStr = fileStat.ino.toString();
+            const mtimeNs = fileStat.mtimeNs.toString();
+            const mtimeMs = Number(fileStat.mtimeMs);
+
+            seenFiles.add(canonicalPath);
+            discovered.push({
+              id: createOpaqueFontId(canonicalPath),
+              path: canonicalPath,
+              name: baseName,
+              normalizedName,
+              extension: ext,
+              bytes: size,
+              dev: Number(fileStat.dev),
+              ino: Number(fileStat.ino),
+              devStr,
+              inoStr,
+              mtimeMs,
+              mtimeNs,
+              revision: createFontRevision(devStr, inoStr, size, mtimeNs),
+              rootPath: pinnedRoot.canonicalRoot,
+              rootDev: pinnedRoot.dev,
+              rootIno: pinnedRoot.ino,
+              rootDevStr: pinnedRoot.devStr,
+              rootInoStr: pinnedRoot.inoStr,
+              relativeSegments: relSegs,
+            });
+          } catch {
+            // Ignore transient per-file errors
+          } finally {
+            await fileHandle.close().catch(() => {});
+          }
+        }
+      } catch {
+        // Ignore mid-scan permission or transient directory errors
+      }
+
+      childDirNames.sort((a, b) => a.localeCompare(b));
+      for (const childName of childDirNames) {
+        if (budgetExhausted()) {
+          break;
+        }
+        const childHandle = await fs
+          .open(`/proc/self/fd/${dirHandle.fd}/${childName}`, OPEN_DIR_NOFOLLOW_FLAGS)
+          .catch(() => null);
+        if (!childHandle) {
+          continue;
+        }
+        try {
+          await walk(childHandle, [...relativeSegments, childName], pinnedRoot, depth + 1);
+        } finally {
+          await childHandle.close().catch(() => {});
+        }
+      }
+    };
+
+    for (const dir of this.fontDirs) {
+      if (budgetExhausted()) break;
+      const canonicalRoot = await fs.realpath(dir).catch(() => null);
+      if (!canonicalRoot) continue;
+      const openedRoot = await this.openCanonicalDirViaLinuxProcFd(canonicalRoot);
+      if (!openedRoot) continue;
+
+      try {
+        const pinnedRoot: PinnedFontRoot = {
+          canonicalRoot,
+          dev: Number(openedRoot.stat.dev),
+          ino: Number(openedRoot.stat.ino),
+          devStr: openedRoot.stat.dev.toString(),
+          inoStr: openedRoot.stat.ino.toString(),
+        };
+        await walk(openedRoot.handle, [], pinnedRoot, 0);
+      } finally {
+        await openedRoot.handle.close().catch(() => {});
+      }
+    }
+
+    this.lastScannedEntries = scannedEntries;
+    return discovered;
+  }
+
+  private async readFontByIdViaLinuxProcFd(
+    id: string,
+    entry: RegisteredFont,
+  ): Promise<Uint8Array> {
+    if (
+      entry.relativeSegments.length === 0 ||
+      !entry.relativeSegments.every((seg) => isSafePathSegment(seg))
+    ) {
+      this.allowlist.delete(id);
+      throw new Error("Invalid registered font path segments");
+    }
+
+    let curHandle: FileHandle;
+    if (entry.rootPath !== null) {
+      const openedRoot = await this.openCanonicalDirViaLinuxProcFd(entry.rootPath);
+      if (!openedRoot) {
+        this.allowlist.delete(id);
+        throw new Error("Registered font root is no longer accessible");
+      }
+      if (
+        openedRoot.stat.dev.toString() !== entry.rootDevStr ||
+        openedRoot.stat.ino.toString() !== entry.rootInoStr
+      ) {
+        await openedRoot.handle.close().catch(() => {});
+        this.allowlist.delete(id);
+        throw new Error("Registered font root changed after discovery");
+      }
+      curHandle = openedRoot.handle;
+    } else {
+      try {
+        curHandle = await fs.open("/", OPEN_DIR_NOFOLLOW_FLAGS);
+      } catch {
+        this.allowlist.delete(id);
+        throw new Error("Registered font root is no longer accessible");
+      }
+    }
+
+    let fileHandle: FileHandle | null = null;
+    try {
+      for (let i = 0; i < entry.relativeSegments.length - 1; i++) {
+        const seg = entry.relativeSegments[i];
+        let nextHandle: FileHandle;
+        try {
+          nextHandle = await fs.open(
+            `/proc/self/fd/${curHandle.fd}/${seg}`,
+            OPEN_DIR_NOFOLLOW_FLAGS,
+          );
+        } catch {
+          this.allowlist.delete(id);
+          throw new Error("Registered font parent directory rejected or replaced by symlink");
+        }
+        const prev = curHandle;
+        curHandle = nextHandle;
+        await prev.close().catch(() => {});
+      }
+
+      const filename = entry.relativeSegments[entry.relativeSegments.length - 1];
+      try {
+        fileHandle = await fs.open(
+          `/proc/self/fd/${curHandle.fd}/${filename}`,
+          OPEN_NOFOLLOW_FLAGS,
+        );
+      } catch {
+        this.allowlist.delete(id);
+        throw new Error("Registered font file is no longer accessible");
+      }
+      const prevDir = curHandle;
+      curHandle = fileHandle;
+      await prevDir.close().catch(() => {});
+
+      if (entry.rootPath !== null) {
+        const procPath = await fs
+          .readlink(`/proc/self/fd/${fileHandle.fd}`)
+          .catch(() => null);
+        if (
+          procPath === null ||
+          procPath.endsWith(" (deleted)") ||
+          !isPathInsideRoot(procPath, entry.rootPath)
+        ) {
+          this.allowlist.delete(id);
+          throw new Error("Registered font escaped its root directory");
+        }
+      }
+
+      return await this.readVerifiedFileHandle(id, entry, fileHandle);
+    } finally {
+      if (fileHandle !== null) {
+        await fileHandle.close().catch(() => {});
+      } else {
+        await curHandle.close().catch(() => {});
+      }
+    }
+  }
+
+  private async readVerifiedFileHandle(
+    id: string,
+    entry: RegisteredFont,
+    handle: FileHandle,
+  ): Promise<Uint8Array> {
+    const stat = await handle.stat({ bigint: true });
+    const size = Number(stat.size);
+    if (!stat.isFile()) {
+      this.allowlist.delete(id);
+      throw new Error("Registered font is not a regular file");
+    }
+    if (size < MIN_FONT_FILE_BYTES || size > this.maxFontBytes) {
+      this.allowlist.delete(id);
+      throw new Error("Registered font exceeds maximum allowed size");
+    }
+
+    if (
+      stat.dev.toString() !== entry.devStr ||
+      stat.ino.toString() !== entry.inoStr ||
+      size !== entry.bytes ||
+      stat.mtimeNs.toString() !== entry.mtimeNs
+    ) {
+      this.allowlist.delete(id);
+      throw new Error("Registered font file changed after discovery");
+    }
+
+    const out = new Uint8Array(entry.bytes);
+    let offset = 0;
+    while (offset < entry.bytes) {
+      const { bytesRead } = await handle.read(
+        out,
+        offset,
+        entry.bytes - offset,
+        offset,
+      );
+      if (bytesRead <= 0) {
+        this.allowlist.delete(id);
+        throw new Error("Registered font file was truncated during read");
+      }
+      offset += bytesRead;
+    }
+
+    // Post-read fstat check detects concurrent in-place overwrites during the read
+    const postStat = await handle.stat({ bigint: true });
+    if (
+      !postStat.isFile() ||
+      postStat.dev.toString() !== entry.devStr ||
+      postStat.ino.toString() !== entry.inoStr ||
+      Number(postStat.size) !== entry.bytes ||
+      postStat.mtimeNs.toString() !== entry.mtimeNs
+    ) {
+      this.allowlist.delete(id);
+      throw new Error("Registered font file changed during read");
+    }
+
+    if (!hasValidFontMagicHeader(out)) {
+      this.allowlist.delete(id);
+      throw new Error("Registered font file failed magic header validation");
+    }
+
+    return out;
+  }
+
+  private async readFontByIdFallback(id: string, entry: RegisteredFont): Promise<Uint8Array> {
+    let handle: FileHandle;
+    try {
+      handle = await fs.open(entry.path, OPEN_NOFOLLOW_FLAGS);
+    } catch {
+      this.allowlist.delete(id);
+      throw new Error("Registered font file is no longer accessible");
+    }
+
+    try {
+      return await this.readVerifiedFileHandle(id, entry, handle);
+    } finally {
+      await handle.close().catch(() => {});
+    }
+  }
+
   private async verifyStepwiseContainment(
     candidatePath: string,
     canonicalRoot: string,
@@ -706,6 +2118,10 @@ export class FontDiscoveryService {
       const part = parts[i];
       if (part === "." || part === "..") return null;
       const next = path.join(current, part);
+      const lst = await fs.lstat(next).catch(() => null);
+      if (!lst || lst.isSymbolicLink()) {
+        return null;
+      }
       const resolved = await fs.realpath(next).catch(() => null);
       if (!resolved || !isPathInsideRoot(resolved, canonicalRoot)) {
         return null;
@@ -716,72 +2132,7 @@ export class FontDiscoveryService {
     return current;
   }
 
-  private async verifyOpenedFdContainment(
-    handle: FileHandle,
-    expectedRealPath: string,
-    fdStat: { readonly dev: number; readonly ino: number },
-    pinnedRoot: PinnedFontRoot,
-  ): Promise<boolean> {
-    if (!isPathInsideRoot(expectedRealPath, pinnedRoot.canonicalRoot)) {
-      return false;
-    }
-
-    if (process.platform === "linux") {
-      const procPath = await fs.readlink(`/proc/self/fd/${handle.fd}`).catch(() => null);
-      if (procPath !== null) {
-        if (
-          procPath.endsWith(" (deleted)") ||
-          procPath !== expectedRealPath ||
-          !isPathInsideRoot(procPath, pinnedRoot.canonicalRoot)
-        ) {
-          return false;
-        }
-        const rootStat = await fs.lstat(pinnedRoot.canonicalRoot).catch(() => null);
-        return (
-          rootStat !== null &&
-          rootStat.isDirectory() &&
-          rootStat.dev === pinnedRoot.dev &&
-          rootStat.ino === pinnedRoot.ino
-        );
-      }
-    }
-
-    // Walk every parent directory from file up to pinnedRoot verifying no symlink
-    // replacement occurred and that canonicalRoot matches the pinned (dev, ino).
-    let cur = path.dirname(expectedRealPath);
-    while (true) {
-      const st = await fs.lstat(cur).catch(() => null);
-      if (!st || st.isSymbolicLink() || !st.isDirectory()) {
-        return false;
-      }
-      if (cur === pinnedRoot.canonicalRoot) {
-        if (st.dev !== pinnedRoot.dev || st.ino !== pinnedRoot.ino) {
-          return false;
-        }
-        break;
-      }
-      const parent = path.dirname(cur);
-      if (parent === cur || !isPathInsideRoot(cur, pinnedRoot.canonicalRoot)) {
-        return false;
-      }
-      cur = parent;
-    }
-
-    const recheckedReal = await fs.realpath(expectedRealPath).catch(() => null);
-    if (recheckedReal !== expectedRealPath) {
-      return false;
-    }
-    const pathStat = await fs.lstat(expectedRealPath).catch(() => null);
-    return (
-      pathStat !== null &&
-      !pathStat.isSymbolicLink() &&
-      pathStat.isFile() &&
-      pathStat.dev === fdStat.dev &&
-      pathStat.ino === fdStat.ino
-    );
-  }
-
-  private async inspectFontCandidate(
+  private async inspectFontCandidateFallback(
     candidatePath: string,
     pinnedRoot: PinnedFontRoot | null,
   ): Promise<ValidatedFontFile | null> {
@@ -816,21 +2167,10 @@ export class FontDiscoveryService {
     }
 
     try {
-      const stat = await handle.stat();
-      if (!stat.isFile() || stat.size < MIN_FONT_FILE_BYTES || stat.size > this.maxFontBytes) {
+      const stat = await handle.stat({ bigint: true });
+      const size = Number(stat.size);
+      if (!stat.isFile() || size < MIN_FONT_FILE_BYTES || size > this.maxFontBytes) {
         return null;
-      }
-
-      if (pinnedRoot !== null) {
-        const verified = await this.verifyOpenedFdContainment(
-          handle,
-          realPath,
-          stat,
-          pinnedRoot,
-        );
-        if (!verified) {
-          return null;
-        }
       }
 
       const header = new Uint8Array(MIN_FONT_FILE_BYTES);
@@ -845,8 +2185,17 @@ export class FontDiscoveryService {
         return null;
       }
 
-      const mtimeMs = Math.trunc(stat.mtimeMs);
-      const revision = createFontRevision(stat.dev, stat.ino, stat.size, mtimeMs);
+      const devStr = stat.dev.toString();
+      const inoStr = stat.ino.toString();
+      const mtimeNs = stat.mtimeNs.toString();
+      const mtimeMs = Number(stat.mtimeMs);
+      const relativeSegments =
+        pinnedRoot !== null
+          ? path
+              .relative(pinnedRoot.canonicalRoot, realPath)
+              .split(path.sep)
+              .filter((part) => part.length > 0)
+          : splitPosixSegments(realPath) ?? [];
 
       return {
         id: createOpaqueFontId(realPath),
@@ -854,20 +2203,29 @@ export class FontDiscoveryService {
         name: baseName,
         normalizedName,
         extension: realExt,
-        bytes: stat.size,
-        dev: stat.dev,
-        ino: stat.ino,
+        bytes: size,
+        dev: Number(stat.dev),
+        ino: Number(stat.ino),
+        devStr,
+        inoStr,
         mtimeMs,
-        revision,
+        mtimeNs,
+        revision: createFontRevision(devStr, inoStr, size, mtimeNs),
+        rootPath: pinnedRoot?.canonicalRoot ?? null,
+        rootDev: pinnedRoot?.dev ?? null,
+        rootIno: pinnedRoot?.ino ?? null,
+        rootDevStr: pinnedRoot?.devStr ?? null,
+        rootInoStr: pinnedRoot?.inoStr ?? null,
+        relativeSegments,
       };
     } catch {
       return null;
     } finally {
-      await handle.close();
+      await handle.close().catch(() => {});
     }
   }
 
-  private async scanFontDirectories(): Promise<ValidatedFontFile[]> {
+  private async scanFontDirectoriesFallback(): Promise<ValidatedFontFile[]> {
     const startedAt = this.now();
     const visitedDirs = new Set<string>();
     const seenFiles = new Set<string>();
@@ -904,8 +2262,6 @@ export class FontDiscoveryService {
       }
       visitedDirs.add(realDir);
 
-      // Stream directory entries via `fs.opendir()` so `maxScannedEntries`
-      // bounds enumeration itself without materializing massive directories.
       const dirHandle = await fs.opendir(realDir).catch(() => null);
       if (!dirHandle) {
         return;
@@ -919,33 +2275,27 @@ export class FontDiscoveryService {
           }
           scannedEntries++;
 
-          if (entry.name.startsWith(".")) continue;
+          if (entry.name.startsWith(".") || !isSafePathSegment(entry.name)) continue;
 
           const fullPath = path.join(realDir, entry.name);
 
-          // Never descend into symlinked directories.
+          if (entry.isSymbolicLink()) {
+            continue;
+          }
+
           if (entry.isDirectory()) {
             childDirs.push(fullPath);
             continue;
           }
 
-          if (entry.isSymbolicLink()) {
-            const linkTarget = await this.verifyStepwiseContainment(fullPath, canonicalRoot);
-            if (!linkTarget) {
-              continue;
-            }
-            const targetStat = await fs.stat(linkTarget).catch(() => null);
-            if (!targetStat || !targetStat.isFile()) {
-              continue;
-            }
-          } else if (!entry.isFile()) {
+          if (!entry.isFile()) {
             continue;
           }
 
           const ext = path.extname(entry.name).toLowerCase();
           if (!ALLOWED_FONT_EXTENSIONS.has(ext)) continue;
 
-          const validated = await this.inspectFontCandidate(fullPath, pinnedRoot);
+          const validated = await this.inspectFontCandidateFallback(fullPath, pinnedRoot);
           if (!validated || seenFiles.has(validated.path)) continue;
           seenFiles.add(validated.path);
           discovered.push(validated);
@@ -978,18 +2328,20 @@ export class FontDiscoveryService {
         continue;
       }
       try {
-        const rootStat = await rootHandle.stat();
+        const rootStat = await rootHandle.stat({ bigint: true });
         if (!rootStat.isDirectory()) {
           continue;
         }
         const pinnedRoot: PinnedFontRoot = {
           canonicalRoot,
-          dev: rootStat.dev,
-          ino: rootStat.ino,
+          dev: Number(rootStat.dev),
+          ino: Number(rootStat.ino),
+          devStr: rootStat.dev.toString(),
+          inoStr: rootStat.ino.toString(),
         };
         await walk(canonicalRoot, pinnedRoot, 0);
       } finally {
-        await rootHandle.close();
+        await rootHandle.close().catch(() => {});
       }
     }
 

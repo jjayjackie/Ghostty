@@ -1,0 +1,1133 @@
+// @vitest-environment happy-dom
+
+import { act, createElement, type ReactNode } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
+import type { PtyCallbacks, PtyTransport, ResttyConfig } from "restty";
+import {
+  DEFAULT_GHOSTTY_SETTINGS,
+  type GhosttyTabState,
+} from "../shared/contracts";
+import {
+  encodeStreamFrame,
+  STREAM_FLAG_CATCHUP,
+  STREAM_FLAG_PRIMARY_VIEWER,
+  STREAM_FLAG_REPLAY,
+  STREAM_FLAG_REPLAY_END,
+  STREAM_FLAG_SESSION_ALIVE,
+  STREAM_FLAG_SESSION_EXITED,
+} from "../shared/stream-frame";
+
+interface DomElementLike {
+  textContent: string | null;
+  getAttribute(name: string): string | null;
+  querySelectorAll(selector: string): Iterable<DomElementLike>;
+  appendChild(child: DomElementLike): DomElementLike;
+  remove(): void;
+  click(): void;
+}
+
+interface DomDocumentLike {
+  readonly body: DomElementLike;
+  createElement(tag: string): DomElementLike;
+}
+
+interface TestGlobalScope {
+  document: DomDocumentLike;
+  IS_REACT_ACT_ENVIRONMENT: boolean;
+}
+
+type SubscriptionStatusState =
+  | { readonly status: "connecting" }
+  | { readonly status: "live" }
+  | { readonly status: "closed" }
+  | { readonly status: "error"; readonly error: Error };
+
+interface ActiveSubscriptionEntry {
+  readonly id: number;
+  readonly name: string;
+  readonly input: Record<string, unknown>;
+  readonly onEventRef: { current: (event: unknown) => void };
+  readonly setState: (next: SubscriptionStatusState) => void;
+  unmounted: boolean;
+}
+
+interface TimelineEvent {
+  readonly kind:
+    | "sub_mount"
+    | "sub_unmount"
+    | "restty_construct"
+    | "restty_destroy";
+  readonly name?: string;
+  readonly sessionId?: string;
+  readonly resttyId?: number;
+}
+
+interface MockResttyInstance {
+  readonly id: number;
+  readonly config: ResttyConfig;
+  readonly transport: PtyTransport;
+  screen: string;
+  destroyed: boolean;
+  clearedCount: number;
+  simulateUserInput(text: string): boolean;
+}
+
+interface RpcCallRecord {
+  readonly method: string;
+  readonly input: Record<string, unknown>;
+}
+
+const { harness } = vi.hoisted(() => {
+  const validTtfBytes = new Uint8Array(32);
+  validTtfBytes[0] = 0x00;
+  validTtfBytes[1] = 0x01;
+  validTtfBytes[2] = 0x00;
+  validTtfBytes[3] = 0x00;
+
+  const resolveEnglishTemplate = (
+    root: Readonly<Record<string, unknown>>,
+    key: string,
+    vars?: Record<string, unknown>,
+  ): string => {
+    let cursor: unknown = root;
+    for (const part of key.split(".")) {
+      if (cursor && typeof cursor === "object" && part in cursor) {
+        cursor = (cursor as Record<string, unknown>)[part];
+      } else {
+        return key;
+      }
+    }
+    if (typeof cursor !== "string") {
+      return key;
+    }
+    if (!vars) {
+      return cursor;
+    }
+    return cursor.replace(/\{\{\s*([^}\s]+)\s*\}\}/g, (_m, name: string) =>
+      String(vars[name] ?? ""),
+    );
+  };
+
+  let nextSubId = 1;
+  let nextResttyId = 1;
+  let nextSessionCounter = 1;
+
+  const rpcFunctionCache = new Map<
+    string,
+    (input: Record<string, unknown>) => Promise<unknown>
+  >();
+
+  const state = {
+    resttyInstances: [] as MockResttyInstance[],
+    activeSubscriptions: [] as ActiveSubscriptionEntry[],
+    allSubscriptions: [] as ActiveSubscriptionEntry[],
+    timeline: [] as TimelineEvent[],
+    rpcCalls: [] as RpcCallRecord[],
+    toastShow: vi.fn(),
+    toastError: vi.fn(),
+    toastApi: null as unknown as {
+      show: ReturnType<typeof vi.fn>;
+      error: ReturnType<typeof vi.fn>;
+    },
+    settingsState: {
+      status: "ready" as const,
+      values: null as unknown,
+      revision: "rev-1",
+      saving: false,
+      saveError: null,
+      save: vi.fn(async () => true),
+      reset: vi.fn(async () => true),
+      reload: vi.fn(async () => undefined),
+    },
+    workspaceSnapshot: {
+      id: "ws-1",
+      name: "demo",
+      title: "Demo Workspace",
+      directory: "/workspace/demo",
+      projectRootPath: "/workspace/demo",
+    },
+    customRpcHandlers: new Map<
+      string,
+      (input: Record<string, unknown>) => Promise<unknown> | unknown
+    >(),
+    resolveTemplate: resolveEnglishTemplate,
+    nextSubId: () => nextSubId++,
+    nextResttyId: () => nextResttyId++,
+    nextSessionId: () => `sess-${nextSessionCounter++}`,
+    getRpcFn(method: string) {
+      let fn = rpcFunctionCache.get(method);
+      if (!fn) {
+        fn = async (input: Record<string, unknown>) => {
+          state.rpcCalls.push({ method, input });
+          const override = state.customRpcHandlers.get(method);
+          if (override) {
+            return await override(input);
+          }
+          switch (method) {
+            case "ghostty.fonts.list":
+              return {
+                fonts: [
+                  {
+                    id: "font-primary",
+                    name: "MockMono.ttf",
+                    kind: "primary",
+                    bytes: 32,
+                    revision: "font-rev-1",
+                  },
+                ],
+              };
+            case "ghostty.fonts.read":
+              return validTtfBytes.slice();
+            case "ghostty.session.create": {
+              const sessionId = state.nextSessionId();
+              return {
+                sessionId,
+                cwd: "/workspace/demo",
+                shell: "/bin/zsh",
+                backend: "node-pty",
+                createdAt: Date.now(),
+                tmuxSession: null,
+                streamOffset: 0,
+                ready: true,
+              };
+            }
+            case "ghostty.session.get":
+              return {
+                exists: true,
+                alive: true,
+                exitCode: null,
+                cwd: "/workspace/demo",
+                shell: "/bin/zsh",
+                cols: 120,
+                rows: 36,
+                backend: "node-pty",
+                streamOffset: 0,
+                replayStartOffset: 0,
+              };
+            case "ghostty.session.write":
+              return { ok: true, error: null };
+            case "ghostty.session.resize":
+              return { ok: true };
+            case "ghostty.session.close":
+              return { ok: true };
+            case "ghostty.tmux.list":
+              return { available: false, sessions: [] };
+            default:
+              throw new Error(`Unhandled mock RPC: ${method}`);
+          }
+        };
+        rpcFunctionCache.set(method, fn);
+      }
+      return fn;
+    },
+    reset(defaultSettings: unknown) {
+      nextSubId = 1;
+      nextResttyId = 1;
+      nextSessionCounter = 1;
+      state.resttyInstances = [];
+      state.activeSubscriptions = [];
+      state.allSubscriptions = [];
+      state.timeline = [];
+      state.rpcCalls = [];
+      state.customRpcHandlers.clear();
+      state.toastShow.mockReset();
+      state.toastError.mockReset();
+      state.settingsState.values = defaultSettings;
+    },
+  };
+
+  state.toastApi = {
+    show: state.toastShow,
+    error: state.toastError,
+  };
+
+  return { harness: state };
+});
+
+vi.mock("react-native", async () => {
+  const React = await vi.importActual<typeof import("react")>("react");
+  return {
+    Platform: { OS: "web" },
+    StyleSheet: {
+      create: <T extends Record<string, unknown>>(styles: T): T => styles,
+    },
+    View: ({ children }: { children?: ReactNode }) =>
+      React.createElement("div", { "data-rn": "View" }, children),
+    Text: ({ children }: { children?: ReactNode }) =>
+      React.createElement("span", { "data-rn": "Text" }, children),
+    Pressable: ({
+      children,
+      onPress,
+      disabled,
+      accessibilityLabel,
+    }: {
+      children?: ReactNode;
+      onPress?: () => void;
+      disabled?: boolean;
+      accessibilityLabel?: string;
+    }) =>
+      React.createElement(
+        "button",
+        {
+          type: "button",
+          disabled: Boolean(disabled),
+          "aria-label": accessibilityLabel,
+          onClick: () => {
+            if (!disabled) {
+              onPress?.();
+            }
+          },
+        },
+        children,
+      ),
+  };
+});
+
+vi.mock("@getpaseo/plugin/client/ui", async () => {
+  const React = await vi.importActual<typeof import("react")>("react");
+  return {
+    Icon: () => React.createElement("span", { "data-rn": "Icon" }),
+    Loading: () => React.createElement("span", { "data-rn": "Loading" }),
+    useToast: () => harness.toastApi,
+  };
+});
+
+vi.mock("@getpaseo/plugin/client", async () => {
+  const React = await vi.importActual<typeof import("react")>("react");
+  const { TRANSLATION_RESOURCES: enResources } = await vi.importActual<
+    typeof import("../shared/i18n")
+  >("../shared/i18n");
+
+  const t = (key: string, vars?: Record<string, unknown>) =>
+    harness.resolveTemplate(enResources.en, key, vars);
+  const translationApi = { locale: "en", t };
+
+  return {
+    defineTranslations: (def: { resources: Record<string, unknown> }) => ({
+      resources: def.resources,
+      message: (key: string) => ({ key }),
+    }),
+    useTranslation: () => translationApi,
+    useWorkspace: () => harness.workspaceSnapshot,
+    useSettings: () => harness.settingsState,
+    useRpc: (contract: { name: string }) => harness.getRpcFn(contract.name),
+    useTabState: (
+      tab: { state: unknown; setState: (next: unknown) => void },
+      schema: { safeParse: (v: unknown) => { success: boolean; data?: unknown } },
+      defaultState: unknown,
+    ) => {
+      const [localState, setLocalState] = React.useState(() => {
+        const parsed = schema.safeParse(tab.state);
+        return parsed.success ? parsed.data : defaultState;
+      });
+      const setState = React.useCallback(
+        (next: unknown) => {
+          tab.setState(next);
+          setLocalState(next);
+        },
+        [tab],
+      );
+      return [localState, setState] as const;
+    },
+    useSubscription: (
+      contract: { name: string },
+      input: Record<string, unknown>,
+      onEvent: (event: unknown) => void,
+    ): SubscriptionStatusState => {
+      const [subState, setSubState] = React.useState<SubscriptionStatusState>({
+        status: "connecting",
+      });
+      const onEventRef = React.useRef(onEvent);
+      onEventRef.current = onEvent;
+
+      const serializedInput = JSON.stringify(input);
+      const latestInputRef = React.useRef(input);
+      latestInputRef.current = input;
+
+      React.useEffect(() => {
+        setSubState({ status: "connecting" });
+        const capturedInput = { ...latestInputRef.current };
+        const entry: ActiveSubscriptionEntry = {
+          id: harness.nextSubId(),
+          name: contract.name,
+          input: capturedInput,
+          onEventRef,
+          setState: setSubState,
+          unmounted: false,
+        };
+        harness.activeSubscriptions.push(entry);
+        harness.allSubscriptions.push(entry);
+        harness.timeline.push({
+          kind: "sub_mount",
+          name: contract.name,
+          sessionId:
+            typeof capturedInput.sessionId === "string"
+              ? capturedInput.sessionId
+              : undefined,
+        });
+
+        return () => {
+          entry.unmounted = true;
+          const idx = harness.activeSubscriptions.indexOf(entry);
+          if (idx >= 0) {
+            harness.activeSubscriptions.splice(idx, 1);
+          }
+          harness.timeline.push({
+            kind: "sub_unmount",
+            name: contract.name,
+            sessionId:
+              typeof capturedInput.sessionId === "string"
+                ? capturedInput.sessionId
+                : undefined,
+          });
+        };
+      }, [contract.name, serializedInput]);
+
+      return subState;
+    },
+  };
+});
+
+vi.mock("restty", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("restty")>();
+
+  class MockRestty implements MockResttyInstance {
+    readonly id: number;
+    readonly config: ResttyConfig;
+    readonly transport: PtyTransport;
+    screen = "";
+    destroyed = false;
+    clearedCount = 0;
+    private lifecycleState: "created" | "ready" | "destroyed" = "created";
+
+    constructor(config: ResttyConfig) {
+      this.id = harness.nextResttyId();
+      this.config = config;
+      const services =
+        typeof config.services === "function"
+          ? config.services({} as never)
+          : config.services;
+      if (!services?.ptyTransport) {
+        throw new Error("MockRestty requires services.ptyTransport");
+      }
+      this.transport = services.ptyTransport;
+      harness.resttyInstances.push(this);
+      harness.timeline.push({ kind: "restty_construct", resttyId: this.id });
+    }
+
+    getActivePane() {
+      return {
+        runtime: {
+          lifecycle: {
+            init: async () => {
+              this.lifecycleState = "ready";
+            },
+            state: () => this.lifecycleState,
+          },
+          events: {
+            subscribe: () => () => {},
+          },
+        },
+      };
+    }
+
+    getBackend(): string {
+      return "webgpu";
+    }
+
+    connectPty(_url = ""): void {
+      const callbacks: PtyCallbacks = {
+        onData: (text: string) => {
+          this.screen += text;
+          // Simulate Ghostty WASM answering DA1 queries synchronously during onData.
+          if (text.includes("\x1b[c")) {
+            this.transport.sendInput("\x1b[?62;1;2;6c");
+          }
+        },
+      };
+      void this.transport.connect({
+        url: "",
+        cols: 120,
+        rows: 36,
+        callbacks,
+      });
+    }
+
+    disconnectPty(): void {
+      this.transport.disconnect();
+    }
+
+    simulateUserInput(text: string): boolean {
+      return this.transport.sendInput(text);
+    }
+
+    updateSize(): void {}
+    clearScreen(): void {
+      this.screen = "";
+      this.clearedCount += 1;
+    }
+    setMouseMode(): void {}
+    setFontSize(): void {}
+    setLigatures(): void {}
+    setFontHinting(): void {}
+    async setFonts(): Promise<void> {}
+    applyTheme(): void {}
+    focus(): void {}
+    toggleSearch(): void {}
+    async copySelectionToClipboard(): Promise<boolean> {
+      return false;
+    }
+    async pasteFromClipboard(): Promise<boolean> {
+      return false;
+    }
+
+    destroy(): void {
+      this.destroyed = true;
+      this.lifecycleState = "destroyed";
+      harness.timeline.push({ kind: "restty_destroy", resttyId: this.id });
+    }
+  }
+
+  return {
+    ...actual,
+    Restty: MockRestty,
+  };
+});
+
+import { GhosttyTerminalPanel } from "../client/terminal-panel";
+
+function getTestGlobals(): TestGlobalScope {
+  return globalThis as unknown as TestGlobalScope;
+}
+
+const DARK_THEME: PluginWorkspacePanelProps["theme"] = {
+  colors: {
+    surface0: "#111318",
+    surface1: "#1a1e26",
+    surface2: "#252b37",
+    border: "#30363d",
+    foreground: "#e6edf3",
+    foregroundMuted: "#7d8590",
+    accent: "#7aa2f7",
+    accentForeground: "#111318",
+    statusSuccess: "#9ece6a",
+    statusWarning: "#e0af68",
+    statusDanger: "#f7768e",
+  },
+};
+
+async function flushAsync(ticks = 14): Promise<void> {
+  await act(async () => {
+    for (let i = 0; i < ticks; i += 1) {
+      await Promise.resolve();
+    }
+  });
+}
+
+function findButton(
+  container: DomElementLike,
+  matcher: string,
+): DomElementLike {
+  for (const button of container.querySelectorAll("button")) {
+    const aria = button.getAttribute("aria-label") ?? "";
+    const text = (button.textContent ?? "").trim();
+    if (aria === matcher || text === matcher) {
+      return button;
+    }
+  }
+  throw new Error(`Button "${matcher}" not found in rendered DOM`);
+}
+
+function getActiveOutputSubs(sessionId: string): ActiveSubscriptionEntry[] {
+  return harness.activeSubscriptions.filter(
+    (s) =>
+      !s.unmounted &&
+      s.name === "ghostty.session.output" &&
+      s.input.sessionId === sessionId,
+  );
+}
+
+function requireActiveOutputSub(sessionId: string): ActiveSubscriptionEntry {
+  const subs = getActiveOutputSubs(sessionId);
+  expect(
+    subs.length,
+    `expected active output subscription for ${sessionId}`,
+  ).toBeGreaterThanOrEqual(1);
+  return subs[subs.length - 1];
+}
+
+function makeFrame(
+  offset: number,
+  payload: Uint8Array | string,
+  flags: number,
+  streamGeneration = 1,
+): Uint8Array {
+  const bytes =
+    typeof payload === "string" ? new TextEncoder().encode(payload) : payload;
+  return encodeStreamFrame({
+    offset,
+    payload: bytes,
+    flags,
+    streamGeneration,
+  });
+}
+
+let activeRoot: Root | null = null;
+let activeContainer: DomElementLike | null = null;
+let hostCounter = 1;
+
+function createPanelHarness(initialSessionId: string | null = null) {
+  const globals = getTestGlobals();
+  globals.IS_REACT_ACT_ENVIRONMENT = true;
+
+  const container = globals.document.createElement("div");
+  globals.document.body.appendChild(container);
+  activeContainer = container;
+
+  const root = createRoot(
+    container as unknown as Parameters<typeof createRoot>[0],
+  );
+  activeRoot = root;
+
+  let persistedTabState: GhosttyTabState = {
+    sessionId: initialSessionId,
+    title: null,
+    themeOverride: null,
+  };
+
+  const tab: PluginWorkspacePanelProps["tab"] = {
+    setModified: vi.fn(),
+    get state() {
+      return persistedTabState;
+    },
+    setState: vi.fn((next: unknown) => {
+      persistedTabState = next as GhosttyTabState;
+    }),
+  };
+
+  const hostId = `host-test-${hostCounter++}`;
+  const props: PluginWorkspacePanelProps = {
+    workspaceId: "ws-1",
+    params: {},
+    revision: 1,
+    tab,
+    theme: DARK_THEME,
+    host: { id: hostId, label: "Local Daemon" },
+    layout: { compact: false, platform: "web" },
+  };
+
+  const mount = async () => {
+    await act(async () => {
+      root.render(createElement(GhosttyTerminalPanel, props));
+    });
+    await flushAsync();
+  };
+
+  return {
+    container,
+    tab,
+    getTabState: () => persistedTabState,
+    mount,
+  };
+}
+
+beforeEach(() => {
+  harness.reset(DEFAULT_GHOSTTY_SETTINGS);
+});
+
+afterEach(async () => {
+  if (activeRoot) {
+    const rootToUnmount = activeRoot;
+    activeRoot = null;
+    await act(async () => {
+      rootToUnmount.unmount();
+    });
+  }
+  if (activeContainer) {
+    activeContainer.remove();
+    activeContainer = null;
+  }
+});
+
+describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
+  it("deduplicates transparent reconnect + split multi-byte UTF-8 and gates auto-replies by primary-viewer ownership", async () => {
+    const panel = createPanelHarness();
+    await panel.mount();
+
+    expect(harness.resttyInstances.length).toBe(1);
+    const inst1 = harness.resttyInstances[0];
+    const sub1 = requireActiveOutputSub("sess-1");
+    expect(sub1.input).toEqual({
+      sessionId: "sess-1",
+      fromOffset: 0,
+      mode: "reconstruct",
+    });
+
+    await act(async () => {
+      sub1.setState({ status: "live" });
+      sub1.onEventRef.current(
+        makeFrame(0, "init>", STREAM_FLAG_REPLAY | STREAM_FLAG_PRIMARY_VIEWER, 1),
+      );
+      sub1.onEventRef.current(
+        makeFrame(
+          5,
+          "",
+          STREAM_FLAG_REPLAY |
+            STREAM_FLAG_REPLAY_END |
+            STREAM_FLAG_SESSION_ALIVE |
+            STREAM_FLAG_PRIMARY_VIEWER,
+          1,
+        ),
+      );
+    });
+    expect(inst1.screen).toBe("init>");
+
+    // Simulate Paseo transparent reconnect re-sending from offset 0, then split UTF-8 "中文🚀" + DA1 query "\x1b[c"
+    const utf8Bytes = new TextEncoder().encode("中文🚀"); // 10 bytes: 3 + 3 + 4
+    const da1Bytes = new TextEncoder().encode("\x1b[c"); // 3 bytes
+    const tailWithQuery = new Uint8Array(2 + da1Bytes.byteLength);
+    tailWithQuery.set(utf8Bytes.subarray(8, 10), 0);
+    tailWithQuery.set(da1Bytes, 2);
+
+    await act(async () => {
+      // Duplicate prefix from transparent reconnect -> must be dropped with zero duplication
+      sub1.onEventRef.current(
+        makeFrame(0, "init>", STREAM_FLAG_REPLAY | STREAM_FLAG_PRIMARY_VIEWER, 2),
+      );
+      // Split "文" mid-codepoint (offsets 5..9)
+      sub1.onEventRef.current(
+        makeFrame(
+          5,
+          utf8Bytes.subarray(0, 4),
+          STREAM_FLAG_CATCHUP | STREAM_FLAG_PRIMARY_VIEWER,
+          2,
+        ),
+      );
+      // Complete "文" and split "🚀" mid-codepoint (offsets 9..13)
+      sub1.onEventRef.current(
+        makeFrame(
+          9,
+          utf8Bytes.subarray(4, 8),
+          STREAM_FLAG_CATCHUP | STREAM_FLAG_PRIMARY_VIEWER,
+          2,
+        ),
+      );
+      sub1.onEventRef.current(
+        makeFrame(
+          13,
+          "",
+          STREAM_FLAG_CATCHUP |
+            STREAM_FLAG_REPLAY_END |
+            STREAM_FLAG_SESSION_ALIVE |
+            STREAM_FLAG_PRIMARY_VIEWER,
+          2,
+        ),
+      );
+      // Live tail completing "🚀" + DA1 query (offsets 13..18) while primary viewer
+      sub1.onEventRef.current(
+        makeFrame(13, tailWithQuery, STREAM_FLAG_PRIMARY_VIEWER, 2),
+      );
+    });
+    await flushAsync(4);
+
+    expect(inst1.screen).toBe("init>中文🚀\x1b[c");
+    expect(inst1.screen).not.toContain("\uFFFD");
+
+    const primaryReplies = harness.rpcCalls.filter(
+      (c) =>
+        c.method === "ghostty.session.write" &&
+        c.input.sessionId === "sess-1" &&
+        c.input.data === "\x1b[?62;1;2;6c",
+    );
+    expect(primaryReplies.length).toBe(1);
+
+    // Non-primary (secondary) viewer frame carrying a DA1 query MUST suppress auto-reply,
+    // while real user input still forwards to the PTY.
+    harness.rpcCalls.length = 0;
+    await act(async () => {
+      sub1.onEventRef.current(makeFrame(18, "\x1b[c", 0, 2));
+    });
+    await flushAsync(4);
+
+    const secondaryAutoReplies = harness.rpcCalls.filter(
+      (c) => c.method === "ghostty.session.write",
+    );
+    expect(secondaryAutoReplies).toEqual([]);
+
+    await act(async () => {
+      expect(inst1.simulateUserInput("pwd\n")).toBe(true);
+    });
+    await flushAsync(4);
+
+    expect(
+      harness.rpcCalls.filter((c) => c.method === "ghostty.session.write"),
+    ).toEqual([
+      {
+        method: "ghostty.session.write",
+        input: { sessionId: "sess-1", data: "pwd\n" },
+      },
+    ]);
+  });
+
+  it("aborts failed provisional replacement on SESSION_EXITED while preserving the live active session, screen, and input routing", async () => {
+    const panel = createPanelHarness();
+    await panel.mount();
+
+    const inst1 = harness.resttyInstances[0];
+    const sub1 = requireActiveOutputSub("sess-1");
+
+    await act(async () => {
+      sub1.setState({ status: "live" });
+      sub1.onEventRef.current(
+        makeFrame(
+          0,
+          "active-shell$ ",
+          STREAM_FLAG_REPLAY | STREAM_FLAG_PRIMARY_VIEWER,
+          1,
+        ),
+      );
+      sub1.onEventRef.current(
+        makeFrame(
+          14,
+          "",
+          STREAM_FLAG_REPLAY |
+            STREAM_FLAG_REPLAY_END |
+            STREAM_FLAG_SESSION_ALIVE |
+            STREAM_FLAG_PRIMARY_VIEWER,
+          1,
+        ),
+      );
+    });
+    expect(inst1.screen).toBe("active-shell$ ");
+
+    // Click Restart -> spawns provisional sess-2 while keeping sess-1 active
+    await act(async () => {
+      findButton(panel.container, "Restart").click();
+    });
+    await flushAsync();
+
+    const sub2 = requireActiveOutputSub("sess-2");
+    expect(getActiveOutputSubs("sess-1").length).toBe(1);
+
+    // Provisional sess-2 exits immediately on its ordered output stream
+    await act(async () => {
+      sub2.setState({ status: "live" });
+      sub2.onEventRef.current(
+        makeFrame(
+          0,
+          "",
+          STREAM_FLAG_REPLAY |
+            STREAM_FLAG_REPLAY_END |
+            STREAM_FLAG_SESSION_EXITED,
+          1,
+        ),
+      );
+    });
+    await flushAsync();
+
+    // Old PTY + emulator stay intact; only provisional sess-2 is closed
+    expect(harness.resttyInstances.length).toBe(1);
+    expect(inst1.destroyed).toBe(false);
+    expect(inst1.screen).toBe("active-shell$ ");
+    expect(getActiveOutputSubs("sess-1").length).toBe(1);
+    expect(getActiveOutputSubs("sess-2").length).toBe(0);
+
+    const closedIds = harness.rpcCalls
+      .filter((c) => c.method === "ghostty.session.close")
+      .map((c) => c.input.sessionId);
+    expect(closedIds).toEqual(["sess-2"]);
+
+    // User typing still routes to sess-1
+    harness.rpcCalls.length = 0;
+    await act(async () => {
+      expect(inst1.simulateUserInput("echo alive\n")).toBe(true);
+    });
+    await flushAsync(4);
+    expect(
+      harness.rpcCalls.filter((c) => c.method === "ghostty.session.write"),
+    ).toEqual([
+      {
+        method: "ghostty.session.write",
+        input: { sessionId: "sess-1", data: "echo alive\n" },
+      },
+    ]);
+  });
+
+  it("commits successful handover into a fresh Restty instance, flushes staged output, and closes old PTY only after commit", async () => {
+    const panel = createPanelHarness();
+    await panel.mount();
+
+    const inst1 = harness.resttyInstances[0];
+    const sub1 = requireActiveOutputSub("sess-1");
+
+    await act(async () => {
+      sub1.setState({ status: "live" });
+      sub1.onEventRef.current(
+        makeFrame(
+          0,
+          "old-shell$ ",
+          STREAM_FLAG_REPLAY | STREAM_FLAG_PRIMARY_VIEWER,
+          1,
+        ),
+      );
+      sub1.onEventRef.current(
+        makeFrame(
+          11,
+          "",
+          STREAM_FLAG_REPLAY |
+            STREAM_FLAG_REPLAY_END |
+            STREAM_FLAG_SESSION_ALIVE |
+            STREAM_FLAG_PRIMARY_VIEWER,
+          1,
+        ),
+      );
+    });
+
+    await act(async () => {
+      findButton(panel.container, "Restart").click();
+    });
+    await flushAsync();
+
+    const sub2 = requireActiveOutputSub("sess-2");
+
+    // Stage bytes on provisional sess-2 BEFORE REPLAY_END | SESSION_ALIVE -> old PTY must NOT close yet
+    await act(async () => {
+      sub2.onEventRef.current(
+        makeFrame(
+          0,
+          "new-shell$ ",
+          STREAM_FLAG_REPLAY | STREAM_FLAG_PRIMARY_VIEWER,
+          1,
+        ),
+      );
+    });
+    expect(
+      harness.rpcCalls.filter((c) => c.method === "ghostty.session.close"),
+    ).toEqual([]);
+    expect(harness.resttyInstances.length).toBe(1);
+
+    // Commit provisional handover with live + REPLAY_END | SESSION_ALIVE | PRIMARY_VIEWER
+    await act(async () => {
+      sub2.setState({ status: "live" });
+      sub2.onEventRef.current(
+        makeFrame(
+          11,
+          "",
+          STREAM_FLAG_REPLAY |
+            STREAM_FLAG_REPLAY_END |
+            STREAM_FLAG_SESSION_ALIVE |
+            STREAM_FLAG_PRIMARY_VIEWER,
+          1,
+        ),
+      );
+    });
+    await flushAsync(20);
+
+    // Brand-new Restty instance constructed; old destroyed; staged text flushed into fresh screen; old PTY closed
+    expect(harness.resttyInstances.length).toBe(2);
+    expect(inst1.destroyed).toBe(true);
+
+    const inst2 = harness.resttyInstances[1];
+    expect(inst2.destroyed).toBe(false);
+    expect(inst2.screen).toBe("new-shell$ ");
+
+    const closedIds = harness.rpcCalls
+      .filter((c) => c.method === "ghostty.session.close")
+      .map((c) => c.input.sessionId);
+    expect(closedIds).toEqual(["sess-1"]);
+    expect(panel.getTabState().sessionId).toBe("sess-2");
+
+    const steadySub = requireActiveOutputSub("sess-2");
+    expect(steadySub.input).toEqual({
+      sessionId: "sess-2",
+      fromOffset: 11,
+      mode: "continue",
+    });
+  });
+
+  it("unmounts subscriptions before remounting Restty on Reload GPU, suppresses replies during nonzero-offset replay, and resumes live input after REPLAY_END", async () => {
+    const panel = createPanelHarness();
+    await panel.mount();
+
+    const inst1 = harness.resttyInstances[0];
+    const sub1 = requireActiveOutputSub("sess-1");
+
+    await act(async () => {
+      sub1.setState({ status: "live" });
+      sub1.onEventRef.current(
+        makeFrame(
+          0,
+          "before-reload>",
+          STREAM_FLAG_REPLAY | STREAM_FLAG_PRIMARY_VIEWER,
+          1,
+        ),
+      );
+      sub1.onEventRef.current(
+        makeFrame(
+          14,
+          "",
+          STREAM_FLAG_REPLAY |
+            STREAM_FLAG_REPLAY_END |
+            STREAM_FLAG_SESSION_ALIVE |
+            STREAM_FLAG_PRIMARY_VIEWER,
+          1,
+        ),
+      );
+    });
+
+    // Simulate server ring buffer having rolled forward to nonzero replayStartOffset=200
+    harness.customRpcHandlers.set("ghostty.session.get", () => ({
+      exists: true,
+      alive: true,
+      exitCode: null,
+      cwd: "/workspace/demo",
+      shell: "/bin/zsh",
+      cols: 120,
+      rows: 36,
+      backend: "node-pty",
+      streamOffset: 500,
+      replayStartOffset: 200,
+    }));
+
+    harness.timeline.length = 0;
+    harness.rpcCalls.length = 0;
+
+    await act(async () => {
+      findButton(panel.container, "Reload GPU").click();
+    });
+    await flushAsync(20);
+
+    // Verify old output subscription unmounted STRICTLY BEFORE the new Restty was constructed
+    const subUnmountIdx = harness.timeline.findIndex(
+      (e) =>
+        e.kind === "sub_unmount" &&
+        e.name === "ghostty.session.output" &&
+        e.sessionId === "sess-1",
+    );
+    const newResttyIdx = harness.timeline.findIndex(
+      (e) => e.kind === "restty_construct" && e.resttyId === 2,
+    );
+    expect(subUnmountIdx).toBeGreaterThanOrEqual(0);
+    expect(newResttyIdx).toBeGreaterThan(subUnmountIdx);
+
+    expect(harness.resttyInstances.length).toBe(2);
+    expect(inst1.destroyed).toBe(true);
+    const inst2 = harness.resttyInstances[1];
+    expect(inst2.destroyed).toBe(false);
+
+    // Fresh subscription resumes from nonzero replayStartOffset=200 with explicit mode="reconstruct"
+    const subReloaded = requireActiveOutputSub("sess-1");
+    expect(subReloaded.input).toEqual({
+      sessionId: "sess-1",
+      fromOffset: 200,
+      mode: "reconstruct",
+    });
+
+    // Historical DA1 query during nonzero-offset replay MUST suppress auto-reply
+    harness.rpcCalls.length = 0;
+    await act(async () => {
+      subReloaded.setState({ status: "live" });
+      subReloaded.onEventRef.current(
+        makeFrame(
+          200,
+          "history\x1b[c",
+          STREAM_FLAG_REPLAY | STREAM_FLAG_PRIMARY_VIEWER,
+          2,
+        ),
+      );
+    });
+    await flushAsync(4);
+
+    expect(inst2.screen).toBe("history\x1b[c");
+    expect(
+      harness.rpcCalls.filter((c) => c.method === "ghostty.session.write"),
+    ).toEqual([]);
+
+    // After REPLAY_END, live DA1 replies and live user input both work normally
+    await act(async () => {
+      subReloaded.onEventRef.current(
+        makeFrame(
+          210,
+          "",
+          STREAM_FLAG_REPLAY |
+            STREAM_FLAG_REPLAY_END |
+            STREAM_FLAG_SESSION_ALIVE |
+            STREAM_FLAG_PRIMARY_VIEWER,
+          2,
+        ),
+      );
+      subReloaded.onEventRef.current(
+        makeFrame(210, "\x1b[c", STREAM_FLAG_PRIMARY_VIEWER, 2),
+      );
+      expect(inst2.simulateUserInput("whoami\n")).toBe(true);
+    });
+    await flushAsync(4);
+
+    expect(
+      harness.rpcCalls.filter((c) => c.method === "ghostty.session.write"),
+    ).toEqual([
+      {
+        method: "ghostty.session.write",
+        input: { sessionId: "sess-1", data: "\x1b[?62;1;2;6c" },
+      },
+      {
+        method: "ghostty.session.write",
+        input: { sessionId: "sess-1", data: "whoami\n" },
+      },
+    ]);
+  });
+
+  it("exhausts advancing ERR_OFFSET_GAP retries without looping and surfaces manual Retry error state", async () => {
+    const panel = createPanelHarness();
+    await panel.mount();
+
+    const countOutputSubs = () =>
+      harness.allSubscriptions.filter(
+        (s) => s.name === "ghostty.session.output",
+      ).length;
+
+    expect(countOutputSubs()).toBe(1);
+
+    // Fail 5 times with advancing offsets and zero delivered bytes -> triggers 5 bounded resyncs
+    for (let attempt = 1; attempt <= 5; attempt += 1) {
+      const currentSub = requireActiveOutputSub("sess-1");
+      const nextOffset = attempt * 100;
+      await act(async () => {
+        currentSub.setState({
+          status: "error",
+          error: new Error(`ERR_OFFSET_GAP:${nextOffset}`),
+        });
+      });
+      await flushAsync(4);
+
+      const resub = requireActiveOutputSub("sess-1");
+      expect(resub.id).not.toBe(currentSub.id);
+      expect(resub.input).toEqual({
+        sessionId: "sess-1",
+        fromOffset: nextOffset,
+        mode: "reconstruct",
+      });
+    }
+
+    const subsBeforeExhaustion = countOutputSubs();
+    expect(subsBeforeExhaustion).toBe(6);
+
+    // 6th advancing gap exhausts retry budget cleanly instead of looping infinitely
+    const finalSub = requireActiveOutputSub("sess-1");
+    await act(async () => {
+      finalSub.setState({
+        status: "error",
+        error: new Error("ERR_OFFSET_GAP:600"),
+      });
+    });
+    await flushAsync(4);
+
+    expect(countOutputSubs()).toBe(subsBeforeExhaustion);
+    const renderedText = panel.container.textContent ?? "";
+    expect(renderedText).toContain("Terminal error: ERR_OFFSET_GAP:600");
+    expect(renderedText).not.toContain("Resyncing terminal stream...");
+    expect(findButton(panel.container, "Retry")).toBeDefined();
+  });
+});
