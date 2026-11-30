@@ -70,6 +70,33 @@ function crc32(bytes: Uint8Array): number {
   return (c ^ 0xffffffff) >>> 0;
 }
 
+function buildPngChunk(type: string, data: Buffer): Buffer {
+  const typeBuf = Buffer.from(type, "ascii");
+  const lenBuf = Buffer.alloc(4);
+  lenBuf.writeUInt32BE(data.length, 0);
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+  return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
+}
+
+function buildIhdrData(
+  width: number,
+  height: number,
+  bitDepth: number,
+  colorType: number,
+  interlace = 0,
+): Buffer {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = bitDepth;
+  ihdr[9] = colorType;
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = interlace;
+  return ihdr;
+}
+
 function getPngChannels(colorType: number, bitDepth: number): number {
   switch (colorType) {
     case 0:
@@ -127,6 +154,50 @@ function expectedDecodedPngBytes(
   throw new Error(`Unsupported PNG interlace method ${interlace}`);
 }
 
+function validateScanlineFilters(
+  inflated: Buffer,
+  width: number,
+  height: number,
+  bitDepth: number,
+  colorType: number,
+  interlace: number,
+  label: string,
+): void {
+  const channels = getPngChannels(colorType, bitDepth);
+  if (interlace === 0) {
+    const scanlineBytes = 1 + Math.ceil((width * channels * bitDepth) / 8);
+    for (let y = 0; y < height; y += 1) {
+      const filterType = inflated[y * scanlineBytes];
+      if (filterType > 4) {
+        throw new Error(
+          `${label}: invalid PNG scanline filter byte ${filterType} at row ${y}`,
+        );
+      }
+    }
+    return;
+  }
+
+  let cursor = 0;
+  for (let pass = 0; pass < ADAM7_PASSES.length; pass += 1) {
+    const [x0, y0, dx, dy] = ADAM7_PASSES[pass];
+    const passW = width > x0 ? Math.ceil((width - x0) / dx) : 0;
+    const passH = height > y0 ? Math.ceil((height - y0) / dy) : 0;
+    if (passW === 0 || passH === 0) {
+      continue;
+    }
+    const scanlineBytes = 1 + Math.ceil((passW * channels * bitDepth) / 8);
+    for (let y = 0; y < passH; y += 1) {
+      const filterType = inflated[cursor + y * scanlineBytes];
+      if (filterType > 4) {
+        throw new Error(
+          `${label}: invalid PNG scanline filter byte ${filterType} at Adam7 pass ${pass} row ${y}`,
+        );
+      }
+    }
+    cursor += passH * scanlineBytes;
+  }
+}
+
 function validatePngBuffer(buf: Buffer, label: string): DecodedPngInfo {
   if (buf.length < 33 || !buf.subarray(0, 8).equals(PNG_SIGNATURE)) {
     throw new Error(`${label}: missing or invalid PNG signature`);
@@ -139,7 +210,9 @@ function validatePngBuffer(buf: Buffer, label: string): DecodedPngInfo {
   let bitDepth = 0;
   let colorType = 0;
   let interlace = 0;
+  let expectedBytes = 0;
   let sawIhdr = false;
+  let sawPlte = false;
   let sawIend = false;
   const idatChunks: Buffer[] = [];
 
@@ -189,9 +262,25 @@ function validatePngBuffer(buf: Buffer, label: string): DecodedPngInfo {
           `${label}: unsupported PNG compression/filter (${compression}/${filter})`,
         );
       }
+      // Validate IHDR colorType, bitDepth, interlace, and decoded byte budget before decompressing IDAT.
+      expectedBytes = expectedDecodedPngBytes(
+        width,
+        height,
+        bitDepth,
+        colorType,
+        interlace,
+      );
       sawIhdr = true;
     } else if (type === "IHDR") {
       throw new Error(`${label}: duplicate IHDR chunk`);
+    } else if (type === "PLTE") {
+      if (idatChunks.length > 0) {
+        throw new Error(`${label}: PLTE chunk must appear before IDAT`);
+      }
+      if (length === 0 || length > 768 || length % 3 !== 0) {
+        throw new Error(`${label}: invalid PLTE chunk length ${length}`);
+      }
+      sawPlte = true;
     } else if (type === "IDAT") {
       idatChunks.push(data);
     } else if (type === "IEND") {
@@ -219,23 +308,33 @@ function validatePngBuffer(buf: Buffer, label: string): DecodedPngInfo {
       `${label}: unexpected ${buf.length - offset} trailing bytes after IEND`,
     );
   }
+  if (colorType === 3 && !sawPlte) {
+    throw new Error(
+      `${label}: indexed PNG (colorType=3) is missing required PLTE chunk`,
+    );
+  }
   if (idatChunks.length === 0) {
     throw new Error(`${label}: missing IDAT chunks`);
   }
 
-  const expectedBytes = expectedDecodedPngBytes(
-    width,
-    height,
-    bitDepth,
-    colorType,
-    interlace,
-  );
-  const inflated = zlib.inflateSync(Buffer.concat(idatChunks));
+  const inflated = zlib.inflateSync(Buffer.concat(idatChunks), {
+    maxOutputLength: expectedBytes + 1,
+  });
   if (inflated.length !== expectedBytes) {
     throw new Error(
       `${label}: decoded IDAT length ${inflated.length} does not match expected ${expectedBytes} bytes for ${width}x${height} (depth=${bitDepth}, colorType=${colorType})`,
     );
   }
+
+  validateScanlineFilters(
+    inflated,
+    width,
+    height,
+    bitDepth,
+    colorType,
+    interlace,
+    label,
+  );
 
   return { width, height, bitDepth, colorType, chunkCount };
 }
@@ -390,10 +489,10 @@ describe("OVERVIEW.md and OVERVIEW.zh-CN.md policy compliance", () => {
   }
 });
 
-describe("assets PNG integrity, CRC32, IDAT decode, and dimensions", () => {
+describe("assets PNG integrity, CRC32, IDAT decode, filters, and dimensions", () => {
   const manifest = readJson<PluginManifest>("paseo-plugin.json");
 
-  it("validates icon PNG chunks, CRC32, decoded scanlines, and square 1:1 dimensions", () => {
+  it("validates icon PNG chunks, CRC32, decoded scanlines, filter bytes, and square 1:1 dimensions", () => {
     const icon = manifest.icon;
     expect(icon).toBeDefined();
     const { width, height, chunkCount } = readPngInfo(icon as string);
@@ -403,7 +502,7 @@ describe("assets PNG integrity, CRC32, IDAT decode, and dimensions", () => {
     expect(width).toBeLessThanOrEqual(1024);
   });
 
-  it("validates media screenshots chunks, CRC32, decoded scanlines, and widescreen dimensions", () => {
+  it("validates media screenshots chunks, CRC32, decoded scanlines, filter bytes, and widescreen dimensions", () => {
     const localMedia = (manifest.media ?? []).filter(
       (entry) => !entry.startsWith("https://"),
     );
@@ -419,7 +518,7 @@ describe("assets PNG integrity, CRC32, IDAT decode, and dimensions", () => {
     }
   });
 
-  it("rejects truncated or CRC-corrupted PNG buffers", () => {
+  it("rejects truncated, CRC-corrupted, missing-PLTE indexed, and invalid-filter PNG buffers", () => {
     const iconPath = path.join(ROOT, manifest.icon as string);
     const valid = fs.readFileSync(iconPath);
 
@@ -432,6 +531,55 @@ describe("assets PNG integrity, CRC32, IDAT decode, and dimensions", () => {
     corrupted[16] ^= 0x01;
     expect(() => validatePngBuffer(corrupted, "corrupted.png")).toThrow(
       /CRC32 mismatch/i,
+    );
+
+    // Indexed PNG (colorType=3) missing PLTE must be rejected.
+    const indexedIdat = buildPngChunk(
+      "IDAT",
+      zlib.deflateSync(Buffer.from([0, 0])),
+    );
+    const indexedIhdr = buildPngChunk("IHDR", buildIhdrData(1, 1, 8, 3));
+    const iend = buildPngChunk("IEND", Buffer.alloc(0));
+    const indexedMissingPlte = Buffer.concat([
+      PNG_SIGNATURE,
+      indexedIhdr,
+      indexedIdat,
+      iend,
+    ]);
+    expect(() =>
+      validatePngBuffer(indexedMissingPlte, "indexed-no-plte.png"),
+    ).toThrow(/missing required PLTE/i);
+
+    // Adding a valid 3-byte PLTE chunk before IDAT makes the exact same indexed PNG pass.
+    const validPlte = buildPngChunk("PLTE", Buffer.from([0xff, 0x00, 0x00]));
+    const indexedValid = Buffer.concat([
+      PNG_SIGNATURE,
+      indexedIhdr,
+      validPlte,
+      indexedIdat,
+      iend,
+    ]);
+    expect(validatePngBuffer(indexedValid, "indexed-valid.png")).toMatchObject({
+      width: 1,
+      height: 1,
+      bitDepth: 8,
+      colorType: 3,
+    });
+
+    // RGB PNG with valid CRC and exact inflated byte count, but invalid scanline filter byte 5.
+    const rgbIhdr = buildPngChunk("IHDR", buildIhdrData(1, 1, 8, 2));
+    const badFilterIdat = buildPngChunk(
+      "IDAT",
+      zlib.deflateSync(Buffer.from([5, 0x10, 0x20, 0x30])),
+    );
+    const badFilterPng = Buffer.concat([
+      PNG_SIGNATURE,
+      rgbIhdr,
+      badFilterIdat,
+      iend,
+    ]);
+    expect(() => validatePngBuffer(badFilterPng, "bad-filter.png")).toThrow(
+      /invalid PNG scanline filter byte 5/i,
     );
   });
 });

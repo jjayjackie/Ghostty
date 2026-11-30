@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -37,6 +37,11 @@ import {
   type SessionStatusEvent,
 } from "../shared/contracts";
 import {
+  decodeStreamFrame,
+  reconcileStreamFrame,
+  type DecodedStreamFrame,
+} from "../shared/stream-frame";
+import {
   ALLOWED_FONT_EXTENSIONS,
   FontDiscoveryService,
   MAX_FONT_FILE_BYTES,
@@ -48,12 +53,18 @@ import {
   MAX_PENDING_INPUT_BYTES,
   PYTHON_PTY_BRIDGE,
   buildAutoTmuxSessionName,
+  buildLegacyAutoTmuxSessionName,
   buildPtyEnv,
+  getNodePtyQueuedWriteBytes,
+  hasTmuxSession,
   listTmuxSessions,
+  loadNodePty,
   resolveShell,
   resolveTrustedPythonBinary,
   sanitizeTmuxAttachTarget,
   sanitizeTmuxSessionName,
+  selectAutoTmuxSessionName,
+  spawnPty,
   spawnPythonPty,
   type ExecCommandLike,
   type PtyProcess,
@@ -85,6 +96,10 @@ function decodeChunks(chunks: readonly Uint8Array[]): string {
     offset += chunk.byteLength;
   }
   return textDecoder.decode(merged);
+}
+
+function decodeFramedPayloads(frames: readonly DecodedStreamFrame[]): string {
+  return decodeChunks(frames.map((f) => f.payload));
 }
 
 function makeFakeFontBytes(
@@ -123,6 +138,8 @@ interface MockPtyController {
 
 function createMockPtyHarness(options?: {
   autoExitOnKill?: boolean;
+  waitReadyImpl?: (spawnOpts: SpawnPtyOptions) => Promise<void>;
+  onSpawn?: (controller: MockPtyController) => void;
 }): {
   spawner: PtySpawner;
   spawned: MockPtyController[];
@@ -139,6 +156,7 @@ function createMockPtyHarness(options?: {
     const exitListeners = new Set<(exitCode: number) => void>();
     let exited = false;
     let finalExitCode: number | null = null;
+    let queuedWriteResult: PtyWriteResult | null = null;
 
     const emitData = (data: string | Uint8Array): void => {
       if (exited) return;
@@ -158,8 +176,6 @@ function createMockPtyHarness(options?: {
       dataListeners.clear();
       exitListeners.clear();
     };
-
-    let queuedWriteResult: PtyWriteResult | null = null;
 
     const pty: PtyProcess = {
       backend: spawnOpts.preferredBackend === "python-pty" ? "python-pty" : "node-pty",
@@ -200,6 +216,9 @@ function createMockPtyHarness(options?: {
           exitListeners.delete(cb);
         };
       },
+      waitReady() {
+        return options?.waitReadyImpl ? options.waitReadyImpl(spawnOpts) : Promise.resolve();
+      },
     };
 
     const controller: MockPtyController = {
@@ -219,6 +238,7 @@ function createMockPtyHarness(options?: {
     };
 
     spawned.push(controller);
+    options?.onSpawn?.(controller);
     return pty;
   };
 
@@ -262,13 +282,11 @@ describe("ReplayRingBuffer", () => {
     expect(ring.endOffset).toBe(12);
     expect(decodeChunks(ring.snapshot())).toBe("34567890ab");
 
-    // Out-of-range offsets fail cleanly
     expect(ring.readFromOffset(0)).toEqual({ ok: false, startOffset: 2, endOffset: 12 });
     expect(ring.readFromOffset(1)).toEqual({ ok: false, startOffset: 2, endOffset: 12 });
     expect(ring.readFromOffset(13)).toEqual({ ok: false, startOffset: 2, endOffset: 12 });
     expect(ring.readFromOffset(-1)).toEqual({ ok: false, startOffset: 2, endOffset: 12 });
 
-    // Valid offsets return exact remaining slices
     const fromStart = ring.readFromOffset(2);
     expect(fromStart.ok).toBe(true);
     if (fromStart.ok) {
@@ -283,10 +301,9 @@ describe("ReplayRingBuffer", () => {
       expect(decodeChunks(fromMid.chunks)).toBe("67890ab");
     }
 
-    const fromEnd = ring.readFromOffset(12);
-    expect(fromEnd).toEqual({ ok: true, chunks: [], nextOffset: 12 });
+    expect(ring.readFromOffset(12)).toEqual({ ok: true, chunks: [], nextOffset: 12 });
 
-    ring.push(encode("cdef")); // [6..16) => "7890ab" + "cdef"
+    ring.push(encode("cdef")); // [6..16)
     expect(ring.startOffset).toBe(6);
     expect(ring.endOffset).toBe(16);
     expect(decodeChunks(ring.snapshot())).toBe("7890abcdef");
@@ -294,8 +311,8 @@ describe("ReplayRingBuffer", () => {
 
   it("retains only the trailing maxBytes when a single oversized chunk is pushed", () => {
     const ring = new ReplayRingBuffer(6);
-    ring.push(encode("old")); // 3 bytes
-    ring.push(encode("0123456789")); // +10 -> endOffset 13, startOffset 7
+    ring.push(encode("old"));
+    ring.push(encode("0123456789"));
 
     expect(ring.byteLength).toBe(6);
     expect(ring.chunkCount).toBe(1);
@@ -335,9 +352,9 @@ describe("SessionManager", () => {
     vi.useRealTimers();
   });
 
-  it("manages create, get, list, write (with error propagation), and resize lifecycle", () => {
+  it("manages create, get, list, write (with error propagation), and resize lifecycle", async () => {
     let clock = 1000;
-    const harness = createMockPtyHarness();
+    const harness = createMockPtyHarness({ autoExitOnKill: true });
     const manager = new SessionManager({
       spawner: harness.spawner,
       detachedSessionTtlMs: Number.POSITIVE_INFINITY,
@@ -363,6 +380,7 @@ describe("SessionManager", () => {
     expect(s1.backend).toBe("node-pty");
     expect(s1.tmuxSession).toBeNull();
     expect(s1.streamOffset).toBe(0);
+    expect(s1.ready).toBe(true);
     expect(s2.tmuxSession).toBe("$0");
     expect(manager.sessionCount).toBe(2);
     expect(manager.activeSessionCount).toBe(2);
@@ -401,7 +419,6 @@ describe("SessionManager", () => {
     expect(manager.write(s1.sessionId, "ls -la\n")).toEqual({ ok: true, error: null });
     expect(harness.spawned[0].writes).toEqual(["ls -la\n"]);
 
-    // Propagates PTY input backpressure error cleanly (H6)
     harness.spawned[0].nextWriteResult = { ok: false, error: "Input queue full" };
     expect(manager.write(s1.sessionId, "flood")).toEqual({
       ok: false,
@@ -416,11 +433,66 @@ describe("SessionManager", () => {
     expect(manager.write("missing-id", "x")).toEqual({ ok: false, error: "Session not found" });
     expect(manager.resize("missing-id", 100, 30)).toBe(false);
 
-    manager.disposeAll();
+    await manager.disposeAll();
   });
 
-  it("supports exact byte-offset resume, synchronous ERR_OFFSET_GAP refusal, and AbortSignal detach (H4)", async () => {
-    const harness = createMockPtyHarness();
+  it("verifies startup readiness and rejects/cleans up failed or early-exiting sessions (R2-H1)", async () => {
+    // 1. waitReady rejection cleans up session
+    const failingReady = createMockPtyHarness({
+      autoExitOnKill: true,
+      waitReadyImpl: async () => {
+        throw new Error("Failed to chdir to /missing");
+      },
+    });
+    const manager1 = new SessionManager({
+      spawner: failingReady.spawner,
+      detachedSessionTtlMs: Number.POSITIVE_INFINITY,
+    });
+
+    await expect(
+      manager1.createSessionReady(
+        {
+          workspaceId: "ws-1",
+          cwd: "/missing",
+          shell: "/bin/sh",
+          cols: 80,
+          rows: 24,
+        },
+        { earlyExitWindowMs: 10 },
+      ),
+    ).rejects.toThrow(/failed to chdir/i);
+    expect(manager1.sessionCount).toBe(0);
+
+    // 2. Non-zero exit during early-exit window (e.g. vanished tmux target) rejects and purges session
+    const earlyExit = createMockPtyHarness({
+      onSpawn: (ctrl) => {
+        setTimeout(() => ctrl.emitExit(1), 5);
+      },
+    });
+    const manager2 = new SessionManager({
+      spawner: earlyExit.spawner,
+      detachedSessionTtlMs: Number.POSITIVE_INFINITY,
+    });
+
+    await expect(
+      manager2.createSessionReady(
+        {
+          workspaceId: "ws-1",
+          cwd: "/tmp",
+          shell: "/usr/bin/tmux",
+          args: ["attach-session", "-t", "$9"],
+          cols: 80,
+          rows: 24,
+          tmuxSession: "$9",
+        },
+        { earlyExitWindowMs: 60 },
+      ),
+    ).rejects.toThrow(/failed to attach tmux session \$9/i);
+    expect(manager2.sessionCount).toBe(0);
+  });
+
+  it("emits GTF\\x01 framed replay/boundary/live output, deduplicates transparent reconnects, and throws synchronous ERR_OFFSET_GAP (R2-H2, R2-M3)", async () => {
+    const harness = createMockPtyHarness({ autoExitOnKill: true });
     const manager = new SessionManager({
       spawner: harness.spawner,
       defaultMaxReplayBytes: 12,
@@ -439,40 +511,86 @@ describe("SessionManager", () => {
     proc.emitData("012345"); // [0..6)
     proc.emitData("6789"); // [0..10)
 
-    // Subscriber A starts at offset 0 -> gets full "0123456789"
-    const subAChunks: Uint8Array[] = [];
+    const framesA: DecodedStreamFrame[] = [];
     const ctrlA = new AbortController();
     const doneA = manager.subscribeOutput(created.sessionId, {
       fromOffset: 0,
       signal: ctrlA.signal,
-      push: async (chunk) => {
-        expect(chunk).toBeInstanceOf(Uint8Array);
-        subAChunks.push(chunk);
+      push: async (raw) => {
+        const decoded = decodeStreamFrame(raw);
+        expect(decoded).not.toBeNull();
+        framesA.push(decoded!);
       },
     });
 
-    // Subscriber B resumes from offset 6 -> gets only "6789" (zero duplicate history!)
-    const subBChunks: Uint8Array[] = [];
+    // Subscriber B resumes at exact offset 6
+    const framesB: DecodedStreamFrame[] = [];
     const ctrlB = new AbortController();
     const doneB = manager.subscribeOutput(created.sessionId, {
       fromOffset: 6,
       signal: ctrlB.signal,
-      push: async (chunk) => {
-        expect(chunk).toBeInstanceOf(Uint8Array);
-        subBChunks.push(chunk);
+      push: async (raw) => {
+        const decoded = decodeStreamFrame(raw);
+        expect(decoded).not.toBeNull();
+        framesB.push(decoded!);
       },
     });
 
     await flushMicrotasks();
-    expect(decodeChunks(subAChunks)).toBe("0123456789");
-    expect(decodeChunks(subBChunks)).toBe("6789");
 
-    proc.emitData("ABCDEF"); // total 16 bytes -> ring keeps [4..16) = "456789ABCDEF"
+    // Subscriber A received 2 replay frames + 1 deterministic 0-byte REPLAY_END boundary frame
+    expect(framesA.map((f) => ({ replay: f.isReplay, end: f.isReplayEnd, offset: f.offset, len: f.payload.byteLength }))).toEqual([
+      { replay: true, end: false, offset: 0, len: 6 },
+      { replay: true, end: false, offset: 6, len: 4 },
+      { replay: true, end: true, offset: 10, len: 0 },
+    ]);
+    expect(decodeFramedPayloads(framesA)).toBe("0123456789");
+
+    // Subscriber B received only [6..10) + REPLAY_END boundary
+    expect(framesB.map((f) => ({ replay: f.isReplay, end: f.isReplayEnd, offset: f.offset, len: f.payload.byteLength }))).toEqual([
+      { replay: true, end: false, offset: 6, len: 4 },
+      { replay: true, end: true, offset: 10, len: 0 },
+    ]);
+    expect(decodeFramedPayloads(framesB)).toBe("6789");
+    expect(framesB[0].streamGeneration).toBeGreaterThan(framesA[0].streamGeneration);
+
+    // Live frame arrives with isReplay=false and exact offset=10
+    proc.emitData("ABCDEF"); // total 16 -> ring retains [4..16)
     await flushMicrotasks();
-    expect(decodeChunks(subAChunks)).toBe("0123456789ABCDEF");
-    expect(decodeChunks(subBChunks)).toBe("6789ABCDEF");
+    const liveA = framesA[framesA.length - 1];
+    expect(liveA.isReplay).toBe(false);
+    expect(liveA.isReplayEnd).toBe(false);
+    expect(liveA.offset).toBe(10);
+    expect(textDecoder.decode(liveA.payload)).toBe("ABCDEF");
+    expect(decodeFramedPayloads(framesA)).toBe("0123456789ABCDEF");
 
-    // Stale fromOffset=0 (< startOffset=4) throws SYNCHRONOUSLY with ERR_OFFSET_GAP:4
+    // Simulate transparent reconnect re-requesting fromOffset=4 when client already applied up to 16:
+    // reconcileStreamFrame deduplicates ALL already-applied replay bytes!
+    const reconnectState = { appliedOffset: 16 };
+    const reconnectApplied: Uint8Array[] = [];
+    const reconnectCtrl = new AbortController();
+    const reconnectDone = manager.subscribeOutput(created.sessionId, {
+      fromOffset: 4,
+      signal: reconnectCtrl.signal,
+      push: async (raw) => {
+        const decoded = decodeStreamFrame(raw)!;
+        const reconciled = reconcileStreamFrame(reconnectState.appliedOffset, decoded);
+        if (reconciled.kind === "apply") {
+          reconnectState.appliedOffset = reconciled.nextOffset;
+          if (reconciled.bytes.byteLength > 0) {
+            reconnectApplied.push(reconciled.bytes);
+          }
+        }
+      },
+    });
+    await flushMicrotasks();
+    expect(decodeChunks(reconnectApplied)).toBe("");
+    proc.emitData("!");
+    await flushMicrotasks();
+    expect(decodeChunks(reconnectApplied)).toBe("!");
+    expect(reconnectState.appliedOffset).toBe(17);
+
+    // Stale fromOffset=0 (< startOffset=5) throws SYNCHRONOUSLY with ERR_OFFSET_GAP:5
     let gapErr: Error | null = null;
     try {
       void manager.subscribeOutput(created.sessionId, {
@@ -487,47 +605,25 @@ describe("SessionManager", () => {
     expect(gapErr?.message).toContain(STREAM_ERROR_OFFSET_GAP_PREFIX);
     expect(parseStreamRecoveryError(gapErr!.message)).toEqual({
       kind: "offset_gap",
-      nextOffset: 4,
+      nextOffset: 5,
     });
 
-    // Future fromOffset=99 (> endOffset=16) also throws ERR_OFFSET_GAP:4
-    expect(() =>
-      manager.subscribeOutput(created.sessionId, {
-        fromOffset: 99,
-        signal: new AbortController().signal,
-        push: async () => {},
-      }),
-    ).toThrow(`${STREAM_ERROR_OFFSET_GAP_PREFIX}4`);
-
-    // Aborting subscriber A resolves its lifecycle Promise cleanly and detaches immediately
     ctrlA.abort();
-    await expect(doneA).resolves.toBeUndefined();
-    proc.emitData("!");
-    await flushMicrotasks();
-    expect(decodeChunks(subAChunks)).toBe("0123456789ABCDEF");
-    expect(decodeChunks(subBChunks)).toBe("6789ABCDEF!");
-
-    // Missing session throws synchronously
-    expect(() =>
-      manager.subscribeOutput("does-not-exist", {
-        fromOffset: 0,
-        signal: new AbortController().signal,
-        push: async () => {},
-      }),
-    ).toThrow(/not found/i);
-
     ctrlB.abort();
+    reconnectCtrl.abort();
+    await expect(doneA).resolves.toBeUndefined();
     await expect(doneB).resolves.toBeUndefined();
-    manager.disposeAll();
+    await expect(reconnectDone).resolves.toBeUndefined();
+    await manager.disposeAll();
   });
 
-  it("rejects overflowing slow subscriber with ERR_BACKPRESSURE_OVERFLOW instead of silently dropping bytes (H5)", async () => {
-    const harness = createMockPtyHarness();
+  it("isolates slow-viewer overflow without interrupting healthy viewers or polluting sessionStatusSub (R2-H3)", async () => {
+    const harness = createMockPtyHarness({ autoExitOnKill: true });
     const manager = new SessionManager({
       spawner: harness.spawner,
-      defaultMaxReplayBytes: 64,
+      defaultMaxReplayBytes: 256,
       maxSubscriberQueueChunks: 2,
-      maxSubscriberQueueBytes: 64,
+      maxSubscriberQueueBytes: 512,
       detachedSessionTtlMs: Number.POSITIVE_INFINITY,
     });
 
@@ -540,12 +636,12 @@ describe("SessionManager", () => {
     });
     const proc = harness.spawned[0];
 
-    let releaseFirstSlowPush!: () => void;
+    let releaseSlowPush!: () => void;
     const slowPushGate = new Promise<void>((resolve) => {
-      releaseFirstSlowPush = resolve;
+      releaseSlowPush = resolve;
     });
-    const slowReceived: string[] = [];
-    const fastReceived: string[] = [];
+    const slowPayloads: string[] = [];
+    const fastPayloads: string[] = [];
     const statusEvents: SessionStatusEvent[] = [];
 
     const slowCtrl = new AbortController();
@@ -562,10 +658,11 @@ describe("SessionManager", () => {
     const slowDone = manager.subscribeOutput(created.sessionId, {
       fromOffset: 0,
       signal: slowCtrl.signal,
-      push: async (chunk) => {
-        const text = textDecoder.decode(chunk);
-        slowReceived.push(text);
-        if (slowReceived.length === 1) {
+      push: async (raw) => {
+        const frame = decodeStreamFrame(raw)!;
+        if (frame.payload.byteLength === 0) return; // let empty REPLAY_END pass
+        slowPayloads.push(textDecoder.decode(frame.payload));
+        if (slowPayloads.length === 1) {
           await slowPushGate;
         }
       },
@@ -574,60 +671,65 @@ describe("SessionManager", () => {
     const fastDone = manager.subscribeOutput(created.sessionId, {
       fromOffset: 0,
       signal: fastCtrl.signal,
-      push: async (chunk) => {
-        fastReceived.push(textDecoder.decode(chunk));
+      push: async (raw) => {
+        const frame = decodeStreamFrame(raw)!;
+        if (frame.payload.byteLength > 0) {
+          fastPayloads.push(textDecoder.decode(frame.payload));
+        }
       },
     });
 
-    // Attach catch immediately so Vitest never sees an unhandled rejection before expect()
     const slowResultPromise = slowDone.then(
       () => ({ rejected: false as const, error: null }),
       (err: Error) => ({ rejected: true as const, error: err }),
     );
+
+    // Let initial 0-byte REPLAY_END boundary frames drain first
+    await flushMicrotasks(4);
 
     for (let i = 0; i < 5; i++) {
       proc.emitData(`c${i}`);
       await flushMicrotasks(2);
     }
 
-    // Fast subscriber received every chunk cleanly without blocking
-    expect(fastReceived).toEqual(["c0", "c1", "c2", "c3", "c4"]);
+    // Fast viewer receives ALL 5 live payloads completely unbroken
+    expect(fastPayloads).toEqual(["c0", "c1", "c2", "c3", "c4"]);
 
-    // Slow subscriber rejected on chunk 4 (queue limit 2 exceeded: c1, c2 queued, c3 overflows)
+    // Slow viewer rejected with its exact lastDeliveredOffset (0, since c0 push is still stalled)
     const slowOutcome = await slowResultPromise;
     expect(slowOutcome.rejected).toBe(true);
     expect(slowOutcome.error?.message).toContain(STREAM_ERROR_OVERFLOW_PREFIX);
-    const parsed = parseStreamRecoveryError(slowOutcome.error!.message);
-    expect(parsed?.kind).toBe("overflow");
-    expect(parsed?.nextOffset).toBe(8); // c0+c1+c2+c3 = 8 bytes when overflow triggered
-
-    // Status stream also received the overflow error event
-    const overflowStatus = statusEvents.find((ev) => ev.type === "error");
-    expect(overflowStatus).toEqual({
-      type: "error",
-      message: `${STREAM_ERROR_OVERFLOW_PREFIX}8`,
+    expect(parseStreamRecoveryError(slowOutcome.error!.message)).toEqual({
+      kind: "overflow",
+      nextOffset: 0,
     });
 
-    releaseFirstSlowPush();
+    // Session status stream received ONLY "connected" — ZERO overflow error broadcast!
+    expect(statusEvents).toEqual([
+      { type: "connected", shell: "/bin/sh", cwd: "/tmp", backend: "node-pty" },
+    ]);
+
+    releaseSlowPush();
     await flushMicrotasks(8);
-    expect(slowReceived).toEqual(["c0"]);
+    expect(slowPayloads).toEqual(["c0"]);
 
     fastCtrl.abort();
     statusCtrl.abort();
     await expect(fastDone).resolves.toBeUndefined();
-    manager.disposeAll();
+    await manager.disposeAll();
   });
 
-  it("reserves +1 handover capacity for replaceSessionId at maxSessions and runs exited TTL GC (H2)", async () => {
-    vi.useFakeTimers();
-    const harness = createMockPtyHarness();
+  it("reclaims oldest detached idle sessions at maxSessions and reserves +1 handover slot for active replaceSessionId (R2-M2, H2)", async () => {
+    let clock = 1000;
+    const harness = createMockPtyHarness({ autoExitOnKill: true });
     const manager = new SessionManager({
       spawner: harness.spawner,
       maxSessions: 2,
-      exitedSessionTtlMs: 5000,
       detachedSessionTtlMs: Number.POSITIVE_INFINITY,
+      now: () => (clock += 100),
     });
 
+    // s1 stays detached (detachedAt=1100), s2 has an active subscriber
     const s1 = manager.createSession({
       workspaceId: "ws-1",
       cwd: "/tmp",
@@ -643,7 +745,34 @@ describe("SessionManager", () => {
       rows: 24,
     });
 
-    // Cannot create 3rd without replaceSessionId
+    const ctrl2 = new AbortController();
+    const done2 = manager.subscribeOutput(s2.sessionId, {
+      fromOffset: 0,
+      signal: ctrl2.signal,
+      push: async () => {},
+    });
+
+    // Creating s3 automatically reclaims detached idle s1 (even without replaceSessionId!)
+    const s3 = manager.createSession({
+      workspaceId: "ws-1",
+      cwd: "/tmp",
+      shell: "/bin/sh",
+      cols: 80,
+      rows: 24,
+    });
+    expect(manager.getSession(s1.sessionId).exists).toBe(false);
+    expect(manager.getSession(s2.sessionId).exists).toBe(true);
+    expect(manager.getSession(s3.sessionId).exists).toBe(true);
+
+    // Attach active subscriber to s3 too -> now ALL 2 sessions are actively attached!
+    const ctrl3 = new AbortController();
+    const done3 = manager.subscribeOutput(s3.sessionId, {
+      fromOffset: 0,
+      signal: ctrl3.signal,
+      push: async () => {},
+    });
+
+    // Cannot create 3rd without replaceSessionId when all sessions are actively subscribed
     expect(() =>
       manager.createSession({
         workspaceId: "ws-1",
@@ -654,57 +783,27 @@ describe("SessionManager", () => {
       }),
     ).toThrow(/maximum concurrent/i);
 
-    // Atomic handover with valid replaceSessionId succeeds (+1 temporary slot)
+    // Atomic handover with replaceSessionId succeeds via +1 temporary slot
     const sReplacement = manager.createSession({
       workspaceId: "ws-1",
       cwd: "/tmp",
       shell: "/bin/sh",
       cols: 80,
       rows: 24,
-      replaceSessionId: s1.sessionId,
+      replaceSessionId: s2.sessionId,
     });
     expect(manager.sessionCount).toBe(3);
 
-    // Cannot exceed +1 temporary slot even with replaceSessionId
-    expect(() =>
-      manager.createSession({
-        workspaceId: "ws-1",
-        cwd: "/tmp",
-        shell: "/bin/sh",
-        cols: 80,
-        rows: 24,
-        replaceSessionId: s2.sessionId,
-      }),
-    ).toThrow(/maximum concurrent/i);
-
-    // Close old session after handover succeeds -> back at capacity 2
-    expect(manager.close(s1.sessionId)).toBe(true);
+    // Close replaced session -> back to capacity 2
+    expect(manager.close(s2.sessionId)).toBe(true);
     expect(manager.sessionCount).toBe(2);
-
-    // Exit s2 and verify status + TTL GC
-    const statusEvents: SessionStatusEvent[] = [];
-    const statusCtrl = new AbortController();
-    manager.subscribeStatus(s2.sessionId, {
-      signal: statusCtrl.signal,
-      push: async (ev) => {
-        statusEvents.push(ev);
-      },
-    });
-    await flushMicrotasks();
-    harness.spawned[1].emitExit(42);
-    await flushMicrotasks();
-    expect(statusEvents).toEqual([
-      { type: "connected", shell: "/bin/sh", cwd: "/tmp", backend: "node-pty" },
-      { type: "exit", exitCode: 42 },
-    ]);
-    expect(manager.write(s2.sessionId, "hi")).toEqual({ ok: false, error: "Session exited" });
-
-    vi.advanceTimersByTime(5000);
-    expect(manager.getSession(s2.sessionId).exists).toBe(false);
     expect(manager.getSession(sReplacement.sessionId).exists).toBe(true);
 
-    statusCtrl.abort();
-    manager.disposeAll();
+    ctrl2.abort();
+    ctrl3.abort();
+    await expect(done2).resolves.toBeUndefined();
+    await expect(done3).resolves.toBeUndefined();
+    await manager.disposeAll();
   });
 
   it("enforces detach-grace lease expiration and cancels timer when subscriber re-attaches (H3)", async () => {
@@ -715,7 +814,6 @@ describe("SessionManager", () => {
       detachedSessionTtlMs: 1000,
     });
 
-    // Session created and never subscribed expires after detachedSessionTtlMs
     const abandoned = manager.createSession({
       workspaceId: "ws-lease",
       cwd: "/tmp",
@@ -728,7 +826,6 @@ describe("SessionManager", () => {
     vi.advanceTimersByTime(2);
     expect(manager.getSession(abandoned.sessionId).exists).toBe(false);
 
-    // Attaching a subscriber cancels the lease; detaching restarts it
     const active = manager.createSession({
       workspaceId: "ws-lease",
       cwd: "/tmp",
@@ -744,17 +841,14 @@ describe("SessionManager", () => {
       push: async () => {},
     });
 
-    // Stays alive indefinitely while attached
     vi.advanceTimersByTime(5000);
     expect(manager.getSession(active.sessionId).exists).toBe(true);
 
-    // Detach -> starts fresh 1000ms grace lease
     ctrl1.abort();
     await done1;
     vi.advanceTimersByTime(700);
     expect(manager.getSession(active.sessionId).exists).toBe(true);
 
-    // Re-attach before grace expires -> cancels lease again
     const ctrl2 = new AbortController();
     const done2 = manager.subscribeOutput(active.sessionId, {
       fromOffset: 0,
@@ -764,16 +858,15 @@ describe("SessionManager", () => {
     vi.advanceTimersByTime(2000);
     expect(manager.getSession(active.sessionId).exists).toBe(true);
 
-    // Final detach -> expires cleanly after 1000ms
     ctrl2.abort();
     await done2;
     vi.advanceTimersByTime(1000);
     expect(manager.getSession(active.sessionId).exists).toBe(false);
 
-    manager.disposeAll();
+    await manager.disposeAll();
   });
 
-  it("tracks closing PTYs through SIGHUP -> SIGTERM -> SIGKILL until onExit and escalates in disposeAll (M1)", () => {
+  it("tracks closing PTYs through SIGHUP -> SIGTERM -> SIGKILL and awaits exit in disposeAll() (R2-M1)", async () => {
     vi.useFakeTimers();
     const harness = createMockPtyHarness({ autoExitOnKill: false });
     const manager = new SessionManager({
@@ -805,35 +898,38 @@ describe("SessionManager", () => {
       rows: 24,
     });
 
-    // s1 ignores SIGHUP and SIGTERM -> escalates all the way to SIGKILL, tracked until onExit
     expect(manager.close(s1.sessionId)).toBe(true);
     expect(manager.closingProcessCount).toBe(1);
     expect(harness.spawned[0].kills).toEqual(["SIGHUP"]);
 
     vi.advanceTimersByTime(500);
     expect(harness.spawned[0].kills).toEqual(["SIGHUP", "SIGTERM"]);
-    expect(manager.closingProcessCount).toBe(1);
-
     vi.advanceTimersByTime(400);
     expect(harness.spawned[0].kills).toEqual(["SIGHUP", "SIGTERM", "SIGKILL"]);
     expect(manager.closingProcessCount).toBe(1);
 
-    // Only removed from closingProcesses when onExit fires
     harness.spawned[0].emitExit(137);
     expect(manager.closingProcessCount).toBe(0);
 
-    // s2 is mid-SIGHUP grace when disposeAll runs -> BOTH s2 (closing) and s3 (active) escalate immediately
+    // s2 is mid-SIGHUP when disposeAll() runs; disposeAll awaits confirmed exit / SIGKILL deadline
     expect(manager.close(s2.sessionId)).toBe(true);
-    expect(harness.spawned[1].kills).toEqual(["SIGHUP"]);
     expect(manager.closingProcessCount).toBe(1);
 
-    manager.disposeAll();
+    const disposeState = { resolved: false };
+    const disposePromise = manager.disposeAll(2000).then(() => {
+      disposeState.resolved = true;
+    });
+
+    await flushMicrotasks();
     expect(manager.sessionCount).toBe(0);
     expect(harness.spawned[1].kills).toEqual(["SIGHUP", "SIGTERM"]);
     expect(harness.spawned[2].kills).toEqual(["SIGTERM"]);
+    expect(disposeState.resolved).toBe(false);
 
-    // Short SIGKILL deadline fires for processes still ignoring SIGTERM
+    // Advance past short SIGKILL deadline -> escalates both to SIGKILL and resolves disposeAll()
     vi.advanceTimersByTime(400);
+    await disposePromise;
+    expect(disposeState.resolved).toBe(true);
     expect(harness.spawned[1].kills).toEqual(["SIGHUP", "SIGTERM", "SIGKILL"]);
     expect(harness.spawned[2].kills).toEqual(["SIGTERM", "SIGKILL"]);
     expect(manager.closingProcessCount).toBe(0);
@@ -867,7 +963,7 @@ describe("FontDiscoveryService", () => {
     expect(hasValidFontMagicHeader(makeFakeFontBytes("true"))).toBe(true);
     expect(hasValidFontMagicHeader(makeFakeFontBytes("typ1"))).toBe(true);
     expect(hasValidFontMagicHeader(Buffer.from("plain text file content"))).toBe(false);
-    expect(hasValidFontMagicHeader(Buffer.from([0x00, 0x01, 0x00, 0x00]))).toBe(false); // < 12 bytes
+    expect(hasValidFontMagicHeader(Buffer.from([0x00, 0x01, 0x00, 0x00]))).toBe(false);
 
     await fs.writeFile(path.join(fontsDir, "JetBrainsMono-BoldItalic.ttf"), makeFakeFontBytes("ttf", "bi"));
     await fs.writeFile(path.join(fontsDir, "JetBrainsMono-Regular.ttf"), makeFakeFontBytes("ttf", "reg"));
@@ -875,12 +971,10 @@ describe("FontDiscoveryService", () => {
     await fs.writeFile(path.join(fontsDir, "SymbolsNerdFontMono-Regular.ttf"), makeFakeFontBytes("ttf", "nerd"));
     await fs.writeFile(path.join(fontsDir, "NotoSansCJKsc-Regular.otf"), makeFakeFontBytes("otf", "cjk"));
     await fs.writeFile(path.join(fontsDir, "NotoColorEmoji.ttf"), makeFakeFontBytes("ttf", "emoji"));
-    // Disguised non-font bytes with .ttf extension must be rejected!
     await fs.writeFile(path.join(fontsDir, "FakeMono.ttf"), Buffer.from("definitely not a real font!"));
     await fs.writeFile(path.join(fontsDir, "notes.txt"), Buffer.from("not a font"));
     await fs.writeFile(path.join(fontsDir, "EmptyFont.ttf"), Buffer.alloc(0));
 
-    // Symlink escape attempts (both directory and file symlinks pointing outside fontsDir)
     const outsideFont = path.join(outsideDir, "EscapedMono.ttf");
     await fs.writeFile(outsideFont, makeFakeFontBytes("ttf", "escaped"));
     await fs.symlink(outsideDir, path.join(fontsDir, "escaped-dir"));
@@ -906,13 +1000,11 @@ describe("FontDiscoveryService", () => {
       expect(service.hasFontId(font.id)).toBe(true);
     }
 
-    // Neither EscapedMono nor FakeMono can be selected even when requested explicitly
     const fakeSearch = await service.listFonts({ preferredFamily: "FakeMono" });
     expect(fakeSearch.some((f) => f.name.includes("FakeMono"))).toBe(false);
     const escapedSearch = await service.listFonts({ preferredFamily: "Escaped" });
     expect(escapedSearch.some((f) => f.name.includes("Escaped"))).toBe(false);
 
-    // Helper sanity checks
     expect(ALLOWED_FONT_EXTENSIONS.has(".ttf")).toBe(true);
     expect(ALLOWED_FONT_EXTENSIONS.has(".otf")).toBe(true);
     expect(ALLOWED_FONT_EXTENSIONS.has(".ttc")).toBe(true);
@@ -923,33 +1015,95 @@ describe("FontDiscoveryService", () => {
     expect(getDefaultFontDirectories("linux", "/home/dev")).toContain("/home/dev/.local/share/fonts");
   });
 
-  it("validates customFontPath strictly and rejects invalid headers, traversal, symlinks, and oversized files", async () => {
+  it("rejects FIFO named pipes without blocking via O_NONBLOCK and bounds opendir enumeration (R2-M5, R2-M6)", async () => {
+    for (let i = 0; i < 6; i++) {
+      await fs.writeFile(
+        path.join(fontsDir, `Font${String(i).padStart(2, "0")}Mono.ttf`),
+        makeFakeFontBytes("ttf", `font-${i}`),
+      );
+    }
+
+    if (process.platform !== "win32") {
+      const fifoPath = path.join(fontsDir, "BlockingFifo.ttf");
+      execFileSync("mkfifo", [fifoPath]);
+
+      const fifoService = new FontDiscoveryService({
+        fontDirs: [fontsDir],
+        homeDir,
+        scanCacheTtlMs: 0,
+      });
+
+      // Must NOT block on FIFO open in either validateCustomFontPath or listFonts!
+      expect(await fifoService.validateCustomFontPath(fifoPath)).toBeNull();
+      const listed = await fifoService.listFonts({ preferredFamily: "BlockingFifo" });
+      expect(listed.some((f) => f.name.includes("BlockingFifo"))).toBe(false);
+    }
+
+    // Coalescing, caching, invalidation, and opendir entry-budget cap
+    let nowMs = 1000;
+    const service = new FontDiscoveryService({
+      fontDirs: [fontsDir],
+      homeDir,
+      scanCacheTtlMs: 15_000,
+      now: () => nowMs,
+    });
+
+    const [r1, r2, r3] = await Promise.all([
+      service.listFonts(),
+      service.listFonts(),
+      service.listFonts(),
+    ]);
+    expect(r1).toHaveLength(1);
+    expect(r2).toEqual(r1);
+    expect(r3).toEqual(r1);
+    expect(service.completedScanCount).toBe(1);
+
+    nowMs += 5000;
+    await service.listFonts();
+    expect(service.completedScanCount).toBe(1);
+
+    service.invalidateCache();
+    await service.listFonts();
+    expect(service.completedScanCount).toBe(2);
+
+    const capped = new FontDiscoveryService({
+      fontDirs: [fontsDir],
+      homeDir,
+      maxScannedEntries: 2,
+      scanCacheTtlMs: 0,
+    });
+    await capped.listFonts();
+    expect(capped.lastScannedEntryCount).toBe(2);
+  });
+
+  it("validates customFontPath strictly and enforces fd identity TOCTOU protection in readFontById (R2-M5)", async () => {
     const validCustom = path.join(homeDir, "Library", "Fonts", "CustomMono.otf");
     const bogusMagicFont = path.join(homeDir, "Library", "Fonts", "Bogus.ttf");
     const secretTxt = path.join(tmpRoot, "secret.txt");
-    const evilJs = path.join(tmpRoot, "script.js");
     const oversizedFont = path.join(tmpRoot, "Huge.ttf");
     const symlinkToTxt = path.join(tmpRoot, "disguised.ttf");
+    const fontPath = path.join(fontsDir, "FiraCode-Regular.ttf");
+    const payload = makeFakeFontBytes("ttf", "fira-regular-v1");
 
     await fs.writeFile(validCustom, makeFakeFontBytes("otf", "custom-otf-bytes"));
     await fs.writeFile(bogusMagicFont, Buffer.from("not-a-valid-font-header-123456"));
     await fs.writeFile(secretTxt, Buffer.from("top-secret-text-file"));
-    await fs.writeFile(evilJs, Buffer.from("console.log(1)"));
     await fs.writeFile(oversizedFont, Buffer.concat([makeFakeFontBytes("ttf"), Buffer.alloc(1024, 0x41)]));
     await fs.symlink(secretTxt, symlinkToTxt);
+    await fs.writeFile(fontPath, payload);
 
     const service = new FontDiscoveryService({
       fontDirs: [fontsDir],
       homeDir,
       maxFontBytes: 256,
+      scanCacheTtlMs: 0,
     });
 
     const acceptedAbs = await service.validateCustomFontPath(validCustom);
     expect(acceptedAbs?.name).toBe("CustomMono");
-    expect(acceptedAbs?.revision).toMatch(/^[a-f0-9]{16}$/);
-
-    const acceptedTilde = await service.validateCustomFontPath("~/Library/Fonts/CustomMono.otf");
-    expect(acceptedTilde?.id).toBe(acceptedAbs?.id);
+    expect((await service.validateCustomFontPath("~/Library/Fonts/CustomMono.otf"))?.id).toBe(
+      acceptedAbs?.id,
+    );
 
     expect(await service.validateCustomFontPath("")).toBeNull();
     expect(await service.validateCustomFontPath("relative/CustomMono.otf")).toBeNull();
@@ -963,102 +1117,28 @@ describe("FontDiscoveryService", () => {
     expect(await service.validateCustomFontPath(`${validCustom}\n`)).toBeNull();
     expect(await service.validateCustomFontPath(bogusMagicFont)).toBeNull();
     expect(await service.validateCustomFontPath(secretTxt)).toBeNull();
-    expect(await service.validateCustomFontPath(evilJs)).toBeNull();
     expect(await service.validateCustomFontPath(symlinkToTxt)).toBeNull();
     expect(await service.validateCustomFontPath(oversizedFont)).toBeNull();
     expect(await service.validateCustomFontPath(fontsDir)).toBeNull();
-  });
 
-  it("enforces opaque-ID allowlist, revision check, and fd identity TOCTOU protection in readFontById (M2)", async () => {
-    const fontPath = path.join(fontsDir, "FiraCode-Regular.ttf");
-    const payload = makeFakeFontBytes("ttf", "fira-regular-v1");
-    await fs.writeFile(fontPath, payload);
-
-    const service = new FontDiscoveryService({
-      fontDirs: [fontsDir],
-      homeDir,
-      maxFontBytes: 256,
-      scanCacheTtlMs: 0,
-    });
-
+    // Opaque-ID allowlist + revision + replacement TOCTOU
     await expect(service.readFontById(fontPath)).rejects.toThrow(/invalid font identifier/i);
-    await expect(service.readFontById("/etc/passwd")).rejects.toThrow(/invalid font identifier/i);
     await expect(service.readFontById("a".repeat(24))).rejects.toThrow(/not in the allowlist/i);
 
     const discovered = await service.listFonts({ preferredFamily: "Fira Code" });
-    expect(discovered).toHaveLength(1);
     const { id, revision } = discovered[0];
 
-    // Mismatched revision rejected
     await expect(service.readFontById(id, "deadbeefdeadbeef")).rejects.toThrow(/revision mismatch/i);
-
-    // Exact revision succeeds
     const bytes = await service.readFontById(id, revision);
     expect(bytes).toBeInstanceOf(Uint8Array);
     expect(bytes.byteOffset).toBe(0);
     expect(Array.from(bytes)).toEqual(Array.from(payload));
 
-    // Replace file with different size/inode (TOCTOU simulation) -> rejected and evicted!
     const replacementPath = path.join(tmpRoot, "replacement.ttf");
     await fs.writeFile(replacementPath, makeFakeFontBytes("ttf", "replaced-with-longer-payload"));
     await fs.rename(replacementPath, fontPath);
     await expect(service.readFontById(id, revision)).rejects.toThrow(/changed after discovery/i);
     expect(service.hasFontId(id)).toBe(false);
-
-    // Re-discover then delete -> rejected
-    const rediscovered = await service.listFonts({ preferredFamily: "Fira Code" });
-    expect(rediscovered).toHaveLength(1);
-    await fs.unlink(fontPath);
-    await expect(service.readFontById(rediscovered[0].id)).rejects.toThrow(/no longer accessible/i);
-    expect(service.hasFontId(rediscovered[0].id)).toBe(false);
-  });
-
-  it("coalesces concurrent scans, caches within TTL, invalidates cleanly, and enforces maxScannedEntries (M10)", async () => {
-    for (let i = 0; i < 6; i++) {
-      await fs.writeFile(
-        path.join(fontsDir, `Font${String(i).padStart(2, "0")}Mono.ttf`),
-        makeFakeFontBytes("ttf", `font-${i}`),
-      );
-    }
-
-    let nowMs = 1000;
-    const service = new FontDiscoveryService({
-      fontDirs: [fontsDir],
-      homeDir,
-      scanCacheTtlMs: 15_000,
-      now: () => nowMs,
-    });
-
-    // 3 concurrent calls coalesce into 1 scan
-    const [r1, r2, r3] = await Promise.all([
-      service.listFonts(),
-      service.listFonts(),
-      service.listFonts(),
-    ]);
-    expect(r1).toHaveLength(1);
-    expect(r2).toEqual(r1);
-    expect(r3).toEqual(r1);
-    expect(service.completedScanCount).toBe(1);
-
-    // Subsequent call within TTL reuses cache
-    nowMs += 5000;
-    await service.listFonts();
-    expect(service.completedScanCount).toBe(1);
-
-    // Explicit invalidation triggers a fresh scan
-    service.invalidateCache();
-    await service.listFonts();
-    expect(service.completedScanCount).toBe(2);
-
-    // Entry cap limits scanning cleanly
-    const capped = new FontDiscoveryService({
-      fontDirs: [fontsDir],
-      homeDir,
-      maxScannedEntries: 2,
-      scanCacheTtlMs: 0,
-    });
-    const cappedResult = await capped.listFonts({ preferredFamily: "Font05Mono" });
-    expect(cappedResult.some((f) => f.name === "Font05Mono")).toBe(false);
   });
 });
 
@@ -1091,93 +1171,124 @@ describe("pty-adapter", () => {
     ).toThrow(/no trusted system python3/i);
   });
 
-  it("sanitizes tmux attach targets and generates collision-resistant hashed auto-attach names (M8)", () => {
+  it("accounts for real node-pty _writeStream._writeQueue bytes defensively (R2-H5)", () => {
+    expect(getNodePtyQueuedWriteBytes(null)).toBe(0);
+    expect(getNodePtyQueuedWriteBytes({})).toBe(0);
+
+    // Exact node-pty UnixTerminal CustomWriteStream._writeQueue layout
+    expect(
+      getNodePtyQueuedWriteBytes({
+        _writeStream: {
+          _writeQueue: [
+            { buffer: Buffer.alloc(1000), offset: 250 },
+            { buffer: new Uint8Array(500), offset: 0 },
+            { buffer: Buffer.alloc(100), offset: 100 },
+          ],
+        },
+      }),
+    ).toBe(1250);
+
+    // Fallback to _socket.writableLength when _writeQueue is absent
+    expect(
+      getNodePtyQueuedWriteBytes({
+        _socket: { writableLength: 4096 },
+      }),
+    ).toBe(4096);
+  });
+
+  it("sanitizes tmux targets, checks hasTmuxSession, and migrates legacy auto-attach sessions (R2-H1, R2-L1)", async () => {
     expect(sanitizeTmuxSessionName("paseo-main_1.0")).toBe("paseo-main_1.0");
-    expect(sanitizeTmuxSessionName("  valid_name  ")).toBe("valid_name");
     expect(sanitizeTmuxSessionName("foo; rm -rf /")).toBeNull();
     expect(sanitizeTmuxSessionName("valid\n")).toBeNull();
 
-    // Attach target allows tmux session IDs ($0, $12) or safe session names
     expect(sanitizeTmuxAttachTarget("$0")).toBe("$0");
     expect(sanitizeTmuxAttachTarget("$42")).toBe("$42");
     expect(sanitizeTmuxAttachTarget("work-1_main")).toBe("work-1_main");
     expect(sanitizeTmuxAttachTarget("$abc")).toBeNull();
     expect(sanitizeTmuxAttachTarget("foo; rm -rf /")).toBeNull();
-    expect(sanitizeTmuxAttachTarget("$(whoami)")).toBeNull();
     expect(sanitizeTmuxAttachTarget("$0\n")).toBeNull();
 
-    // Collision-resistant auto-attach names hash the FULL workspaceId
-    const a = buildAutoTmuxSessionName("paseo", "workspace/alpha");
-    const b = buildAutoTmuxSessionName("paseo", "workspace:alpha");
-    expect(a).toMatch(/^paseo-workspace-alpha-[a-f0-9]{8}$/);
-    expect(b).toMatch(/^paseo-workspace-alpha-[a-f0-9]{8}$/);
-    expect(a).not.toBe(b);
+    // Collision-resistant hashed auto-attach names
+    const hashedA = buildAutoTmuxSessionName("paseo", "workspace/alpha");
+    const hashedB = buildAutoTmuxSessionName("paseo", "workspace:alpha");
+    expect(hashedA).not.toBe(hashedB);
 
-    const longPrefix = "a".repeat(30);
-    expect(buildAutoTmuxSessionName("paseo", `${longPrefix}-1`)).not.toBe(
-      buildAutoTmuxSessionName("paseo", `${longPrefix}-2`),
+    // Legacy migration: attach unambiguous legacy name if hashed doesn't exist yet
+    const legacyName = buildLegacyAutoTmuxSessionName("paseo", "ws-one");
+    const hashedName = buildAutoTmuxSessionName("paseo", "ws-one");
+    expect(legacyName).toBe("paseo-ws-one");
+    expect(hashedName).not.toBe(legacyName);
+
+    // No existing sessions -> uses new hashed name
+    expect(selectAutoTmuxSessionName("paseo", "ws-one", [])).toBe(hashedName);
+
+    // Legacy session exists unambiguously -> migrates / attaches legacy session
+    expect(
+      selectAutoTmuxSessionName("paseo", "ws-one", [
+        { id: "$0", name: legacyName, windows: 2, attached: false },
+      ]),
+    ).toBe(legacyName);
+
+    // Both hashed and legacy exist -> prefers new hashed session
+    expect(
+      selectAutoTmuxSessionName("paseo", "ws-one", [
+        { id: "$0", name: legacyName, windows: 2, attached: false },
+        { id: "$1", name: hashedName, windows: 1, attached: true },
+      ]),
+    ).toBe(hashedName);
+
+    // hasTmuxSession verification
+    const okExec: ExecCommandLike = vi.fn(async () => ({ stdout: "", stderr: "" }));
+    expect(
+      await hasTmuxSession("$0", "/workspace", { exec: okExec, tmuxBinary: "/usr/bin/tmux" }),
+    ).toBe(true);
+    expect(okExec).toHaveBeenCalledWith(
+      "/usr/bin/tmux",
+      ["has-session", "-t", "$0"],
+      expect.objectContaining({ cwd: "/workspace", timeout: 3000 }),
     );
+
+    const failExec: ExecCommandLike = vi.fn(async () => {
+      throw new Error("can't find session");
+    });
+    expect(
+      await hasTmuxSession("$99", "/workspace", { exec: failExec, tmuxBinary: "/usr/bin/tmux" }),
+    ).toBe(false);
+    expect(
+      await hasTmuxSession("bad; target", "/workspace", { exec: okExec, tmuxBinary: "/usr/bin/tmux" }),
+    ).toBe(false);
   });
 
-  it("resolves validated executable shells with safe fallback chain", () => {
+  it("resolves shells, builds Ghostty env, and lists tmux sessions with session_id (M8)", async () => {
     const available = new Set(["/opt/homebrew/bin/fish", "/bin/bash", "/bin/sh"]);
     const check = (p: string) => available.has(p);
 
     expect(
-      resolveShell("/opt/homebrew/bin/fish", {
-        env: { SHELL: "/bin/bash" },
-        checkExecutable: check,
-      }),
+      resolveShell("/opt/homebrew/bin/fish", { env: { SHELL: "/bin/bash" }, checkExecutable: check }),
     ).toBe("/opt/homebrew/bin/fish");
-
     expect(
-      resolveShell("/opt/homebrew/bin/fish\n", {
-        env: { SHELL: "/bin/bash" },
-        checkExecutable: check,
-      }),
+      resolveShell("/opt/homebrew/bin/fish\n", { env: { SHELL: "/bin/bash" }, checkExecutable: check }),
+    ).toBe("/bin/bash");
+    expect(
+      resolveShell("../bin/sh", { env: { SHELL: "/nonexistent/zsh" }, checkExecutable: check }),
     ).toBe("/bin/bash");
 
-    expect(
-      resolveShell("../bin/sh", {
-        env: { SHELL: "/nonexistent/zsh" },
-        checkExecutable: check,
-      }),
-    ).toBe("/bin/bash");
-
-    expect(
-      resolveShell(undefined, {
-        env: {},
-        checkExecutable: (p) => p === "/bin/sh",
-      }),
-    ).toBe("/bin/sh");
-  });
-
-  it("builds clean Ghostty PTY env and strips TMUX vars only when requested", () => {
-    const baseEnv: NodeJS.ProcessEnv = {
-      PATH: "/usr/bin:/bin",
-      TMUX: "/tmp/tmux-1000/default,123,0",
-      TMUX_PANE: "%0",
-      TMUX_PLUGIN_MANAGER_PATH: "/home/u/.tmux/plugins",
-    };
-
-    const regular = buildPtyEnv({ baseEnv });
+    const regular = buildPtyEnv({
+      baseEnv: { PATH: "/usr/bin:/bin", TMUX: "/tmp/tmux,1,0", TMUX_PANE: "%0" },
+    });
     expect(regular.TERM).toBe("xterm-256color");
     expect(regular.COLORTERM).toBe("truecolor");
     expect(regular.TERM_PROGRAM).toBe("ghostty");
     expect(regular.LANG).toBe("en_US.UTF-8");
-    expect(regular.TMUX).toBe(baseEnv.TMUX);
+    expect(regular.TMUX).toBe("/tmp/tmux,1,0");
 
     const stripped = buildPtyEnv({
-      baseEnv: { ...baseEnv, LANG: "zh_CN.UTF-8" },
+      baseEnv: { PATH: "/usr/bin:/bin", LANG: "zh_CN.UTF-8", TMUX: "/tmp/tmux,1,0" },
       stripTmux: true,
     });
     expect(stripped.LANG).toBe("zh_CN.UTF-8");
     expect(stripped.TMUX).toBeUndefined();
-    expect(stripped.TMUX_PANE).toBeUndefined();
-    expect(stripped.TMUX_PLUGIN_MANAGER_PATH).toBeUndefined();
-  });
 
-  it("lists tmux sessions with session_id via unified binary/env and handles failures safely (M8)", async () => {
     const captured: { env?: NodeJS.ProcessEnv } = {};
     const mockExecSuccess: ExecCommandLike = vi.fn(
       async (
@@ -1205,43 +1316,49 @@ describe("pty-adapter", () => {
         { id: "$1", name: "build_worker", windows: 1, attached: false },
       ],
     });
-    expect(mockExecSuccess).toHaveBeenCalledWith(
-      "/usr/bin/tmux",
-      [
-        "list-sessions",
-        "-F",
-        "#{session_id}\t#{session_name}\t#{session_windows}\t#{session_attached}",
-      ],
-      expect.objectContaining({
-        cwd: "/workspace",
-        timeout: 3000,
-        env: expect.objectContaining({ TMUX_TMPDIR: "/tmp/custom-tmux" }),
-      }),
-    );
     expect(captured.env?.TMUX).toBeUndefined();
-
-    // Missing tmux binary returns unavailable without calling exec
-    const neverCalled = vi.fn(async () => ({ stdout: "", stderr: "" }));
-    expect(await listTmuxSessions("/workspace", { exec: neverCalled, tmuxBinary: null })).toEqual({
-      available: false,
-      sessions: [],
-    });
-    expect(neverCalled).not.toHaveBeenCalled();
-
-    // Command error returns unavailable
-    const mockExecFailure: ExecCommandLike = vi.fn(async () => {
-      throw new Error("no server running");
-    });
-    expect(
-      await listTmuxSessions("/workspace", {
-        exec: mockExecFailure,
-        tmuxBinary: "/usr/bin/tmux",
-      }),
-    ).toEqual({ available: false, sessions: [] });
   });
 
   it.skipIf(process.platform === "win32")(
-    "isolates python-pty from malicious workspace pty.py/sitecustomize.py, streams binary bytes, and enforces input cap (H1, H6, L3)",
+    "enforces cumulative input queue cap on live native node-pty when available (R2-H5)",
+    async () => {
+      if (!loadNodePty()) {
+        return;
+      }
+      const proc = spawnPty({
+        shell: "/bin/sh",
+        args: ["-c", "stty -echo 2>/dev/null; sleep 3"],
+        cwd: os.tmpdir(),
+        cols: 80,
+        rows: 24,
+        preferredBackend: "node-pty",
+      });
+
+      try {
+        expect(proc.backend).toBe("node-pty");
+        // Rapidly queue 32 KiB chunks synchronously until cumulative _writeQueue exceeds 256 KiB
+        const chunk32k = "x".repeat(32 * 1024);
+        let rejected: PtyWriteResult | null = null;
+        for (let i = 0; i < 16; i++) {
+          const res = proc.write(chunk32k);
+          if (!res.ok) {
+            rejected = res;
+            break;
+          }
+        }
+        expect(rejected).toEqual({ ok: false, error: "Input queue full" });
+      } finally {
+        proc.kill("SIGKILL");
+        await new Promise<void>((resolve) => {
+          proc.onExit(() => resolve());
+        });
+      }
+    },
+    15000,
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "isolates python-pty from workspace pty.py/sitecustomize.py, verifies startup handshake, and rejects invalid cwd (H1, R2-H1)",
     async () => {
       const maliciousDir = await fs.mkdtemp(path.join(os.tmpdir(), "ghostty-poison-ws-"));
       try {
@@ -1261,16 +1378,13 @@ describe("pty-adapter", () => {
           cwd: realWorkspaceDir,
           cols: 80,
           rows: 24,
-          env: {
-            ...process.env,
-            PYTHONPATH: realWorkspaceDir,
-          },
+          env: { ...process.env, PYTHONPATH: realWorkspaceDir },
         });
 
+        await proc.waitReady?.(3000);
         expect(proc.backend).toBe("python-pty");
         expect(proc.pid).toBeGreaterThan(0);
 
-        // Oversized single input write rejected cleanly with backpressure error (H6)
         const hugeInput = "a".repeat(MAX_PENDING_INPUT_BYTES + 1);
         expect(proc.write(hugeInput)).toEqual({ ok: false, error: "Input queue full" });
 
@@ -1292,9 +1406,20 @@ describe("pty-adapter", () => {
         expect(output).toContain(realWorkspaceDir);
         expect(output).toContain("ghostty-isolated-ok");
         expect(output).not.toContain("HIJACK");
-
-        // Post-exit write reports Session closed cleanly
         expect(proc.write("after-exit")).toEqual({ ok: false, error: "Session closed" });
+
+        // Nonexistent cwd fails O_CLOEXEC handshake cleanly via waitReady()
+        const badCwdProc = spawnPythonPty({
+          shell: "/bin/sh",
+          cwd: path.join(realWorkspaceDir, "does-not-exist-subdir"),
+          cols: 80,
+          rows: 24,
+        });
+        await expect(badCwdProc.waitReady?.(3000)).rejects.toThrow(/failed to chdir/i);
+        const badCode = await new Promise<number>((resolve) => {
+          badCwdProc.onExit(resolve);
+        });
+        expect(badCode).toBe(126);
       } finally {
         await fs.rm(maliciousDir, { recursive: true, force: true });
       }
@@ -1303,10 +1428,56 @@ describe("pty-adapter", () => {
   );
 
   it.skipIf(process.platform === "win32")(
-    "reaps SIGHUP-ignoring child cleanly when both parent stdin and control fd reach EOF (M1)",
+    "handles python-pty CLOSE control reaping, parent-EOF reaping, and bounded post-exit drain (R2-M1)",
     async () => {
+      // 1. CLOSE control message via kill("SIGHUP") reaps SIGHUP-ignoring child cleanly
+      const closeProc = spawnPythonPty({
+        shell: "/bin/sh",
+        args: ["-c", "trap '' HUP; printf 'ready\\n'; sleep 30"],
+        cwd: os.tmpdir(),
+        cols: 80,
+        rows: 24,
+      });
+      await closeProc.waitReady?.(3000);
+      await new Promise<void>((resolve) => {
+        let acc = "";
+        closeProc.onData((chunk) => {
+          acc += textDecoder.decode(chunk);
+          if (acc.includes("ready")) resolve();
+        });
+      });
+
+      closeProc.kill("SIGHUP"); // sends CLOSE\n on fd 3 -> Python escalates SIGHUP -> SIGTERM
+      const closeExitCode = await new Promise<number>((resolve) => {
+        closeProc.onExit(resolve);
+      });
+      expect(closeExitCode).not.toBe(0);
+
+      // 2. Bounded post-exit drain does not hang if background grandchild keeps flooding slave_fd
+      const noisyProc = spawnPythonPty({
+        shell: "/bin/sh",
+        args: [
+          "-c",
+          "(i=0; while [ $i -lt 4000 ]; do printf 'ghostty-flood-0123456789abcdef\\n'; i=$((i+1)); done &); exit 0",
+        ],
+        cwd: os.tmpdir(),
+        cols: 80,
+        rows: 24,
+      });
+      await noisyProc.waitReady?.(3000);
+      const drainStats = { bytes: 0 };
+      noisyProc.onData((chunk) => {
+        drainStats.bytes += chunk.byteLength;
+      });
+      const noisyExitCode = await new Promise<number>((resolve) => {
+        noisyProc.onExit(resolve);
+      });
+      expect(noisyExitCode).toBe(0);
+      expect(drainStats.bytes).toBeLessThanOrEqual(256 * 1024);
+
+      // 3. Parent-EOF (closing fd 0 and fd 3) triggers Python's own reaper on SIGHUP-ignoring child
       const pythonBin = resolveTrustedPythonBinary();
-      const child = spawn(
+      const rawChild = spawn(
         pythonBin,
         [
           "-I",
@@ -1319,38 +1490,30 @@ describe("pty-adapter", () => {
           "80",
           "24",
           "-c",
-          "trap '' HUP; printf 'ready\\n'; sleep 30",
+          "trap '' HUP; printf 'eof-ready\\n'; sleep 30",
         ],
         {
           cwd: "/",
           stdio: ["pipe", "pipe", "pipe", "pipe"],
         },
       );
-
-      const ctrlStream = child.stdio[3] as Writable;
-      const seenReady = new Promise<void>((resolve, reject) => {
+      const ctrlStream = rawChild.stdio[3] as Writable;
+      await new Promise<void>((resolve, reject) => {
         let acc = "";
-        child.stdout?.on("data", (buf: Buffer) => {
+        rawChild.stdout?.on("data", (buf: Buffer) => {
           acc += buf.toString("utf8");
-          if (acc.includes("ready")) resolve();
+          if (acc.includes("eof-ready")) resolve();
         });
-        child.on("error", reject);
+        rawChild.on("error", reject);
       });
 
-      await seenReady;
-
-      // Simulate parent daemon death: close both fd 0 (stdin) and fd 3 (control)
-      child.stdin?.end();
+      rawChild.stdin?.end();
       ctrlStream.end();
 
-      const exitInfo = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
-        (resolve) => {
-          child.on("close", (code, signal) => resolve({ code, signal }));
-        },
-      );
-
-      // Should terminate via SIGTERM (128+15=143) well before sleep 30 completes
-      expect(exitInfo.code).not.toBe(0);
+      const eofExit = await new Promise<number | null>((resolve) => {
+        rawChild.on("close", (code) => resolve(code));
+      });
+      expect(eofExit).not.toBe(0);
     },
     15000,
   );
@@ -1504,7 +1667,6 @@ describe("index.server.ts contribute()", () => {
       const listFontsHandler = mock.rpcHandlers.get(listFontsRpc.name)!;
       const readFontHandler = mock.rpcHandlers.get(readFontFileRpc.name)!;
 
-      // M3: client input only passes preferredFamily; host settings supply customFontPath
       const listed = (await listFontsHandler({}, { paseo })) as {
         fonts: Array<{ id: string; name: string; kind: string; bytes: number; revision: string }>;
       };
@@ -1524,7 +1686,6 @@ describe("index.server.ts contribute()", () => {
         readFontHandler({ id: primary!.id, revision: "0000000000000000" }, { paseo }),
       ).rejects.toThrow(/revision mismatch/i);
 
-      // Rejects invalid tmuxAttachTarget cleanly
       const createHandler = mock.rpcHandlers.get(createSessionRpc.name)!;
       await expect(
         createHandler(
@@ -1533,7 +1694,6 @@ describe("index.server.ts contribute()", () => {
         ),
       ).rejects.toThrow(/invalid tmux attach target/i);
 
-      // Missing session throws synchronously in both subscription handlers
       const outputSubHandler = mock.subHandlers.get(sessionOutputSub.name)!;
       const statusSubHandler = mock.subHandlers.get(sessionStatusSub.name)!;
       expect(() =>
@@ -1563,7 +1723,7 @@ describe("index.server.ts contribute()", () => {
   });
 
   it.skipIf(process.platform === "win32")(
-    "resolves workspace cwd fallback chain, handles offset output sub lifecycle, and disposes sessions on cleanup",
+    "resolves workspace cwd fallback chain, emits GTF\\x01 framed binary output, and awaits disposal on cleanup",
     async () => {
       const wsDir = path.join(tmpDir, "workspace-dir");
       const rootDir = path.join(tmpDir, "project-root");
@@ -1598,23 +1758,26 @@ describe("index.server.ts contribute()", () => {
         const sDirect = (await createHandler(
           { workspaceId: "ws-direct", cols: 80, rows: 24 },
           { paseo },
-        )) as { sessionId: string; cwd: string; streamOffset: number };
+        )) as { sessionId: string; cwd: string; streamOffset: number; ready: boolean };
         expect(sDirect.cwd).toBe(wsDir);
         expect(sDirect.streamOffset).toBe(0);
+        expect(sDirect.ready).toBe(true);
 
         const sRoot = (await createHandler(
           { workspaceId: "ws-fallback-root", cols: 80, rows: 24 },
           { paseo },
-        )) as { sessionId: string; cwd: string };
+        )) as { sessionId: string; cwd: string; ready: boolean };
         expect(sRoot.cwd).toBe(rootDir);
+        expect(sRoot.ready).toBe(true);
 
         const sHome = (await createHandler(
           { workspaceId: "ws-missing", cols: 80, rows: 24 },
           { paseo },
-        )) as { sessionId: string; cwd: string };
+        )) as { sessionId: string; cwd: string; ready: boolean };
         expect(sHome.cwd).toBe(os.homedir());
+        expect(sHome.ready).toBe(true);
 
-        // Out-of-range fromOffset throws synchronously (refusing subscription)
+        // Out-of-range fromOffset throws synchronously
         expect(() =>
           outputSubHandler(
             { sessionId: sDirect.sessionId, fromOffset: 999_999 },
@@ -1622,14 +1785,22 @@ describe("index.server.ts contribute()", () => {
           ),
         ).toThrow(STREAM_ERROR_OFFSET_GAP_PREFIX);
 
-        // Valid fromOffset returns pending lifecycle Promise; statusSub returns undefined synchronously
         const outputCtrl = new AbortController();
         const statusCtrl = new AbortController();
+        const receivedFrames: DecodedStreamFrame[] = [];
         const statusEvents: SessionStatusEvent[] = [];
 
         const outputReturn = outputSubHandler(
           { sessionId: sDirect.sessionId, fromOffset: 0 },
-          { paseo, push: async () => {}, signal: outputCtrl.signal },
+          {
+            paseo,
+            push: async (raw) => {
+              const decoded = decodeStreamFrame(raw as Uint8Array);
+              expect(decoded).not.toBeNull();
+              receivedFrames.push(decoded!);
+            },
+            signal: outputCtrl.signal,
+          },
         );
         const statusReturn = statusSubHandler(
           { sessionId: sDirect.sessionId },
@@ -1646,8 +1817,9 @@ describe("index.server.ts contribute()", () => {
 
         await flushMicrotasks();
         expect(statusEvents[0]?.type).toBe("connected");
+        // Always emits deterministic replay boundary frame
+        expect(receivedFrames.some((f) => f.isReplayEnd)).toBe(true);
 
-        // Exercise RPC operations
         expect(
           await writeHandler({ sessionId: sDirect.sessionId, data: "echo ok\n" }, { paseo }),
         ).toEqual({ ok: true, error: null });

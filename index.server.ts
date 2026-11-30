@@ -21,13 +21,14 @@ import {
 } from "./shared/contracts";
 import { FontDiscoveryService } from "./server/font-discovery";
 import {
-  buildAutoTmuxSessionName,
   buildPtyEnv,
   buildTmuxControlEnv,
+  hasTmuxSession,
   listTmuxSessions,
   resolveShell,
   resolveTmuxBinary,
   sanitizeTmuxAttachTarget,
+  selectAutoTmuxSessionName,
 } from "./server/pty-adapter";
 import { SessionManager, scrollbackMbToReplayBytes } from "./server/session-manager";
 
@@ -117,6 +118,7 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
     let args: string[];
     let env: Record<string, string>;
     let tmuxSession: string | null = null;
+    let earlyExitWindowMs = 30;
 
     if (requestedAttachTarget !== undefined) {
       const sanitizedTarget = sanitizeTmuxAttachTarget(requestedAttachTarget);
@@ -129,21 +131,31 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
       if (!tmuxBinary) {
         throw new Error("tmux is not installed or could not be found on PATH");
       }
+      const exists = await hasTmuxSession(sanitizedTarget, cwd, { tmuxBinary });
+      if (!exists) {
+        throw new Error(
+          `Failed to attach tmux session ${sanitizedTarget}: session not found`,
+        );
+      }
       shell = tmuxBinary;
       args = ["attach-session", "-t", sanitizedTarget];
       env = buildTmuxControlEnv();
       tmuxSession = sanitizedTarget;
+      earlyExitWindowMs = 120;
     } else if (settings.tmuxAutoAttach) {
       const tmuxBinary = resolveTmuxBinary();
       if (tmuxBinary) {
-        const autoSession = buildAutoTmuxSessionName(
+        const listed = await listTmuxSessions(cwd, { tmuxBinary });
+        const autoSession = selectAutoTmuxSessionName(
           settings.tmuxSessionPrefix,
           input.workspaceId,
+          listed.sessions,
         );
         shell = tmuxBinary;
         args = ["new-session", "-A", "-s", autoSession];
         env = buildTmuxControlEnv();
         tmuxSession = autoSession;
+        earlyExitWindowMs = 120;
       } else {
         shell = resolveShell(settings.defaultShell);
         args = getInteractiveShellArgs(shell);
@@ -155,18 +167,21 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
       env = buildPtyEnv();
     }
 
-    return sessionManager.createSession({
-      workspaceId: input.workspaceId,
-      cwd,
-      shell,
-      args,
-      cols: input.cols,
-      rows: input.rows,
-      env,
-      maxReplayBytes,
-      tmuxSession,
-      replaceSessionId: input.replaceSessionId,
-    });
+    return sessionManager.createSessionReady(
+      {
+        workspaceId: input.workspaceId,
+        cwd,
+        shell,
+        args,
+        cols: input.cols,
+        rows: input.rows,
+        env,
+        maxReplayBytes,
+        tmuxSession,
+        replaceSessionId: input.replaceSessionId,
+      },
+      { earlyExitWindowMs },
+    );
   });
 
   server.handle(getSessionRpc, (input) => {
@@ -197,7 +212,7 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
 
   // Synchronously throws on missing session or ERR_OFFSET_GAP (refusing subscription);
   // otherwise returns a pending Promise that resolves on signal abort and rejects with
-  // ERR_BACKPRESSURE_OVERFLOW on subscriber queue overflow.
+  // ERR_BACKPRESSURE_OVERFLOW on isolated subscriber queue overflow.
   server.handle(sessionOutputSub, (input, { push, signal }) => {
     return sessionManager.subscribeOutput(input.sessionId, {
       fromOffset: input.fromOffset,
@@ -237,7 +252,7 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
     try {
       await unsubscribeSettings();
     } finally {
-      sessionManager.disposeAll();
+      await sessionManager.disposeAll();
     }
   };
 }

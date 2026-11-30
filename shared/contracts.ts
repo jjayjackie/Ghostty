@@ -207,6 +207,7 @@ export const createSessionRpc = defineRpc({
     createdAt: z.number(),
     tmuxSession: z.string().nullable(),
     streamOffset: z.number().int().min(0),
+    ready: z.boolean(),
   }),
 });
 

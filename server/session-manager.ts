@@ -8,17 +8,23 @@ import {
   type SessionSummary,
   type WriteInputOutput,
 } from "../shared/contracts";
+import {
+  STREAM_FLAG_REPLAY,
+  STREAM_FLAG_REPLAY_END,
+  encodeStreamFrame,
+} from "../shared/stream-frame";
 import { spawnPty, type PtyProcess, type PtySpawner } from "./pty-adapter";
 
 export const DEFAULT_MAX_SESSIONS = 32;
 export const DEFAULT_MAX_REPLAY_BYTES = 1024 * 1024; // 1 MiB
-export const MAX_CONFIGURED_REPLAY_BYTES = 2 * 1024 * 1024; // 2 MiB (matches unified subscriber queue cap)
+export const MAX_CONFIGURED_REPLAY_BYTES = 2 * 1024 * 1024; // 2 MiB
 export const DEFAULT_EXITED_SESSION_TTL_MS = 5 * 60 * 1000; // 5 minutes
 export const DEFAULT_DETACHED_SESSION_TTL_MS = 15 * 60 * 1000; // 15 minutes
 export const DEFAULT_MAX_SUBSCRIBER_QUEUE_CHUNKS = 512;
-export const DEFAULT_MAX_SUBSCRIBER_QUEUE_BYTES = 2 * 1024 * 1024; // 2 MiB
+export const DEFAULT_MAX_SUBSCRIBER_QUEUE_BYTES = 2 * 1024 * 1024; // 2 MiB payload cap (fits full 2 MiB replay cleanly)
 export const DEFAULT_CLOSE_SIGTERM_DELAY_MS = 1500;
 export const DEFAULT_CLOSE_SIGKILL_DELAY_MS = 1500;
+export const DEFAULT_DISPOSE_TIMEOUT_MS = 3500;
 const DISPOSE_SIGKILL_DELAY_MS = 1000;
 const REPLAY_COALESCE_THRESHOLD = 64;
 const REPLAY_COALESCE_CHUNK_BYTES = 32 * 1024;
@@ -50,6 +56,11 @@ export interface CreateSessionParams {
   preferredBackend?: PtyBackend | "auto";
 }
 
+export interface CreateSessionReadyOptions {
+  readyTimeoutMs?: number;
+  earlyExitWindowMs?: number;
+}
+
 export interface SubscribeOutputOptions {
   fromOffset: number;
   push: (chunk: Uint8Array) => Promise<void>;
@@ -73,9 +84,17 @@ export type RingReadResult =
       readonly endOffset: number;
     };
 
+interface QueuedStreamFrame {
+  readonly frame: Uint8Array;
+  readonly payloadBytes: number;
+  readonly endOffset: number;
+}
+
 interface OutputSubscriber {
-  queue: Uint8Array[];
+  readonly streamGeneration: number;
+  queue: QueuedStreamFrame[];
   queuedBytes: number;
+  lastDeliveredOffset: number;
   draining: boolean;
   closed: boolean;
   settled: boolean;
@@ -98,6 +117,8 @@ interface StatusSubscriber {
 interface ClosingProcessEntry {
   readonly pty: PtyProcess;
   readonly timers: Set<ReturnType<typeof setTimeout>>;
+  readonly donePromise: Promise<void>;
+  readonly resolveDone: () => void;
   disposeExit: () => void;
   exited: boolean;
 }
@@ -304,6 +325,7 @@ export class SessionManager {
   private readonly now: () => number;
   private readonly sessions = new Map<string, ManagedSession>();
   private readonly closingProcesses = new Set<ClosingProcessEntry>();
+  private nextStreamGeneration = 0;
 
   constructor(options?: SessionManagerOptions) {
     this.spawner = options?.spawner ?? spawnPty;
@@ -410,9 +432,22 @@ export class SessionManager {
     session.disposeDataListener = pty.onData((chunk) => {
       if (chunk.byteLength === 0) return;
       const safeChunk = copyUint8Array(chunk);
+      const chunkOffset = session.replayBuffer.endOffset;
       session.replayBuffer.push(safeChunk);
+      const chunkEndOffset = chunkOffset + safeChunk.byteLength;
+
       for (const subscriber of [...session.outputSubscribers]) {
-        this.enqueueOutputChunk(session, subscriber, safeChunk);
+        const frame = encodeStreamFrame({
+          flags: 0,
+          offset: chunkOffset,
+          streamGeneration: subscriber.streamGeneration,
+          payload: safeChunk,
+        });
+        this.enqueueOutputFrame(session, subscriber, {
+          frame,
+          payloadBytes: safeChunk.byteLength,
+          endOffset: chunkEndOffset,
+        });
       }
     });
 
@@ -438,6 +473,69 @@ export class SessionManager {
       createdAt: session.createdAt,
       tmuxSession: session.tmuxSession,
       streamOffset: 0,
+      ready: true,
+    };
+  }
+
+  /**
+   * Spawns a session and verifies startup readiness before returning:
+   * - awaits backend `waitReady()` (e.g. Python bridge `O_CLOEXEC` exec handshake)
+   * - observes a brief early-exit window so immediate non-zero failures (vanished
+   *   tmux attach targets or broken shell binaries) clean up and reject cleanly
+   *   without disrupting any previous working session during atomic handover.
+   */
+  async createSessionReady(
+    params: CreateSessionParams,
+    options?: CreateSessionReadyOptions,
+  ): Promise<CreateSessionOutput> {
+    const created = this.createSession(params);
+    const session = this.sessions.get(created.sessionId);
+    if (!session) {
+      throw new Error("Session terminated immediately after creation");
+    }
+
+    const readyTimeoutMs = options?.readyTimeoutMs ?? 3000;
+    const earlyExitWindowMs = Math.max(0, options?.earlyExitWindowMs ?? 30);
+
+    try {
+      if (typeof session.pty.waitReady === "function") {
+        await session.pty.waitReady(readyTimeoutMs);
+      }
+
+      if (earlyExitWindowMs > 0 && session.alive) {
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const finish = (): void => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            disposeWatch();
+            resolve();
+          };
+          const disposeWatch = session.pty.onExit(() => finish());
+          const timer = setTimeout(finish, earlyExitWindowMs);
+          timer.unref?.();
+        });
+      }
+    } catch (err) {
+      this.close(created.sessionId);
+      throw err;
+    }
+
+    if (!session.alive && session.exitCode !== 0) {
+      const exitCode = session.exitCode ?? 1;
+      this.purgeSession(session);
+      if (params.tmuxSession) {
+        throw new Error(
+          `Failed to attach tmux session ${params.tmuxSession} (exit code ${exitCode})`,
+        );
+      }
+      throw new Error(`Shell exited immediately with code ${exitCode}`);
+    }
+
+    return {
+      ...created,
+      ready: true,
     };
   }
 
@@ -546,14 +644,18 @@ export class SessionManager {
   }
 
   /**
-   * Subscribes to binary PTY output starting at an exact monotonic byte offset.
+   * Subscribes to `GTF\x01`-framed binary PTY output starting at an exact
+   * monotonic byte offset.
    *
    * - Throws synchronously if the session does not exist or `fromOffset` is out
    *   of `[startOffset, endOffset]` (`ERR_OFFSET_GAP:<startOffset>`), refusing
    *   the subscription immediately.
-   * - Returns a pending Promise that stays open until `signal` aborts (resolves
-   *   cleanly) or rejects with `ERR_BACKPRESSURE_OVERFLOW:<endOffset>` if this
-   *   subscriber overflows its bounded queue (never silently dropping chunks).
+   * - Emits replay chunks with `STREAM_FLAG_REPLAY`, followed unconditionally
+   *   by a 0-byte `STREAM_FLAG_REPLAY_END` boundary frame, then live frames
+   *   (`flags: 0`).
+   * - On overflow, ONLY this slow subscriber is detached and rejected with
+   *   `ERR_BACKPRESSURE_OVERFLOW:<lastDeliveredOffset>` — never affecting
+   *   healthy viewers or broadcasting a session-wide status error.
    */
   subscribeOutput(sessionId: string, options: SubscribeOutputOptions): Promise<void> {
     const session = this.sessions.get(sessionId);
@@ -573,6 +675,8 @@ export class SessionManager {
     session.detachedAt = null;
     this.clearDetachTimer(session);
 
+    const streamGeneration = (++this.nextStreamGeneration >>> 0) || 1;
+
     let resolveLifecycle!: () => void;
     let rejectLifecycle!: (error: Error) => void;
     const lifecyclePromise = new Promise<void>((resolve, reject) => {
@@ -581,8 +685,10 @@ export class SessionManager {
     });
 
     const subscriber: OutputSubscriber = {
+      streamGeneration,
       queue: [],
       queuedBytes: 0,
+      lastDeliveredOffset: options.fromOffset,
       draining: false,
       closed: false,
       settled: false,
@@ -598,10 +704,42 @@ export class SessionManager {
     session.outputSubscribers.add(subscriber);
     options.signal.addEventListener("abort", subscriber.onAbort, { once: true });
 
-    const replayFrames = coalesceReplayChunks(ringRead.chunks);
-    for (const chunk of replayFrames) {
+    const replayChunks = coalesceReplayChunks(ringRead.chunks);
+    let cursor = options.fromOffset;
+    for (const chunk of replayChunks) {
       if (subscriber.closed) break;
-      this.enqueueOutputChunk(session, subscriber, chunk);
+      const endOffset = cursor + chunk.byteLength;
+      const frame = encodeStreamFrame({
+        flags: STREAM_FLAG_REPLAY,
+        offset: cursor,
+        streamGeneration,
+        payload: chunk,
+      });
+      this.enqueueOutputFrame(session, subscriber, {
+        frame,
+        payloadBytes: chunk.byteLength,
+        endOffset,
+      });
+      cursor = endOffset;
+    }
+
+    // Always emit a deterministic 0-byte replay boundary frame
+    if (!subscriber.closed) {
+      const boundaryFlags =
+        replayChunks.length > 0
+          ? STREAM_FLAG_REPLAY | STREAM_FLAG_REPLAY_END
+          : STREAM_FLAG_REPLAY_END;
+      const boundaryFrame = encodeStreamFrame({
+        flags: boundaryFlags,
+        offset: cursor,
+        streamGeneration,
+        payload: new Uint8Array(0),
+      });
+      this.enqueueOutputFrame(session, subscriber, {
+        frame: boundaryFrame,
+        payloadBytes: 0,
+        endOffset: cursor,
+      });
     }
 
     return lifecyclePromise;
@@ -646,7 +784,11 @@ export class SessionManager {
     void this.drainStatusSubscriber(session, subscriber);
   }
 
-  disposeAll(): void {
+  /**
+   * Escalates all active and already-closing PTYs to SIGTERM (+ short SIGKILL
+   * fallback) and awaits confirmed exit up to `timeoutMs`.
+   */
+  async disposeAll(timeoutMs: number = DEFAULT_DISPOSE_TIMEOUT_MS): Promise<void> {
     for (const session of this.sessions.values()) {
       this.clearSessionGcTimer(session);
       this.clearDetachTimer(session);
@@ -661,14 +803,34 @@ export class SessionManager {
     }
     this.sessions.clear();
 
-    // Escalate ALL active + previously-closing PTYs straight to SIGTERM + short SIGKILL deadline
-    for (const entry of [...this.closingProcesses]) {
+    const entries = [...this.closingProcesses];
+    for (const entry of entries) {
       this.escalateImmediateDispose(entry);
     }
+
+    const pending = [...this.closingProcesses].map((entry) => entry.donePromise);
+    if (pending.length === 0) {
+      return;
+    }
+
+    const boundedMs = Math.max(0, Math.floor(timeoutMs));
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(finish, boundedMs);
+      timer.unref?.();
+      void Promise.all(pending).then(finish, finish);
+    });
   }
 
   private enforceSessionCapacity(replaceSessionId?: string): void {
     while (this.sessions.size >= this.maxSessions) {
+      // 1. Reclaim oldest exited session first
       let oldestExited: ManagedSession | null = null;
       for (const candidate of this.sessions.values()) {
         if (!candidate.alive) {
@@ -687,13 +849,36 @@ export class SessionManager {
         continue;
       }
 
-      // Allow strictly +1 temporary handover slot when atomically replacing an existing session
+      // 2. Allow strictly +1 temporary handover slot when atomically replacing an existing session
       if (
         replaceSessionId !== undefined &&
         this.sessions.has(replaceSessionId) &&
         this.sessions.size < this.maxSessions + 1
       ) {
         return;
+      }
+
+      // 3. Reclaim oldest detached idle session (excluding any replaceSessionId target)
+      let oldestDetached: ManagedSession | null = null;
+      for (const candidate of this.sessions.values()) {
+        if (
+          candidate.alive &&
+          candidate.outputSubscribers.size === 0 &&
+          candidate.detachedAt !== null &&
+          candidate.sessionId !== replaceSessionId
+        ) {
+          if (
+            oldestDetached === null ||
+            candidate.detachedAt < (oldestDetached.detachedAt ?? Number.POSITIVE_INFINITY)
+          ) {
+            oldestDetached = candidate;
+          }
+        }
+      }
+
+      if (oldestDetached) {
+        this.close(oldestDetached.sessionId);
+        continue;
       }
 
       throw new Error(
@@ -703,9 +888,15 @@ export class SessionManager {
   }
 
   private trackClosingProcess(pty: PtyProcess): ClosingProcessEntry {
+    let resolveDone!: () => void;
+    const donePromise = new Promise<void>((resolve) => {
+      resolveDone = resolve;
+    });
     const entry: ClosingProcessEntry = {
       pty,
       timers: new Set(),
+      donePromise,
+      resolveDone,
       disposeExit: () => {},
       exited: false,
     };
@@ -725,6 +916,7 @@ export class SessionManager {
     entry.timers.clear();
     entry.disposeExit();
     this.closingProcesses.delete(entry);
+    entry.resolveDone();
   }
 
   private beginProcessShutdown(pty: PtyProcess, immediate: boolean): void {
@@ -859,32 +1051,29 @@ export class SessionManager {
     session.replayBuffer.clear();
   }
 
-  private enqueueOutputChunk(
+  private enqueueOutputFrame(
     session: ManagedSession,
     subscriber: OutputSubscriber,
-    chunk: Uint8Array,
+    item: QueuedStreamFrame,
   ): void {
     if (subscriber.closed || subscriber.signal.aborted) return;
 
-    const toQueue = copyUint8Array(chunk);
-
-    // Unified bounded queue: never silently drop chunks — overflow terminates
-    // this subscriber cleanly with an explicit recovery error carrying nextOffset.
+    // Isolated per-subscriber bounded queue: on overflow, NEVER silently drop
+    // bytes and NEVER broadcast a session-wide status error to healthy viewers.
     if (
       subscriber.queue.length + 1 > this.maxSubscriberQueueChunks ||
-      subscriber.queuedBytes + toQueue.byteLength > this.maxSubscriberQueueBytes
+      subscriber.queuedBytes + item.payloadBytes > this.maxSubscriberQueueBytes
     ) {
       const recoveryMessage = formatStreamRecoveryError(
         "overflow",
-        session.replayBuffer.endOffset,
+        subscriber.lastDeliveredOffset,
       );
       this.detachOutputSubscriber(session, subscriber, new Error(recoveryMessage));
-      this.broadcastStatus(session, { type: "error", message: recoveryMessage });
       return;
     }
 
-    subscriber.queue.push(toQueue);
-    subscriber.queuedBytes += toQueue.byteLength;
+    subscriber.queue.push(item);
+    subscriber.queuedBytes += item.payloadBytes;
 
     if (!subscriber.draining) {
       void this.drainOutputSubscriber(session, subscriber);
@@ -902,9 +1091,10 @@ export class SessionManager {
       while (!subscriber.closed && !subscriber.signal.aborted && subscriber.queue.length > 0) {
         const next = subscriber.queue.shift();
         if (!next) break;
-        subscriber.queuedBytes -= next.byteLength;
+        subscriber.queuedBytes -= next.payloadBytes;
         try {
-          await subscriber.push(next);
+          await subscriber.push(next.frame);
+          subscriber.lastDeliveredOffset = next.endOffset;
         } catch {
           this.detachOutputSubscriber(session, subscriber, null);
           return;

@@ -1,6 +1,6 @@
 # Architecture
 
-This document details the runtime architecture, Paseo SDK boundaries, binary streaming protocol, PTY management, font pipeline, keyboard focus integration, and CI verification design of **Ghostty Terminal for Paseo** (`ghostty-terminal`).
+This document details the runtime architecture, Paseo SDK boundaries, `GTF\x01` binary streaming protocol, PTY management, font pipeline, renderer lifecycle, keyboard focus integration, conflict-safe settings, and CI verification design of **Ghostty Terminal for Paseo** (`ghostty-terminal`).
 
 ## 1. Dual-bundle compilation model (`index.client.tsx` vs `index.server.ts`)
 
@@ -19,115 +19,105 @@ Paseo's compiler plugin (`createRuntimeBoundaryPlugin`) enforces directory owner
 - `server/` and `index.server.ts` may import only from `server/`, `shared/`, and Node/daemon modules. Importing `client/` or client-only SDK subpaths fails compilation.
 - `shared/` must remain strictly runtime-neutral (only `@getpaseo/plugin` shared contracts and `zod`). Translation resources live as plain objects in `shared/i18n.ts` and are wrapped with `defineTranslations` inside `client/i18n.ts`.
 
-Because `tsconfig.json` intentionally omits `"DOM"` from `compilerOptions.lib` (matching Paseo's official plugin scaffold), all browser DOM access and `restty` mounting are isolated inside `client/web.ts` with minimal ambient DOM type declarations. `client/terminal-panel.tsx` gates the web surface behind `Platform.OS === "web"` and renders a clean React Native fallback notice on iOS and Android, while `client/settings-screen.tsx` implements the draft-preserving host-scoped settings UI using Paseo's native settings primitives.
+Because `tsconfig.json` intentionally omits `"DOM"` from `compilerOptions.lib` (matching Paseo's official plugin scaffold), all browser DOM access and `restty` mounting are isolated inside `client/web.ts` with minimal ambient DOM type declarations. `client/terminal-panel.tsx` gates the web surface behind `Platform.OS === "web"` and renders a clean React Native fallback notice on iOS and Android, while `client/settings-screen.tsx` implements the host-scoped settings UI using Paseo's native settings primitives.
 
-## 2. Binary `Uint8Array` streaming and byte-offset resume
+## 2. Binary `Uint8Array` streaming and 24-byte `GTF\x01` framing
 
-Paseo's wire protocol (`@getpaseo/protocol`) supports binary streaming frames (`PluginFrameOpcode`: `0x20` Event, `0x21` Output, `0x22` Input) under one strict invariant: **a `Uint8Array` may only appear as the entire top-level payload**, never nested inside a JSON object or array (`assertPluginWireValue` throws `TypeError` for nested byte arrays).
+Paseo's wire protocol (`@getpaseo/protocol/binary-frames/plugin`) supports binary streaming frames (`PluginFrameOpcode`: `0x20` Event, `0x21` Output, `0x22` Input) under one strict invariant: **a `Uint8Array` may only appear as the entire top-level payload**, never nested inside a JSON object or array (`assertPluginWireValue` throws `TypeError` for nested byte arrays).
 
-To maximize terminal throughput while keeping control messages strongly typed, the plugin separates binary streams from JSON RPCs in `shared/contracts.ts`:
+To achieve exact byte-offset deduplication and deterministic replay boundaries inside top-level `Uint8Array` events, `shared/stream-frame.ts` defines a self-contained 24-byte big-endian binary frame header (`GTF\x01`):
+
+| Byte offset | Size | Type | Field |
+| --- | --- | --- | --- |
+| `0..3` | 4 B | Magic | `0x47 0x54 0x46 0x01` (`"GTF\x01"`) |
+| `4..7` | 4 B | `uint32` BE | `flags`: `STREAM_FLAG_REPLAY = 1`, `STREAM_FLAG_REPLAY_END = 2`, `STREAM_FLAG_GAP_RESET = 4` |
+| `8..15` | 8 B | `float64` BE | `offset`: monotonic safe-integer byte offset of payload start |
+| `16..19` | 4 B | `uint32` BE | `streamGeneration`: monotonic subscription generation |
+| `20..23` | 4 B | `uint32` BE | `payloadLength`: exact length of raw PTY payload (`frame.byteLength - 24`) |
+| `24..end` | `N` B | bytes | Raw PTY output payload |
 
 ```mermaid
 flowchart LR
   subgraph Client["Paseo Client (Web / Electron)"]
-    Panel["client/terminal-panel.tsx"]
-    Web["client/web.ts (Restty + libghostty-vt WASM)"]
+    Panel["client/terminal-panel.tsx (reconcileStreamFrame)"]
+    Web["client/web.ts (Restty autoInit:false + libghostty-vt)"]
     Decoder["Streaming TextDecoder (utf-8)"]
   end
 
   subgraph Protocol["Paseo Plugin Transport"]
-    BinOut["Subscription: ghostty.session.output (fromOffset -> top-level Uint8Array)"]
+    BinOut["Subscription: ghostty.session.output (fromOffset -> GTF\\x01 Uint8Array)"]
     StatusSub["Subscription: ghostty.session.status (JSON)"]
-    CtrlRpc["RPC: create / get / list / write / resize / close"]
+    CtrlRpc["RPC: create(ready) / get / list / write(ok,error) / resize / close"]
     FontRpc["RPC: fonts.list (JSON) + fonts.read (top-level Uint8Array)"]
   end
 
   subgraph Server["Paseo Daemon (index.server.ts)"]
-    SessMgr["server/session-manager.ts (offset replay + detach lease)"]
+    SessMgr["server/session-manager.ts (offset replay + isolated overflow)"]
     PtyAdp["server/pty-adapter.ts (node-pty / isolated python3 + tmux)"]
-    Fonts["server/font-discovery.ts (canonical fd + opaque ID registry)"]
+    Fonts["server/font-discovery.ts (O_NONBLOCK fd + opaque ID registry)"]
   end
 
   Web -->|"sendInput / resize"| CtrlRpc --> SessMgr
   SessMgr --> PtyAdp
-  SessMgr -->|"binary PTY chunks + offset replay"| BinOut --> Decoder -->|"callbacks.onData"| Web
+  SessMgr -->|"GTF\\x01 framed binary chunks"| BinOut --> Panel --> Decoder -->|"feedFrame(isReplay)"| Web
   SessMgr -->|"connected / exit / error"| StatusSub --> Panel
   Panel -->|"load local fonts"| FontRpc --> Fonts
-  Panel -->|"list tmux sessions"| PtyAdp
+  Panel -->|"list / verify tmux sessions"| PtyAdp
 ```
 
-### Monotonic byte-offset resume and explicit overflow recovery
+### Deduplication, deterministic replay boundaries, and isolated overflow recovery
 
-- `ReplayRingBuffer` in `server/session-manager.ts` tracks monotonic `totalBytes` (`endOffset`) and `startOffset = endOffset - bufferedBytes`.
-- `ghostty.session.output` accepts `{ sessionId, fromOffset }` so reconnecting clients resume from their exact `receivedOffset` without duplicating scrollback.
-- If `fromOffset` falls outside `[startOffset, endOffset]`, the subscription rejects with `ERR_OFFSET_GAP:<startOffset>`. If a slow subscriber overflows its unified chunk/byte queue, the server terminates that subscriber with `ERR_BACKPRESSURE_OVERFLOW:<endOffset>` (and emits a matching status error) instead of silently dropping terminal escape sequences.
-- Upon receiving either recovery error (`parseStreamRecoveryError()`), the client clears and resets the emulator (`resetForReplay()` with terminal replies suppressed during replay so historical queries never leak back to the live shell) and resubscribes cleanly from `nextOffset`.
+- **Transparent reconnect deduplication**: `ReplayRingBuffer` in `server/session-manager.ts` tracks monotonic `startOffset` and `endOffset`. On every subscription (`fromOffset`), the server emits replay frames (`STREAM_FLAG_REPLAY`) followed immediately by a 0-byte boundary marker (`STREAM_FLAG_REPLAY_END`), then live frames (`flags: 0`). On the client, `reconcileStreamFrame(appliedOffset, frame)` silently drops duplicate prefixes or slices partial overlaps so transparent Paseo reconnects never duplicate output.
+- **Synchronous replay reply suppression**: In `client/web.ts`, `feedFrame(payload, { isReplay, isReplayEnd })` sets a synchronous `applyingReplayChunk` guard strictly around replay chunk delivery (zero heuristic timers), dropping historical terminal query auto-replies while leaving live terminal queries and user input completely unaffected.
+- **Isolated per-viewer overflow recovery**: Each output subscriber has a unified bounded queue (512 chunks / 2 MiB) and tracks its own `lastDeliveredOffset`. On overflow, the server detaches **only** that overflowing subscriber and rejects its lifecycle Promise with `ERR_BACKPRESSURE_OVERFLOW:<lastDeliveredOffset>` without broadcasting a `sessionStatusSub` error or disturbing healthy viewers. The overflowing client first attempts a seamless resume at `fromOffset = appliedOffsetRef.current`; only if the server rejects with `ERR_OFFSET_GAP:<startOffset>` (confirmed gap) does the client reset the emulator and display `status.historyGap`.
 
-### UTF-8 chunk boundary safety
+### UTF-8 chunk boundary safety & bundle budget
 
-PTY byte reads can split multi-byte UTF-8 sequences (such as CJK characters, Nerd Font glyphs, or emoji) across consecutive frames. Each client `PtyTransport` instance maintains a persistent `new TextDecoder("utf-8", { fatal: false })` and decodes every incoming `Uint8Array` frame with `{ stream: true }` before forwarding strings to `restty`'s `callbacks.onData()`.
-
-### Bundle size & Relay frame limits
-
-`restty@0.3.0` embeds Ghostty's `libghostty-vt` WebAssembly module directly inside its ESM bundle (zero `fetch()` calls, zero `.wasm` loader dependency). After Paseo's esbuild bundling and minification (`charset: "ascii"`), `clientBundle` is approximately 3.4 MiB, comfortably below Paseo's 32 MiB Relay WebSocket message cap (and 100 MiB direct cap). CI enforces a hard 24 MiB safety ceiling in `scripts/verify-paseo-plugin.mjs`.
+Each `PtyTransport` instance maintains a persistent `new TextDecoder("utf-8", { fatal: false })` decoding incoming payload bytes with `{ stream: true }`. `restty@0.3.0` embeds `libghostty-vt` WASM inline (zero runtime fetches); minified `clientBundle` is ~3.4 MiB, safely under Paseo's 32 MiB Relay cap (24 MiB CI ceiling).
 
 ## 3. Server PTY management (`node-pty` + isolated Python PTY fallback)
 
-Paseo's built-in `paseo.terminals` client API exposes `write`, `sendKeys`, `capture`, and `kill`, but does **not** expose a live raw output stream or `resize()`. Therefore, `server/session-manager.ts` and `server/pty-adapter.ts` manage the plugin's PTY session lifecycle:
+Paseo's built-in `paseo.terminals` client API does not expose raw output streams or `resize()`. `server/session-manager.ts` and `server/pty-adapter.ts` manage the full PTY lifecycle:
 
-1. **Workspace directory resolution**: Resolves the target working directory via `await paseo.workspaces.ref(workspaceId).refresh()`, reading `ws?.workspaceDirectory ?? ws?.projectRootPath ?? os.homedir()` and validating that the directory exists on disk.
-2. **Dynamic binary `node-pty` loading (`server/pty-adapter.ts`)**: Paseo's server bundler uses esbuild without a `.node` binary loader, so static `import "node-pty"` fails compilation. `server/pty-adapter.ts` resolves `node-pty` dynamically at runtime via CJS `require` / `createRequire` (`node:module`) and spawns with `encoding: null` on POSIX so raw binary bytes pass through without premature UTF-8 replacement.
-3. **Hardened isolated POSIX `python3` PTY fallback (`server/pty-adapter.ts`)**: If `node-pty` cannot be resolved or fails to spawn, the adapter resolves `python3` strictly from trusted system paths (`/usr/bin/python3`, `/opt/homebrew/bin/python3`, `/usr/local/bin/python3`, `/bin/python3`) and spawns `python3 -I -S -u -c` (isolated mode + no `site`) with `cwd: "/"`, passing the target workspace directory via `argv` and calling `os.chdir()` only inside the forked child. Inside the bridge, a single nonblocking `select.select` loop multiplexes stdin input (bounded 256 KiB queue), PTY master output, and fd 3 `TIOCSWINSZ` resize messages, and reaps the child process group (`SIGHUP` -> `SIGTERM` -> `SIGKILL`) immediately when parent stdin and control fd reach EOF.
-4. **Input backpressure propagation**: `writeInputRpc` returns `{ ok, error }`, surfacing queue saturation or closed-session errors cleanly to the client UI.
-5. **Atomic handover, detach-grace lease, and confirmed shutdown (`server/session-manager.ts`)**:
-   - `createSessionRpc` accepts `replaceSessionId` to reserve `+1` temporary capacity at `maxSessions`, letting the client spawn a replacement shell (for Restart or `tmux` switch) before closing the old session.
-   - Alive sessions with zero output subscribers start a bounded detach-grace timer (cancelled immediately on reattach) so closed tabs cannot exhaust session capacity permanently.
-   - `closingProcesses` tracks terminating PTYs until `onExit` fires, escalating `SIGHUP` -> `SIGTERM` -> `SIGKILL` cleanly across both `close()` and `disposeAll()`.
-6. **Unified `tmux` integration (`server/pty-adapter.ts`)**: Uses the same `resolveTmuxBinary()` and clean socket environment for both `ghostty.tmux.list` (`#{session_id}\t#{session_name}\t#{session_windows}\t#{session_attached}`) and session creation. Explicit selection attaches via `tmux attach-session -t <id>`, while `tmuxAutoAttach` uses collision-resistant SHA-256-suffixed workspace names (`tmux new-session -A -s ...`).
+1. **Workspace directory resolution & startup readiness**: Resolves target cwd via `paseo.workspaces.ref(workspaceId).refresh()` (`workspaceDirectory ?? projectRootPath ?? os.homedir()`). Before `createSessionRpc` resolves with `{ ..., ready: true }`, the server verifies startup readiness (including `tmux has-session -t <target>` before attaching and checking for immediate child exit/exec failures) so failed spawns reject cleanly without disrupting an existing terminal.
+2. **Dynamic binary `node-pty` loading & real `_writeQueue` accounting (`server/pty-adapter.ts`)**: Loads `node-pty` dynamically via CJS `require` / `createRequire` (`node:module`), spawns with `encoding: null` on POSIX for binary passthrough, accounts for real queued bytes defensively via `_writeStream._writeQueue` (falling back to `_socket.writableLength`) against a 256 KiB cap (`writeInputRpc` returns `{ ok, error }`), and calls `instance.destroy?.()` on teardown.
+3. **Hardened isolated POSIX `python3` PTY fallback (`server/pty-adapter.ts`)**: Resolves `python3` strictly from trusted system paths (`/usr/bin/python3`, `/opt/homebrew/bin/python3`, `/usr/local/bin/python3`, `/bin/python3`), launches `python3 -I -S -u -c` with `cwd: "/"` and calls `os.chdir(target_cwd)` only inside the forked child. A single nonblocking `select.select` loop multiplexes bounded stdin (256 KiB), stdout (1 MiB), fd 3 resize commands (`TIOCSWINSZ`), and fd 3 `"CLOSE\n"` graceful shutdown (escalating `SIGHUP` -> `SIGTERM` -> `SIGKILL` to the child process group with bounded 64 KiB / 250ms post-exit drain and immediate parent-EOF reaping).
+4. **Atomic handover, idle reclamation, and awaited teardown (`server/session-manager.ts`)**:
+   - `createSessionRpc` supports `replaceSessionId` (+1 handover reservation at `maxSessions`). The client waits for the replacement session to report `ready: true` and reach `status === "live"` before closing the old session; End Session awaits `closeSessionRpc` acknowledgement before clearing tab state.
+   - At capacity, after evicting exited sessions, `createSession` reclaims the oldest detached idle session (`outputSubscribers.size === 0`) so abandoned tabs never exhaust capacity during the 15-minute detach-grace window.
+   - `disposeAll(): Promise<void>` tracks active and `closingProcesses` PTYs and awaits confirmed exits (within a bounded deadline) during plugin cleanup.
+5. **Unified `tmux` integration & legacy migration (`server/pty-adapter.ts`, `index.server.ts`)**: Uses one `resolveTmuxBinary()` + control environment for `listTmuxSessions` (`#{session_id}\t#{session_name}\t#{session_windows}\t#{session_attached}`), `has-session`, explicit ID attachment (`tmux attach-session -t <id>`), and `tmuxAutoAttach`. When auto-attaching, the server prefers an existing hashed session name, falls back to an existing legacy unhashed session name (`buildLegacyAutoTmuxSessionName`) to avoid orphaning older sessions, and otherwise creates a collision-resistant SHA-256-suffixed session.
 
 ## 4. Zero-CDN local font discovery and loading
 
-Because `restty` renders text with a GPU glyph atlas via `text-shaper@0.1.28`, it cannot rely on browser CSS font stacks. Leaving `terminal.fonts` unset causes `restty` to fetch more than ten font files from `cdn.jsdelivr.net`, which breaks offline environments and violates Paseo Registry transparency expectations.
+To eliminate `restty`'s default `cdn.jsdelivr.net` fetches and harden daemon host reads, `server/font-discovery.ts` implements:
 
-Instead, `server/font-discovery.ts` implements a hardened local font pipeline:
+1. **Host-only `customFontPath` & bounded streaming scan**: `listFontsRpc` accepts only `{ preferredFamily? }`; `customFontPath` comes strictly from `ghosttySettings`. Concurrent scans coalesce with a 15s TTL cache, streaming enumeration via `fs.opendir()` (bounded entry & duration caps), step-by-step canonical root containment, and symlink-directory skipping.
+2. **Nonblocking single-fd validation**: Candidate and custom font files are opened with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` (preventing FIFO hangs), verified via `handle.stat()` (`isFile()`, size bounds), checked for valid font magic bytes (`00 01 00 00`, `OTTO`, `ttcf`, `true`, `typ1`), and registered with opaque IDs and revision hashes `(dev, ino, size, mtimeMs)`.
+3. **Pre- and post-read TOCTOU verification (`ghostty.fonts.read`)**: Re-opens the canonical path with `O_NOFOLLOW | O_NONBLOCK`, checks identity + optional `revision` before reading, reads strictly up to `size`, re-verifies `handle.stat()` identity after reading, validates magic headers, and returns top-level `Uint8Array` bytes.
+4. **Client bounded cache & serialized `setFonts()`**: The client caches valid font buffers in a bounded 32 MiB / 5-minute LRU cache keyed by `${host.id}\0${id}\0${revision}`, validates font magic headers before handing buffers to `restty`, and applies updates through a single-flight serialized `setFonts()` queue guarded by a monotonic generation counter. Both `text-shaper@0.1.28` and `restty@0.3.0` natively unpack `.ttc` collections alongside `.ttf` and `.otf`.
 
-1. **Host-only `customFontPath` & scan coalescing (`ghostty.fonts.list`)**: `listFontsRpc` accepts only `{ preferredFamily? }`; `customFontPath` is read exclusively from host settings (`ghosttySettings`). Concurrent directory scans are coalesced with a short TTL cache, bounded entry/duration caps, canonical root `realpath` containment, and symlink-directory skipping.
-2. **Open-once fd validation & magic headers**: Candidate fonts are opened with `O_RDONLY | O_NOFOLLOW`, verified via `fstat()` (`isFile()`, size bounds), and inspected on the same file descriptor for valid font magic bytes (`00 01 00 00`, `OTTO`, `ttcf`, `true`, `typ1`). Each accepted font is registered under an opaque ID and a revision hash derived from `(dev, ino, size, mtimeMs)`.
-3. **TOCTOU-resistant reads (`ghostty.fonts.read`)**: Opens the registered canonical path with `O_NOFOLLOW`, verifies `(dev, ino, size, mtimeMs)` and optional `revision` on the open descriptor, reads strictly up to `size`, re-verifies font magic headers, and returns raw bytes as a top-level `Uint8Array`.
-4. **Client bounded revision cache & TrueType Collection (`.ttc`) support**: The client caches fetched font buffers in a bounded LRU cache keyed by `${host.id}:${font.id}:${font.revision}` guarded by a monotonic request generation counter. `text-shaper@0.1.28` + `restty@0.3.0` natively unpack `.ttc` collections (`Menlo.ttc`, `PingFang.ttc`, `Apple Color Emoji.ttc`) alongside `.ttf` and `.otf` files.
+## 5. Deterministic renderer lifecycle, keyboard focus, and settings conflicts
 
-## 5. Paseo `focus-scope` keyboard integration and renderer lifecycle
-
-Paseo attaches a global capture-phase listener (`window.addEventListener("keydown", ..., true)`) and classifies the active target in `focus-scope.ts`:
-
-- Targets inside `[data-testid="terminal-surface"]` or `.xterm` resolve to focus scope `"terminal"`.
-- `<input>`, `<textarea>`, and `contentEditable` elements resolve to `"editable"`.
-- Plain `<canvas>` or `<div>` elements resolve to `"other"`, where Paseo intercepts `Escape`, `Shift+?`, `Space`, `Enter`, `Cmd+Z`, `Mod+/`, and non-mac `Ctrl+*`.
-
-In `client/web.ts`:
-
-- The Ghostty host container sets `data-testid="terminal-surface"` and `.xterm`, and `restty` keeps focus in its hidden IME `<textarea>`.
-- `surface.shortcuts: false` and `defaultContextMenu: false` (`contextMenu: null`) keep tab/pane management cleanly owned by Paseo.
-- macOS Option-as-Meta is scoped strictly to the terminal IME target (ignoring the search overlay), sends `\x1b<key>` directly to the PTY input path, and calls `preventDefault()`/`stopPropagation()` only when accepted.
-- Construction-time GPU settings (`renderer`, `scrollbackMb`, `showResizeOverlay`) are never hot-swapped via destructive `setRenderer()` calls mid-session; users can apply changes on new tabs or explicitly click **Reload GPU**, which remounts `GhosttyWebTerminalCanvas` cleanly and replays from the server buffer. If GPU initialization fails or settles on `"none"`, the panel surfaces an explicit diagnostic banner instead of a blank surface.
+- **Deterministic `autoInit: false` init (`client/web.ts`)**: Mounts `Restty` with `surface.autoInit: false`, subscribes to `pane.runtime.events.subscribe(...)`, and explicitly awaits `pane.runtime.lifecycle.init()`. If initialization throws or settles on backend `"none"`, the panel reports `status.rendererUnavailable` instead of proceeding with a blank canvas. Pending pre-connect output is capped at 512 KiB, and `terminal-panel.tsx` gates `<GhosttySessionSubscriber>` strictly on `rendererReady === true` (suspending subscriptions cleanly during **Reload GPU**).
+- **Paseo `focus-scope` & Option-as-Meta**: The web container sets `data-testid="terminal-surface"` and `.xterm` while `restty` focuses its hidden IME `<textarea>`, ensuring terminal keys bypass Paseo's capture-phase workspace shortcuts. macOS Option-as-Meta is scoped strictly to the terminal IME target (never search inputs), sends `\x1b<key>` directly to the PTY input path, and consumes the DOM event only when accepted. `surface.shortcuts: false` and `defaultContextMenu: false` (`contextMenu: null`) keep pane/tab ownership in Paseo.
+- **Field-level settings conflict detection (`client/settings-screen.tsx`)**: Tracks `dirtyFieldBases` per edited text field against the server value at edit start. Remote revision updates sync untouched fields cleanly while flagging inline conflicts (`settings.fieldConflict`) on fields modified on both sides, requiring explicit acknowledgement before overwriting and preserving drafts if `settings.reload()` fails.
 
 ## 6. Theme synchronization
 
-`restty`'s `GhosttyTheme` uses numeric 0–255 `{ r, g, b, a? }` color objects rather than CSS hex strings, and provides `parseGhosttyTheme(text)` for standard Ghostty theme config syntax.
-
-- **`paseo` mode (default)**: `shared/themes.ts` exposes `buildPaseoGhosttyThemeText(theme.colors)`. It parses Paseo's surface, foreground, accent, and status colors (`#rgb`, `#rrggbb`, `rgb(...)`, `rgba(...)`, CSS Color 4 percentages), computes the relative luminance of `surface0` to classify light vs. dark surfaces, and emits a high-contrast 16-color ANSI palette plus cursor, selection, and search highlight entries in Ghostty config syntax. `client/web.ts` converts that text with `parseGhosttyTheme()` and applies it via `restty.applyTheme()`.
-- **`builtin` mode**: Loads a built-in scheme via `getBuiltinTheme(settings.builtinTheme)` (default `"TokyoNight"`).
-- **`custom` mode**: Parses user-provided Ghostty config text directly via `parseGhosttyTheme(settings.customThemeText)`, falling back safely to the Paseo-synced theme if invalid or empty.
+- **`paseo` mode (default)**: `shared/themes.ts` (`buildPaseoGhosttyThemeText`) parses Paseo theme colors (`#rgb`, `#rrggbb`, `rgb(...)`, `rgba(...)`, CSS Color 4 percentages), computes relative luminance of `surface0` for light/dark classification, and emits a 16-color ANSI palette + cursor/selection/search config parsed by `parseGhosttyTheme()`.
+- **`builtin` mode**: Loads a built-in Ghostty scheme via `getBuiltinTheme(settings.builtinTheme)` (default `"TokyoNight"`).
+- **`custom` mode**: Parses user-supplied Ghostty theme config text with safe fallback to Paseo sync.
 
 ## 7. CI/CD and verification pipeline
 
 Every push to `main`, pull request, and manual dispatch runs `.github/workflows/ci.yml` on `ubuntu-latest` with Node.js 22 (plus an optional `run_macos: true` dispatch job on `macos-latest`):
 
-1. **Lockfile enforcement**: Fails immediately if `package-lock.json` is absent and installs via `npm ci --ignore-scripts`.
-2. **Strict declaration import patch (`scripts/patch-restty-types.mjs --strict`)**: Idempotently fixes the broken relative `../runtime/core/api` declaration import in `restty@0.3.0` (`dist/surface/panes/types.d.ts`), strips relative `.ts`/`.tsx` extensions in `restty` and `text-shaper` `.d.ts` files, and asserts zero remaining unpatched specifiers (also invoked by `paseo-plugin.json#build`).
+1. **Lockfile enforcement**: Fails if `package-lock.json` is absent and installs via `npm ci --ignore-scripts`.
+2. **Strict declaration patch (`scripts/patch-restty-types.mjs --strict`)**: Idempotently patches `restty@0.3.0` (`dist/surface/panes/types.d.ts`) and `text-shaper` `.d.ts` files and verifies zero unpatched specifiers remain (also invoked by `paseo-plugin.json#build`).
 3. **Strict typecheck**: `tsc --noEmit` with `"lib": ["ES2023"]` (no `"DOM"`).
-4. **Full PNG & inline SVG validation (`scripts/verify-assets.mjs`)**: Walks every PNG chunk (`IHDR` -> `IDAT` -> `IEND`), validates IEEE CRC32 on every chunk, inflates concatenated `IDAT` via `zlib.inflateSync` to verify exact scanline byte length, verifies square icon (`256..1024`) and widescreen screenshot (`>= 1024`, ratio `1.4..1.9`) dimensions, and validates `client/icon.ts` against `@getpaseo/plugin`'s `findSvgIconProblem`.
-5. **Real Paseo compilation (`scripts/verify-paseo-plugin.mjs`)**: Invokes `@getpaseo/server`'s `compileDirectoryPlugin(targetDir, "0.18.2")`, smoke-evaluates `serverBundle` via `evaluateBundle()`, enforces client bundle size below the 24 MiB budget (32 MiB Relay cap), audits `client/` for zero raw DOM globals outside `client/web.ts` and zero `node:*` imports, checks `paseo-plugin.json` / `package.json` metadata parity (`private: true`), and enforces Paseo's `pluginOverviewPolicy` on `OVERVIEW.md` and `OVERVIEW.zh-CN.md`.
-6. **Tests (`vitest run`)**: Exercises contracts, theme luminance/palette generation, i18n parity, PNG integrity, DOM isolation, font security/fd binding, PTY fallback/backpressure, and offset-based streaming.
-7. **Clean production-only fixture compile & live binary PTY smoke**: Copies only `package.json#files` + `package.json` + `package-lock.json` into `/tmp/paseo-prod-fixture` (zero `devDependencies`), runs `npm ci --omit=dev --ignore-scripts` and `node scripts/patch-restty-types.mjs --strict`, compiles `/tmp/paseo-prod-fixture` with `compileDirectoryPlugin()`, evaluates the compiled `serverBundle`, and executes a real end-to-end `/bin/sh` binary `Uint8Array` PTY round-trip via `--runtime-smoke`.
-8. **Lockfile workflow (`.github/workflows/sync-lockfile.yml`)**: On-demand `workflow_dispatch` job that regenerates `package-lock.json`, runs the full verification & test suite (`npm ci --ignore-scripts`, `patch-restty-types.mjs --strict`, `typecheck`, `verify:assets`, `verify:paseo`, `test`), and only commits if every check passes.
+4. **Hardened PNG & inline SVG validation (`scripts/verify-assets.mjs`)**: Validates `IHDR` before decompression, verifies IEEE CRC32 on every chunk, requires `PLTE` for `colorType === 3`, inflates `IDAT` with `{ maxOutputLength: expectedBytes + 1 }`, verifies every scanline filter byte is in `0..4` (non-interlaced + Adam7), checks icon/media geometry, and runs Paseo's `findSvgIconProblem` on `client/icon.ts`.
+5. **Real Paseo compilation (`scripts/verify-paseo-plugin.mjs`)**: Invokes `@getpaseo/server`'s `compileDirectoryPlugin(targetDir, "0.18.2")`, smoke-evaluates `serverBundle`, enforces client bundle size (<24 MiB budget / 32 MiB Relay cap), audits DOM isolation outside `client/web.ts`, checks `package.json#private === true` and metadata parity, and enforces Paseo's `pluginOverviewPolicy` on `OVERVIEW.md` and `OVERVIEW.zh-CN.md`.
+6. **Unit & integration tests (`vitest run`)**: Covers `shared/stream-frame`, contracts, themes, i18n, PNG negative tests, DOM isolation, font security, PTY isolation/backpressure, and framed session streaming.
+7. **Clean production-only fixture & real Paseo binary-frame transport smoke**: Copies only `package.json#files` + `package.json` + `package-lock.json` into `/tmp/paseo-prod-fixture` (zero `devDependencies`), runs exact `paseo-plugin.json#build` commands, compiles the fixture via `compileDirectoryPlugin()`, evaluates `serverBundle`, and runs live checks through `@getpaseo/protocol`'s `encodePluginEventFrame` / `encodePluginOutputFrame` / `decodePluginFrame` / `assertPluginWireValue` covering `readFontFileRpc`, `/bin/sh` `GTF\x01` PTY round-trips, transparent reconnect byte deduplication, and multi-viewer overflow isolation.
+8. **Lockfile workflow (`.github/workflows/sync-lockfile.yml`)**: Regenerates `package-lock.json` and runs the entire CI verification suite — including the isolated `/tmp/paseo-prod-fixture` `--runtime-smoke` check — before committing.

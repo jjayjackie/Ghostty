@@ -100,6 +100,11 @@ interface Utf8StreamDecoder {
   reset(): void;
 }
 
+interface PendingOutputEntry {
+  readonly bytes: Uint8Array;
+  readonly isReplay: boolean;
+}
+
 export interface LocalFontBuffer {
   readonly data: Uint8Array;
   readonly name: string;
@@ -110,7 +115,13 @@ export interface TerminalConnectInfo {
   readonly rows: number;
 }
 
+export interface FeedFrameOptions {
+  readonly isReplay: boolean;
+  readonly isReplayEnd: boolean;
+}
+
 export interface GhosttyWebTerminalHandle {
+  feedFrame(payload: Uint8Array, opts: FeedFrameOptions): void;
   feedOutput(chunk: Uint8Array): void;
   notifyConnected(shell: string): void;
   notifyDisconnected(): void;
@@ -118,7 +129,6 @@ export interface GhosttyWebTerminalHandle {
   notifyError(message: string): void;
   resetDecoder(): void;
   resetForReplay(): void;
-  setSuppressReplies(suppress: boolean): void;
   toggleSearch(): void;
   clearScreen(): void;
   copySelection(): Promise<boolean>;
@@ -139,16 +149,15 @@ export interface GhosttyWebTerminalCanvasProps {
   readonly onResize: (cols: number, rows: number) => void;
   readonly onDisconnect?: () => void;
   readonly onBackendChange?: (backend: string) => void;
+  readonly onRendererReady?: (backend: string) => void;
   readonly onRendererError?: (backend: string, message?: string) => void;
   readonly onFontWarning?: (missing: boolean) => void;
   readonly onFontsLoadingChange?: (loading: boolean) => void;
 }
 
+export const MAX_PENDING_OUTPUT_BYTES = 512 * 1024;
+
 const DIV_ELEMENT_TAG: string = "div";
-const RENDERER_INIT_DEADLINE_MS = 1800;
-const RENDERER_CHECK_INTERVALS_MS: readonly number[] = [
-  0, 50, 150, 350, 750, 1250, 1800,
-];
 
 const CONTAINER_STYLE: Readonly<Record<string, string | number>> = {
   position: "relative",
@@ -208,7 +217,111 @@ function isMacWebHost(): boolean {
 
 function isReadyGpuBackend(backend: string): boolean {
   const normalized = backend.trim().toLowerCase();
-  return normalized === "webgpu" || normalized === "webgl2" || normalized === "webgl";
+  return (
+    normalized === "webgpu" ||
+    normalized === "webgl2" ||
+    normalized === "webgl"
+  );
+}
+
+/**
+ * Validates that a font buffer begins with a known SFNT/OpenType/TrueType
+ * collection magic signature (00 01 00 00, OTTO, ttcf, true, or typ1) and
+ * has more than 12 bytes of header data.
+ */
+export function hasValidFontMagicBytes(bytes: Uint8Array): boolean {
+  if (bytes.byteLength <= 12) {
+    return false;
+  }
+  const b0 = bytes[0];
+  const b1 = bytes[1];
+  const b2 = bytes[2];
+  const b3 = bytes[3];
+
+  // TrueType: 0x00010000
+  if (b0 === 0x00 && b1 === 0x01 && b2 === 0x00 && b3 === 0x00) {
+    return true;
+  }
+  // OpenType CFF: "OTTO"
+  if (b0 === 0x4f && b1 === 0x54 && b2 === 0x54 && b3 === 0x4f) {
+    return true;
+  }
+  // TrueType Collection: "ttcf"
+  if (b0 === 0x74 && b1 === 0x74 && b2 === 0x63 && b3 === 0x66) {
+    return true;
+  }
+  // Apple TrueType: "true"
+  if (b0 === 0x74 && b1 === 0x72 && b2 === 0x75 && b3 === 0x65) {
+    return true;
+  }
+  // Apple PostScript Type 1 sfnt: "typ1"
+  if (b0 === 0x74 && b1 === 0x79 && b2 === 0x70 && b3 === 0x31) {
+    return true;
+  }
+  return false;
+}
+
+export function filterValidLocalFonts(
+  fonts: readonly LocalFontBuffer[],
+): LocalFontBuffer[] {
+  return fonts.filter((font) => hasValidFontMagicBytes(font.data));
+}
+
+export interface LatestOnlySerializer<T> {
+  enqueue(value: T): Promise<void>;
+  cancel(): void;
+}
+
+/**
+ * Single-flight async serializer that runs at most one apply call at a time
+ * and collapses bursts of concurrent updates down to the latest pending value.
+ */
+export function createLatestOnlySerializer<T>(
+  apply: (value: T) => Promise<void>,
+): LatestOnlySerializer<T> {
+  let active = false;
+  let cancelled = false;
+  let hasPending = false;
+  let latestValue: T | undefined;
+  let drainPromise: Promise<void> | null = null;
+
+  const drain = async (): Promise<void> => {
+    active = true;
+    try {
+      while (!cancelled && hasPending) {
+        const next = latestValue as T;
+        hasPending = false;
+        latestValue = undefined;
+        try {
+          await apply(next);
+        } catch {
+          // Swallow individual apply errors so subsequent updates can proceed.
+        }
+      }
+    } finally {
+      active = false;
+      drainPromise = null;
+    }
+  };
+
+  return {
+    enqueue(value: T): Promise<void> {
+      if (cancelled) {
+        return Promise.resolve();
+      }
+      latestValue = value;
+      hasPending = true;
+      if (!active) {
+        drainPromise = drain();
+      }
+      return drainPromise ?? Promise.resolve();
+    },
+    cancel(): void {
+      cancelled = true;
+      hasPending = false;
+      latestValue = undefined;
+    },
+  };
 }
 
 function fallbackDecodeUtf8(chunk: Uint8Array): string {
@@ -352,8 +465,7 @@ export function mapMacOptionKeyToMetaSequence(
 }
 
 /**
- * Matches emulator-generated terminal query replies (DA1/DA2/DSR/CPR/DECRQM/OSC/DCS/APC)
- * that must be suppressed while replaying historical PTY output into the WASM engine.
+ * Matches emulator-generated terminal query replies (DA1/DA2/DSR/CPR/DECRQM/OSC/DCS/APC).
  */
 export function isTerminalAutoReply(data: string): boolean {
   if (!data.startsWith("\x1b")) {
@@ -447,6 +559,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
     onResize,
     onDisconnect,
     onBackendChange,
+    onRendererReady,
     onRendererError,
     onFontWarning,
     onFontsLoadingChange,
@@ -456,12 +569,19 @@ export const GhosttyWebTerminalCanvas = forwardRef<
   const resttyRef = useRef<Restty | null>(null);
   const ptyCallbacksRef = useRef<PtyCallbacks | null>(null);
   const ptyConnectedRef = useRef<boolean>(false);
-  const suppressRepliesRef = useRef<boolean>(false);
+  const applyingReplayChunkRef = useRef<boolean>(false);
   const decoderRef = useRef<Utf8StreamDecoder>(createUtf8StreamDecoder());
-  const pendingChunksRef = useRef<Uint8Array[]>([]);
+  const pendingChunksRef = useRef<PendingOutputEntry[]>([]);
+  const pendingBytesRef = useRef<number>(0);
   const pendingShellRef = useRef<string | null>(null);
   const lastLoadedFontKeyRef = useRef<string | null>(null);
   const fontApplyGenRef = useRef<number>(0);
+  const fontSerializerRef = useRef<
+    LatestOnlySerializer<{
+      readonly key: string;
+      readonly fonts: ResttyFontInput[];
+    }> | null
+  >(null);
   const lastReportedBackendRef = useRef<string>("");
 
   const settingsRef = useRef<GhosttySettings>(settings);
@@ -494,6 +614,9 @@ export const GhosttyWebTerminalCanvas = forwardRef<
   const onBackendChangeRef = useRef(onBackendChange);
   onBackendChangeRef.current = onBackendChange;
 
+  const onRendererReadyRef = useRef(onRendererReady);
+  onRendererReadyRef.current = onRendererReady;
+
   const onRendererErrorRef = useRef(onRendererError);
   onRendererErrorRef.current = onRendererError;
 
@@ -503,6 +626,64 @@ export const GhosttyWebTerminalCanvas = forwardRef<
   const onFontsLoadingChangeRef = useRef(onFontsLoadingChange);
   onFontsLoadingChangeRef.current = onFontsLoadingChange;
 
+  const clearPendingOutput = () => {
+    pendingChunksRef.current = [];
+    pendingBytesRef.current = 0;
+  };
+
+  const enqueuePendingOutput = (bytes: Uint8Array, isReplay: boolean) => {
+    if (bytes.byteLength === 0) {
+      return;
+    }
+    if (bytes.byteLength >= MAX_PENDING_OUTPUT_BYTES) {
+      const tail = bytes.slice(bytes.byteLength - MAX_PENDING_OUTPUT_BYTES);
+      pendingChunksRef.current = [{ bytes: tail, isReplay }];
+      pendingBytesRef.current = tail.byteLength;
+      return;
+    }
+
+    const queue = pendingChunksRef.current;
+    while (
+      pendingBytesRef.current + bytes.byteLength > MAX_PENDING_OUTPUT_BYTES &&
+      queue.length > 0
+    ) {
+      const dropped = queue.shift();
+      if (dropped) {
+        pendingBytesRef.current = Math.max(
+          0,
+          pendingBytesRef.current - dropped.bytes.byteLength,
+        );
+      }
+    }
+
+    queue.push({ bytes, isReplay });
+    pendingBytesRef.current += bytes.byteLength;
+  };
+
+  const deliverDecodedToEmulator = (
+    callbacks: PtyCallbacks,
+    bytes: Uint8Array,
+    isReplay: boolean,
+  ) => {
+    if (!callbacks.onData || bytes.byteLength === 0) {
+      return;
+    }
+    const decoded = decoderRef.current.decode(bytes);
+    if (decoded.length === 0) {
+      return;
+    }
+    if (isReplay) {
+      applyingReplayChunkRef.current = true;
+      try {
+        callbacks.onData(decoded);
+      } finally {
+        applyingReplayChunkRef.current = false;
+      }
+      return;
+    }
+    callbacks.onData(decoded);
+  };
+
   const flushPendingOutput = () => {
     const callbacks = ptyCallbacksRef.current;
     if (!callbacks?.onData || pendingChunksRef.current.length === 0) {
@@ -510,33 +691,43 @@ export const GhosttyWebTerminalCanvas = forwardRef<
     }
     const queued = pendingChunksRef.current;
     pendingChunksRef.current = [];
-    for (const chunk of queued) {
-      const decoded = decoderRef.current.decode(chunk);
-      if (decoded.length > 0) {
-        callbacks.onData(decoded);
-      }
+    pendingBytesRef.current = 0;
+    for (const entry of queued) {
+      deliverDecodedToEmulator(callbacks, entry.bytes, entry.isReplay);
     }
+  };
+
+  const applyFrame = (payload: Uint8Array, opts: FeedFrameOptions) => {
+    const callbacks = ptyCallbacksRef.current;
+    if (!callbacks?.onData) {
+      if (payload.byteLength > 0) {
+        enqueuePendingOutput(payload, opts.isReplay);
+      }
+      return;
+    }
+    if (pendingChunksRef.current.length > 0) {
+      flushPendingOutput();
+    }
+    if (payload.byteLength === 0) {
+      return;
+    }
+    deliverDecodedToEmulator(callbacks, payload, opts.isReplay);
   };
 
   useImperativeHandle(
     ref,
     () => ({
+      feedFrame(payload: Uint8Array, opts: FeedFrameOptions): void {
+        if (!payload) {
+          return;
+        }
+        applyFrame(payload, opts);
+      },
       feedOutput(chunk: Uint8Array): void {
         if (!chunk || chunk.byteLength === 0) {
           return;
         }
-        const callbacks = ptyCallbacksRef.current;
-        if (!callbacks?.onData) {
-          pendingChunksRef.current.push(chunk);
-          return;
-        }
-        if (pendingChunksRef.current.length > 0) {
-          flushPendingOutput();
-        }
-        const decoded = decoderRef.current.decode(chunk);
-        if (decoded.length > 0) {
-          callbacks.onData(decoded);
-        }
+        applyFrame(chunk, { isReplay: false, isReplayEnd: false });
       },
       notifyConnected(shell: string): void {
         ptyConnectedRef.current = true;
@@ -561,17 +752,21 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       },
       resetDecoder(): void {
         decoderRef.current.reset();
-        pendingChunksRef.current = [];
+        clearPendingOutput();
       },
       resetForReplay(): void {
-        suppressRepliesRef.current = true;
         decoderRef.current.reset();
-        pendingChunksRef.current = [];
-        ptyCallbacksRef.current?.onData?.("\x1bc");
+        clearPendingOutput();
+        const callbacks = ptyCallbacksRef.current;
+        if (callbacks?.onData) {
+          applyingReplayChunkRef.current = true;
+          try {
+            callbacks.onData("\x1bc");
+          } finally {
+            applyingReplayChunkRef.current = false;
+          }
+        }
         resttyRef.current?.clearScreen();
-      },
-      setSuppressReplies(suppress: boolean): void {
-        suppressRepliesRef.current = suppress;
       },
       toggleSearch(): void {
         resttyRef.current?.toggleSearch();
@@ -627,48 +822,8 @@ export const GhosttyWebTerminalCanvas = forwardRef<
     let disposed = false;
     let resizeObserver: WebResizeObserverLike | null = null;
     let resizeRafId: number | null = null;
-    const initTimers: ReturnType<typeof setTimeout>[] = [];
+    let unsubscribeRuntimeEvents: (() => void) | null = null;
     const macHost = isMacWebHost();
-
-    const clearInitTimers = () => {
-      while (initTimers.length > 0) {
-        const timer = initTimers.pop();
-        if (timer !== undefined) {
-          clearTimeout(timer);
-        }
-      }
-    };
-
-    const inspectBackend = (instance: Restty, isDeadline: boolean): boolean => {
-      let backend = "";
-      try {
-        backend = instance.getBackend() ?? "";
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        onBackendChangeRef.current?.("none");
-        onRendererErrorRef.current?.("none", msg);
-        return true;
-      }
-
-      if (isReadyGpuBackend(backend)) {
-        if (backend !== lastReportedBackendRef.current) {
-          lastReportedBackendRef.current = backend;
-          onBackendChangeRef.current?.(backend);
-        }
-        instance.updateSize(true);
-        return true;
-      }
-
-      if (isDeadline) {
-        const finalBackend = backend.trim() || "none";
-        lastReportedBackendRef.current = finalBackend;
-        onBackendChangeRef.current?.(finalBackend);
-        onRendererErrorRef.current?.(finalBackend);
-        return true;
-      }
-
-      return false;
-    };
 
     const handleKeyDown = (event: WebKeyboardEventLike) => {
       if (!macHost || !settingsRef.current.macOptionIsMeta) {
@@ -715,7 +870,8 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         return;
       }
 
-      onFontWarningRef.current?.(loadedFonts.length === 0);
+      const validFonts = filterValidLocalFonts(loadedFonts);
+      onFontWarningRef.current?.(validFonts.length === 0);
 
       const initialSettings = settingsRef.current;
       const initialColors = paseoThemeColorsRef.current;
@@ -723,7 +879,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
 
       lastLoadedFontKeyRef.current = initialFontKey;
       const resolvedFonts = ensureLocalOnlyFonts(
-        loadedFonts,
+        validFonts,
         initialSettings.fontFamily,
       );
       const initialTheme = resolveGhosttyTheme(
@@ -766,7 +922,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
           if (!data) {
             return false;
           }
-          if (suppressRepliesRef.current && isTerminalAutoReply(data)) {
+          if (applyingReplayChunkRef.current) {
             return false;
           }
           return onSendInputRef.current(data);
@@ -796,7 +952,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         root: container as unknown as ResttyConfig["root"],
         surface: {
           createInitialPane: { focus: true },
-          autoInit: true,
+          autoInit: false,
           shortcuts: false,
           searchUi: {
             enabled: true,
@@ -832,6 +988,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         restty = new Restty(config);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
+        lastReportedBackendRef.current = "none";
         onBackendChangeRef.current?.("none");
         onRendererErrorRef.current?.("none", message);
         return;
@@ -847,6 +1004,89 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       }
 
       resttyRef.current = restty;
+      fontSerializerRef.current = createLatestOnlySerializer(
+        async (pending) => {
+          if (disposed || resttyRef.current !== restty) {
+            return;
+          }
+          await restty.setFonts(pending.fonts);
+          if (!disposed && resttyRef.current === restty) {
+            lastLoadedFontKeyRef.current = pending.key;
+          }
+        },
+      );
+
+      const activePane = restty.getActivePane();
+      if (!activePane) {
+        lastReportedBackendRef.current = "none";
+        onBackendChangeRef.current?.("none");
+        onRendererErrorRef.current?.(
+          "none",
+          "Failed to initialize terminal pane",
+        );
+        try {
+          restty.destroy();
+        } catch {
+          // Ignore teardown error.
+        }
+        resttyRef.current = null;
+        return;
+      }
+
+      unsubscribeRuntimeEvents = activePane.runtime.events.subscribe(
+        (event) => {
+          if (disposed || resttyRef.current !== restty) {
+            return;
+          }
+          if (event.type === "backend") {
+            const nextBackend = (event.backend ?? "").trim();
+            if (nextBackend && nextBackend !== lastReportedBackendRef.current) {
+              lastReportedBackendRef.current = nextBackend;
+              onBackendChangeRef.current?.(nextBackend);
+            }
+            if (nextBackend.toLowerCase() === "none") {
+              onRendererErrorRef.current?.("none");
+            }
+          } else if (event.type === "state" && event.state === "failed") {
+            const failedBackend = (restty.getBackend() ?? "").trim() || "none";
+            lastReportedBackendRef.current = failedBackend;
+            onBackendChangeRef.current?.(failedBackend);
+            onRendererErrorRef.current?.(failedBackend);
+          }
+        },
+      );
+
+      try {
+        await activePane.runtime.lifecycle.init();
+      } catch (err) {
+        if (disposed) {
+          return;
+        }
+        const message = err instanceof Error ? err.message : String(err);
+        const failedBackend = (restty.getBackend() ?? "").trim() || "none";
+        lastReportedBackendRef.current = failedBackend;
+        onBackendChangeRef.current?.(failedBackend);
+        onRendererErrorRef.current?.(failedBackend, message);
+        return;
+      }
+
+      if (disposed || resttyRef.current !== restty) {
+        return;
+      }
+
+      const lifecycleState = activePane.runtime.lifecycle.state();
+      const resolvedBackend = (restty.getBackend() ?? "").trim();
+      if (lifecycleState !== "ready" || !isReadyGpuBackend(resolvedBackend)) {
+        const reported = resolvedBackend || "none";
+        lastReportedBackendRef.current = reported;
+        onBackendChangeRef.current?.(reported);
+        onRendererErrorRef.current?.(reported);
+        return;
+      }
+
+      lastReportedBackendRef.current = resolvedBackend;
+      onBackendChangeRef.current?.(resolvedBackend);
+
       container.addEventListener?.("keydown", handleKeyDown, { capture: true });
 
       const globals = getWebGlobals();
@@ -879,25 +1119,13 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         restty.updateSize(true);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
+        lastReportedBackendRef.current = "none";
         onBackendChangeRef.current?.("none");
         onRendererErrorRef.current?.("none", message);
         return;
       }
 
-      if (!inspectBackend(restty, false)) {
-        for (const delayMs of RENDERER_CHECK_INTERVALS_MS) {
-          const isDeadline = delayMs >= RENDERER_INIT_DEADLINE_MS;
-          const timer = setTimeout(() => {
-            if (disposed || resttyRef.current !== restty) {
-              return;
-            }
-            if (inspectBackend(restty, isDeadline)) {
-              clearInitTimers();
-            }
-          }, delayMs);
-          initTimers.push(timer);
-        }
-      }
+      onRendererReadyRef.current?.(resolvedBackend);
 
       if (fontReloadKeyRef.current !== initialFontKey) {
         const nextFontKey = fontReloadKeyRef.current;
@@ -912,11 +1140,19 @@ export const GhosttyWebTerminalCanvas = forwardRef<
             ) {
               return;
             }
-            lastLoadedFontKeyRef.current = nextFontKey;
-            onFontWarningRef.current?.(nextFonts.length === 0);
-            return restty.setFonts(
-              ensureLocalOnlyFonts(nextFonts, settingsRef.current.fontFamily),
-            );
+            const nextValid = filterValidLocalFonts(nextFonts);
+            onFontWarningRef.current?.(nextValid.length === 0);
+            const serializer = fontSerializerRef.current;
+            if (!serializer) {
+              return;
+            }
+            return serializer.enqueue({
+              key: nextFontKey,
+              fonts: ensureLocalOnlyFonts(
+                nextValid,
+                settingsRef.current.fontFamily,
+              ),
+            });
           })
           .catch(() => undefined);
       }
@@ -926,7 +1162,11 @@ export const GhosttyWebTerminalCanvas = forwardRef<
 
     return () => {
       disposed = true;
-      clearInitTimers();
+      fontSerializerRef.current?.cancel();
+      fontSerializerRef.current = null;
+      unsubscribeRuntimeEvents?.();
+      unsubscribeRuntimeEvents = null;
+
       if (resizeRafId !== null) {
         getWebGlobals().cancelAnimationFrame?.(resizeRafId);
         resizeRafId = null;
@@ -941,7 +1181,8 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       resttyRef.current = null;
       ptyCallbacksRef.current = null;
       ptyConnectedRef.current = false;
-      suppressRepliesRef.current = false;
+      applyingReplayChunkRef.current = false;
+      clearPendingOutput();
 
       if (activeInstance) {
         try {
@@ -1014,7 +1255,8 @@ export const GhosttyWebTerminalCanvas = forwardRef<
 
   useEffect(() => {
     const instance = resttyRef.current;
-    if (!instance) {
+    const serializer = fontSerializerRef.current;
+    if (!instance || !serializer) {
       return;
     }
     if (lastLoadedFontKeyRef.current === fontReloadKey) {
@@ -1034,13 +1276,16 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         ) {
           return;
         }
-        lastLoadedFontKeyRef.current = fontReloadKey;
-        onFontWarningRef.current?.(loadedFonts.length === 0);
+        const validFonts = filterValidLocalFonts(loadedFonts);
+        onFontWarningRef.current?.(validFonts.length === 0);
         const resolved = ensureLocalOnlyFonts(
-          loadedFonts,
+          validFonts,
           settingsRef.current.fontFamily,
         );
-        return instance.setFonts(resolved);
+        return serializer.enqueue({
+          key: fontReloadKey,
+          fonts: resolved,
+        });
       })
       .catch(() => undefined)
       .finally(() => {

@@ -48,12 +48,21 @@ vi.mock("@getpaseo/plugin/client", async (importOriginal) => {
 import contribute from "../index.client";
 import { GHOSTTY_PLUGIN_ICON, GHOSTTY_SVG } from "../client/icon";
 import {
+  createTextDraft,
+  detectSettingsFieldConflicts,
+} from "../client/settings-screen";
+import {
+  createLatestOnlySerializer,
+  filterValidLocalFonts,
   getAvailableBuiltinGhosttyThemes,
+  hasValidFontMagicBytes,
   isTerminalAutoReply,
   isTerminalKeyTarget,
   isWebHost,
   mapMacOptionKeyToMetaSequence,
+  MAX_PENDING_OUTPUT_BYTES,
   resolveGhosttyTheme,
+  type LocalFontBuffer,
   type WebElementLike,
   type WebEventTargetLike,
   type WebKeyboardEventLike,
@@ -185,6 +194,15 @@ function makeKeyEvent(
   };
 }
 
+function makeFontBytes(
+  magic: readonly number[],
+  extraBytes = 16,
+): Uint8Array {
+  const bytes = new Uint8Array(magic.length + extraBytes);
+  bytes.set(magic, 0);
+  return bytes;
+}
+
 afterEach(() => {
   mockPlatform.OS = "ios";
   if ("document" in globalThis) {
@@ -218,7 +236,7 @@ describe("client/icon.ts", () => {
   });
 });
 
-describe("client static DOM, Node isolation, and safety invariants", () => {
+describe("client static DOM, Node isolation, and Round 1/2 safety invariants", () => {
   it("contains zero node:* imports across all client files and isolates DOM globals to client/web.ts", () => {
     const clientFiles = collectClientSourceFiles();
     expect(clientFiles.length).toBeGreaterThanOrEqual(4);
@@ -251,22 +269,53 @@ describe("client static DOM, Node isolation, and safety invariants", () => {
     }
   });
 
-  it("disables Restty default context menu, avoids live setRenderer calls, and never sends customFontPath in listFonts", () => {
+  it("enforces explicit autoInit:false lifecycle init, bounded pending output, disabled context menu, and no live setRenderer calls in client/web.ts", () => {
     const webSource = stripComments(
       fs.readFileSync(path.join(ROOT, "client/web.ts"), "utf8"),
     );
+    expect(MAX_PENDING_OUTPUT_BYTES).toBe(512 * 1024);
+    expect(webSource).toMatch(/\bautoInit\s*:\s*false\b/);
+    expect(webSource).toMatch(/\.runtime\.lifecycle\.init\s*\(\s*\)/);
+    expect(webSource).toMatch(/\bMAX_PENDING_OUTPUT_BYTES\b/);
     expect(webSource).toMatch(/\bdefaultContextMenu\s*:\s*false\b/);
     expect(webSource).toMatch(/\bcontextMenu\s*:\s*null\b/);
     expect(webSource).not.toMatch(/\.setRenderer\s*\(/);
     expect(webSource).not.toMatch(/\.sendInput\s*\(/);
+  });
 
+  it("enforces rendererReady subscription gating, acknowledged closeSessionRpc, framed stream reconciliation, and revisioned font reads in client/terminal-panel.tsx", () => {
     const panelSource = stripComments(
       fs.readFileSync(path.join(ROOT, "client/terminal-panel.tsx"), "utf8"),
     );
+
+    // Never pass customFontPath from client RPC; always pass revision to readFontFile
     expect(panelSource).not.toMatch(
       /\blistFonts\s*\(\s*\{[^}]*\bcustomFontPath\b/s,
     );
     expect(panelSource).toMatch(/\breadFontFile\s*\(\s*\{[^}]*\brevision\b/s);
+
+    // Subscription mounting gated on activeSessionId, rendererReady, and !suspendingForReload
+    expect(panelSource).toMatch(
+      /\bshouldSubscribe\s*=\s*activeSessionId\s*!==\s*null\s*&&\s*rendererReady\s*&&\s*!suspendingForReload\b/,
+    );
+    expect(panelSource).toMatch(
+      /\{\s*shouldSubscribe\s*\?\s*\(\s*<GhosttySessionSubscriber\b/s,
+    );
+
+    // Framed deduplication & gap recovery wired through decodeStreamFrame + reconcileStreamFrame
+    expect(panelSource).toMatch(/\bdecodeStreamFrame\s*\(/);
+    expect(panelSource).toMatch(/\breconcileStreamFrame\s*\(/);
+
+    // End Session awaits closeSession({ sessionId }) and checks result.ok before clearing tabState.sessionId
+    const endStart = panelSource.indexOf("const handleEndSession");
+    expect(endStart).toBeGreaterThan(-1);
+    const endBody = panelSource.slice(endStart, endStart + 1800);
+    const closeAwaitIdx = endBody.indexOf("await closeSession(");
+    const okCheckIdx = endBody.indexOf("if (!result.ok)");
+    const clearTabIdx = endBody.indexOf("sessionId: null");
+    expect(closeAwaitIdx).toBeGreaterThan(-1);
+    expect(okCheckIdx).toBeGreaterThan(closeAwaitIdx);
+    expect(clearTabIdx).toBeGreaterThan(okCheckIdx);
   });
 });
 
@@ -283,6 +332,101 @@ describe("client/web.ts pure helpers", () => {
 
     Reflect.set(globalThis, "document", {});
     expect(isWebHost()).toBe(true);
+  });
+
+  it("validates SFNT/OpenType/TTC font magic headers and filters invalid local font buffers", () => {
+    const validTtf = makeFontBytes([0x00, 0x01, 0x00, 0x00]);
+    const validOtf = makeFontBytes([0x4f, 0x54, 0x54, 0x4f]); // OTTO
+    const validTtc = makeFontBytes([0x74, 0x74, 0x63, 0x66]); // ttcf
+    const validAppleTrue = makeFontBytes([0x74, 0x72, 0x75, 0x65]); // true
+    const validTyp1 = makeFontBytes([0x74, 0x79, 0x70, 0x31]); // typ1
+
+    expect(hasValidFontMagicBytes(validTtf)).toBe(true);
+    expect(hasValidFontMagicBytes(validOtf)).toBe(true);
+    expect(hasValidFontMagicBytes(validTtc)).toBe(true);
+    expect(hasValidFontMagicBytes(validAppleTrue)).toBe(true);
+    expect(hasValidFontMagicBytes(validTyp1)).toBe(true);
+
+    // Reject empty, <=12-byte truncated headers, and non-font payloads
+    expect(hasValidFontMagicBytes(new Uint8Array(0))).toBe(false);
+    expect(hasValidFontMagicBytes(makeFontBytes([0x4f, 0x54, 0x54, 0x4f], 8))).toBe(
+      false,
+    );
+    expect(
+      hasValidFontMagicBytes(makeFontBytes([0x89, 0x50, 0x4e, 0x47], 16)),
+    ).toBe(false);
+    expect(
+      hasValidFontMagicBytes(new TextEncoder().encode("<html>not a font</html>")),
+    ).toBe(false);
+
+    const mixed: LocalFontBuffer[] = [
+      { name: "JetBrainsMono.ttf", data: validTtf },
+      { name: "broken.ttf", data: new Uint8Array(10) },
+      { name: "Menlo.ttc", data: validTtc },
+      { name: "html.otf", data: new TextEncoder().encode("<!doctype html>") },
+    ];
+    expect(filterValidLocalFonts(mixed).map((f) => f.name)).toEqual([
+      "JetBrainsMono.ttf",
+      "Menlo.ttc",
+    ]);
+  });
+
+  it("serializes bursts in createLatestOnlySerializer, coalescing intermediate values and stopping on cancel()", async () => {
+    const started: string[] = [];
+    const applied: string[] = [];
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    let inFlight = 0;
+    let maxConcurrency = 0;
+
+    const serializer = createLatestOnlySerializer<string>(async (value) => {
+      inFlight += 1;
+      maxConcurrency = Math.max(maxConcurrency, inFlight);
+      started.push(value);
+      if (value === "v1") {
+        await firstGate;
+      } else {
+        await Promise.resolve();
+      }
+      applied.push(value);
+      inFlight -= 1;
+    });
+
+    const p1 = serializer.enqueue("v1");
+    const p2 = serializer.enqueue("v2");
+    const p3 = serializer.enqueue("v3");
+    const p4 = serializer.enqueue("v4");
+
+    expect(started).toEqual(["v1"]);
+    releaseFirst();
+    await Promise.all([p1, p2, p3, p4]);
+
+    expect(maxConcurrency).toBe(1);
+    expect(applied).toEqual(["v1", "v4"]);
+
+    let releaseCancelGate!: () => void;
+    const cancelGate = new Promise<void>((resolve) => {
+      releaseCancelGate = resolve;
+    });
+    const ranBeforeCancel: string[] = [];
+    const cancellable = createLatestOnlySerializer<string>(async (value) => {
+      ranBeforeCancel.push(value);
+      if (value === "first") {
+        await cancelGate;
+      }
+    });
+
+    const q1 = cancellable.enqueue("first");
+    const q2 = cancellable.enqueue("queued-should-skip");
+    cancellable.cancel();
+    releaseCancelGate();
+    await Promise.all([q1, q2]);
+    await cancellable.enqueue("post-cancel-should-skip");
+
+    expect(ranBeforeCancel).toEqual(["first"]);
   });
 
   it("scopes terminal keyboard target detection strictly to terminal IME/canvas elements", () => {
@@ -547,6 +691,45 @@ describe("client/web.ts pure helpers", () => {
     );
     expect(malformedCustom).toBeDefined();
     expect(Array.isArray(malformedCustom.colors.palette)).toBe(true);
+  });
+});
+
+describe("client/settings-screen.tsx conflict detection", () => {
+  it("detects only same-field remote divergence while ignoring clean or non-overlapping edits", () => {
+    const initialDraft = createTextDraft(DEFAULT_GHOSTTY_SETTINGS);
+    const remoteChangedFont = createTextDraft({
+      ...DEFAULT_GHOSTTY_SETTINGS,
+      fontFamily: "Fira Code",
+    });
+
+    // No dirty fields -> never conflicts
+    expect(detectSettingsFieldConflicts({}, remoteChangedFont)).toEqual({});
+
+    // Dirty fontSize, remote only changed fontFamily -> no conflict
+    expect(
+      detectSettingsFieldConflicts(
+        { fontSize: initialDraft.fontSize },
+        remoteChangedFont,
+      ),
+    ).toEqual({});
+
+    // Dirty fontSize and defaultShell, remote changed fontSize and fontFamily -> only fontSize conflicts
+    const remoteChangedFontAndSize = createTextDraft({
+      ...DEFAULT_GHOSTTY_SETTINGS,
+      fontFamily: "Fira Code",
+      fontSize: 18,
+    });
+    expect(
+      detectSettingsFieldConflicts(
+        {
+          fontSize: initialDraft.fontSize,
+          defaultShell: initialDraft.defaultShell,
+        },
+        remoteChangedFontAndSize,
+      ),
+    ).toEqual({
+      fontSize: "18",
+    });
   });
 });
 

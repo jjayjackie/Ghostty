@@ -114,6 +114,38 @@ function expectedDecodedPngBytes(width, height, bitDepth, colorType, interlace) 
   throw new Error(`Unsupported PNG interlace method ${interlace}`);
 }
 
+function validateScanlineFilters(inflated, width, height, bitDepth, colorType, interlace) {
+  const channels = getPngChannels(colorType, bitDepth);
+  if (interlace === 0) {
+    const scanlineBytes = 1 + Math.ceil((width * channels * bitDepth) / 8);
+    for (let y = 0; y < height; y += 1) {
+      const filterType = inflated[y * scanlineBytes];
+      if (filterType > 4) {
+        throw new Error(`Invalid PNG scanline filter byte ${filterType} at row ${y}`);
+      }
+    }
+    return;
+  }
+
+  let cursor = 0;
+  for (let passIdx = 0; passIdx < ADAM7_PASSES.length; passIdx += 1) {
+    const [x0, y0, dx, dy] = ADAM7_PASSES[passIdx];
+    const passW = width > x0 ? Math.ceil((width - x0) / dx) : 0;
+    const passH = height > y0 ? Math.ceil((height - y0) / dy) : 0;
+    if (passW === 0 || passH === 0) {
+      continue;
+    }
+    const scanlineBytes = 1 + Math.ceil((passW * channels * bitDepth) / 8);
+    for (let y = 0; y < passH; y += 1) {
+      const filterType = inflated[cursor + y * scanlineBytes];
+      if (filterType > 4) {
+        throw new Error(`Invalid PNG scanline filter byte ${filterType} at Adam7 pass ${passIdx} row ${y}`);
+      }
+    }
+    cursor += passH * scanlineBytes;
+  }
+}
+
 function readAndValidatePng(buf) {
   if (buf.length < 8 || !buf.subarray(0, 8).equals(PNG_SIGNATURE)) {
     return null;
@@ -129,7 +161,9 @@ function readAndValidatePng(buf) {
   let bitDepth = 0;
   let colorType = 0;
   let interlace = 0;
+  let expectedBytes = 0;
   let sawIhdr = false;
+  let sawPlte = false;
   let sawIend = false;
   const idatChunks = [];
 
@@ -175,9 +209,19 @@ function readAndValidatePng(buf) {
       if (compression !== 0 || filter !== 0) {
         throw new Error(`Unsupported PNG compression/filter (${compression}/${filter})`);
       }
+      // Validate IHDR metadata and compute decoded byte budget before decompressing IDAT.
+      expectedBytes = expectedDecodedPngBytes(width, height, bitDepth, colorType, interlace);
       sawIhdr = true;
     } else if (type === "IHDR") {
       throw new Error("Duplicate IHDR chunk");
+    } else if (type === "PLTE") {
+      if (idatChunks.length > 0) {
+        throw new Error("PLTE chunk must appear before IDAT");
+      }
+      if (length === 0 || length > 768 || length % 3 !== 0) {
+        throw new Error(`Invalid PLTE chunk length ${length}`);
+      }
+      sawPlte = true;
     } else if (type === "IDAT") {
       idatChunks.push(data);
     } else if (type === "IEND") {
@@ -199,15 +243,21 @@ function readAndValidatePng(buf) {
   if (offset !== buf.length) {
     throw new Error(`Unexpected ${buf.length - offset} trailing byte(s) after IEND`);
   }
+  if (colorType === 3 && !sawPlte) {
+    throw new Error("Indexed PNG (colorType=3) is missing required PLTE chunk");
+  }
   if (idatChunks.length === 0) throw new Error("Missing IDAT chunks");
 
-  const expectedBytes = expectedDecodedPngBytes(width, height, bitDepth, colorType, interlace);
-  const inflated = zlib.inflateSync(Buffer.concat(idatChunks));
+  const inflated = zlib.inflateSync(Buffer.concat(idatChunks), {
+    maxOutputLength: expectedBytes + 1,
+  });
   if (inflated.length !== expectedBytes) {
     throw new Error(
       `Decoded IDAT length ${inflated.length} does not match expected ${expectedBytes} bytes for ${width}x${height} (bitDepth=${bitDepth}, colorType=${colorType}, interlace=${interlace})`,
     );
   }
+
+  validateScanlineFilters(inflated, width, height, bitDepth, colorType, interlace);
 
   return {
     format: "png",
@@ -387,7 +437,7 @@ function verifyIconAsset(manifest) {
   }
 
   pass(
-    `${iconRel}: valid PNG ${dims.width}x${dims.height} (${dims.chunkCount} CRC-verified chunks, IDAT inflated, ${(buf.length / 1024).toFixed(1)} KiB)`,
+    `${iconRel}: valid PNG ${dims.width}x${dims.height} (${dims.chunkCount} CRC-verified chunks, bounded IDAT + scanline filters verified, ${(buf.length / 1024).toFixed(1)} KiB)`,
   );
 }
 
@@ -442,7 +492,9 @@ function verifyMediaAssets(manifest) {
     }
 
     const pngExtra =
-      dims.format === "png" ? `${dims.chunkCount} CRC-verified chunks, IDAT inflated, ` : "";
+      dims.format === "png"
+        ? `${dims.chunkCount} CRC-verified chunks, bounded IDAT + scanline filters verified, `
+        : "";
     pass(
       `${entry}: valid ${dims.format.toUpperCase()} ${dims.width}x${dims.height} (ratio ${ratio.toFixed(3)}, ${pngExtra}${(buf.length / 1024).toFixed(1)} KiB)`,
     );

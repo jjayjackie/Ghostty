@@ -8,6 +8,7 @@ import { execCommand } from "@getpaseo/plugin/server";
 import type { PtyBackend, TmuxSessionInfo } from "../shared/contracts";
 
 export const MAX_PENDING_INPUT_BYTES = 256 * 1024; // 256 KiB
+export const PYTHON_CLOSE_WATCHDOG_MS = 2500;
 
 export const TRUSTED_PYTHON_PATHS = [
   "/usr/bin/python3",
@@ -29,6 +30,7 @@ export interface PtyProcess {
   kill(signal?: NodeJS.Signals): void;
   onData(cb: (chunk: Uint8Array) => void): () => void;
   onExit(cb: (exitCode: number) => void): () => void;
+  waitReady?(timeoutMs?: number): Promise<void>;
 }
 
 export interface SpawnPtyOptions {
@@ -76,6 +78,7 @@ interface NodePtyInstance {
   write(data: string): void;
   resize(cols: number, rows: number): void;
   kill(signal?: string): void;
+  destroy?(): void;
   onData(listener: (data: string | Uint8Array) => void): NodePtyDisposable;
   onExit(listener: (event: { exitCode: number; signal?: number }) => void): NodePtyDisposable;
 }
@@ -104,23 +107,32 @@ const TMUX_ATTACH_TARGET_PATTERN = /^(\$[0-9]+|[a-zA-Z0-9._-]+)$/;
 const MAX_TMUX_SESSION_NAME_LENGTH = 128;
 const FORBIDDEN_PATH_CHAR_PATTERN = /[\0\r\n]/;
 
+const PYTHON_READY_MARKER = "__GHOSTTY_PTY_READY__";
+const PYTHON_ERROR_PREFIX = "__GHOSTTY_PTY_ERR__:";
+
 /**
  * Self-contained POSIX PTY bridge launched strictly with `python3 -I -S -u -c`
  * and `cwd: "/"` so untrusted workspaces cannot hijack `sys.path[0]`, `site`,
  * or `PYTHON*` environment variables.
  *
+ * Startup handshake (via private `O_CLOEXEC` exec pipe + bridge-owned stderr):
+ * - If `os.chdir` or `os.execvpe` fails in the forked child, writes
+ *   `__GHOSTTY_PTY_ERR__:<reason>` to stderr, reaps child, and exits 126/127.
+ * - Once `os.execvpe` succeeds, writes `__GHOSTTY_PTY_READY__` to stderr.
+ *
  * File descriptor layout:
  * - fd 0 (stdin): raw user input multiplexed nonblocking into PTY master
  * - fd 1 (stdout): raw PTY output bytes streamed nonblocking to Node
- * - fd 2 (stderr): Python diagnostics
- * - fd 3 (control): newline-delimited resize commands (`R <cols> <rows>\n` or `<cols> <rows>\n`)
+ * - fd 2 (stderr): Python bridge readiness sentinel & diagnostics ONLY
+ * - fd 3 (control): newline-delimited commands (`R <cols> <rows>`, `<cols> <rows>`, `CLOSE`)
  *
- * argv layout:
- * - argv[1]: shell executable
- * - argv[2]: target working directory (applied via `os.chdir` ONLY inside the forked child)
- * - argv[3]: cols
- * - argv[4]: rows
- * - argv[5:]: shell arguments
+ * Shutdown & post-exit draining:
+ * - On `CLOSE` on fd 3, parent EOF (both fd 0 and fd 3 closed), or broken stdout,
+ *   Python drives bounded process-group escalation (`SIGHUP` -> 0.8s -> `SIGTERM`
+ *   -> 0.8s -> `SIGKILL`) and reaps with `os.waitpid(pid, os.WNOHANG)` inside the
+ *   main `select` loop.
+ * - Post-exit PTY draining runs strictly inside the main `select` loop bounded by
+ *   both `65536` bytes AND `0.25s`.
  */
 export const PYTHON_PTY_BRIDGE = [
   "import errno, fcntl, os, pty, select, signal, struct, sys, termios, time",
@@ -131,7 +143,13 @@ export const PYTHON_PTY_BRIDGE = [
   "extra_args = sys.argv[5:]",
   "MAX_PENDING_IN = 262144",
   "MAX_PENDING_OUT = 1048576",
+  "POST_EXIT_DRAIN_MAX_BYTES = 65536",
+  "POST_EXIT_DRAIN_MAX_SEC = 0.25",
+  "SHUTDOWN_SIGHUP_SEC = 0.8",
+  "SHUTDOWN_SIGTERM_SEC = 0.8",
+  "SHUTDOWN_SIGKILL_SEC = 0.5",
   "master_fd, slave_fd = pty.openpty()",
+  "err_r, err_w = os.pipe()",
   "def set_winsize(fd, r, c):",
   "    try:",
   "        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', r, c, 0, 0))",
@@ -147,6 +165,7 @@ export const PYTHON_PTY_BRIDGE = [
   "    pass",
   "pid = os.fork()",
   "if pid == 0:",
+  "    os.close(err_r)",
   "    os.setsid()",
   "    try:",
   "        if hasattr(termios, 'TIOCSCTTY'):",
@@ -164,19 +183,56 @@ export const PYTHON_PTY_BRIDGE = [
   "    if slave_fd > 2:",
   "        os.close(slave_fd)",
   "    signal.signal(signal.SIGPIPE, signal.SIG_DFL)",
+  "    def report_child_err(msg, code):",
+  "        try:",
+  "            os.write(err_w, msg.encode('utf-8', 'replace'))",
+  "        except OSError:",
+  "            pass",
+  "        try:",
+  "            os.close(err_w)",
+  "        except OSError:",
+  "            pass",
+  "        os._exit(code)",
   "    try:",
   "        os.chdir(target_cwd)",
   "    except OSError as exc:",
-  "        sys.stderr.write(f'Failed to chdir to {target_cwd}: {exc}\\n')",
-  "        os._exit(126)",
+  "        report_child_err(f'Failed to chdir to {target_cwd}: {exc}', 126)",
   "    child_env = dict(os.environ)",
   "    child_env['PWD'] = target_cwd",
   "    try:",
   "        os.execvpe(shell, [shell] + extra_args, child_env)",
   "    except OSError as exc:",
-  "        sys.stderr.write(f'Failed to exec {shell}: {exc}\\n')",
-  "        os._exit(127)",
+  "        report_child_err(f'Failed to exec {shell}: {exc}', 127)",
   "os.close(slave_fd)",
+  "os.close(err_w)",
+  "exec_err = b''",
+  "while True:",
+  "    try:",
+  "        chunk = os.read(err_r, 4096)",
+  "    except InterruptedError:",
+  "        continue",
+  "    except OSError:",
+  "        break",
+  "    if not chunk:",
+  "        break",
+  "    exec_err += chunk",
+  "os.close(err_r)",
+  "if exec_err:",
+  "    msg = exec_err.decode('utf-8', 'replace').strip()",
+  "    sys.stderr.write(f'__GHOSTTY_PTY_ERR__:{msg}\\n')",
+  "    sys.stderr.flush()",
+  "    try:",
+  "        os.close(master_fd)",
+  "    except OSError:",
+  "        pass",
+  "    try:",
+  "        _, st = os.waitpid(pid, 0)",
+  "        code = os.WEXITSTATUS(st) if os.WIFEXITED(st) else 127",
+  "    except ChildProcessError:",
+  "        code = 127",
+  "    sys.exit(code)",
+  "sys.stderr.write('__GHOSTTY_PTY_READY__\\n')",
+  "sys.stderr.flush()",
   "def kill_group(signum):",
   "    try:",
   "        os.killpg(pid, signum)",
@@ -205,60 +261,92 @@ export const PYTHON_PTY_BRIDGE = [
   "stdout_open = True",
   "master_open = True",
   "exit_status = None",
+  "child_exited = False",
+  "drain_deadline = 0.0",
+  "drain_bytes_left = POST_EXIT_DRAIN_MAX_BYTES",
+  "shutdown_stage = 0",
+  "shutdown_deadline = 0.0",
   "def poll_child():",
-  "    global exit_status",
-  "    if exit_status is not None:",
+  "    global exit_status, child_exited, drain_deadline",
+  "    if child_exited:",
   "        return True",
   "    try:",
   "        waited_pid, status = os.waitpid(pid, os.WNOHANG)",
   "        if waited_pid == pid:",
   "            exit_status = status",
+  "            child_exited = True",
+  "            drain_deadline = time.monotonic() + POST_EXIT_DRAIN_MAX_SEC",
   "            return True",
   "    except ChildProcessError:",
   "        exit_status = 0",
+  "        child_exited = True",
+  "        drain_deadline = time.monotonic() + POST_EXIT_DRAIN_MAX_SEC",
   "        return True",
   "    return False",
-  "def terminate_and_reap():",
-  "    global exit_status",
-  "    if poll_child():",
+  "def start_shutdown():",
+  "    global shutdown_stage, shutdown_deadline",
+  "    if shutdown_stage == 0 and not poll_child():",
+  "        shutdown_stage = 1",
+  "        kill_group(signal.SIGHUP)",
+  "        shutdown_deadline = time.monotonic() + SHUTDOWN_SIGHUP_SEC",
+  "def step_shutdown():",
+  "    global shutdown_stage, shutdown_deadline",
+  "    if shutdown_stage == 0 or poll_child():",
   "        return",
-  "    for sig, wait_sec in ((signal.SIGHUP, 0.3), (signal.SIGTERM, 0.3), (signal.SIGKILL, 0.5)):",
-  "        kill_group(sig)",
-  "        deadline = time.monotonic() + wait_sec",
-  "        while time.monotonic() < deadline:",
-  "            if poll_child():",
-  "                return",
-  "            time.sleep(0.02)",
-  "    if exit_status is None:",
-  "        try:",
-  "            _, exit_status = os.waitpid(pid, 0)",
-  "        except ChildProcessError:",
-  "            exit_status = 0",
-  "while master_open and stdout_open:",
-  "    if not stdin_open and not ctrl_open:",
-  "        terminate_and_reap()",
+  "    now = time.monotonic()",
+  "    if now < shutdown_deadline:",
+  "        return",
+  "    if shutdown_stage == 1:",
+  "        shutdown_stage = 2",
+  "        kill_group(signal.SIGTERM)",
+  "        shutdown_deadline = now + SHUTDOWN_SIGTERM_SEC",
+  "    elif shutdown_stage == 2:",
+  "        shutdown_stage = 3",
+  "        kill_group(signal.SIGKILL)",
+  "        shutdown_deadline = now + SHUTDOWN_SIGKILL_SEC",
+  "while True:",
+  "    poll_child()",
+  "    if (not stdin_open and not ctrl_open) or not stdout_open:",
+  "        start_shutdown()",
+  "    step_shutdown()",
+  "    now = time.monotonic()",
+  "    if child_exited:",
+  "        can_drain_master = master_open and drain_bytes_left > 0 and now < drain_deadline and stdout_open",
+  "        can_flush_out = stdout_open and len(pending_out) > 0 and now < drain_deadline",
+  "        if not can_drain_master and not can_flush_out:",
+  "            break",
+  "    elif shutdown_stage == 3 and now >= shutdown_deadline:",
   "        break",
+  "    elif not master_open and (not stdout_open or len(pending_out) == 0):",
+  "        if shutdown_stage == 0:",
+  "            break",
   "    rlist = []",
   "    wlist = []",
-  "    if len(pending_out) < MAX_PENDING_OUT:",
-  "        rlist.append(master_fd)",
-  "    if stdin_open and (len(pending_in) < MAX_PENDING_IN or not ctrl_open):",
-  "        rlist.append(0)",
-  "    if ctrl_open:",
+  "    if master_open and len(pending_out) < MAX_PENDING_OUT:",
+  "        if not child_exited or (drain_bytes_left > 0 and now < drain_deadline):",
+  "            rlist.append(master_fd)",
+  "    if not child_exited and shutdown_stage == 0:",
+  "        if stdin_open and (len(pending_in) < MAX_PENDING_IN or not ctrl_open):",
+  "            rlist.append(0)",
+  "        if ctrl_open:",
+  "            rlist.append(3)",
+  "        if pending_in and master_open:",
+  "            wlist.append(master_fd)",
+  "    elif ctrl_open and not child_exited:",
   "        rlist.append(3)",
-  "    if pending_in:",
-  "        wlist.append(master_fd)",
-  "    if pending_out:",
+  "    if stdout_open and pending_out:",
   "        wlist.append(1)",
+  "    timeout = 0.03 if (shutdown_stage > 0 or child_exited) else 0.1",
   "    try:",
-  "        readable, writable, _ = select.select(rlist, wlist, [], 0.1)",
+  "        readable, writable, _ = select.select(rlist, wlist, [], timeout)",
   "    except InterruptedError:",
   "        continue",
   "    except OSError:",
   "        break",
   "    if master_fd in readable:",
+  "        read_cap = min(65536, drain_bytes_left) if child_exited else 65536",
   "        try:",
-  "            chunk = os.read(master_fd, 65536)",
+  "            chunk = os.read(master_fd, max(1, read_cap))",
   "        except BlockingIOError:",
   "            chunk = None",
   "        except OSError:",
@@ -268,7 +356,10 @@ export const PYTHON_PTY_BRIDGE = [
   "            if not chunk:",
   "                master_open = False",
   "            else:",
-  "                pending_out.extend(chunk)",
+  "                if child_exited:",
+  "                    drain_bytes_left = max(0, drain_bytes_left - len(chunk))",
+  "                if stdout_open:",
+  "                    pending_out.extend(chunk)",
   "    if 1 in writable and pending_out:",
   "        try:",
   "            written = os.write(1, pending_out[:65536])",
@@ -320,6 +411,9 @@ export const PYTHON_PTY_BRIDGE = [
   "                while b'\\n' in ctrl_buf:",
   "                    line, ctrl_buf = ctrl_buf.split(b'\\n', 1)",
   "                    parts = line.strip().split()",
+  "                    if len(parts) == 1 and parts[0] == b'CLOSE':",
+  "                        start_shutdown()",
+  "                        continue",
   "                    if len(parts) == 3 and parts[0] == b'R':",
   "                        dim_parts = parts[1:3]",
   "                    elif len(parts) == 2:",
@@ -333,51 +427,25 @@ export const PYTHON_PTY_BRIDGE = [
   "                            set_winsize(master_fd, new_rows, new_cols)",
   "                        except ValueError:",
   "                            pass",
-  "    if poll_child():",
-  "        while master_open:",
-  "            try:",
-  "                drain_ready, _, _ = select.select([master_fd], [], [], 0.05)",
-  "            except OSError:",
-  "                break",
-  "            if not drain_ready:",
-  "                break",
-  "            try:",
-  "                tail = os.read(master_fd, 65536)",
-  "            except BlockingIOError:",
-  "                break",
-  "            except OSError:",
-  "                break",
-  "            if not tail:",
-  "                break",
-  "            pending_out.extend(tail)",
-  "        break",
-  "flush_deadline = time.monotonic() + 1.0",
-  "while stdout_open and pending_out and time.monotonic() < flush_deadline:",
-  "    try:",
-  "        _, writable, _ = select.select([], [1], [], 0.1)",
-  "    except OSError:",
-  "        break",
-  "    if 1 in writable:",
-  "        try:",
-  "            written = os.write(1, pending_out[:65536])",
-  "            if written <= 0:",
-  "                break",
-  "            del pending_out[:written]",
-  "        except BlockingIOError:",
-  "            pass",
-  "        except OSError:",
-  "            break",
   "try:",
   "    os.close(master_fd)",
   "except OSError:",
   "    pass",
-  "if not stdout_open:",
-  "    terminate_and_reap()",
+  "if not child_exited:",
+  "    if shutdown_stage == 0:",
+  "        start_shutdown()",
+  "    while not poll_child():",
+  "        step_shutdown()",
+  "        if shutdown_stage >= 3 and time.monotonic() >= shutdown_deadline:",
+  "            kill_group(signal.SIGKILL)",
+  "            try:",
+  "                _, exit_status = os.waitpid(pid, 0)",
+  "            except ChildProcessError:",
+  "                exit_status = 0",
+  "            break",
+  "        time.sleep(0.02)",
   "if exit_status is None:",
-  "    try:",
-  "        _, exit_status = os.waitpid(pid, 0)",
-  "    except ChildProcessError:",
-  "        exit_status = 0",
+  "    exit_status = 0",
   "if os.WIFEXITED(exit_status):",
   "    sys.exit(os.WEXITSTATUS(exit_status))",
   "elif os.WIFSIGNALED(exit_status):",
@@ -403,6 +471,61 @@ function toStandaloneUint8Array(data: string | Uint8Array): Uint8Array {
 function clampDimension(value: number, min: number, max: number, fallback: number): number {
   if (!Number.isFinite(value)) return fallback;
   return Math.min(max, Math.max(min, Math.floor(value)));
+}
+
+/**
+ * Defensively calculates real pending write-queue bytes for `node-pty`
+ * (`UnixTerminal._writeStream._writeQueue`, with fallback to `writableLength`),
+ * returning `0` cleanly for unknown future layouts.
+ */
+export function getNodePtyQueuedWriteBytes(instance: unknown): number {
+  if (typeof instance !== "object" || instance === null) {
+    return 0;
+  }
+  const writeStream = Reflect.get(instance, "_writeStream");
+  if (typeof writeStream === "object" && writeStream !== null) {
+    const queue = Reflect.get(writeStream, "_writeQueue");
+    if (Array.isArray(queue)) {
+      let total = 0;
+      for (const entry of queue) {
+        if (typeof entry !== "object" || entry === null) continue;
+        const buf = Reflect.get(entry, "buffer");
+        const offset = Reflect.get(entry, "offset");
+        if (
+          buf instanceof Uint8Array &&
+          typeof offset === "number" &&
+          Number.isFinite(offset)
+        ) {
+          total += Math.max(0, buf.byteLength - Math.max(0, offset));
+        }
+      }
+      return total;
+    }
+    const writableLength = Reflect.get(writeStream, "writableLength");
+    if (typeof writableLength === "number" && Number.isFinite(writableLength)) {
+      return Math.max(0, writableLength);
+    }
+  }
+  const socket = Reflect.get(instance, "_socket");
+  if (typeof socket === "object" && socket !== null) {
+    const writableLength = Reflect.get(socket, "writableLength");
+    if (typeof writableLength === "number" && Number.isFinite(writableLength)) {
+      return Math.max(0, writableLength);
+    }
+  }
+  return 0;
+}
+
+function isNodePtyWriteStreamClosed(instance: unknown): boolean {
+  if (typeof instance !== "object" || instance === null) {
+    return false;
+  }
+  const writeStream = Reflect.get(instance, "_writeStream");
+  if (typeof writeStream === "object" && writeStream !== null) {
+    if (Reflect.get(writeStream, "destroyed") === true) return true;
+    if (Reflect.get(writeStream, "_disposed") === true) return true;
+  }
+  return false;
 }
 
 export function isExecutableFile(candidate: string): boolean {
@@ -555,7 +678,8 @@ export function buildPtyEnv(options?: BuildPtyEnvOptions): Record<string, string
 
 /**
  * Builds a unified environment for tmux CLI queries and session attachment so
- * `listTmuxSessions` and `createSession` target the exact same tmux server socket.
+ * `listTmuxSessions`, `hasTmuxSession`, and `createSession` target the exact
+ * same tmux server socket.
  */
 export function buildTmuxControlEnv(baseEnv?: NodeJS.ProcessEnv): Record<string, string> {
   return buildPtyEnv({ baseEnv, stripTmux: true });
@@ -599,26 +723,62 @@ export function sanitizeTmuxAttachTarget(target: string): string | null {
   return trimmed;
 }
 
+function normalizeTmuxSegment(raw: string, fallback: string, maxLen: number): string {
+  const cleaned = raw
+    .trim()
+    .replace(/[^a-zA-Z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, maxLen);
+  return cleaned.length > 0 ? cleaned : fallback;
+}
+
+/**
+ * Legacy unhashed auto-attach tmux session name format used prior to hashed
+ * workspace suffixes, preserved for seamless migration of existing sessions.
+ */
+export function buildLegacyAutoTmuxSessionName(prefix: string, workspaceId: string): string {
+  const cleanPrefix = normalizeTmuxSegment(prefix, "paseo", 32);
+  const cleanWorkspace = normalizeTmuxSegment(workspaceId, "default", 32);
+  const combined = `${cleanPrefix}-${cleanWorkspace}`.slice(0, 64);
+  return sanitizeTmuxSessionName(combined) ?? "paseo-default";
+}
+
 /**
  * Builds a deterministic, collision-resistant tmux session name for
  * `tmuxAutoAttach` by combining the sanitized prefix, a workspace slug,
  * and an 8-hex SHA-256 hash of the full `workspaceId`.
  */
 export function buildAutoTmuxSessionName(prefix: string, workspaceId: string): string {
-  const normalizeSegment = (raw: string, fallback: string, maxLen: number): string => {
-    const cleaned = raw
-      .trim()
-      .replace(/[^a-zA-Z0-9._-]+/g, "-")
-      .replace(/^-+|-+$/g, "")
-      .slice(0, maxLen);
-    return cleaned.length > 0 ? cleaned : fallback;
-  };
-
-  const cleanPrefix = normalizeSegment(prefix, "paseo", 24);
-  const cleanSlug = normalizeSegment(workspaceId, "ws", 24);
+  const cleanPrefix = normalizeTmuxSegment(prefix, "paseo", 24);
+  const cleanSlug = normalizeTmuxSegment(workspaceId, "ws", 24);
   const hash = crypto.createHash("sha256").update(workspaceId, "utf8").digest("hex").slice(0, 8);
   const combined = `${cleanPrefix}-${cleanSlug}-${hash}`.slice(0, 64);
   return sanitizeTmuxSessionName(combined) ?? `paseo-ws-${hash}`;
+}
+
+/**
+ * Chooses the auto-attach tmux session name with legacy migration:
+ * 1. If the hashed session name already exists, reuse it.
+ * 2. Else if an exact unambiguous legacy unhashed session exists, attach to it.
+ * 3. Otherwise create/attach the new collision-resistant hashed session name.
+ */
+export function selectAutoTmuxSessionName(
+  prefix: string,
+  workspaceId: string,
+  existingSessions: readonly TmuxSessionInfo[],
+): string {
+  const hashedName = buildAutoTmuxSessionName(prefix, workspaceId);
+  if (existingSessions.some((session) => session.name === hashedName)) {
+    return hashedName;
+  }
+  const legacyName = buildLegacyAutoTmuxSessionName(prefix, workspaceId);
+  if (legacyName !== hashedName) {
+    const legacyMatches = existingSessions.filter((session) => session.name === legacyName);
+    if (legacyMatches.length === 1) {
+      return legacyName;
+    }
+  }
+  return hashedName;
 }
 
 /**
@@ -790,6 +950,11 @@ function spawnWithNodePty(nodePty: NodePtyModule, options: SpawnPtyOptions): Pty
     finalExitCode = resolvedCode;
     dataDisp.dispose();
     exitDisp.dispose();
+    try {
+      instance.destroy?.();
+    } catch {
+      // Ignore teardown races
+    }
     for (const listener of [...exitListeners]) {
       try {
         listener(resolvedCode);
@@ -811,16 +976,11 @@ function spawnWithNodePty(nodePty: NodePtyModule, options: SpawnPtyOptions): Pty
       if (data.length === 0) {
         return { ok: true, error: null };
       }
-      const byteLen = Buffer.byteLength(data, "utf8");
-      const internalStream = (
-        instance as unknown as {
-          _writeStream?: { writableLength?: number; destroyed?: boolean };
-        }
-      )._writeStream;
-      if (internalStream?.destroyed) {
+      if (isNodePtyWriteStreamClosed(instance)) {
         return { ok: false, error: "PTY input stream closed" };
       }
-      const queuedBytes = internalStream?.writableLength ?? 0;
+      const byteLen = Buffer.byteLength(data, "utf8");
+      const queuedBytes = getNodePtyQueuedWriteBytes(instance);
       if (queuedBytes + byteLen > MAX_PENDING_INPUT_BYTES) {
         return { ok: false, error: "Input queue full" };
       }
@@ -874,6 +1034,9 @@ function spawnWithNodePty(nodePty: NodePtyModule, options: SpawnPtyOptions): Pty
         exitListeners.delete(cb);
       };
     },
+    waitReady(): Promise<void> {
+      return Promise.resolve();
+    },
   };
 }
 
@@ -916,6 +1079,32 @@ export function spawnPythonPty(options: SpawnPtyOptions): PtyProcess {
   let pendingInputBytes = 0;
   let inputBroken = false;
   let inputError: string | null = null;
+  let closeSent = false;
+  let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
+
+  let readySettled = false;
+  let startupErrorMessage: string | null = null;
+  let resolveReady!: () => void;
+  let rejectReady!: (err: Error) => void;
+  const readyPromise = new Promise<void>((resolve, reject) => {
+    resolveReady = resolve;
+    rejectReady = reject;
+  });
+  // Prevent unhandled rejection when callers do not explicitly invoke waitReady()
+  readyPromise.catch(() => {});
+
+  const settleReadyOk = (): void => {
+    if (readySettled) return;
+    readySettled = true;
+    resolveReady();
+  };
+
+  const settleReadyError = (message: string): void => {
+    if (readySettled) return;
+    readySettled = true;
+    startupErrorMessage = message;
+    rejectReady(new Error(message));
+  };
 
   stdinStream?.on("error", (err) => {
     inputBroken = true;
@@ -933,6 +1122,7 @@ export function spawnPythonPty(options: SpawnPtyOptions): PtyProcess {
   const exitListeners = new Set<(exitCode: number) => void>();
   let exited = false;
   let finalExitCode: number | null = null;
+  let stderrBuffer = "";
 
   const emitData = (raw: Buffer | string) => {
     const chunk = toStandaloneUint8Array(raw);
@@ -950,6 +1140,15 @@ export function spawnPythonPty(options: SpawnPtyOptions): PtyProcess {
     if (exited) return;
     exited = true;
     finalExitCode = code;
+    if (watchdogTimer !== null) {
+      clearTimeout(watchdogTimer);
+      watchdogTimer = null;
+    }
+    if (!readySettled) {
+      settleReadyError(
+        startupErrorMessage ?? `Python PTY bridge exited before ready (code ${code})`,
+      );
+    }
     for (const listener of [...exitListeners]) {
       try {
         listener(code);
@@ -963,9 +1162,20 @@ export function spawnPythonPty(options: SpawnPtyOptions): PtyProcess {
 
   stdoutStream?.on("data", emitData);
   stderrStream?.on("data", (raw: Buffer | string) => {
-    const text = typeof raw === "string" ? raw : raw.toString("utf8");
-    if (text.trim().length > 0) {
-      console.error(`[ghostty-terminal][python-pty] ${text.trim()}`);
+    stderrBuffer += typeof raw === "string" ? raw : raw.toString("utf8");
+    let newlineIndex = stderrBuffer.indexOf("\n");
+    while (newlineIndex !== -1) {
+      const line = stderrBuffer.slice(0, newlineIndex).trim();
+      stderrBuffer = stderrBuffer.slice(newlineIndex + 1);
+      if (line === PYTHON_READY_MARKER) {
+        settleReadyOk();
+      } else if (line.startsWith(PYTHON_ERROR_PREFIX)) {
+        const msg = line.slice(PYTHON_ERROR_PREFIX.length).trim() || "PTY startup failed";
+        settleReadyError(msg);
+      } else if (line.length > 0) {
+        console.error(`[ghostty-terminal][python-pty] ${line}`);
+      }
+      newlineIndex = stderrBuffer.indexOf("\n");
     }
   });
 
@@ -973,6 +1183,7 @@ export function spawnPythonPty(options: SpawnPtyOptions): PtyProcess {
     console.error(`[ghostty-terminal][python-pty] spawn error: ${err.message}`);
     inputBroken = true;
     inputError = err.message;
+    settleReadyError(`Failed to spawn python3 PTY bridge: ${err.message}`);
     emitExit(127);
   });
 
@@ -985,6 +1196,34 @@ export function spawnPythonPty(options: SpawnPtyOptions): PtyProcess {
           : 0;
     emitExit(resolved);
   });
+
+  const requestBridgeClose = (): boolean => {
+    if (!ctrlStream || ctrlStream.destroyed || !ctrlStream.writable) {
+      return false;
+    }
+    if (!closeSent) {
+      closeSent = true;
+      try {
+        ctrlStream.write("CLOSE\n", "ascii");
+      } catch {
+        return false;
+      }
+    }
+    if (watchdogTimer === null && !exited) {
+      watchdogTimer = setTimeout(() => {
+        watchdogTimer = null;
+        if (!exited) {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Ignore
+          }
+        }
+      }, PYTHON_CLOSE_WATCHDOG_MS);
+      watchdogTimer.unref?.();
+    }
+    return true;
+  };
 
   return {
     backend: "python-pty",
@@ -1036,10 +1275,23 @@ export function spawnPythonPty(options: SpawnPtyOptions): PtyProcess {
     },
     kill(signal: NodeJS.Signals = "SIGHUP") {
       if (exited) return;
-      try {
-        child.kill(signal);
-      } catch {
-        // Ignore if already dead
+      if (signal === "SIGKILL") {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Ignore
+        }
+        return;
+      }
+      // Delegate child-group escalation & reaping to Python bridge via `CLOSE\n` on fd 3;
+      // only fall back to direct signal delivery if fd 3 is unavailable or SIGTERM requested.
+      const sent = requestBridgeClose();
+      if (!sent || signal === "SIGTERM") {
+        try {
+          child.kill(signal);
+        } catch {
+          // Ignore
+        }
       }
     },
     onData(cb: (chunk: Uint8Array) => void) {
@@ -1059,6 +1311,27 @@ export function spawnPythonPty(options: SpawnPtyOptions): PtyProcess {
       return () => {
         exitListeners.delete(cb);
       };
+    },
+    waitReady(timeoutMs = 3000): Promise<void> {
+      if (readySettled) {
+        return readyPromise;
+      }
+      return new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          reject(new Error("Timed out waiting for Python PTY bridge startup"));
+        }, Math.max(50, timeoutMs));
+        timer.unref?.();
+        readyPromise.then(
+          () => {
+            clearTimeout(timer);
+            resolve();
+          },
+          (err) => {
+            clearTimeout(timer);
+            reject(err);
+          },
+        );
+      });
     },
   };
 }
@@ -1080,7 +1353,9 @@ export function spawnPty(options: SpawnPtyOptions): PtyProcess {
           throw err;
         }
         const message = err instanceof Error ? err.message : String(err);
-        console.error(`[ghostty-terminal] node-pty spawn failed, falling back to python-pty: ${message}`);
+        console.error(
+          `[ghostty-terminal] node-pty spawn failed, falling back to python-pty: ${message}`,
+        );
       }
     } else if (preference === "node-pty") {
       throw new Error("node-pty backend was requested but could not be loaded");
@@ -1092,6 +1367,41 @@ export function spawnPty(options: SpawnPtyOptions): PtyProcess {
   }
 
   return spawnPythonPty(options);
+}
+
+/**
+ * Checks whether a specific tmux attach target currently exists on the host's
+ * tmux server using the unified `resolveTmuxBinary()` and `buildTmuxControlEnv()`.
+ */
+export async function hasTmuxSession(
+  target: string,
+  cwd: string,
+  options?: ListTmuxSessionsOptions,
+): Promise<boolean> {
+  const sanitized = sanitizeTmuxAttachTarget(target);
+  if (!sanitized) return false;
+
+  const exec = options?.exec ?? execCommand;
+  const env = options?.env ?? process.env;
+  const tmuxBinary =
+    options?.tmuxBinary !== undefined
+      ? options.tmuxBinary
+      : resolveTmuxBinary({ env, checkExecutable: options?.checkExecutable });
+
+  if (!tmuxBinary) {
+    return false;
+  }
+
+  try {
+    await exec(tmuxBinary, ["has-session", "-t", sanitized], {
+      cwd,
+      timeout: 3000,
+      env: buildTmuxControlEnv(env),
+    });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**

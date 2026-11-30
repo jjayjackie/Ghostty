@@ -2,6 +2,7 @@
 
 import fs from "node:fs";
 import { createRequire } from "node:module";
+import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -9,7 +10,12 @@ const PASEO_VERSION = "0.18.2";
 const EXPECTED_PLUGIN_ID = "ghostty-terminal";
 const RELAY_CAP_BYTES = 32 * 1024 * 1024;
 const CLIENT_BUNDLE_BUDGET_BYTES = 24 * 1024 * 1024;
-const RUNTIME_SMOKE_TIMEOUT_MS = 10_000;
+const RUNTIME_SMOKE_TIMEOUT_MS = 15_000;
+
+const STREAM_FRAME_HEADER_BYTES = 24;
+const STREAM_FLAG_REPLAY = 1;
+const STREAM_FLAG_REPLAY_END = 2;
+const STREAM_FLAG_GAP_RESET = 4;
 
 const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"]);
 
@@ -155,6 +161,105 @@ function lineNumberAt(text, index) {
     if (text[i] === "\n") line++;
   }
   return line;
+}
+
+/**
+ * Mirrors shared/stream-frame.ts decodeStreamFrame() byte-for-byte.
+ */
+function decodeStreamFrame(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength < STREAM_FRAME_HEADER_BYTES) {
+    return null;
+  }
+  if (bytes[0] !== 0x47 || bytes[1] !== 0x54 || bytes[2] !== 0x46 || bytes[3] !== 0x01) {
+    return null;
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const flags = view.getUint32(4, false);
+  const offset = view.getFloat64(8, false);
+  const streamGeneration = view.getUint32(16, false);
+  const payloadLength = view.getUint32(20, false);
+
+  if (!Number.isSafeInteger(offset) || offset < 0 || Object.is(offset, -0)) {
+    return null;
+  }
+  if (payloadLength !== bytes.byteLength - STREAM_FRAME_HEADER_BYTES) {
+    return null;
+  }
+  if (!Number.isSafeInteger(offset + payloadLength)) {
+    return null;
+  }
+
+  return {
+    flags,
+    isReplay: (flags & STREAM_FLAG_REPLAY) !== 0,
+    isReplayEnd: (flags & STREAM_FLAG_REPLAY_END) !== 0,
+    isGapReset: (flags & STREAM_FLAG_GAP_RESET) !== 0,
+    offset,
+    streamGeneration,
+    payload: payloadLength > 0 ? bytes.slice(STREAM_FRAME_HEADER_BYTES) : new Uint8Array(0),
+  };
+}
+
+/**
+ * Mirrors shared/stream-frame.ts reconcileStreamFrame() byte-for-byte.
+ */
+function reconcileStreamFrame(appliedOffset, frame) {
+  const safeApplied = Number.isSafeInteger(appliedOffset) && appliedOffset >= 0 ? appliedOffset : 0;
+  const frameStart = frame.offset;
+  const frameLength = frame.payload.byteLength;
+  const frameEnd = frameStart + frameLength;
+
+  if (frameStart > safeApplied) {
+    return { kind: "gap", expectedOffset: safeApplied, actualOffset: frameStart };
+  }
+  if (frameLength === 0) {
+    if (frame.isReplayEnd && frameStart === safeApplied) {
+      return {
+        kind: "apply",
+        bytes: new Uint8Array(0),
+        nextOffset: safeApplied,
+        isReplay: frame.isReplay,
+        isReplayEnd: true,
+      };
+    }
+    return { kind: "duplicate" };
+  }
+  if (frameEnd <= safeApplied) {
+    if (frame.isReplayEnd && frameEnd === safeApplied) {
+      return {
+        kind: "apply",
+        bytes: new Uint8Array(0),
+        nextOffset: safeApplied,
+        isReplay: frame.isReplay,
+        isReplayEnd: true,
+      };
+    }
+    return { kind: "duplicate" };
+  }
+  if (frameStart < safeApplied) {
+    return {
+      kind: "apply",
+      bytes: frame.payload.slice(safeApplied - frameStart),
+      nextOffset: frameEnd,
+      isReplay: frame.isReplay,
+      isReplayEnd: frame.isReplayEnd,
+    };
+  }
+  return {
+    kind: "apply",
+    bytes: frame.payload,
+    nextOffset: frameEnd,
+    isReplay: frame.isReplay,
+    isReplayEnd: frame.isReplayEnd,
+  };
+}
+
+function bytesEqual(a, b) {
+  if (a.byteLength !== b.byteLength) return false;
+  for (let i = 0; i < a.byteLength; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 }
 
 function verifyClientStaticAudit() {
@@ -362,11 +467,29 @@ function verifyMetadataConsistency() {
   }
 }
 
-async function runLiveBinaryPtySmoke(serverEntryFn) {
+async function runLiveBinaryPtySmoke(serverEntryFn, protocolBinary) {
   if (process.platform === "win32") {
     pass("Runtime PTY smoke skipped on win32");
     return;
   }
+
+  const {
+    PluginFrameOpcode,
+    encodePluginEventFrame,
+    encodePluginOutputFrame,
+    decodePluginFrame,
+    assertPluginWireValue,
+  } = protocolBinary;
+
+  // Create a deterministic, canonical custom font fixture in os.tmpdir() so readFontFileRpc
+  // binary-frame transport is always exercised regardless of host system fonts.
+  const rawTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-smoke-font-"));
+  const tmpFontDir = fs.realpathSync(rawTmpDir);
+  const tmpFontPath = path.join(tmpFontDir, "SmokeMono.otf");
+  const fakeOtf = Buffer.alloc(64);
+  fakeOtf.write("OTTO", 0, "ascii");
+  fakeOtf.writeUInt16BE(1, 4);
+  fs.writeFileSync(tmpFontPath, fakeOtf);
 
   const handlers = new Map();
   let registeredSettingsId = null;
@@ -376,9 +499,9 @@ async function runLiveBinaryPtySmoke(serverEntryFn) {
     themeMode: "paseo",
     builtinTheme: "TokyoNight",
     customThemeText: "",
-    fontFamily: "JetBrains Mono",
+    fontFamily: "SmokeMono",
     fontSize: 14,
-    customFontPath: "",
+    customFontPath: tmpFontPath,
     ligatures: true,
     fontHinting: false,
     scrollbackMb: 10,
@@ -427,8 +550,14 @@ async function runLiveBinaryPtySmoke(serverEntryFn) {
     throw new Error(`contribute(server) returned ${typeof cleanup}, expected cleanup function`);
   }
 
-  const abortController = new AbortController();
-  let createdSessionId = null;
+  const openSessionIds = new Set();
+  const activeAbortControllers = [];
+
+  function trackAbort() {
+    const controller = new AbortController();
+    activeAbortControllers.push(controller);
+    return controller;
+  }
 
   try {
     if (registeredSettingsId !== "ghostty_terminal_settings") {
@@ -437,26 +566,74 @@ async function runLiveBinaryPtySmoke(serverEntryFn) {
 
     const createEntry = handlers.get("ghostty.session.create");
     const outputEntry = handlers.get("ghostty.session.output");
+    const statusEntry = handlers.get("ghostty.session.status");
     const writeEntry = handlers.get("ghostty.session.write");
     const closeEntry = handlers.get("ghostty.session.close");
+    const listFontsEntry = handlers.get("ghostty.fonts.list");
+    const readFontEntry = handlers.get("ghostty.fonts.read");
 
-    if (!createEntry || !outputEntry || !writeEntry || !closeEntry) {
-      throw new Error("Compiled serverBundle is missing required session RPC/subscription handlers");
+    if (
+      !createEntry ||
+      !outputEntry ||
+      !statusEntry ||
+      !writeEntry ||
+      !closeEntry ||
+      !listFontsEntry ||
+      !readFontEntry
+    ) {
+      throw new Error("Compiled serverBundle is missing required RPC/subscription handlers");
     }
 
-    const createInput = createEntry.contract.input.parse({
-      workspaceId: "ws-ci-smoke",
-      cols: 80,
-      rows: 24,
-    });
-    const created = await createEntry.handler(createInput, { paseo: mockPaseo });
-    const parsedCreated = createEntry.contract.output.parse(created);
-    createdSessionId = parsedCreated.sessionId;
+    // 1. Verify readFontFileRpc top-level Uint8Array round-trip through Paseo binary Output frame.
+    const fontsListed = listFontsEntry.contract.output.parse(
+      await listFontsEntry.handler(
+        listFontsEntry.contract.input.parse({ preferredFamily: "SmokeMono" }),
+        { paseo: mockPaseo },
+      ),
+    );
+    const smokeFont = fontsListed.fonts.find((f) => f.name.toLowerCase().includes("smokemono"));
+    if (!smokeFont) {
+      throw new Error("Expected custom SmokeMono font descriptor in ghostty.fonts.list output");
+    }
+    const fontBytes = readFontEntry.contract.output.parse(
+      await readFontEntry.handler(
+        readFontEntry.contract.input.parse({ id: smokeFont.id, revision: smokeFont.revision }),
+        { paseo: mockPaseo },
+      ),
+    );
+    assertPluginWireValue(fontBytes, "ghostty.fonts.read output");
+    const fontWire = encodePluginOutputFrame("req-font-smoke", fontBytes);
+    const fontDecoded = decodePluginFrame(fontWire);
+    if (
+      !fontDecoded ||
+      fontDecoded.opcode !== PluginFrameOpcode.Output ||
+      fontDecoded.requestId !== "req-font-smoke" ||
+      !bytesEqual(fontDecoded.payload, fontBytes)
+    ) {
+      throw new Error("Paseo binary Output frame round-trip failed for ghostty.fonts.read");
+    }
+    pass(
+      `Paseo binary Output frame verified for ghostty.fonts.read (${fontBytes.byteLength} bytes, revision=${smokeFont.revision})`,
+    );
 
-    const decoder = new TextDecoder("utf-8", { fatal: false });
+    // 2. Live /bin/sh PTY round-trip + Paseo Event binary frame + GTF\x01 stream framing.
+    const created = createEntry.contract.output.parse(
+      await createEntry.handler(
+        createEntry.contract.input.parse({ workspaceId: "ws-ci-smoke", cols: 80, rows: 24 }),
+        { paseo: mockPaseo },
+      ),
+    );
+    if (!created.ready) {
+      throw new Error("createSessionRpc returned ready=false");
+    }
+    openSessionIds.add(created.sessionId);
+
+    const sub1Abort = trackAbort();
+    const decoder1 = new TextDecoder("utf-8", { fatal: false });
+    let appliedOffset = 0;
     let receivedText = "";
-    let binaryChunkCount = 0;
-    let totalBytes = 0;
+    let framedEventCount = 0;
+    let sawReplayEnd = false;
     let resolveMarker;
     let rejectMarker;
     const markerSeen = new Promise((resolve, reject) => {
@@ -464,53 +641,80 @@ async function runLiveBinaryPtySmoke(serverEntryFn) {
       rejectMarker = reject;
     });
 
-    const timeout = setTimeout(() => {
+    const timeout1 = setTimeout(() => {
       rejectMarker(
         new Error(
-          `Timed out after ${RUNTIME_SMOKE_TIMEOUT_MS}ms waiting for executed PTY marker "paseo-ci-ok" (chunks=${binaryChunkCount}, bytes=${totalBytes}, captured=${JSON.stringify(receivedText.slice(-240))})`,
+          `Timed out waiting for PTY marker "paseo-ci-ok" (frames=${framedEventCount}, appliedOffset=${appliedOffset}, captured=${JSON.stringify(receivedText.slice(-240))})`,
         ),
       );
     }, RUNTIME_SMOKE_TIMEOUT_MS);
 
     try {
-      const subInput = outputEntry.contract.input.parse({
-        sessionId: createdSessionId,
-        fromOffset: 0,
-      });
+      const sub1Result = outputEntry.handler(
+        outputEntry.contract.input.parse({ sessionId: created.sessionId, fromOffset: 0 }),
+        {
+          paseo: mockPaseo,
+          signal: sub1Abort.signal,
+          async push(rawFrame) {
+            if (!(rawFrame instanceof Uint8Array)) {
+              throw new Error(`Expected top-level Uint8Array event, got ${Object.prototype.toString.call(rawFrame)}`);
+            }
+            outputEntry.contract.event.parse(rawFrame);
+            assertPluginWireValue(rawFrame, "ghostty.session.output event");
 
-      const subResult = outputEntry.handler(subInput, {
-        paseo: mockPaseo,
-        signal: abortController.signal,
-        async push(chunk) {
-          if (!(chunk instanceof Uint8Array)) {
-            throw new Error(`Expected top-level Uint8Array output frame, got ${Object.prototype.toString.call(chunk)}`);
-          }
-          outputEntry.contract.event.parse(chunk);
-          binaryChunkCount += 1;
-          totalBytes += chunk.byteLength;
-          receivedText += decoder.decode(chunk, { stream: true });
-          if (receivedText.includes("paseo-ci-ok")) {
-            resolveMarker();
-          }
+            // Round-trip through Paseo's real wire binary Event frame.
+            const wire = encodePluginEventFrame("sub-smoke-1", rawFrame);
+            const wireDecoded = decodePluginFrame(wire);
+            if (
+              !wireDecoded ||
+              wireDecoded.opcode !== PluginFrameOpcode.Event ||
+              wireDecoded.subscriptionId !== "sub-smoke-1" ||
+              !bytesEqual(wireDecoded.payload, rawFrame)
+            ) {
+              throw new Error("Paseo binary Event frame round-trip failed for ghostty.session.output");
+            }
+
+            const gtf = decodeStreamFrame(wireDecoded.payload);
+            if (!gtf) {
+              throw new Error("Expected valid 24-byte GTF\\x01 binary stream frame header");
+            }
+            const reconciled = reconcileStreamFrame(appliedOffset, gtf);
+            if (reconciled.kind === "gap") {
+              throw new Error(
+                `Unexpected stream gap on initial PTY round-trip: expected=${reconciled.expectedOffset}, actual=${reconciled.actualOffset}`,
+              );
+            }
+            framedEventCount += 1;
+            if (reconciled.kind === "apply") {
+              appliedOffset = reconciled.nextOffset;
+              if (reconciled.isReplayEnd) {
+                sawReplayEnd = true;
+              }
+              if (reconciled.bytes.byteLength > 0) {
+                receivedText += decoder1.decode(reconciled.bytes, { stream: true });
+                if (receivedText.includes("paseo-ci-ok")) {
+                  resolveMarker();
+                }
+              }
+            }
+          },
         },
-      });
-
-      if (subResult && typeof subResult.then === "function") {
-        subResult.catch((err) => {
-          if (!abortController.signal.aborted) {
-            rejectMarker(err);
-          }
+      );
+      if (sub1Result && typeof sub1Result.then === "function") {
+        sub1Result.catch((err) => {
+          if (!sub1Abort.signal.aborted) rejectMarker(err);
         });
       }
 
-      // Split the marker across printf arguments so TTY echo cannot satisfy the check;
-      // only real shell execution produces "paseo-ci-ok".
-      const writeInput = writeEntry.contract.input.parse({
-        sessionId: createdSessionId,
-        data: "printf '%s-%s\\n' paseo ci-ok\n",
-      });
+      // Split marker across printf arguments so TTY echo cannot satisfy the check.
       const writeResult = writeEntry.contract.output.parse(
-        await writeEntry.handler(writeInput, { paseo: mockPaseo }),
+        await writeEntry.handler(
+          writeEntry.contract.input.parse({
+            sessionId: created.sessionId,
+            data: "printf '%s-%s\\n' paseo ci-ok\n",
+          }),
+          { paseo: mockPaseo },
+        ),
       );
       if (!writeResult.ok) {
         throw new Error(`writeInputRpc returned ok=false (error=${writeResult.error})`);
@@ -518,41 +722,297 @@ async function runLiveBinaryPtySmoke(serverEntryFn) {
 
       await markerSeen;
     } finally {
-      clearTimeout(timeout);
+      clearTimeout(timeout1);
     }
 
-    abortController.abort();
-    const closeInput = closeEntry.contract.input.parse({ sessionId: createdSessionId });
+    if (!sawReplayEnd || appliedOffset <= 0) {
+      throw new Error(`Expected replay boundary and >0 applied bytes (sawReplayEnd=${sawReplayEnd}, appliedOffset=${appliedOffset})`);
+    }
+    sub1Abort.abort();
+
+    pass(
+      `Paseo binary Event + GTF\\x01 PTY round-trip passed (${created.backend}, ${framedEventCount} framed chunk(s), ${appliedOffset} payload bytes, marker "paseo-ci-ok")`,
+    );
+
+    // 3. Transparent reconnect deduplication: resubscribe at fromOffset=0 against appliedOffset.
+    const sub2Abort = trackAbort();
+    const preReconnectOffset = appliedOffset;
+    let reconnectOffset = preReconnectOffset;
+    let droppedOverlapBytes = 0;
+    let sawReconnectReplayEnd = false;
+    let reconnectLiveText = "";
+    const decoder2 = new TextDecoder("utf-8", { fatal: false });
+    let resolveReconnect;
+    let rejectReconnect;
+    const reconnectMarkerSeen = new Promise((resolve, reject) => {
+      resolveReconnect = resolve;
+      rejectReconnect = reject;
+    });
+
+    const timeout2 = setTimeout(() => {
+      rejectReconnect(
+        new Error(
+          `Timed out waiting for reconnect marker "paseo-reconnect-ok" (droppedOverlapBytes=${droppedOverlapBytes}/${preReconnectOffset}, sawReplayEnd=${sawReconnectReplayEnd}, liveTail=${JSON.stringify(reconnectLiveText.slice(-160))})`,
+        ),
+      );
+    }, RUNTIME_SMOKE_TIMEOUT_MS);
+
+    try {
+      const sub2Result = outputEntry.handler(
+        outputEntry.contract.input.parse({ sessionId: created.sessionId, fromOffset: 0 }),
+        {
+          paseo: mockPaseo,
+          signal: sub2Abort.signal,
+          async push(rawFrame) {
+            const gtf = decodeStreamFrame(rawFrame);
+            if (!gtf) {
+              throw new Error("Invalid GTF\\x01 frame during reconnect deduplication test");
+            }
+            const beforeOffset = reconnectOffset;
+            const reconciled = reconcileStreamFrame(beforeOffset, gtf);
+            if (reconciled.kind === "gap") {
+              throw new Error(
+                `Unexpected stream gap during reconnect: expected=${reconciled.expectedOffset}, actual=${reconciled.actualOffset}`,
+              );
+            }
+            if (reconciled.kind === "duplicate") {
+              droppedOverlapBytes += gtf.payload.byteLength;
+              return;
+            }
+            if (gtf.offset < beforeOffset && gtf.payload.byteLength > 0) {
+              droppedOverlapBytes += gtf.payload.byteLength - reconciled.bytes.byteLength;
+            }
+            reconnectOffset = reconciled.nextOffset;
+            if (reconciled.isReplayEnd) {
+              sawReconnectReplayEnd = true;
+            }
+            if (reconciled.bytes.byteLength > 0) {
+              reconnectLiveText += decoder2.decode(reconciled.bytes, { stream: true });
+              if (reconnectLiveText.includes("paseo-reconnect-ok")) {
+                resolveReconnect();
+              }
+            }
+          },
+        },
+      );
+      if (sub2Result && typeof sub2Result.then === "function") {
+        sub2Result.catch((err) => {
+          if (!sub2Abort.signal.aborted) rejectReconnect(err);
+        });
+      }
+
+      const write2 = writeEntry.contract.output.parse(
+        await writeEntry.handler(
+          writeEntry.contract.input.parse({
+            sessionId: created.sessionId,
+            data: "printf '%s-%s\\n' paseo reconnect-ok\n",
+          }),
+          { paseo: mockPaseo },
+        ),
+      );
+      if (!write2.ok) {
+        throw new Error(`writeInputRpc during reconnect failed: ${write2.error}`);
+      }
+
+      await reconnectMarkerSeen;
+    } finally {
+      clearTimeout(timeout2);
+    }
+
+    if (droppedOverlapBytes !== preReconnectOffset || !sawReconnectReplayEnd) {
+      throw new Error(
+        `Reconnect deduplication assertion failed (droppedOverlapBytes=${droppedOverlapBytes}, expected=${preReconnectOffset}, sawReconnectReplayEnd=${sawReconnectReplayEnd})`,
+      );
+    }
+    sub2Abort.abort();
+
+    pass(
+      `Transparent reconnect deduplication verified (${droppedOverlapBytes}/${preReconnectOffset} prior bytes deduplicated, 0 duplicate bytes applied, live continuation ok)`,
+    );
+
+    // 4. Multi-viewer overflow isolation: stalled slow viewer rejects with ERR_BACKPRESSURE_OVERFLOW
+    //    while fast viewer continues cleanly and sessionStatusSub receives ZERO error events.
+    const statusAbort = trackAbort();
+    const fastAbort = trackAbort();
+    const slowAbort = trackAbort();
+    const statusErrors = [];
+
+    const statusResult = statusEntry.handler(
+      statusEntry.contract.input.parse({ sessionId: created.sessionId }),
+      {
+        paseo: mockPaseo,
+        signal: statusAbort.signal,
+        async push(evt) {
+          const parsed = statusEntry.contract.event.parse(evt);
+          if (parsed.type === "error") {
+            statusErrors.push(parsed.message);
+          }
+        },
+      },
+    );
+    if (statusResult && typeof statusResult.then === "function") {
+      statusResult.catch(() => {});
+    }
+
+    let fastOffset = reconnectOffset;
+    let fastBytesReceived = 0;
+    let fastTail = "";
+    const fastDecoder = new TextDecoder("utf-8", { fatal: false });
+    let resolveFastDone;
+    let rejectFastDone;
+    const fastDone = new Promise((resolve, reject) => {
+      resolveFastDone = resolve;
+      rejectFastDone = reject;
+    });
+
+    const fastResult = outputEntry.handler(
+      outputEntry.contract.input.parse({ sessionId: created.sessionId, fromOffset: fastOffset }),
+      {
+        paseo: mockPaseo,
+        signal: fastAbort.signal,
+        async push(rawFrame) {
+          const gtf = decodeStreamFrame(rawFrame);
+          if (!gtf) {
+            throw new Error("Invalid GTF\\x01 frame on fast viewer during overflow test");
+          }
+          const reconciled = reconcileStreamFrame(fastOffset, gtf);
+          if (reconciled.kind === "gap") {
+            throw new Error(
+              `Fast viewer hit unexpected gap: expected=${reconciled.expectedOffset}, actual=${reconciled.actualOffset}`,
+            );
+          }
+          if (reconciled.kind === "apply") {
+            fastOffset = reconciled.nextOffset;
+            if (reconciled.bytes.byteLength > 0) {
+              fastBytesReceived += reconciled.bytes.byteLength;
+              fastTail = (fastTail + fastDecoder.decode(reconciled.bytes, { stream: true })).slice(-256);
+              if (fastTail.includes("fast-viewer-alive")) {
+                resolveFastDone();
+              }
+            }
+          }
+        },
+      },
+    );
+    if (fastResult && typeof fastResult.then === "function") {
+      fastResult.catch((err) => {
+        if (!fastAbort.signal.aborted) rejectFastDone(err);
+      });
+    }
+
+    // Slow viewer blocks indefinitely on its first push until slowAbort fires.
+    let resolveSlowRejected;
+    const slowRejected = new Promise((resolve) => {
+      resolveSlowRejected = resolve;
+    });
+    const slowResult = outputEntry.handler(
+      outputEntry.contract.input.parse({ sessionId: created.sessionId, fromOffset: fastOffset }),
+      {
+        paseo: mockPaseo,
+        signal: slowAbort.signal,
+        push() {
+          return new Promise((resolve) => {
+            if (slowAbort.signal.aborted) {
+              resolve();
+              return;
+            }
+            slowAbort.signal.addEventListener("abort", () => resolve(), { once: true });
+          });
+        },
+      },
+    );
+    if (!slowResult || typeof slowResult.then !== "function") {
+      throw new Error("Expected sessionOutputSub handler to return a lifecycle Promise for overflow reporting");
+    }
+    slowResult.then(
+      () => resolveSlowRejected({ rejected: false, message: "resolved unexpectedly" }),
+      (err) => resolveSlowRejected({ rejected: true, message: err instanceof Error ? err.message : String(err) }),
+    );
+
+    // Emit >3 MiB of ASCII output (exceeding the 2 MiB per-subscriber queue cap) followed by marker.
+    const burstWrite = writeEntry.contract.output.parse(
+      await writeEntry.handler(
+        writeEntry.contract.input.parse({
+          sessionId: created.sessionId,
+          data: "dd if=/dev/zero bs=4096 count=768 2>/dev/null | tr '\\000' 'A'; printf '\\n%s-%s\\n' fast-viewer alive\n",
+        }),
+        { paseo: mockPaseo },
+      ),
+    );
+    if (!burstWrite.ok) {
+      throw new Error(`writeInputRpc for overflow burst failed: ${burstWrite.error}`);
+    }
+
+    const overflowTimeout = setTimeout(() => {
+      rejectFastDone(
+        new Error(
+          `Timed out waiting for multi-viewer overflow isolation check (fastBytes=${fastBytesReceived}, fastTail=${JSON.stringify(fastTail)})`,
+        ),
+      );
+    }, RUNTIME_SMOKE_TIMEOUT_MS);
+
+    let slowOutcome;
+    try {
+      [slowOutcome] = await Promise.all([slowRejected, fastDone]);
+    } finally {
+      clearTimeout(overflowTimeout);
+    }
+
+    if (!slowOutcome.rejected || !/^ERR_BACKPRESSURE_OVERFLOW:\d+$/.test(slowOutcome.message)) {
+      throw new Error(
+        `Expected slow viewer to reject with ERR_BACKPRESSURE_OVERFLOW:<offset>, got ${JSON.stringify(slowOutcome)}`,
+      );
+    }
+    if (statusErrors.length > 0) {
+      throw new Error(
+        `Slow viewer overflow leaked status error(s) to sessionStatusSub: ${JSON.stringify(statusErrors)}`,
+      );
+    }
+
+    statusAbort.abort();
+    fastAbort.abort();
+    slowAbort.abort();
+
+    pass(
+      `Multi-viewer overflow isolation verified (slow rejected with "${slowOutcome.message}", fast received ${fastBytesReceived} uninterrupted bytes + "fast-viewer-alive", 0 status errors broadcast)`,
+    );
+
     const closeResult = closeEntry.contract.output.parse(
-      await closeEntry.handler(closeInput, { paseo: mockPaseo }),
+      await closeEntry.handler(
+        closeEntry.contract.input.parse({ sessionId: created.sessionId }),
+        { paseo: mockPaseo },
+      ),
     );
     if (!closeResult.ok) {
       throw new Error("closeSessionRpc returned ok=false");
     }
-    createdSessionId = null;
-
-    pass(
-      `Runtime smoke round-trip passed (${parsedCreated.backend}, ${binaryChunkCount} binary Uint8Array chunk(s), ${totalBytes} bytes, verified executed marker "paseo-ci-ok")`,
-    );
+    openSessionIds.delete(created.sessionId);
   } finally {
-    abortController.abort();
-    if (createdSessionId) {
-      const closeEntry = handlers.get("ghostty.session.close");
-      if (closeEntry) {
+    for (const controller of activeAbortControllers) {
+      controller.abort();
+    }
+    const closeEntry = handlers.get("ghostty.session.close");
+    if (closeEntry) {
+      for (const sessionId of openSessionIds) {
         try {
-          await closeEntry.handler({ sessionId: createdSessionId }, { paseo: mockPaseo });
+          await closeEntry.handler({ sessionId }, { paseo: mockPaseo });
         } catch {
           // Best-effort close before cleanup
         }
       }
     }
-    await cleanup();
+    try {
+      await cleanup();
+    } finally {
+      fs.rmSync(rawTmpDir, { recursive: true, force: true });
+    }
   }
 }
 
 async function verifyPaseoCompiler() {
   const req = createRequire(import.meta.url);
   const serverEntry = req.resolve("@getpaseo/server");
+  const serverReq = createRequire(serverEntry);
   const pluginsDir = path.join(path.dirname(serverEntry), "plugins");
 
   const { compileDirectoryPlugin } = await import(
@@ -596,7 +1056,9 @@ async function verifyPaseoCompiler() {
     } else {
       pass(`serverBundle compiled & smoke-evaluated cleanly: ${serverKiB} KiB (${serverBytes} bytes, default export is function)`);
       if (RUN_RUNTIME_SMOKE) {
-        await runLiveBinaryPtySmoke(serverEntryFn);
+        const protocolBinaryPath = serverReq.resolve("@getpaseo/protocol/binary-frames/plugin");
+        const protocolBinary = await import(pathToFileURL(protocolBinaryPath).href);
+        await runLiveBinaryPtySmoke(serverEntryFn, protocolBinary);
       }
     }
   }

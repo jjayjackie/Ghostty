@@ -45,6 +45,8 @@ export const TRANSLATION_RESOURCES = {
       switchFailed:
         "Could not start new session ({{message}}); kept current shell.",
       sessionEnded: "Session ended.",
+      endFailed: "Failed to end session: {{message}}",
+      historyGap: "Some terminal output was dropped; display resynced.",
     },
     mobile: {
       title: "Desktop browser required",
@@ -61,6 +63,9 @@ export const TRANSLATION_RESOURCES = {
       appliesNextSessionHint:
         "Applies when opening a new terminal tab or reloading the renderer.",
       validationError: "Fix invalid numeric fields before saving.",
+      fieldConflict:
+        "Updated on another client ({{serverValue}}). Save again to keep your edit, or Reload to accept the server value.",
+      reloadFailed: "Failed to reload settings.",
       sections: {
         rendering: "Rendering",
         appearance: "Theme & Appearance",
@@ -198,6 +203,8 @@ export const TRANSLATION_RESOURCES = {
       inputFailed: "发送输入失败：{{message}}",
       switchFailed: "无法启动新会话（{{message}}），已保留当前终端。",
       sessionEnded: "会话已结束。",
+      endFailed: "结束会话失败：{{message}}",
+      historyGap: "部分终端输出已丢弃，显示已重新同步。",
     },
     mobile: {
       title: "需要桌面浏览器环境",
@@ -213,6 +220,9 @@ export const TRANSLATION_RESOURCES = {
       resetConfirm: "已恢复默认设置",
       appliesNextSessionHint: "新建终端标签页或重载渲染器后生效。",
       validationError: "请先修正无效的数值字段后再保存。",
+      fieldConflict:
+        "已在其他客户端更新（{{serverValue}}）。再次保存以保留本地修改，或点击重新加载采用服务端值。",
+      reloadFailed: "重新加载设置失败。",
       sections: {
         rendering: "渲染",
         appearance: "主题与外观",

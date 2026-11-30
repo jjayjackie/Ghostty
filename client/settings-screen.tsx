@@ -28,7 +28,7 @@ import {
 import { CURATED_GHOSTTY_THEMES } from "../shared/themes";
 import { useGhosttyTranslation } from "./i18n";
 
-type DraftFieldKey =
+export type DraftFieldKey =
   | "scrollbackMb"
   | "customThemeText"
   | "fontFamily"
@@ -36,6 +36,9 @@ type DraftFieldKey =
   | "customFontPath"
   | "defaultShell"
   | "tmuxSessionPrefix";
+
+export type DirtyFieldBases = Partial<Record<DraftFieldKey, string>>;
+export type ConflictedFields = Partial<Record<DraftFieldKey, string>>;
 
 const DRAFT_FIELD_KEYS: readonly DraftFieldKey[] = [
   "scrollbackMb",
@@ -47,7 +50,7 @@ const DRAFT_FIELD_KEYS: readonly DraftFieldKey[] = [
   "tmuxSessionPrefix",
 ];
 
-interface SettingsTextDraft {
+export interface SettingsTextDraft {
   readonly scrollbackMb: string;
   readonly customThemeText: string;
   readonly fontFamily: string;
@@ -57,7 +60,7 @@ interface SettingsTextDraft {
   readonly tmuxSessionPrefix: string;
 }
 
-function createTextDraft(values: GhosttySettings): SettingsTextDraft {
+export function createTextDraft(values: GhosttySettings): SettingsTextDraft {
   return {
     scrollbackMb: String(values.scrollbackMb),
     customThemeText: values.customThemeText,
@@ -69,18 +72,33 @@ function createTextDraft(values: GhosttySettings): SettingsTextDraft {
   };
 }
 
+/**
+ * Pure field-level conflict detector: compares each dirty field's original
+ * server base value against the incoming remote server draft.
+ */
+export function detectSettingsFieldConflicts(
+  dirtyFieldBases: DirtyFieldBases,
+  serverDraft: SettingsTextDraft,
+): ConflictedFields {
+  const conflicts: ConflictedFields = {};
+  for (const field of DRAFT_FIELD_KEYS) {
+    const baseValue = dirtyFieldBases[field];
+    if (baseValue !== undefined && serverDraft[field] !== baseValue) {
+      conflicts[field] = serverDraft[field];
+    }
+  }
+  return conflicts;
+}
+
 function isFieldDifferentFromServer(
   field: DraftFieldKey,
   draftValue: string,
-  serverValues: GhosttySettings,
+  serverDraft: SettingsTextDraft,
 ): boolean {
-  if (field === "scrollbackMb") {
-    return draftValue.trim() !== String(serverValues.scrollbackMb);
+  if (field === "scrollbackMb" || field === "fontSize") {
+    return draftValue.trim() !== serverDraft[field];
   }
-  if (field === "fontSize") {
-    return draftValue.trim() !== String(serverValues.fontSize);
-  }
-  return draftValue !== serverValues[field];
+  return draftValue !== serverDraft[field];
 }
 
 function parseBoundedInt(
@@ -110,11 +128,20 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
   const [draft, setDraft] = useState<SettingsTextDraft>(() =>
     createTextDraft(readyValues ?? DEFAULT_GHOSTTY_SETTINGS),
   );
-  const [dirtyFields, setDirtyFields] = useState<ReadonlySet<DraftFieldKey>>(
-    () => new Set(),
+  const [dirtyFieldBases, setDirtyFieldBases] = useState<DirtyFieldBases>({});
+  const dirtyFieldBasesRef = useRef<DirtyFieldBases>(dirtyFieldBases);
+  dirtyFieldBasesRef.current = dirtyFieldBases;
+
+  const [conflictedFields, setConflictedFields] = useState<ConflictedFields>(
+    {},
   );
-  const dirtyFieldsRef = useRef<ReadonlySet<DraftFieldKey>>(dirtyFields);
-  dirtyFieldsRef.current = dirtyFields;
+  const conflictedFieldsRef = useRef<ConflictedFields>(conflictedFields);
+  conflictedFieldsRef.current = conflictedFields;
+
+  const [acknowledgedConflictRevision, setAcknowledgedConflictRevision] =
+    useState<string | null>(null);
+  const [reloading, setReloading] = useState<boolean>(false);
+  const [reloadNonce, setReloadNonce] = useState<number>(0);
 
   const scrollbackInputRef = useRef<SettingsInputHandle | null>(null);
   const customThemeInputRef = useRef<SettingsInputHandle | null>(null);
@@ -125,8 +152,8 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
   const tmuxPrefixInputRef = useRef<SettingsInputHandle | null>(null);
 
   const baseRevisionRef = useRef<string | null>(null);
+  const pendingReloadClearRef = useRef<boolean>(false);
   const lastSaveErrorRef = useRef<string | null>(null);
-  const [reloadNonce, setReloadNonce] = useState<number>(0);
 
   const getInputHandle = useCallback(
     (field: DraftFieldKey): SettingsInputHandle | null => {
@@ -160,53 +187,103 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
     [getInputHandle],
   );
 
+  const clearDirtyAndConflicts = useCallback(() => {
+    dirtyFieldBasesRef.current = {};
+    conflictedFieldsRef.current = {};
+    setDirtyFieldBases({});
+    setConflictedFields({});
+    setAcknowledgedConflictRevision(null);
+  }, []);
+
   /**
-   * M9: Sync non-dirty text fields when revision changes from another client or
-   * isolated switch save, preserving any in-progress dirty user drafts untouched.
+   * R2-M7: Handle remote revision updates and safe reload completion.
+   * - Explicit Reload clears dirty/conflict state ONLY after fresh ready values arrive.
+   *   If reload lands in error/invalid, preserves user drafts and notifies failure.
+   * - Remote revision updates sync non-dirty fields cleanly and record field-level
+   *   conflicts whenever a dirty field's server value diverges from its captured base.
    */
   useEffect(() => {
+    if (pendingReloadClearRef.current) {
+      if (settings.status === "loading") {
+        return;
+      }
+      if (settings.status !== "ready" || !readyValues || !readyRevision) {
+        pendingReloadClearRef.current = false;
+        toast.error(t("settings.reloadFailed"));
+        return;
+      }
+      pendingReloadClearRef.current = false;
+      baseRevisionRef.current = readyRevision;
+      clearDirtyAndConflicts();
+      syncAllInputsToDraft(createTextDraft(readyValues));
+      return;
+    }
+
     if (!readyValues || !readyRevision) {
       return;
     }
-    const syncKey = `${readyRevision}:${reloadNonce}`;
-    if (baseRevisionRef.current === syncKey) {
+    if (baseRevisionRef.current === readyRevision) {
       return;
     }
-    baseRevisionRef.current = syncKey;
+    baseRevisionRef.current = readyRevision;
+    setAcknowledgedConflictRevision(null);
 
     const serverDraft = createTextDraft(readyValues);
-    const currentDirty = dirtyFieldsRef.current;
+    const currentDirtyBases = dirtyFieldBasesRef.current;
+    const nextConflicts = detectSettingsFieldConflicts(
+      currentDirtyBases,
+      serverDraft,
+    );
+    conflictedFieldsRef.current = nextConflicts;
+    setConflictedFields(nextConflicts);
 
     setDraft((prev) => ({
-      scrollbackMb: currentDirty.has("scrollbackMb")
-        ? prev.scrollbackMb
-        : serverDraft.scrollbackMb,
-      customThemeText: currentDirty.has("customThemeText")
-        ? prev.customThemeText
-        : serverDraft.customThemeText,
-      fontFamily: currentDirty.has("fontFamily")
-        ? prev.fontFamily
-        : serverDraft.fontFamily,
-      fontSize: currentDirty.has("fontSize")
-        ? prev.fontSize
-        : serverDraft.fontSize,
-      customFontPath: currentDirty.has("customFontPath")
-        ? prev.customFontPath
-        : serverDraft.customFontPath,
-      defaultShell: currentDirty.has("defaultShell")
-        ? prev.defaultShell
-        : serverDraft.defaultShell,
-      tmuxSessionPrefix: currentDirty.has("tmuxSessionPrefix")
-        ? prev.tmuxSessionPrefix
-        : serverDraft.tmuxSessionPrefix,
+      scrollbackMb:
+        currentDirtyBases.scrollbackMb !== undefined
+          ? prev.scrollbackMb
+          : serverDraft.scrollbackMb,
+      customThemeText:
+        currentDirtyBases.customThemeText !== undefined
+          ? prev.customThemeText
+          : serverDraft.customThemeText,
+      fontFamily:
+        currentDirtyBases.fontFamily !== undefined
+          ? prev.fontFamily
+          : serverDraft.fontFamily,
+      fontSize:
+        currentDirtyBases.fontSize !== undefined
+          ? prev.fontSize
+          : serverDraft.fontSize,
+      customFontPath:
+        currentDirtyBases.customFontPath !== undefined
+          ? prev.customFontPath
+          : serverDraft.customFontPath,
+      defaultShell:
+        currentDirtyBases.defaultShell !== undefined
+          ? prev.defaultShell
+          : serverDraft.defaultShell,
+      tmuxSessionPrefix:
+        currentDirtyBases.tmuxSessionPrefix !== undefined
+          ? prev.tmuxSessionPrefix
+          : serverDraft.tmuxSessionPrefix,
     }));
 
     for (const field of DRAFT_FIELD_KEYS) {
-      if (!currentDirty.has(field)) {
+      if (currentDirtyBases[field] === undefined) {
         getInputHandle(field)?.replaceText(serverDraft[field]);
       }
     }
-  }, [getInputHandle, readyRevision, readyValues, reloadNonce]);
+  }, [
+    clearDirtyAndConflicts,
+    getInputHandle,
+    readyRevision,
+    readyValues,
+    reloadNonce,
+    settings.status,
+    syncAllInputsToDraft,
+    t,
+    toast,
+  ]);
 
   useEffect(() => {
     if (settings.saveError && settings.saveError !== lastSaveErrorRef.current) {
@@ -220,17 +297,28 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
   const handleDraftChange = useCallback(
     (field: DraftFieldKey, text: string) => {
       setDraft((prev) => ({ ...prev, [field]: text }));
-      const nextDirty = new Set(dirtyFieldsRef.current);
+      setAcknowledgedConflictRevision(null);
+
+      const serverDraft = readyValues ? createTextDraft(readyValues) : null;
+      const nextBases: DirtyFieldBases = { ...dirtyFieldBasesRef.current };
+      const nextConflicts: ConflictedFields = {
+        ...conflictedFieldsRef.current,
+      };
+
       if (
-        !readyValues ||
-        isFieldDifferentFromServer(field, text, readyValues)
+        serverDraft &&
+        !isFieldDifferentFromServer(field, text, serverDraft)
       ) {
-        nextDirty.add(field);
-      } else {
-        nextDirty.delete(field);
+        delete nextBases[field];
+        delete nextConflicts[field];
+      } else if (nextBases[field] === undefined) {
+        nextBases[field] = serverDraft ? serverDraft[field] : "";
       }
-      dirtyFieldsRef.current = nextDirty;
-      setDirtyFields(nextDirty);
+
+      dirtyFieldBasesRef.current = nextBases;
+      conflictedFieldsRef.current = nextConflicts;
+      setDirtyFieldBases(nextBases);
+      setConflictedFields(nextConflicts);
     },
     [readyValues],
   );
@@ -244,16 +332,37 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
     [draft.fontSize],
   );
 
-  const scrollbackError =
+  const scrollbackValidationError =
     parsedScrollbackMb === null
       ? t("settings.fields.scrollbackMb.hint")
       : null;
-  const fontSizeError =
+  const fontSizeValidationError =
     parsedFontSize === null ? t("settings.fields.fontSize.hint") : null;
   const hasValidationErrors =
-    scrollbackError !== null || fontSizeError !== null;
+    scrollbackValidationError !== null || fontSizeValidationError !== null;
 
-  const isDirty = dirtyFields.size > 0;
+  const dirtyKeys = Object.keys(dirtyFieldBases) as DraftFieldKey[];
+  const isDirty = dirtyKeys.length > 0;
+  const conflictKeys = Object.keys(conflictedFields) as DraftFieldKey[];
+  const hasConflicts = conflictKeys.length > 0;
+  const conflictAcknowledged =
+    hasConflicts &&
+    readyRevision !== null &&
+    acknowledgedConflictRevision === readyRevision;
+
+  const getFieldError = (
+    field: DraftFieldKey,
+    validationError?: string | null,
+  ): string | null => {
+    if (validationError) {
+      return validationError;
+    }
+    const conflictServerValue = conflictedFields[field];
+    if (conflictServerValue !== undefined) {
+      return t("settings.fieldConflict", { serverValue: conflictServerValue });
+    }
+    return null;
+  };
 
   const rendererOptions = useMemo(
     () =>
@@ -334,8 +443,8 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
   );
 
   /**
-   * M9: Isolated switch/select save. Merges ONLY the single toggled/selected field
-   * onto the latest clean server settings.values — never sweeping dirty/invalid text drafts.
+   * Isolated switch/select save: merges ONLY the single toggled/selected field
+   * onto clean server settings.values — never sweeping dirty/invalid text drafts.
    */
   const handlePatchImmediate = useCallback(
     (patch: Partial<GhosttySettings>) => {
@@ -351,10 +460,18 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
   );
 
   /**
-   * M9: Explicit Save for dirty text/numeric inputs with strict numeric validation.
+   * R2-M7: Explicit Save for dirty text/numeric inputs with strict validation
+   * and two-step field-conflict acknowledgment (refusing silent overwrites).
    */
   const handleSaveDrafts = useCallback(() => {
-    if (!readyValues || settings.saving || dirtyFieldsRef.current.size === 0) {
+    const activeDirtyBases = dirtyFieldBasesRef.current;
+    const activeDirtyKeys = Object.keys(activeDirtyBases) as DraftFieldKey[];
+    if (
+      !readyValues ||
+      !readyRevision ||
+      settings.saving ||
+      activeDirtyKeys.length === 0
+    ) {
       return;
     }
 
@@ -363,28 +480,43 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
       return;
     }
 
-    const activeDirty = dirtyFieldsRef.current;
+    const activeConflicts = conflictedFieldsRef.current;
+    const activeConflictKeys = Object.keys(activeConflicts) as DraftFieldKey[];
+    if (
+      activeConflictKeys.length > 0 &&
+      acknowledgedConflictRevision !== readyRevision
+    ) {
+      setAcknowledgedConflictRevision(readyRevision);
+      const firstServerValue = activeConflicts[activeConflictKeys[0]] ?? "";
+      toast.show(
+        t("settings.fieldConflict", { serverValue: firstServerValue }),
+        { variant: "warning" },
+      );
+      return;
+    }
+
     const candidate: GhosttySettings = {
       ...readyValues,
-      ...(activeDirty.has("scrollbackMb") && parsedScrollbackMb !== null
+      ...(activeDirtyBases.scrollbackMb !== undefined &&
+      parsedScrollbackMb !== null
         ? { scrollbackMb: parsedScrollbackMb }
         : {}),
-      ...(activeDirty.has("customThemeText")
+      ...(activeDirtyBases.customThemeText !== undefined
         ? { customThemeText: draft.customThemeText }
         : {}),
-      ...(activeDirty.has("fontFamily")
+      ...(activeDirtyBases.fontFamily !== undefined
         ? { fontFamily: draft.fontFamily }
         : {}),
-      ...(activeDirty.has("fontSize") && parsedFontSize !== null
+      ...(activeDirtyBases.fontSize !== undefined && parsedFontSize !== null
         ? { fontSize: parsedFontSize }
         : {}),
-      ...(activeDirty.has("customFontPath")
+      ...(activeDirtyBases.customFontPath !== undefined
         ? { customFontPath: draft.customFontPath }
         : {}),
-      ...(activeDirty.has("defaultShell")
+      ...(activeDirtyBases.defaultShell !== undefined
         ? { defaultShell: draft.defaultShell }
         : {}),
-      ...(activeDirty.has("tmuxSessionPrefix")
+      ...(activeDirtyBases.tmuxSessionPrefix !== undefined
         ? { tmuxSessionPrefix: draft.tmuxSessionPrefix }
         : {}),
     };
@@ -393,17 +525,18 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
       if (!saved) {
         return;
       }
-      const empty = new Set<DraftFieldKey>();
-      dirtyFieldsRef.current = empty;
-      setDirtyFields(empty);
+      clearDirtyAndConflicts();
       syncAllInputsToDraft(createTextDraft(saved));
     });
   }, [
+    acknowledgedConflictRevision,
+    clearDirtyAndConflicts,
     draft,
     hasValidationErrors,
     parsedFontSize,
     parsedScrollbackMb,
     persistValidated,
+    readyRevision,
     readyValues,
     settings.saving,
     syncAllInputsToDraft,
@@ -412,34 +545,59 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
   ]);
 
   /**
-   * M9: Explicit Reset resync. Clears dirtyFields and resets all SettingsInputHandle
-   * refs directly to DEFAULT_GHOSTTY_SETTINGS even if the revision string is unchanged.
+   * Explicit Reset resync: clears dirty/conflict state and resets all 7
+   * SettingsInputHandle refs directly to DEFAULT_GHOSTTY_SETTINGS even if
+   * the content-derived revision string is unchanged.
    */
   const handleReset = useCallback(async () => {
-    if (settings.saving) {
+    if (settings.saving || reloading) {
       return;
     }
     const ok = await settings.reset();
     if (ok) {
-      const empty = new Set<DraftFieldKey>();
-      dirtyFieldsRef.current = empty;
-      setDirtyFields(empty);
+      clearDirtyAndConflicts();
       syncAllInputsToDraft(createTextDraft(DEFAULT_GHOSTTY_SETTINGS));
       toast.show(t("settings.resetConfirm"), { variant: "success" });
     }
-  }, [settings, syncAllInputsToDraft, t, toast]);
+  }, [
+    clearDirtyAndConflicts,
+    reloading,
+    settings,
+    syncAllInputsToDraft,
+    t,
+    toast,
+  ]);
 
+  /**
+   * R2-M7: Safe Reload. Preserves dirtyFieldBases & conflictedFields until
+   * settings.reload() resolves AND fresh status === "ready" values arrive;
+   * preserves drafts and shows settings.reloadFailed on error.
+   */
   const handleReload = useCallback(async () => {
-    const empty = new Set<DraftFieldKey>();
-    dirtyFieldsRef.current = empty;
-    setDirtyFields(empty);
-    baseRevisionRef.current = null;
-    await settings.reload();
-    setReloadNonce((n) => n + 1);
-  }, [settings]);
+    if (reloading || settings.saving) {
+      return;
+    }
+    setReloading(true);
+    pendingReloadClearRef.current = true;
+    try {
+      await settings.reload();
+      setReloadNonce((n) => n + 1);
+    } catch {
+      pendingReloadClearRef.current = false;
+      toast.error(t("settings.reloadFailed"));
+    } finally {
+      setReloading(false);
+    }
+  }, [reloading, settings, t, toast]);
 
   const isChineseLocale = locale.toLowerCase().startsWith("zh");
-  const saveActionLabel = isChineseLocale ? "保存更改" : "Save changes";
+  const saveActionLabel = conflictAcknowledged
+    ? isChineseLocale
+      ? "确认覆盖保存"
+      : "Overwrite & save"
+    : isChineseLocale
+      ? "保存更改"
+      : "Save changes";
   const saveCompactLabel = isChineseLocale ? "保存" : "Save";
   const unsavedNoticeLabel = isChineseLocale
     ? "文本或数值项有未保存的更改"
@@ -473,7 +631,7 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
             <SettingsAction
               label={t("settings.fields.reload.label")}
               actionLabel={t("settings.fields.reload.action")}
-              disabled={settings.saving}
+              disabled={settings.saving || reloading}
               onPress={() => {
                 void handleReload();
               }}
@@ -483,7 +641,7 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
                 label={t("settings.fields.reset.label")}
                 hint={t("settings.fields.reset.hint")}
                 actionLabel={t("settings.fields.reset.action")}
-                disabled={settings.saving}
+                disabled={settings.saving || reloading}
                 onPress={() => {
                   void handleReset();
                 }}
@@ -497,19 +655,23 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
 
   const values = settings.values;
   const appliesNextSessionHint = t("settings.appliesNextSessionHint");
+  const showWarningState = hasValidationErrors || hasConflicts;
+  const firstConflictServerValue = hasConflicts
+    ? (conflictedFields[conflictKeys[0]] ?? "")
+    : "";
 
   const saveTrailingPill = isDirty ? (
     <Pressable
       accessibilityRole="button"
-      disabled={settings.saving}
+      disabled={settings.saving || reloading}
       onPress={handleSaveDrafts}
       style={({ pressed }) => [
         styles.savePill,
         {
-          backgroundColor: hasValidationErrors
+          backgroundColor: showWarningState
             ? theme.colors.statusWarning
             : theme.colors.accent,
-          opacity: settings.saving ? 0.45 : pressed ? 0.85 : 1,
+          opacity: settings.saving || reloading ? 0.45 : pressed ? 0.85 : 1,
         },
       ]}
     >
@@ -536,7 +698,7 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
             label={t("settings.fields.reload.label")}
             error={t("settings.saveFailed", { error: settings.saveError })}
             actionLabel={t("settings.fields.reload.action")}
-            disabled={settings.saving}
+            disabled={settings.saving || reloading}
             onPress={() => {
               void handleReload();
             }}
@@ -554,21 +716,21 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
             hint={`${t("settings.fields.renderer.hint")} ${appliesNextSessionHint}`}
             value={values.renderer}
             options={rendererOptions}
-            disabled={settings.saving}
+            disabled={settings.saving || reloading}
             onValueChange={(renderer) => handlePatchImmediate({ renderer })}
           />
           <SettingsSwitch
             label={t("settings.fields.ligatures.label")}
             hint={t("settings.fields.ligatures.hint")}
             value={values.ligatures}
-            disabled={settings.saving}
+            disabled={settings.saving || reloading}
             onValueChange={(ligatures) => handlePatchImmediate({ ligatures })}
           />
           <SettingsSwitch
             label={t("settings.fields.fontHinting.label")}
             hint={t("settings.fields.fontHinting.hint")}
             value={values.fontHinting}
-            disabled={settings.saving}
+            disabled={settings.saving || reloading}
             onValueChange={(fontHinting) =>
               handlePatchImmediate({ fontHinting })
             }
@@ -577,7 +739,7 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
             label={t("settings.fields.showResizeOverlay.label")}
             hint={`${t("settings.fields.showResizeOverlay.hint")} ${appliesNextSessionHint}`}
             value={values.showResizeOverlay}
-            disabled={settings.saving}
+            disabled={settings.saving || reloading}
             onValueChange={(showResizeOverlay) =>
               handlePatchImmediate({ showResizeOverlay })
             }
@@ -586,10 +748,10 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
             ref={scrollbackInputRef}
             label={t("settings.fields.scrollbackMb.label")}
             hint={`${t("settings.fields.scrollbackMb.hint")} ${appliesNextSessionHint}`}
-            error={scrollbackError}
+            error={getFieldError("scrollbackMb", scrollbackValidationError)}
             initialValue={draft.scrollbackMb}
             placeholder="10"
-            disabled={settings.saving}
+            disabled={settings.saving || reloading}
             onChangeText={(text) => handleDraftChange("scrollbackMb", text)}
           />
         </SettingsCard>
@@ -602,7 +764,7 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
             hint={t("settings.fields.themeMode.hint")}
             value={values.themeMode}
             options={themeModeOptions}
-            disabled={settings.saving}
+            disabled={settings.saving || reloading}
             onValueChange={(themeMode) => handlePatchImmediate({ themeMode })}
           />
           <SettingsSelect<string>
@@ -610,7 +772,9 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
             hint={t("settings.fields.builtinTheme.hint")}
             value={values.builtinTheme}
             options={builtinThemeOptions}
-            disabled={settings.saving || values.themeMode !== "builtin"}
+            disabled={
+              settings.saving || reloading || values.themeMode !== "builtin"
+            }
             onValueChange={(builtinTheme) =>
               handlePatchImmediate({ builtinTheme })
             }
@@ -620,9 +784,10 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
               ref={customThemeInputRef}
               label={t("settings.fields.customThemeText.label")}
               hint={t("settings.fields.customThemeText.hint")}
+              error={getFieldError("customThemeText")}
               initialValue={draft.customThemeText}
               placeholder={t("settings.fields.customThemeText.placeholder")}
-              disabled={settings.saving}
+              disabled={settings.saving || reloading}
               onChangeText={(text) =>
                 handleDraftChange("customThemeText", text)
               }
@@ -632,28 +797,30 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
             ref={fontFamilyInputRef}
             label={t("settings.fields.fontFamily.label")}
             hint={t("settings.fields.fontFamily.hint")}
+            error={getFieldError("fontFamily")}
             initialValue={draft.fontFamily}
             placeholder={t("settings.fields.fontFamily.placeholder")}
-            disabled={settings.saving}
+            disabled={settings.saving || reloading}
             onChangeText={(text) => handleDraftChange("fontFamily", text)}
           />
           <SettingsInput
             ref={fontSizeInputRef}
             label={t("settings.fields.fontSize.label")}
             hint={t("settings.fields.fontSize.hint")}
-            error={fontSizeError}
+            error={getFieldError("fontSize", fontSizeValidationError)}
             initialValue={draft.fontSize}
             placeholder="14"
-            disabled={settings.saving}
+            disabled={settings.saving || reloading}
             onChangeText={(text) => handleDraftChange("fontSize", text)}
           />
           <SettingsInput
             ref={customFontPathInputRef}
             label={t("settings.fields.customFontPath.label")}
             hint={t("settings.fields.customFontPath.hint")}
+            error={getFieldError("customFontPath")}
             initialValue={draft.customFontPath}
             placeholder={t("settings.fields.customFontPath.placeholder")}
-            disabled={settings.saving}
+            disabled={settings.saving || reloading}
             onChangeText={(text) => handleDraftChange("customFontPath", text)}
           />
         </SettingsCard>
@@ -665,16 +832,17 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
             ref={defaultShellInputRef}
             label={t("settings.fields.defaultShell.label")}
             hint={t("settings.fields.defaultShell.hint")}
+            error={getFieldError("defaultShell")}
             initialValue={draft.defaultShell}
             placeholder={t("settings.fields.defaultShell.placeholder")}
-            disabled={settings.saving}
+            disabled={settings.saving || reloading}
             onChangeText={(text) => handleDraftChange("defaultShell", text)}
           />
           <SettingsSwitch
             label={t("settings.fields.tmuxAutoAttach.label")}
             hint={t("settings.fields.tmuxAutoAttach.hint")}
             value={values.tmuxAutoAttach}
-            disabled={settings.saving}
+            disabled={settings.saving || reloading}
             onValueChange={(tmuxAutoAttach) =>
               handlePatchImmediate({ tmuxAutoAttach })
             }
@@ -683,9 +851,10 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
             ref={tmuxPrefixInputRef}
             label={t("settings.fields.tmuxSessionPrefix.label")}
             hint={t("settings.fields.tmuxSessionPrefix.hint")}
+            error={getFieldError("tmuxSessionPrefix")}
             initialValue={draft.tmuxSessionPrefix}
             placeholder={t("settings.fields.tmuxSessionPrefix.placeholder")}
-            disabled={settings.saving}
+            disabled={settings.saving || reloading}
             onChangeText={(text) =>
               handleDraftChange("tmuxSessionPrefix", text)
             }
@@ -694,7 +863,7 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
             label={t("settings.fields.macOptionIsMeta.label")}
             hint={t("settings.fields.macOptionIsMeta.hint")}
             value={values.macOptionIsMeta}
-            disabled={settings.saving}
+            disabled={settings.saving || reloading}
             onValueChange={(macOptionIsMeta) =>
               handlePatchImmediate({ macOptionIsMeta })
             }
@@ -703,7 +872,7 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
             label={t("settings.fields.reset.label")}
             hint={t("settings.fields.reset.hint")}
             actionLabel={t("settings.fields.reset.action")}
-            disabled={settings.saving}
+            disabled={settings.saving || reloading}
             onPress={() => {
               void handleReset();
             }}
@@ -717,7 +886,7 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
             styles.saveBar,
             {
               backgroundColor: theme.colors.surface1,
-              borderColor: hasValidationErrors
+              borderColor: showWarningState
                 ? theme.colors.statusWarning
                 : theme.colors.border,
             },
@@ -727,7 +896,7 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
             style={[
               styles.saveBarText,
               {
-                color: hasValidationErrors
+                color: showWarningState
                   ? theme.colors.statusWarning
                   : theme.colors.foregroundMuted,
               },
@@ -735,31 +904,66 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
           >
             {hasValidationErrors
               ? t("settings.validationError")
-              : unsavedNoticeLabel}
+              : hasConflicts
+                ? t("settings.fieldConflict", {
+                    serverValue: firstConflictServerValue,
+                  })
+                : unsavedNoticeLabel}
           </Text>
-          <Pressable
-            accessibilityRole="button"
-            disabled={settings.saving}
-            onPress={handleSaveDrafts}
-            style={({ pressed }) => [
-              styles.saveBarButton,
-              {
-                backgroundColor: hasValidationErrors
-                  ? theme.colors.statusWarning
-                  : theme.colors.accent,
-                opacity: settings.saving ? 0.45 : pressed ? 0.85 : 1,
-              },
-            ]}
-          >
-            <Text
-              style={[
-                styles.saveBarButtonText,
-                { color: theme.colors.accentForeground },
+          <View style={styles.saveBarActions}>
+            {hasConflicts ? (
+              <Pressable
+                accessibilityRole="button"
+                disabled={settings.saving || reloading}
+                onPress={() => {
+                  void handleReload();
+                }}
+                style={({ pressed }) => [
+                  styles.saveBarSecondaryButton,
+                  {
+                    borderColor: theme.colors.border,
+                    backgroundColor: pressed
+                      ? theme.colors.surface0
+                      : theme.colors.surface2,
+                    opacity: settings.saving || reloading ? 0.45 : 1,
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.saveBarButtonText,
+                    { color: theme.colors.foreground },
+                  ]}
+                >
+                  {t("settings.fields.reload.action")}
+                </Text>
+              </Pressable>
+            ) : null}
+            <Pressable
+              accessibilityRole="button"
+              disabled={settings.saving || reloading}
+              onPress={handleSaveDrafts}
+              style={({ pressed }) => [
+                styles.saveBarButton,
+                {
+                  backgroundColor: showWarningState
+                    ? theme.colors.statusWarning
+                    : theme.colors.accent,
+                  opacity:
+                    settings.saving || reloading ? 0.45 : pressed ? 0.85 : 1,
+                },
               ]}
             >
-              {saveActionLabel}
-            </Text>
-          </Pressable>
+              <Text
+                style={[
+                  styles.saveBarButtonText,
+                  { color: theme.colors.accentForeground },
+                ]}
+              >
+                {saveActionLabel}
+              </Text>
+            </Pressable>
+          </View>
         </View>
       ) : null}
     </ScrollView>
@@ -800,6 +1004,17 @@ const styles = StyleSheet.create({
   saveBarText: {
     fontSize: 12,
     flex: 1,
+  },
+  saveBarActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  saveBarSecondaryButton: {
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 7,
+    borderWidth: 1,
   },
   saveBarButton: {
     paddingHorizontal: 14,

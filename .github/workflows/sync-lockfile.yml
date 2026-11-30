@@ -41,6 +41,24 @@ jobs:
       - name: Run unit and integration tests
         run: npm test
 
+      - name: Compile clean production-only fixture and run live binary PTY smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          FIXTURE_DIR="/tmp/paseo-prod-fixture"
+          rm -rf "$FIXTURE_DIR"
+          mkdir -p "$FIXTURE_DIR/scripts"
+          cp paseo-plugin.json package.json package-lock.json OVERVIEW.md OVERVIEW.*.md README.md LICENSE index.client.tsx index.server.ts "$FIXTURE_DIR/"
+          cp scripts/patch-restty-types.mjs "$FIXTURE_DIR/scripts/"
+          cp -R assets client server shared "$FIXTURE_DIR/"
+          (
+            cd "$FIXTURE_DIR"
+            npm ci --omit=dev --ignore-scripts
+            node scripts/patch-restty-types.mjs --strict
+          )
+          node scripts/verify-paseo-plugin.mjs --target "$FIXTURE_DIR" --runtime-smoke
+          rm -rf "$FIXTURE_DIR"
+
       - name: Commit updated package-lock.json
         shell: bash
         run: |

@@ -16,7 +16,10 @@ const DEFAULT_MAX_SCAN_DEPTH = 4;
 const DEFAULT_MAX_ALLOWLIST_ENTRIES = 256;
 const FORBIDDEN_PATH_CHAR_PATTERN = /[\0\r\n]/;
 const OPAQUE_FONT_ID_PATTERN = /^[a-f0-9]{24}$/;
-const OPEN_NOFOLLOW_FLAGS = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+const OPEN_NOFOLLOW_FLAGS =
+  fsConstants.O_RDONLY |
+  (fsConstants.O_NOFOLLOW ?? 0) |
+  (fsConstants.O_NONBLOCK ?? 0);
 
 export interface FontDiscoveryOptions {
   fontDirs?: readonly string[];
@@ -331,6 +334,7 @@ export class FontDiscoveryService {
   private cachedScan: { readonly files: ValidatedFontFile[]; readonly expiresAt: number } | null =
     null;
   private completedScans = 0;
+  private lastScannedEntries = 0;
 
   constructor(options?: FontDiscoveryOptions) {
     this.homeDir = options?.homeDir ?? os.homedir();
@@ -368,6 +372,10 @@ export class FontDiscoveryService {
 
   get completedScanCount(): number {
     return this.completedScans;
+  }
+
+  get lastScannedEntryCount(): number {
+    return this.lastScannedEntries;
   }
 
   hasFontId(id: string): boolean {
@@ -606,6 +614,19 @@ export class FontDiscoveryService {
         offset += bytesRead;
       }
 
+      // Post-read fstat check detects concurrent in-place overwrites during the read
+      const postStat = await handle.stat();
+      if (
+        !postStat.isFile() ||
+        postStat.dev !== entry.dev ||
+        postStat.ino !== entry.ino ||
+        postStat.size !== entry.bytes ||
+        Math.trunc(postStat.mtimeMs) !== entry.mtimeMs
+      ) {
+        this.allowlist.delete(id);
+        throw new Error("Registered font file changed during read");
+      }
+
       if (!hasValidFontMagicHeader(out)) {
         this.allowlist.delete(id);
         throw new Error("Registered font file failed magic header validation");
@@ -660,19 +681,48 @@ export class FontDiscoveryService {
     }
   }
 
+  private async verifyStepwiseContainment(
+    candidatePath: string,
+    canonicalRoot: string,
+  ): Promise<string | null> {
+    const relative = path.relative(canonicalRoot, candidatePath);
+    if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) {
+      return null;
+    }
+
+    const parts = relative.split(path.sep).filter((part) => part.length > 0);
+    let current = canonicalRoot;
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      if (part === "." || part === "..") return null;
+      const next = path.join(current, part);
+      const resolved = await fs.realpath(next).catch(() => null);
+      if (!resolved || !isPathInsideRoot(resolved, canonicalRoot)) {
+        return null;
+      }
+      current = resolved;
+    }
+
+    return current;
+  }
+
   private async inspectFontCandidate(
     candidatePath: string,
     canonicalRoot: string | null,
   ): Promise<ValidatedFontFile | null> {
     let realPath: string;
-    try {
-      realPath = await fs.realpath(candidatePath);
-    } catch {
-      return null;
-    }
-
-    if (canonicalRoot !== null && !isPathInsideRoot(realPath, canonicalRoot)) {
-      return null;
+    if (canonicalRoot !== null) {
+      const contained = await this.verifyStepwiseContainment(candidatePath, canonicalRoot);
+      if (!contained) {
+        return null;
+      }
+      realPath = contained;
+    } else {
+      try {
+        realPath = await fs.realpath(candidatePath);
+      } catch {
+        return null;
+      }
     }
 
     const realExt = path.extname(realPath).toLowerCase();
@@ -763,50 +813,62 @@ export class FontDiscoveryService {
       }
       visitedDirs.add(realDir);
 
-      const entries = await fs.readdir(realDir, { withFileTypes: true }).catch(() => null);
-      if (!entries) {
+      // Stream directory entries via `fs.opendir()` so `maxScannedEntries`
+      // bounds enumeration itself without materializing massive directories.
+      const dirHandle = await fs.opendir(realDir).catch(() => null);
+      if (!dirHandle) {
         return;
       }
 
-      entries.sort((a, b) => a.name.localeCompare(b.name));
+      const childDirs: string[] = [];
+      try {
+        for await (const entry of dirHandle) {
+          if (budgetExhausted()) {
+            break;
+          }
+          scannedEntries++;
 
-      for (const entry of entries) {
+          if (entry.name.startsWith(".")) continue;
+
+          const fullPath = path.join(realDir, entry.name);
+
+          // Never descend into symlinked directories.
+          if (entry.isDirectory()) {
+            childDirs.push(fullPath);
+            continue;
+          }
+
+          if (entry.isSymbolicLink()) {
+            const linkTarget = await this.verifyStepwiseContainment(fullPath, canonicalRoot);
+            if (!linkTarget) {
+              continue;
+            }
+            const targetStat = await fs.stat(linkTarget).catch(() => null);
+            if (!targetStat || !targetStat.isFile()) {
+              continue;
+            }
+          } else if (!entry.isFile()) {
+            continue;
+          }
+
+          const ext = path.extname(entry.name).toLowerCase();
+          if (!ALLOWED_FONT_EXTENSIONS.has(ext)) continue;
+
+          const validated = await this.inspectFontCandidate(fullPath, canonicalRoot);
+          if (!validated || seenFiles.has(validated.path)) continue;
+          seenFiles.add(validated.path);
+          discovered.push(validated);
+        }
+      } catch {
+        // Ignore mid-scan permission or transient directory errors
+      }
+
+      childDirs.sort((a, b) => a.localeCompare(b));
+      for (const subdir of childDirs) {
         if (budgetExhausted()) {
-          return;
+          break;
         }
-        scannedEntries++;
-
-        if (entry.name.startsWith(".")) continue;
-
-        const fullPath = path.join(realDir, entry.name);
-
-        // Never follow symlinked directories; only allow symlinks whose realpath
-        // resolves to a regular font file strictly inside `canonicalRoot`.
-        if (entry.isDirectory()) {
-          await walk(fullPath, canonicalRoot, depth + 1);
-          continue;
-        }
-
-        if (entry.isSymbolicLink()) {
-          const linkTarget = await fs.realpath(fullPath).catch(() => null);
-          if (!linkTarget || !isPathInsideRoot(linkTarget, canonicalRoot)) {
-            continue;
-          }
-          const targetStat = await fs.stat(linkTarget).catch(() => null);
-          if (!targetStat || !targetStat.isFile()) {
-            continue;
-          }
-        } else if (!entry.isFile()) {
-          continue;
-        }
-
-        const ext = path.extname(entry.name).toLowerCase();
-        if (!ALLOWED_FONT_EXTENSIONS.has(ext)) continue;
-
-        const validated = await this.inspectFontCandidate(fullPath, canonicalRoot);
-        if (!validated || seenFiles.has(validated.path)) continue;
-        seenFiles.add(validated.path);
-        discovered.push(validated);
+        await walk(subdir, canonicalRoot, depth + 1);
       }
     };
 
@@ -825,6 +887,7 @@ export class FontDiscoveryService {
       await walk(canonicalRoot, canonicalRoot, 0);
     }
 
+    this.lastScannedEntries = scannedEntries;
     return discovered;
   }
 }

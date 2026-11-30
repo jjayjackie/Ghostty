@@ -23,6 +23,15 @@ import {
 } from "../shared/contracts";
 import { TRANSLATION_RESOURCES } from "../shared/i18n";
 import {
+  decodeStreamFrame,
+  encodeStreamFrame,
+  reconcileStreamFrame,
+  STREAM_FLAG_GAP_RESET,
+  STREAM_FLAG_REPLAY,
+  STREAM_FLAG_REPLAY_END,
+  STREAM_FRAME_HEADER_BYTES,
+} from "../shared/stream-frame";
+import {
   buildPaseoGhosttyThemeText,
   CURATED_GHOSTTY_THEMES,
   isLightColor,
@@ -236,6 +245,7 @@ describe("shared/contracts", () => {
         createdAt: 1_700_000_000_000,
         tmuxSession: null,
         streamOffset: 0,
+        ready: true,
       }).success,
     ).toBe(true);
     expect(
@@ -246,7 +256,19 @@ describe("shared/contracts", () => {
         backend: "node-pty",
         createdAt: 1_700_000_000_000,
         tmuxSession: null,
+        streamOffset: 0,
+      }).success,
+    ).toBe(false);
+    expect(
+      createSessionRpc.output.safeParse({
+        sessionId: "s-1",
+        cwd: "/tmp",
+        shell: "/bin/zsh",
+        backend: "node-pty",
+        createdAt: 1_700_000_000_000,
+        tmuxSession: null,
         streamOffset: -1,
+        ready: true,
       }).success,
     ).toBe(false);
 
@@ -470,6 +492,211 @@ describe("shared/contracts", () => {
     expect(
       sessionStatusSub.event.safeParse({ type: "unknown" }).success,
     ).toBe(false);
+  });
+});
+
+describe("shared/stream-frame", () => {
+  it("encodes and decodes binary stream frames with exact 24-byte headers and subarray safety", () => {
+    const payload = new Uint8Array([0x1b, 0x5b, 0x33, 0x32, 0x6d, 0x4f, 0x4b]);
+    const largeOffset = Number.MAX_SAFE_INTEGER - 1024;
+    const flags =
+      STREAM_FLAG_REPLAY | STREAM_FLAG_REPLAY_END | STREAM_FLAG_GAP_RESET;
+
+    const encoded = encodeStreamFrame({
+      flags,
+      offset: largeOffset,
+      streamGeneration: 42,
+      payload,
+    });
+    expect(encoded.byteLength).toBe(
+      STREAM_FRAME_HEADER_BYTES + payload.byteLength,
+    );
+    expect(Array.from(encoded.subarray(0, 4))).toEqual([
+      0x47, 0x54, 0x46, 0x01,
+    ]);
+
+    // Verify decoding from a subarray with non-zero byteOffset works identically.
+    const padded = new Uint8Array(encoded.byteLength + 6);
+    padded.set(encoded, 3);
+    const viewSlice = padded.subarray(3, 3 + encoded.byteLength);
+
+    const decoded = decodeStreamFrame(viewSlice);
+    expect(decoded).not.toBeNull();
+    expect(decoded?.flags).toBe(flags);
+    expect(decoded?.isReplay).toBe(true);
+    expect(decoded?.isReplayEnd).toBe(true);
+    expect(decoded?.isGapReset).toBe(true);
+    expect(decoded?.offset).toBe(largeOffset);
+    expect(decoded?.streamGeneration).toBe(42);
+    expect(Array.from(decoded?.payload ?? [])).toEqual(Array.from(payload));
+
+    // Decoded payload must be isolated from mutating the source buffer.
+    viewSlice[STREAM_FRAME_HEADER_BYTES] = 0x00;
+    expect(decoded?.payload[0]).toBe(0x1b);
+  });
+
+  it("rejects invalid encode inputs and corrupt or truncated binary frames", () => {
+    const empty = new Uint8Array(0);
+    expect(() =>
+      encodeStreamFrame({ offset: -1, streamGeneration: 1, payload: empty }),
+    ).toThrow(RangeError);
+    expect(() =>
+      encodeStreamFrame({ offset: 1.5, streamGeneration: 1, payload: empty }),
+    ).toThrow(RangeError);
+    expect(() =>
+      encodeStreamFrame({
+        offset: Number.MAX_SAFE_INTEGER,
+        streamGeneration: 1,
+        payload: new Uint8Array([1]),
+      }),
+    ).toThrow(RangeError);
+    expect(() =>
+      encodeStreamFrame({ offset: 0, streamGeneration: -1, payload: empty }),
+    ).toThrow(RangeError);
+    expect(() =>
+      encodeStreamFrame({
+        flags: -1,
+        offset: 0,
+        streamGeneration: 1,
+        payload: empty,
+      }),
+    ).toThrow(RangeError);
+
+    expect(decodeStreamFrame(new Uint8Array(23))).toBeNull();
+
+    const valid = encodeStreamFrame({
+      offset: 100,
+      streamGeneration: 7,
+      payload: new Uint8Array([1, 2, 3]),
+    });
+
+    const badMagic = valid.slice();
+    badMagic[0] = 0x00;
+    expect(decodeStreamFrame(badMagic)).toBeNull();
+
+    const badLength = valid.slice();
+    new DataView(badLength.buffer).setUint32(20, 99, false);
+    expect(decodeStreamFrame(badLength)).toBeNull();
+
+    const truncatedPayload = valid.subarray(0, valid.byteLength - 1);
+    expect(decodeStreamFrame(truncatedPayload)).toBeNull();
+
+    const nanOffset = valid.slice();
+    new DataView(nanOffset.buffer).setFloat64(8, Number.NaN, false);
+    expect(decodeStreamFrame(nanOffset)).toBeNull();
+
+    const negativeOffset = valid.slice();
+    new DataView(negativeOffset.buffer).setFloat64(8, -10, false);
+    expect(decodeStreamFrame(negativeOffset)).toBeNull();
+
+    const negZeroOffset = valid.slice();
+    new DataView(negZeroOffset.buffer).setFloat64(8, -0, false);
+    expect(decodeStreamFrame(negZeroOffset)).toBeNull();
+
+    const fractionalOffset = valid.slice();
+    new DataView(fractionalOffset.buffer).setFloat64(8, 12.25, false);
+    expect(decodeStreamFrame(fractionalOffset)).toBeNull();
+
+    const overflowOffset = valid.slice();
+    new DataView(overflowOffset.buffer).setFloat64(
+      8,
+      Number.MAX_SAFE_INTEGER,
+      false,
+    );
+    expect(decodeStreamFrame(overflowOffset)).toBeNull();
+  });
+
+  it("reconciles exact continuation, transparent-reconnect duplicates, partial overlap, forward gaps, and zero-byte REPLAY_END", () => {
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+
+    const makeDecoded = (
+      offset: number,
+      text: string,
+      flags = 0,
+      streamGeneration = 1,
+    ) => {
+      const decoded = decodeStreamFrame(
+        encodeStreamFrame({
+          offset,
+          flags,
+          streamGeneration,
+          payload: encoder.encode(text),
+        }),
+      );
+      if (!decoded) {
+        throw new Error("Expected valid frame");
+      }
+      return decoded;
+    };
+
+    // Exact continuation from 0 -> 5
+    const r1 = reconcileStreamFrame(0, makeDecoded(0, "hello", 0));
+    expect(r1.kind).toBe("apply");
+    if (r1.kind === "apply") {
+      expect(decoder.decode(r1.bytes)).toBe("hello");
+      expect(r1.nextOffset).toBe(5);
+      expect(r1.isReplay).toBe(false);
+      expect(r1.isReplayEnd).toBe(false);
+    }
+
+    // Full duplicate (e.g. transparent reconnect re-sending 0..5)
+    const rDup = reconcileStreamFrame(
+      5,
+      makeDecoded(0, "hello", STREAM_FLAG_REPLAY, 2),
+    );
+    expect(rDup).toEqual({ kind: "duplicate" });
+
+    // Partial overlap (client at 5, server sends 2..9 -> only suffix "5678" applied)
+    const rOverlap = reconcileStreamFrame(
+      5,
+      makeDecoded(2, "2345678", STREAM_FLAG_REPLAY, 2),
+    );
+    expect(rOverlap.kind).toBe("apply");
+    if (rOverlap.kind === "apply") {
+      expect(decoder.decode(rOverlap.bytes)).toBe("5678");
+      expect(rOverlap.nextOffset).toBe(9);
+      expect(rOverlap.isReplay).toBe(true);
+      expect(rOverlap.isReplayEnd).toBe(false);
+    }
+
+    // Zero-byte STREAM_FLAG_REPLAY_END boundary at exact appliedOffset (9)
+    const rReplayEnd = reconcileStreamFrame(
+      9,
+      makeDecoded(9, "", STREAM_FLAG_REPLAY | STREAM_FLAG_REPLAY_END, 2),
+    );
+    expect(rReplayEnd.kind).toBe("apply");
+    if (rReplayEnd.kind === "apply") {
+      expect(rReplayEnd.bytes.byteLength).toBe(0);
+      expect(rReplayEnd.nextOffset).toBe(9);
+      expect(rReplayEnd.isReplay).toBe(true);
+      expect(rReplayEnd.isReplayEnd).toBe(true);
+    }
+
+    // Zero-byte frame without STREAM_FLAG_REPLAY_END is ignored as duplicate
+    expect(reconcileStreamFrame(9, makeDecoded(9, "", 0, 2))).toEqual({
+      kind: "duplicate",
+    });
+
+    // Combined replay+end covering exact cursor boundary delivers 0 duplicate bytes while signaling isReplayEnd
+    const rDupEnd = reconcileStreamFrame(
+      9,
+      makeDecoded(5, "5678", STREAM_FLAG_REPLAY | STREAM_FLAG_REPLAY_END, 3),
+    );
+    expect(rDupEnd.kind).toBe("apply");
+    if (rDupEnd.kind === "apply") {
+      expect(rDupEnd.bytes.byteLength).toBe(0);
+      expect(rDupEnd.nextOffset).toBe(9);
+      expect(rDupEnd.isReplayEnd).toBe(true);
+    }
+
+    // Confirmed forward gap (client at 9, frame starts at 20)
+    const rGap = reconcileStreamFrame(9, makeDecoded(20, "after-gap", 0, 3));
+    expect(rGap).toEqual({
+      kind: "gap",
+      expectedOffset: 9,
+      actualOffset: 20,
+    });
   });
 });
 

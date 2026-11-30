@@ -4,7 +4,7 @@
   <img src="assets/icon.png" alt="Ghostty Terminal icon" width="96" height="96" />
 </p>
 
-GPU-accelerated **Ghostty WASM** terminal workspace pane for [Paseo](https://paseo.sh) (`>= 0.18.0`), powered by [`restty`](https://github.com/wiedymi/restty) (`libghostty-vt` compiled to WebAssembly) with WebGPU/WebGL2 rendering, binary PTY streaming with byte-offset resume, and zero-CDN local font loading.
+GPU-accelerated **Ghostty WASM** terminal workspace pane for [Paseo](https://paseo.sh) (`>= 0.18.0`), powered by [`restty`](https://github.com/wiedymi/restty) (`libghostty-vt` compiled to WebAssembly) with deterministic WebGPU/WebGL2 initialization, framed binary PTY streaming with byte-offset deduplication, and zero-CDN local font loading.
 
 > 中文简介请参阅 [OVERVIEW.zh-CN.md](OVERVIEW.zh-CN.md)（支持完整的英文与简体中文界面）。
 
@@ -13,13 +13,13 @@ GPU-accelerated **Ghostty WASM** terminal workspace pane for [Paseo](https://pas
 ## Features
 
 - **Ghostty `libghostty-vt` WASM engine (`restty@0.3.0`)**: Runs Ghostty's terminal state machine in WebAssembly with SIMD128 support and zero runtime network fetches.
-- **WebGPU and WebGL2 GPU rendering**: Uses WebGPU when available and falls back automatically to WebGL2, with explicit **Reload GPU** reinitialization, renderer/font diagnostics, programming ligatures, configurable font hinting, Kitty Graphics Protocol images, OSC 8 hyperlinks, and cursor-anchored IME composition.
+- **Deterministic WebGPU and WebGL2 GPU rendering**: Uses `surface.autoInit: false` with awaited `pane.runtime.lifecycle.init()` and event-driven backend reporting (`webgpu` / `webgl2` / explicit unavailable diagnostics), serialized font application, explicit **Reload GPU** reinitialization, programming ligatures, configurable font hinting, Kitty Graphics Protocol images, OSC 8 hyperlinks, and cursor-anchored IME composition.
 - **Whole-terminal WASM search**: Built-in find overlay (`Cmd+F` / `Ctrl+Shift+F`) backed directly by the Ghostty terminal buffer.
-- **Zero-CDN local font discovery**: Discovers monospace, Nerd Font/symbol, CJK, and emoji fonts directly from the Paseo daemon host (including `.ttf`, `.otf`, and macOS `.ttc` collections) with canonical root containment, `O_NOFOLLOW` descriptor checks, magic-header validation, and revision-keyed bounded caching. `customFontPath` is read exclusively from host settings.
-- **Binary PTY streaming with byte-offset resume**: Server-managed POSIX PTY sessions stream raw `Uint8Array` frames with monotonic byte offsets (`fromOffset`), explicit gap/overflow recovery, input backpressure feedback, atomic session handover on restart/`tmux` switch, an explicit **End** button, and detach-grace session cleanup.
-- **Hardened PTY backend**: Dynamically uses the daemon host's `node-pty` (`encoding: null` on POSIX) with an automatic isolated system `python3 -I -S` nonblocking PTY fallback (including parent-EOF process-group cleanup).
-- **Optional `tmux` workflow**: Discover active `tmux` sessions on the daemon host (attaching by stable `#{session_id}`) or auto-attach collision-resistant workspace-scoped sessions.
-- **Paseo theme sync & Ghostty themes**: Sync automatically with Paseo's light/dark theme colors, pick from built-in Ghostty color schemes (TokyoNight, Catppuccin Mocha, Gruvbox Dark, Dracula, Nord, and more), or paste custom Ghostty theme syntax.
+- **Zero-CDN local font discovery**: Discovers monospace, Nerd Font/symbol, CJK, and emoji fonts directly from the Paseo daemon host (including `.ttf`, `.otf`, and macOS `.ttc` collections) using streaming `fs.opendir()` scans, canonical root containment, `O_NOFOLLOW | O_NONBLOCK` descriptor checks, magic-header validation, post-read identity verification, and revision-keyed bounded caching. `customFontPath` is read exclusively from host settings.
+- **Framed binary PTY streaming (`GTF\x01`)**: Server-managed POSIX PTY sessions stream top-level `Uint8Array` frames carrying a 24-byte `GTF\x01` header (flags, monotonic byte offset, stream generation, payload length) for exact transparent-reconnect deduplication, deterministic replay boundaries, isolated per-viewer overflow recovery, input backpressure feedback, startup-verified atomic session handover, an acknowledged **End** button, and idle detached-session reclamation.
+- **Hardened PTY backend**: Dynamically uses the daemon host's `node-pty` (`encoding: null` on POSIX, Unix `_writeStream._writeQueue` backpressure accounting) with an automatic isolated system `python3 -I -S` nonblocking PTY fallback (including control-driven `CLOSE` shutdown, bounded post-exit draining, and parent-EOF process-group reaping).
+- **Optional `tmux` workflow**: Discover active `tmux` sessions on the daemon host (verified with `tmux has-session` and attached by stable `#{session_id}`) or auto-attach collision-resistant workspace-scoped sessions with seamless migration from legacy unhashed session names.
+- **Paseo theme sync, Ghostty themes & conflict-safe settings**: Sync automatically with Paseo's light/dark theme colors, pick from built-in Ghostty color schemes (TokyoNight, Catppuccin Mocha, Gruvbox Dark, Dracula, Nord, and more), or paste custom Ghostty theme syntax, with field-level remote conflict detection in settings.
 - **Bilingual UI**: Native English (`en`) and Simplified Chinese (`zh-CN`) translations via Paseo's plugin i18n API.
 
 ## Installation
@@ -44,7 +44,7 @@ After installation:
 
 ## Settings guide
 
-All settings are stored at `host` scope (`ghostty_terminal_settings`) on your Paseo daemon:
+All settings are stored at `host` scope (`ghostty_terminal_settings`) on your Paseo daemon. Concurrent edits from another client are detected per field with inline conflict prompts rather than silently overwritten:
 
 | Setting | Type / Values | Default | Description |
 | --- | --- | --- | --- |
@@ -59,7 +59,7 @@ All settings are stored at `host` scope (`ghostty_terminal_settings`) on your Pa
 | `fontHinting` | `boolean` | `false` | Enable font hinting for glyph rasterization. |
 | `scrollbackMb` | `integer` (`1`–`100`) | `10` | Client-side Ghostty scrollback buffer cap in megabytes. Applies on new tabs or **Reload GPU**. |
 | `defaultShell` | `string` | `""` | Shell binary path override (empty defaults to `$SHELL` / daemon login shell). |
-| `tmuxAutoAttach` | `boolean` | `false` | Automatically attach to or create a collision-resistant workspace-scoped `tmux` session on new terminal tabs. |
+| `tmuxAutoAttach` | `boolean` | `false` | Automatically attach to or create a collision-resistant workspace-scoped `tmux` session (migrating legacy sessions if present). |
 | `tmuxSessionPrefix` | `string` | `"paseo"` | Session name prefix when `tmuxAutoAttach` is enabled. |
 | `macOptionIsMeta` | `boolean` | `true` | Send `Esc` Meta sequences for macOS Option+Key directly to the active PTY. |
 | `showResizeOverlay` | `boolean` | `true` | Show column/row overlay briefly while resizing the terminal pane. Applies on new tabs or **Reload GPU**. |
@@ -71,17 +71,17 @@ Paseo listens for keyboard shortcuts in the window capture phase and routes keys
 - **Terminal focus scope**: The Ghostty web host marks its container with `data-testid="terminal-surface"` and focuses `restty`'s hidden IME `<textarea>`. This ensures terminal keys such as `Escape`, `Shift+?`, `Space`, `Enter`, `Cmd+Z`, and `Ctrl+*` reach your shell rather than triggering Paseo workspace or agent shortcuts.
 - **macOS Option as Meta**: Scoped strictly to the terminal's IME target (ignoring the search overlay) and routed directly to the PTY input RPC, consuming the DOM event only when accepted.
 - **Built-in Ghostty search**: Press `Cmd+F` (macOS) or `Ctrl+Shift+F` (Linux/Windows) while focused in the pane to search scrollback and viewport text.
-- **Paseo tab ownership**: `restty`'s internal split-pane shortcuts and default context menu are disabled (`surface.shortcuts: false`, `defaultContextMenu: false`) so Paseo owns tab creation and workspace layout cleanly.
+- **Paseo tab ownership**: `restty`'s internal split-pane shortcuts and default context menu are disabled (`surface.shortcuts: false`, `defaultContextMenu: false`, `contextMenu: null`) so Paseo owns tab creation and workspace layout cleanly.
 - **Host-owned shortcuts**: Global Paseo Desktop / Electron bindings (`Cmd+K`, `Cmd+W`, `Cmd+T`, `Cmd+Shift+T`, `Cmd+1`–`Cmd+9`, `Cmd+R`) remain controlled by Paseo.
 - **Built-in terminal coexistence**: This plugin adds a **Ghostty Terminal** workspace panel without overriding Paseo's built-in `Ctrl+Shift+T` xterm panel.
 
 ## Architecture overview
 
-The plugin compiles into two strict Paseo runtime bundles (`index.client.tsx` and `index.server.ts`) sharing typed contracts in `shared/contracts.ts`:
+The plugin compiles into two strict Paseo runtime bundles (`index.client.tsx` and `index.server.ts`) sharing typed contracts and binary stream framing in `shared/`:
 
-- **`client/`**: React Native / React Native Web workspace panel (`client/terminal-panel.tsx`), draft-preserving settings UI (`client/settings-screen.tsx`), inline SVG icon (`client/icon.ts`), client i18n helper (`client/i18n.ts`), and strictly isolated DOM/WebGPU bridge (`client/web.ts`) gated behind `Platform.OS === "web"`.
-- **`server/`**: Dynamic `node-pty` / hardened isolated `python3` PTY adapter & `tmux` integration (`server/pty-adapter.ts`), offset-indexed session lifecycle & detach-grace manager (`server/session-manager.ts`), and canonical fd-validated local font discovery (`server/font-discovery.ts`).
-- **`shared/`**: Runtime-neutral Zod RPC/subscription/settings contracts & stream recovery helpers (`shared/contracts.ts`), Paseo-to-Ghostty theme generator (`shared/themes.ts`), and `en`/`zh-CN` translation resources (`shared/i18n.ts`).
+- **`client/`**: React Native / React Native Web workspace panel (`client/terminal-panel.tsx`), field-conflict-safe settings UI (`client/settings-screen.tsx`), inline SVG icon (`client/icon.ts`), client i18n helper (`client/i18n.ts`), and strictly isolated DOM/WebGPU bridge (`client/web.ts`) gated behind `Platform.OS === "web"`.
+- **`server/`**: Dynamic `node-pty` / hardened isolated `python3` PTY adapter & `tmux` integration (`server/pty-adapter.ts`), offset-indexed `GTF\x01` framed session & detach-lease manager (`server/session-manager.ts`), and canonical `O_NONBLOCK` fd-validated local font discovery (`server/font-discovery.ts`).
+- **`shared/`**: Runtime-neutral Zod RPC/subscription/settings contracts (`shared/contracts.ts`), 24-byte `GTF\x01` binary frame encoder/decoder & byte-offset reconciler (`shared/stream-frame.ts`), Paseo-to-Ghostty theme generator (`shared/themes.ts`), and `en`/`zh-CN` translation resources (`shared/i18n.ts`).
 
 Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full technical deep dive.
 
@@ -92,12 +92,12 @@ All compilation, typechecking, asset validation, and tests execute in GitHub Act
 1. **Lockfile enforcement**: Requires committed `package-lock.json` and installs with `npm ci --ignore-scripts`.
 2. `node scripts/patch-restty-types.mjs --strict`: Applies and strictly verifies idempotent declaration import fixes for upstream `restty` and `text-shaper` `.d.ts` files (also invoked by `paseo-plugin.json#build`).
 3. `npm run typecheck`: Runs `tsc --noEmit` with Paseo's strict no-DOM `tsconfig.json`.
-4. `npm run verify:assets`: Performs full PNG chunk walking, IEEE CRC32 validation on every chunk, `zlib.inflateSync` scanline verification, aspect/dimension checks, and Paseo's inline SVG validator (`findSvgIconProblem`) on `client/icon.ts`.
+4. `npm run verify:assets`: Validates `IHDR` before decompression, verifies IEEE CRC32 on every PNG chunk, checks `PLTE` on indexed PNGs, runs bounded `zlib.inflateSync` (`maxOutputLength`) and scanline filter byte (`0..4`) checks, validates dimensions/aspect ratios, and checks `client/icon.ts` against Paseo's `findSvgIconProblem`.
 5. `npm run verify:paseo`: Compiles the repository with `@getpaseo/server`'s real `compileDirectoryPlugin(cwd, "0.18.2")`, smoke-evaluates `serverBundle` with `evaluateBundle()`, enforces client bundle size under Paseo's 32 MiB Relay cap, audits DOM isolation outside `client/web.ts`, and validates `OVERVIEW.md` and `OVERVIEW.zh-CN.md` against Paseo's overview policy.
 6. `npm test`: Runs the Vitest unit and integration test suite (`tests/`).
-7. **Clean production-only fixture & live binary PTY smoke**: Builds an isolated `/tmp/paseo-prod-fixture` containing only `package.json#files` + lockfile (zero `devDependencies`), runs the exact `paseo-plugin.json#build` commands (`npm ci --omit=dev --ignore-scripts` and `node scripts/patch-restty-types.mjs --strict`), compiles the fixture via `compileDirectoryPlugin()`, evaluates the compiled `serverBundle`, and executes a real end-to-end `/bin/sh` binary `Uint8Array` PTY round-trip.
+7. **Clean production-only fixture & real Paseo binary-frame transport smoke**: Builds an isolated `/tmp/paseo-prod-fixture` containing only `package.json#files` + `package.json` + `package-lock.json` (zero `devDependencies`), runs the exact `paseo-plugin.json#build` commands (`npm ci --omit=dev --ignore-scripts` and `node scripts/patch-restty-types.mjs --strict`), compiles `/tmp/paseo-prod-fixture` via `compileDirectoryPlugin()`, evaluates the compiled `serverBundle`, and executes live tests through `@getpaseo/protocol`'s real `encodePluginEventFrame` / `encodePluginOutputFrame` / `decodePluginFrame` / `assertPluginWireValue` covering `readFontFileRpc`, `/bin/sh` `GTF\x01` PTY round-trips, transparent reconnect byte deduplication, and multi-viewer overflow isolation.
 
-To regenerate, verify, and commit `package-lock.json` directly in GitHub Actions, trigger the manual **Sync Lockfile** workflow (`.github/workflows/sync-lockfile.yml`).
+The manual **Sync Lockfile** workflow (`.github/workflows/sync-lockfile.yml`) runs this exact full verification suite — including the isolated `/tmp/paseo-prod-fixture` `--runtime-smoke` check — before committing any regenerated `package-lock.json`.
 
 ## Requirements & limitations
 
