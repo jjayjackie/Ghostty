@@ -19,11 +19,13 @@ import {
   ghosttySettings,
   listFontsRpc,
   listTmuxSessionsRpc,
+  parseStreamRecoveryError,
   readFontFileRpc,
   resizeSessionRpc,
   sessionOutputSub,
   sessionStatusSub,
   writeInputRpc,
+  type GhosttyRenderer,
   type GhosttySettings,
   type GhosttyTabState,
   type PtyBackend,
@@ -46,6 +48,7 @@ type ConnectionStatus =
   | "connecting"
   | "connected"
   | "exited"
+  | "ended"
   | "error";
 
 interface GridDimensions {
@@ -53,10 +56,93 @@ interface GridDimensions {
   readonly rows: number;
 }
 
-const hostFontBufferCache = new Map<
-  string,
-  Promise<readonly LocalFontBuffer[]>
->();
+interface RendererMountConfig {
+  readonly renderer: GhosttyRenderer;
+  readonly scrollbackMb: number;
+  readonly showResizeOverlay: boolean;
+}
+
+interface CachedFontEntry {
+  readonly data: Uint8Array;
+  readonly name: string;
+  readonly cachedAt: number;
+}
+
+const MAX_FONT_CACHE_BYTES = 32 * 1024 * 1024;
+const FONT_CACHE_TTL_MS = 5 * 60 * 1000;
+const MAX_CONSECUTIVE_RESYNC_ATTEMPTS = 5;
+const INPUT_ERROR_TOAST_COOLDOWN_MS = 3000;
+
+class BoundedFontCache {
+  private readonly entries = new Map<string, CachedFontEntry>();
+  private totalBytes = 0;
+
+  private evictKey(key: string): void {
+    const existing = this.entries.get(key);
+    if (!existing) {
+      return;
+    }
+    this.entries.delete(key);
+    this.totalBytes = Math.max(0, this.totalBytes - existing.data.byteLength);
+  }
+
+  private pruneExpired(now: number): void {
+    for (const [key, entry] of this.entries) {
+      if (now - entry.cachedAt > FONT_CACHE_TTL_MS) {
+        this.evictKey(key);
+      }
+    }
+  }
+
+  get(key: string): CachedFontEntry | null {
+    const entry = this.entries.get(key);
+    if (!entry) {
+      return null;
+    }
+    const now = Date.now();
+    if (now - entry.cachedAt > FONT_CACHE_TTL_MS) {
+      this.evictKey(key);
+      return null;
+    }
+    // Refresh LRU recency.
+    this.entries.delete(key);
+    this.entries.set(key, entry);
+    return entry;
+  }
+
+  set(key: string, data: Uint8Array, name: string): void {
+    if (data.byteLength === 0 || data.byteLength > MAX_FONT_CACHE_BYTES) {
+      return;
+    }
+    const now = Date.now();
+    this.pruneExpired(now);
+    this.evictKey(key);
+
+    while (
+      this.totalBytes + data.byteLength > MAX_FONT_CACHE_BYTES &&
+      this.entries.size > 0
+    ) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey === undefined) {
+        break;
+      }
+      this.evictKey(oldestKey);
+    }
+
+    if (this.totalBytes + data.byteLength > MAX_FONT_CACHE_BYTES) {
+      return;
+    }
+
+    this.entries.set(key, {
+      data: data.slice(),
+      name,
+      cachedAt: now,
+    });
+    this.totalBytes += data.byteLength;
+  }
+}
+
+const boundedFontCache = new BoundedFontCache();
 
 function clampInt(value: number, min: number, max: number): number {
   if (!Number.isFinite(value)) {
@@ -86,15 +172,24 @@ function shortenDirectoryPath(input: string): string {
   return `…/${segments.slice(-2).join("/")}`;
 }
 
-function formatGpuBackendName(raw: string): string {
+function formatGpuBackendName(
+  raw: string,
+  rendererError: string | null,
+): string {
+  if (rendererError !== null) {
+    return "Unavailable";
+  }
   const normalized = raw.trim().toLowerCase();
-  if (normalized.includes("webgpu")) {
+  if (normalized === "webgpu") {
     return "WebGPU";
   }
-  if (normalized.includes("webgl2") || normalized.includes("webgl")) {
+  if (normalized === "webgl2" || normalized === "webgl") {
     return "WebGL2";
   }
-  return "Ghostty";
+  if (normalized === "none") {
+    return "Unavailable";
+  }
+  return "Init…";
 }
 
 function getNextThemeOverride(currentOverride: string | null): string | null {
@@ -128,20 +223,26 @@ function resolveThemePillLabel(
 
 interface GhosttySessionSubscriberProps {
   readonly sessionId: string;
+  readonly fromOffset: number;
   readonly onOutput: (chunk: Uint8Array) => void;
   readonly onStatus: (event: SessionStatusEvent) => void;
-  readonly onSubscriptionError: (error: Error) => void;
+  readonly onOutputSubscriptionError: (error: Error) => void;
+  readonly onOutputSubscriptionClosed: () => void;
+  readonly onStatusSubscriptionError: (error: Error) => void;
 }
 
 function GhosttySessionSubscriber({
   sessionId,
+  fromOffset,
   onOutput,
   onStatus,
-  onSubscriptionError,
+  onOutputSubscriptionError,
+  onOutputSubscriptionClosed,
+  onStatusSubscriptionError,
 }: GhosttySessionSubscriberProps) {
   const outputInput = useMemo(
-    () => ({ sessionId, replay: true }),
-    [sessionId],
+    () => ({ sessionId, fromOffset }),
+    [sessionId, fromOffset],
   );
   const statusInput = useMemo(() => ({ sessionId }), [sessionId]);
 
@@ -150,15 +251,17 @@ function GhosttySessionSubscriber({
 
   useEffect(() => {
     if (outputState.status === "error") {
-      onSubscriptionError(outputState.error);
+      onOutputSubscriptionError(outputState.error);
+    } else if (outputState.status === "closed") {
+      onOutputSubscriptionClosed();
     }
-  }, [outputState, onSubscriptionError]);
+  }, [outputState, onOutputSubscriptionClosed, onOutputSubscriptionError]);
 
   useEffect(() => {
     if (statusState.status === "error") {
-      onSubscriptionError(statusState.error);
+      onStatusSubscriptionError(statusState.error);
     }
-  }, [statusState, onSubscriptionError]);
+  }, [statusState, onStatusSubscriptionError]);
 
   return null;
 }
@@ -253,6 +356,9 @@ export function GhosttyTerminalPanel({
   const tabStateRef = useRef<GhosttyTabState>(tabState);
   tabStateRef.current = tabState;
 
+  const effectiveSettingsRef = useRef<GhosttySettings>(effectiveSettings);
+  effectiveSettingsRef.current = effectiveSettings;
+
   const gridSizeRef = useRef<GridDimensions>({ cols: 120, rows: 36 });
   const lastSentSizeRef = useRef<{
     sessionId: string;
@@ -260,11 +366,34 @@ export function GhosttyTerminalPanel({
     rows: number;
   } | null>(null);
   const bootstrapAttemptRef = useRef<number>(0);
+  const fontRequestGenRef = useRef<number>(0);
+  const receivedOffsetRef = useRef<number>(0);
+  const replayTargetOffsetRef = useRef<number>(0);
+  const replayQuietTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
+  const resyncAttemptsRef = useRef<number>(0);
+  const lastRecoveryKeyRef = useRef<string | null>(null);
+  const isResyncingRef = useRef<boolean>(false);
+  const lastInputErrorToastAtRef = useRef<number>(0);
 
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [streamFromOffset, setStreamFromOffset] = useState<number>(0);
+  const [resubscribeNonce, setResubscribeNonce] = useState<number>(0);
+  const [rendererEpoch, setRendererEpoch] = useState<number>(0);
+  const [mountedRendererConfig, setMountedRendererConfig] =
+    useState<RendererMountConfig | null>(null);
+
   const [connectionStatus, setConnectionStatus] =
     useState<ConnectionStatus>("loading_fonts");
+  const connectionStatusRef = useRef<ConnectionStatus>(connectionStatus);
+  connectionStatusRef.current = connectionStatus;
+
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [rendererError, setRendererError] = useState<string | null>(null);
+  const [fontWarning, setFontWarning] = useState<boolean>(false);
+  const [isResyncing, setIsResyncing] = useState<boolean>(false);
+  const [isSwitchingSession, setIsSwitchingSession] = useState<boolean>(false);
   const [exitCode, setExitCode] = useState<number | null>(null);
   const [shellLabel, setShellLabel] = useState<string>("");
   const [cwdLabel, setCwdLabel] = useState<string>("");
@@ -281,79 +410,216 @@ export function GhosttyTerminalPanel({
     [],
   );
 
+  const clearReplayQuietTimer = useCallback(() => {
+    if (replayQuietTimerRef.current !== null) {
+      clearTimeout(replayQuietTimerRef.current);
+      replayQuietTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleReplaySuppressionRelease = useCallback(
+    (delayMs: number) => {
+      clearReplayQuietTimer();
+      replayQuietTimerRef.current = setTimeout(() => {
+        replayQuietTimerRef.current = null;
+        replayTargetOffsetRef.current = 0;
+        terminalRef.current?.setSuppressReplies(false);
+      }, delayMs);
+    },
+    [clearReplayQuietTimer],
+  );
+
   useEffect(() => {
     return () => {
       bootstrapAttemptRef.current += 1;
+      fontRequestGenRef.current += 1;
+      clearReplayQuietTimer();
     };
-  }, []);
+  }, [clearReplayQuietTimer]);
+
+  useEffect(() => {
+    if (settingsState.status === "loading" || !webSupported) {
+      return;
+    }
+    const snap = effectiveSettingsRef.current;
+    setMountedRendererConfig({
+      renderer: snap.renderer,
+      scrollbackMb: snap.scrollbackMb,
+      showResizeOverlay: snap.showResizeOverlay,
+    });
+  }, [rendererEpoch, settingsState.status, webSupported]);
 
   const fontReloadKey = `${host.id}\0${effectiveSettings.fontFamily.trim()}\0${effectiveSettings.customFontPath.trim()}`;
 
   const loadHostFonts = useCallback(async (): Promise<LocalFontBuffer[]> => {
+    const gen = ++fontRequestGenRef.current;
     const preferredFamily = effectiveSettings.fontFamily.trim();
-    const customFontPath = effectiveSettings.customFontPath.trim();
-    const cacheKey = `${host.id}\0${preferredFamily}\0${customFontPath}`;
 
-    let pending = hostFontBufferCache.get(cacheKey);
-    if (!pending) {
-      pending = (async () => {
-        const listed = await listFonts({
-          preferredFamily: preferredFamily || undefined,
-          customFontPath: customFontPath || undefined,
-        });
-        if (!listed.fonts.length) {
-          return [];
-        }
-        const results = await Promise.allSettled(
-          listed.fonts.map(async (descriptor) => {
-            const bytes = await readFontFile({ id: descriptor.id });
-            return {
-              data: bytes,
-              name: descriptor.name,
-            } satisfies LocalFontBuffer;
-          }),
-        );
-        const buffers: LocalFontBuffer[] = [];
-        for (const result of results) {
-          if (
-            result.status === "fulfilled" &&
-            result.value.data.byteLength > 0
-          ) {
-            buffers.push(result.value);
-          }
-        }
-        return buffers;
-      })();
-      hostFontBufferCache.set(cacheKey, pending);
-    }
+    const listed = await listFonts({
+      preferredFamily: preferredFamily || undefined,
+    }).catch(() => null);
 
-    try {
-      const cached = await pending;
-      if (cached.length === 0) {
-        hostFontBufferCache.delete(cacheKey);
-        return [];
-      }
-      return cached.map((entry) => ({
-        data: entry.data.slice(),
-        name: entry.name,
-      }));
-    } catch {
-      hostFontBufferCache.delete(cacheKey);
+    if (
+      !listed ||
+      gen !== fontRequestGenRef.current ||
+      listed.fonts.length === 0
+    ) {
       return [];
     }
-  }, [
-    effectiveSettings.customFontPath,
-    effectiveSettings.fontFamily,
-    host.id,
-    listFonts,
-    readFontFile,
-  ]);
+
+    const results = await Promise.allSettled(
+      listed.fonts.map(async (descriptor) => {
+        const cacheKey = `${host.id}\0${descriptor.id}\0${descriptor.revision}`;
+        const cached = boundedFontCache.get(cacheKey);
+        if (cached) {
+          return {
+            data: cached.data.slice(),
+            name: descriptor.name,
+          } satisfies LocalFontBuffer;
+        }
+
+        const bytes = await readFontFile({
+          id: descriptor.id,
+          revision: descriptor.revision,
+        });
+        if (bytes.byteLength === 0) {
+          return null;
+        }
+        boundedFontCache.set(cacheKey, bytes, descriptor.name);
+        return {
+          data: bytes.slice(),
+          name: descriptor.name,
+        } satisfies LocalFontBuffer;
+      }),
+    );
+
+    if (gen !== fontRequestGenRef.current) {
+      return [];
+    }
+
+    const buffers: LocalFontBuffer[] = [];
+    for (const result of results) {
+      if (
+        result.status === "fulfilled" &&
+        result.value !== null &&
+        result.value.data.byteLength > 0
+      ) {
+        buffers.push(result.value);
+      }
+    }
+    return buffers;
+  }, [effectiveSettings.fontFamily, host.id, listFonts, readFontFile]);
+
+  const reportInputFailure = useCallback(
+    (message: string) => {
+      const now = Date.now();
+      if (now - lastInputErrorToastAtRef.current < INPUT_ERROR_TOAST_COOLDOWN_MS) {
+        return;
+      }
+      lastInputErrorToastAtRef.current = now;
+      toast.error(t("status.inputFailed", { message }));
+    },
+    [t, toast],
+  );
+
+  const triggerStreamRecovery = useCallback(
+    (rawErrorMessage: string): boolean => {
+      const recovery = parseStreamRecoveryError(rawErrorMessage);
+      const sessionId = activeSessionIdRef.current;
+      if (!recovery || !sessionId) {
+        return false;
+      }
+
+      const recoveryKey = `${sessionId}:${recovery.kind}:${recovery.nextOffset}`;
+      if (lastRecoveryKeyRef.current === recoveryKey) {
+        return true;
+      }
+
+      if (resyncAttemptsRef.current >= MAX_CONSECUTIVE_RESYNC_ATTEMPTS) {
+        return false;
+      }
+
+      lastRecoveryKeyRef.current = recoveryKey;
+      resyncAttemptsRef.current += 1;
+      isResyncingRef.current = true;
+      setIsResyncing(true);
+
+      terminalRef.current?.resetForReplay();
+      receivedOffsetRef.current = recovery.nextOffset;
+      replayTargetOffsetRef.current = 0;
+      scheduleReplaySuppressionRelease(
+        recovery.kind === "offset_gap" ? 500 : 250,
+      );
+
+      setStreamFromOffset(recovery.nextOffset);
+      setResubscribeNonce((n) => n + 1);
+      return true;
+    },
+    [scheduleReplaySuppressionRelease],
+  );
+
+  const reattachActiveSessionAfterReload = useCallback(
+    async (sessionId: string, size: GridDimensions) => {
+      const attempt = ++bootstrapAttemptRef.current;
+      const cols = clampInt(size.cols, 10, 500);
+      const rows = clampInt(size.rows, 4, 200);
+      gridSizeRef.current = { cols, rows };
+      setGridSize({ cols, rows });
+
+      try {
+        const info = await getSession({ sessionId });
+        if (
+          attempt !== bootstrapAttemptRef.current ||
+          activeSessionIdRef.current !== sessionId
+        ) {
+          return;
+        }
+        const startOffset = info.replayStartOffset ?? 0;
+        const headOffset = info.streamOffset ?? startOffset;
+
+        lastRecoveryKeyRef.current = null;
+        resyncAttemptsRef.current = 0;
+        receivedOffsetRef.current = startOffset;
+        replayTargetOffsetRef.current = headOffset;
+
+        if (headOffset > startOffset) {
+          terminalRef.current?.resetForReplay();
+          scheduleReplaySuppressionRelease(600);
+        } else {
+          terminalRef.current?.resetDecoder();
+        }
+
+        if (info.exists && info.alive) {
+          terminalRef.current?.notifyConnected(info.shell ?? "shell");
+          if (info.cols !== cols || info.rows !== rows) {
+            lastSentSizeRef.current = { sessionId, cols, rows };
+            void resizeSession({ sessionId, cols, rows }).catch(() => undefined);
+          }
+        }
+
+        setStreamFromOffset(startOffset);
+        setResubscribeNonce((n) => n + 1);
+      } catch {
+        if (
+          attempt !== bootstrapAttemptRef.current ||
+          activeSessionIdRef.current !== sessionId
+        ) {
+          return;
+        }
+        // Fall back to offset 0; server ERR_OFFSET_GAP recovers cleanly if ring buffer wrapped.
+        lastRecoveryKeyRef.current = null;
+        receivedOffsetRef.current = 0;
+        terminalRef.current?.resetForReplay();
+        scheduleReplaySuppressionRelease(600);
+        setStreamFromOffset(0);
+        setResubscribeNonce((n) => n + 1);
+      }
+    },
+    [getSession, resizeSession, scheduleReplaySuppressionRelease],
+  );
 
   const bootstrapSession = useCallback(
-    async (
-      initialSize: GridDimensions,
-      options?: { forceNew?: boolean; tmuxSession?: string },
-    ) => {
+    async (initialSize: GridDimensions) => {
       const attempt = ++bootstrapAttemptRef.current;
       const cols = clampInt(initialSize.cols, 10, 500);
       const rows = clampInt(initialSize.rows, 4, 200);
@@ -362,22 +628,36 @@ export function GhosttyTerminalPanel({
       setConnectionStatus("connecting");
       setExitCode(null);
       setStatusMessage(null);
+      isResyncingRef.current = false;
+      setIsResyncing(false);
 
       try {
         const savedSessionId = tabStateRef.current.sessionId;
-        if (
-          !options?.forceNew &&
-          !options?.tmuxSession &&
-          savedSessionId &&
-          savedSessionId.length > 0
-        ) {
+        if (savedSessionId && savedSessionId.length > 0) {
           try {
             const existing = await getSession({ sessionId: savedSessionId });
             if (attempt !== bootstrapAttemptRef.current) {
               return;
             }
             if (existing.exists && existing.alive) {
+              const startOffset = existing.replayStartOffset ?? 0;
+              const headOffset = existing.streamOffset ?? startOffset;
+
               activeSessionIdRef.current = savedSessionId;
+              receivedOffsetRef.current = startOffset;
+              replayTargetOffsetRef.current = headOffset;
+              resyncAttemptsRef.current = 0;
+              lastRecoveryKeyRef.current = null;
+
+              if (headOffset > startOffset) {
+                terminalRef.current?.resetForReplay();
+                scheduleReplaySuppressionRelease(600);
+              } else {
+                terminalRef.current?.resetDecoder();
+              }
+
+              setStreamFromOffset(startOffset);
+              setResubscribeNonce((n) => n + 1);
               setActiveSessionId(savedSessionId);
               setConnectionStatus("connected");
               setShellLabel(
@@ -411,9 +691,6 @@ export function GhosttyTerminalPanel({
           workspaceId,
           cols,
           rows,
-          ...(options?.tmuxSession
-            ? { tmuxSession: options.tmuxSession }
-            : {}),
         });
 
         if (attempt !== bootstrapAttemptRef.current) {
@@ -429,6 +706,16 @@ export function GhosttyTerminalPanel({
           cols,
           rows,
         };
+        receivedOffsetRef.current = created.streamOffset;
+        replayTargetOffsetRef.current = created.streamOffset;
+        resyncAttemptsRef.current = 0;
+        lastRecoveryKeyRef.current = null;
+
+        terminalRef.current?.setSuppressReplies(false);
+        terminalRef.current?.resetDecoder();
+
+        setStreamFromOffset(created.streamOffset);
+        setResubscribeNonce((n) => n + 1);
         setActiveSessionId(created.sessionId);
         setConnectionStatus("connected");
         setShellLabel(basenameFromPath(created.shell));
@@ -441,13 +728,6 @@ export function GhosttyTerminalPanel({
         });
         terminalRef.current?.notifyConnected(created.shell);
         terminalRef.current?.focus();
-
-        if (options?.tmuxSession) {
-          toast.show(
-            t("status.tmuxAttached", { name: options.tmuxSession }),
-            { variant: "success" },
-          );
-        }
       } catch (err) {
         if (attempt !== bootstrapAttemptRef.current) {
           return;
@@ -465,33 +745,55 @@ export function GhosttyTerminalPanel({
       createSession,
       getSession,
       resizeSession,
+      scheduleReplaySuppressionRelease,
       setTabState,
-      t,
       tab,
-      toast,
       workspaceId,
     ],
   );
 
   const handleTerminalConnect = useCallback(
     (info: TerminalConnectInfo) => {
+      if (connectionStatusRef.current === "ended") {
+        gridSizeRef.current = {
+          cols: clampInt(info.cols, 10, 500),
+          rows: clampInt(info.rows, 4, 200),
+        };
+        setGridSize(gridSizeRef.current);
+        return;
+      }
+
+      const existingActiveId = activeSessionIdRef.current;
+      if (existingActiveId) {
+        void reattachActiveSessionAfterReload(existingActiveId, info);
+        return;
+      }
+
       void bootstrapSession(info);
     },
-    [bootstrapSession],
+    [bootstrapSession, reattachActiveSessionAfterReload],
   );
 
   const handleSendInput = useCallback(
-    (data: string) => {
+    (data: string): boolean => {
       const sessionId = activeSessionIdRef.current;
       if (!sessionId || !data) {
-        return;
+        return false;
       }
-      void writeInput({ sessionId, data }).catch((err) => {
-        const message = err instanceof Error ? err.message : String(err);
-        setStatusMessage(message);
-      });
+      void writeInput({ sessionId, data }).then(
+        (result) => {
+          if (!result.ok) {
+            reportInputFailure(result.error ?? "Input rejected");
+          }
+        },
+        (err) => {
+          const message = err instanceof Error ? err.message : String(err);
+          reportInputFailure(message);
+        },
+      );
+      return true;
     },
-    [writeInput],
+    [reportInputFailure, writeInput],
   );
 
   const handleResize = useCallback(
@@ -528,9 +830,28 @@ export function GhosttyTerminalPanel({
     [resizeSession],
   );
 
-  const handleOutputChunk = useCallback((chunk: Uint8Array) => {
-    terminalRef.current?.feedOutput(chunk);
-  }, []);
+  const handleOutputChunk = useCallback(
+    (chunk: Uint8Array) => {
+      receivedOffsetRef.current += chunk.byteLength;
+      resyncAttemptsRef.current = 0;
+      lastRecoveryKeyRef.current = null;
+
+      if (isResyncingRef.current) {
+        isResyncingRef.current = false;
+        setIsResyncing(false);
+      }
+
+      terminalRef.current?.feedOutput(chunk);
+
+      if (
+        replayTargetOffsetRef.current > 0 &&
+        receivedOffsetRef.current >= replayTargetOffsetRef.current
+      ) {
+        scheduleReplaySuppressionRelease(80);
+      }
+    },
+    [scheduleReplaySuppressionRelease],
+  );
 
   const handleStatusEvent = useCallback(
     (event: SessionStatusEvent) => {
@@ -547,6 +868,10 @@ export function GhosttyTerminalPanel({
       }
 
       if (event.type === "exit") {
+        clearReplayQuietTimer();
+        terminalRef.current?.setSuppressReplies(false);
+        isResyncingRef.current = false;
+        setIsResyncing(false);
         setConnectionStatus("exited");
         setExitCode(event.exitCode);
         tab.setModified(false);
@@ -554,55 +879,257 @@ export function GhosttyTerminalPanel({
         return;
       }
 
+      if (triggerStreamRecovery(event.message)) {
+        return;
+      }
+
+      isResyncingRef.current = false;
+      setIsResyncing(false);
       setConnectionStatus("error");
       setStatusMessage(event.message);
       terminalRef.current?.notifyError(event.message);
     },
-    [tab],
+    [clearReplayQuietTimer, tab, triggerStreamRecovery],
   );
 
-  const handleSubscriptionError = useCallback((error: Error) => {
-    setConnectionStatus("error");
-    setStatusMessage(error.message);
-    terminalRef.current?.notifyError(error.message);
+  const handleOutputSubscriptionError = useCallback(
+    (error: Error) => {
+      if (triggerStreamRecovery(error.message)) {
+        return;
+      }
+      isResyncingRef.current = false;
+      setIsResyncing(false);
+      setConnectionStatus("error");
+      setStatusMessage(error.message);
+      terminalRef.current?.notifyError(error.message);
+    },
+    [triggerStreamRecovery],
+  );
+
+  const handleOutputSubscriptionClosed = useCallback(() => {
+    const sessionId = activeSessionIdRef.current;
+    if (!sessionId || connectionStatusRef.current !== "connected") {
+      return;
+    }
+
+    void getSession({ sessionId })
+      .then((info) => {
+        if (
+          activeSessionIdRef.current !== sessionId ||
+          connectionStatusRef.current !== "connected"
+        ) {
+          return;
+        }
+        if (info.exists && info.alive) {
+          // Resume seamlessly at the exact last received byte offset without duplicating history.
+          setStreamFromOffset(receivedOffsetRef.current);
+          setResubscribeNonce((n) => n + 1);
+          return;
+        }
+        if (info.exists && !info.alive) {
+          clearReplayQuietTimer();
+          terminalRef.current?.setSuppressReplies(false);
+          isResyncingRef.current = false;
+          setIsResyncing(false);
+          setConnectionStatus("exited");
+          setExitCode(info.exitCode ?? 0);
+          tab.setModified(false);
+          terminalRef.current?.notifyExit(info.exitCode ?? 0);
+        }
+      })
+      .catch(() => undefined);
+  }, [clearReplayQuietTimer, getSession, tab]);
+
+  const handleStatusSubscriptionError = useCallback(
+    (error: Error) => {
+      if (triggerStreamRecovery(error.message)) {
+        return;
+      }
+      setConnectionStatus("error");
+      setStatusMessage(error.message);
+      terminalRef.current?.notifyError(error.message);
+    },
+    [triggerStreamRecovery],
+  );
+
+  const handleBackendChange = useCallback((backend: string) => {
+    setGpuBackend(backend);
+    const normalized = backend.trim().toLowerCase();
+    if (
+      normalized === "webgpu" ||
+      normalized === "webgl2" ||
+      normalized === "webgl"
+    ) {
+      setRendererError(null);
+    }
+  }, []);
+
+  const handleRendererError = useCallback((backend: string) => {
+    setRendererError(backend.trim() || "none");
   }, []);
 
   const handleFontsLoadingChange = useCallback((loading: boolean) => {
     setFontsLoading(loading);
     if (loading) {
       setConnectionStatus((prev) =>
-        prev === "connected" ? prev : "loading_fonts",
+        prev === "connected" || prev === "ended" ? prev : "loading_fonts",
       );
     }
   }, []);
 
-  const handleRestartSession = useCallback(
-    (tmuxSession?: string) => {
-      const previousSessionId = activeSessionIdRef.current;
-      activeSessionIdRef.current = null;
-      lastSentSizeRef.current = null;
-      setActiveSessionId(null);
-      setTmuxBarOpen(false);
-      terminalRef.current?.resetDecoder();
-      terminalRef.current?.clearScreen();
-
-      if (previousSessionId) {
-        void closeSession({ sessionId: previousSessionId }).catch(
-          () => undefined,
-        );
+  /**
+   * H2: Atomic session handover. Spawns the replacement session first (passing
+   * replaceSessionId so capacity is reserved) and ONLY switches/closes the old
+   * session after creation succeeds; failures keep the live shell untouched.
+   */
+  const handleAtomicSwitchSession = useCallback(
+    async (tmuxTarget?: { readonly id: string; readonly name: string }) => {
+      if (isSwitchingSession) {
+        return;
       }
 
-      void bootstrapSession(gridSizeRef.current, {
-        forceNew: true,
-        tmuxSession,
-      });
+      const previousSessionId = activeSessionIdRef.current;
+      const attempt = ++bootstrapAttemptRef.current;
+      const cols = clampInt(gridSizeRef.current.cols, 10, 500);
+      const rows = clampInt(gridSizeRef.current.rows, 4, 200);
 
-      if (!tmuxSession) {
-        toast.show(t("status.restarted"), { variant: "info" });
+      setIsSwitchingSession(true);
+      try {
+        const created = await createSession({
+          workspaceId,
+          cols,
+          rows,
+          ...(previousSessionId
+            ? { replaceSessionId: previousSessionId }
+            : {}),
+          ...(tmuxTarget ? { tmuxAttachTarget: tmuxTarget.id } : {}),
+        });
+
+        if (attempt !== bootstrapAttemptRef.current) {
+          void closeSession({ sessionId: created.sessionId }).catch(
+            () => undefined,
+          );
+          return;
+        }
+
+        clearReplayQuietTimer();
+        terminalRef.current?.setSuppressReplies(false);
+        terminalRef.current?.resetDecoder();
+        terminalRef.current?.clearScreen();
+
+        activeSessionIdRef.current = created.sessionId;
+        lastSentSizeRef.current = {
+          sessionId: created.sessionId,
+          cols,
+          rows,
+        };
+        receivedOffsetRef.current = created.streamOffset;
+        replayTargetOffsetRef.current = created.streamOffset;
+        resyncAttemptsRef.current = 0;
+        lastRecoveryKeyRef.current = null;
+        isResyncingRef.current = false;
+
+        setIsResyncing(false);
+        setTmuxBarOpen(false);
+        setExitCode(null);
+        setStatusMessage(null);
+        setStreamFromOffset(created.streamOffset);
+        setResubscribeNonce((n) => n + 1);
+        setActiveSessionId(created.sessionId);
+        setConnectionStatus("connected");
+        setShellLabel(basenameFromPath(created.shell));
+        setCwdLabel(created.cwd);
+        setPtyBackend(created.backend);
+        tab.setModified(false);
+        setTabState({
+          ...tabStateRef.current,
+          sessionId: created.sessionId,
+        });
+        terminalRef.current?.notifyConnected(created.shell);
+        terminalRef.current?.focus();
+
+        if (previousSessionId && previousSessionId !== created.sessionId) {
+          void closeSession({ sessionId: previousSessionId }).catch(
+            () => undefined,
+          );
+        }
+
+        if (tmuxTarget) {
+          toast.show(
+            t("status.tmuxAttached", { name: tmuxTarget.name }),
+            { variant: "success" },
+          );
+        } else {
+          toast.show(t("status.restarted"), { variant: "info" });
+        }
+      } catch (err) {
+        if (attempt !== bootstrapAttemptRef.current) {
+          return;
+        }
+        const message = err instanceof Error ? err.message : String(err);
+        toast.error(t("status.switchFailed", { message }));
+      } finally {
+        setIsSwitchingSession(false);
       }
     },
-    [bootstrapSession, closeSession, t, toast],
+    [
+      clearReplayQuietTimer,
+      closeSession,
+      createSession,
+      isSwitchingSession,
+      setTabState,
+      t,
+      tab,
+      toast,
+      workspaceId,
+    ],
   );
+
+  /**
+   * H3: Explicit End Session. Closes the daemon PTY, clears persisted tab state,
+   * disconnects subscriptions, and stays in an explicit ended state until the
+   * user starts a new session.
+   */
+  const handleEndSession = useCallback(() => {
+    bootstrapAttemptRef.current += 1;
+    clearReplayQuietTimer();
+
+    const sessionIdToClose = activeSessionIdRef.current;
+    activeSessionIdRef.current = null;
+    lastSentSizeRef.current = null;
+    receivedOffsetRef.current = 0;
+    replayTargetOffsetRef.current = 0;
+    resyncAttemptsRef.current = 0;
+    lastRecoveryKeyRef.current = null;
+    isResyncingRef.current = false;
+
+    setIsResyncing(false);
+    setTmuxBarOpen(false);
+    setActiveSessionId(null);
+    setExitCode(null);
+    setStatusMessage(null);
+    setConnectionStatus("ended");
+    tab.setModified(false);
+    setTabState({
+      ...tabStateRef.current,
+      sessionId: null,
+    });
+    terminalRef.current?.setSuppressReplies(false);
+    terminalRef.current?.notifyDisconnected();
+
+    if (sessionIdToClose) {
+      void closeSession({ sessionId: sessionIdToClose }).catch(() => undefined);
+    }
+
+    toast.show(t("status.sessionEnded"), { variant: "info" });
+  }, [clearReplayQuietTimer, closeSession, setTabState, t, tab, toast]);
+
+  const handleReloadRenderer = useCallback(() => {
+    clearReplayQuietTimer();
+    setRendererError(null);
+    setGpuBackend("");
+    setRendererEpoch((n) => n + 1);
+  }, [clearReplayQuietTimer]);
 
   const handleCycleTheme = useCallback(() => {
     const nextOverride = getNextThemeOverride(tabStateRef.current.themeOverride);
@@ -755,14 +1282,23 @@ export function GhosttyTerminalPanel({
     );
   }
 
-  const statusDotColor =
-    connectionStatus === "connected"
-      ? theme.colors.statusSuccess
-      : connectionStatus === "error"
-        ? theme.colors.statusDanger
-        : theme.colors.statusWarning;
+  const rendererSettingsDiverged =
+    mountedRendererConfig !== null &&
+    (mountedRendererConfig.renderer !== effectiveSettings.renderer ||
+      mountedRendererConfig.scrollbackMb !== effectiveSettings.scrollbackMb ||
+      mountedRendererConfig.showResizeOverlay !==
+        effectiveSettings.showResizeOverlay);
 
-  const backendBadgeLabel = `${formatGpuBackendName(gpuBackend)} · libghostty-vt`;
+  const statusDotColor =
+    rendererError !== null || connectionStatus === "error"
+      ? theme.colors.statusDanger
+      : connectionStatus === "connected" && !isResyncing
+        ? theme.colors.statusSuccess
+        : connectionStatus === "ended"
+          ? theme.colors.foregroundMuted
+          : theme.colors.statusWarning;
+
+  const backendBadgeLabel = `${formatGpuBackendName(gpuBackend, rendererError)} · libghostty-vt`;
   const resolvedCwd = cwdLabel || workspace?.directory || "";
   const contextMetaParts: string[] = [];
   if (shellLabel) {
@@ -774,11 +1310,15 @@ export function GhosttyTerminalPanel({
   if (ptyBackend === "python-pty") {
     contextMetaParts.push("python-pty");
   }
-  const contextMetaText = fontsLoading
-    ? t("status.loadingFonts")
-    : connectionStatus === "connecting"
-      ? t("status.connecting")
-      : contextMetaParts.join(" · ");
+  const contextMetaText = isResyncing
+    ? t("status.resyncing")
+    : fontsLoading
+      ? t("status.loadingFonts")
+      : connectionStatus === "connecting"
+        ? t("status.connecting")
+        : connectionStatus === "ended"
+          ? t("status.sessionEnded")
+          : contextMetaParts.join(" · ");
 
   const activeThemeLabel = resolveThemePillLabel(
     effectiveSettings,
@@ -789,11 +1329,14 @@ export function GhosttyTerminalPanel({
     <View style={[styles.root, { backgroundColor: theme.colors.surface0 }]}>
       {activeSessionId ? (
         <GhosttySessionSubscriber
-          key={activeSessionId}
+          key={`${activeSessionId}:${resubscribeNonce}`}
           sessionId={activeSessionId}
+          fromOffset={streamFromOffset}
           onOutput={handleOutputChunk}
           onStatus={handleStatusEvent}
-          onSubscriptionError={handleSubscriptionError}
+          onOutputSubscriptionError={handleOutputSubscriptionError}
+          onOutputSubscriptionClosed={handleOutputSubscriptionClosed}
+          onStatusSubscriptionError={handleStatusSubscriptionError}
         />
       ) : null}
 
@@ -815,20 +1358,32 @@ export function GhosttyTerminalPanel({
               styles.backendBadge,
               {
                 backgroundColor: theme.colors.surface2,
-                borderColor: theme.colors.border,
+                borderColor:
+                  rendererError !== null
+                    ? theme.colors.statusDanger
+                    : theme.colors.border,
               },
             ]}
           >
             <Icon
               icon={GHOSTTY_PLUGIN_ICON}
               size={12}
-              color={theme.colors.accent}
+              color={
+                rendererError !== null
+                  ? theme.colors.statusDanger
+                  : theme.colors.accent
+              }
             />
             <Text
               numberOfLines={1}
               style={[
                 styles.backendBadgeText,
-                { color: theme.colors.foreground },
+                {
+                  color:
+                    rendererError !== null
+                      ? theme.colors.statusDanger
+                      : theme.colors.foreground,
+                },
               ]}
             >
               {backendBadgeLabel}
@@ -901,10 +1456,29 @@ export function GhosttyTerminalPanel({
           </Pressable>
 
           <ToolbarButton
+            label={t("toolbar.reinitRenderer")}
+            iconName="RefreshCw"
+            compact={layout.compact}
+            borderColor={
+              rendererSettingsDiverged || rendererError !== null
+                ? theme.colors.accent
+                : theme.colors.border
+            }
+            backgroundColor={theme.colors.surface2}
+            activeBackgroundColor={theme.colors.surface0}
+            textColor={
+              rendererSettingsDiverged || rendererError !== null
+                ? theme.colors.accent
+                : theme.colors.foreground
+            }
+            onPress={handleReloadRenderer}
+          />
+
+          <ToolbarButton
             label={t("toolbar.tmux")}
             iconName="Layers"
             compact={layout.compact}
-            disabled={tmuxLoading}
+            disabled={tmuxLoading || isSwitchingSession}
             borderColor={tmuxBarOpen ? theme.colors.accent : theme.colors.border}
             backgroundColor={theme.colors.surface2}
             activeBackgroundColor={theme.colors.surface0}
@@ -953,11 +1527,26 @@ export function GhosttyTerminalPanel({
             label={t("toolbar.restart")}
             iconName="RotateCw"
             compact={layout.compact}
+            disabled={isSwitchingSession}
             borderColor={theme.colors.border}
             backgroundColor={theme.colors.surface2}
             activeBackgroundColor={theme.colors.surface0}
             textColor={theme.colors.foreground}
-            onPress={() => handleRestartSession()}
+            onPress={() => {
+              void handleAtomicSwitchSession();
+            }}
+          />
+
+          <ToolbarButton
+            label={t("toolbar.endSession")}
+            iconName="Power"
+            compact={layout.compact}
+            disabled={!activeSessionId || isSwitchingSession}
+            borderColor={theme.colors.border}
+            backgroundColor={theme.colors.surface2}
+            activeBackgroundColor={theme.colors.surface0}
+            textColor={theme.colors.foreground}
+            onPress={handleEndSession}
           />
         </View>
       </View>
@@ -975,9 +1564,15 @@ export function GhosttyTerminalPanel({
           <View style={styles.tmuxChipsWrap}>
             {tmuxSessions.map((session) => (
               <Pressable
-                key={session.name}
+                key={session.id}
                 accessibilityRole="button"
-                onPress={() => handleRestartSession(session.name)}
+                disabled={isSwitchingSession}
+                onPress={() => {
+                  void handleAtomicSwitchSession({
+                    id: session.id,
+                    name: session.name,
+                  });
+                }}
                 style={({ pressed }) => [
                   styles.tmuxChip,
                   {
@@ -987,6 +1582,7 @@ export function GhosttyTerminalPanel({
                     borderColor: session.attached
                       ? theme.colors.accent
                       : theme.colors.border,
+                    opacity: isSwitchingSession ? 0.5 : 1,
                   },
                 ]}
               >
@@ -1001,6 +1597,70 @@ export function GhosttyTerminalPanel({
               </Pressable>
             ))}
           </View>
+        </View>
+      ) : null}
+
+      {rendererError !== null ? (
+        <View
+          style={[
+            styles.statusBanner,
+            {
+              backgroundColor: theme.colors.surface1,
+              borderBottomColor: theme.colors.statusDanger,
+            },
+          ]}
+        >
+          <Text
+            numberOfLines={2}
+            style={[
+              styles.statusBannerText,
+              { color: theme.colors.statusDanger },
+            ]}
+          >
+            {t("status.rendererUnavailable", { backend: rendererError })}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            onPress={handleReloadRenderer}
+            style={({ pressed }) => [
+              styles.bannerActionButton,
+              {
+                backgroundColor: theme.colors.accent,
+                opacity: pressed ? 0.85 : 1,
+              },
+            ]}
+          >
+            <Text
+              style={[
+                styles.bannerActionText,
+                { color: theme.colors.accentForeground },
+              ]}
+            >
+              {t("toolbar.reinitRenderer")}
+            </Text>
+          </Pressable>
+        </View>
+      ) : null}
+
+      {fontWarning ? (
+        <View
+          style={[
+            styles.statusBanner,
+            {
+              backgroundColor: theme.colors.surface1,
+              borderBottomColor: theme.colors.statusWarning,
+            },
+          ]}
+        >
+          <Text
+            numberOfLines={2}
+            style={[
+              styles.statusBannerText,
+              { color: theme.colors.statusWarning },
+            ]}
+          >
+            {t("status.fontMissing")}
+          </Text>
         </View>
       ) : null}
 
@@ -1025,12 +1685,60 @@ export function GhosttyTerminalPanel({
           </Text>
           <Pressable
             accessibilityRole="button"
-            onPress={() => handleRestartSession()}
+            disabled={isSwitchingSession}
+            onPress={() => {
+              void handleAtomicSwitchSession();
+            }}
             style={({ pressed }) => [
               styles.bannerActionButton,
               {
                 backgroundColor: theme.colors.accent,
-                opacity: pressed ? 0.85 : 1,
+                opacity: isSwitchingSession ? 0.5 : pressed ? 0.85 : 1,
+              },
+            ]}
+          >
+            <Text
+              style={[
+                styles.bannerActionText,
+                { color: theme.colors.accentForeground },
+              ]}
+            >
+              {t("toolbar.restart")}
+            </Text>
+          </Pressable>
+        </View>
+      ) : null}
+
+      {connectionStatus === "ended" ? (
+        <View
+          style={[
+            styles.statusBanner,
+            {
+              backgroundColor: theme.colors.surface1,
+              borderBottomColor: theme.colors.border,
+            },
+          ]}
+        >
+          <Text
+            numberOfLines={1}
+            style={[
+              styles.statusBannerText,
+              { color: theme.colors.foregroundMuted },
+            ]}
+          >
+            {t("status.sessionEnded")}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            disabled={isSwitchingSession}
+            onPress={() => {
+              void handleAtomicSwitchSession();
+            }}
+            style={({ pressed }) => [
+              styles.bannerActionButton,
+              {
+                backgroundColor: theme.colors.accent,
+                opacity: isSwitchingSession ? 0.5 : pressed ? 0.85 : 1,
               },
             ]}
           >
@@ -1067,12 +1775,15 @@ export function GhosttyTerminalPanel({
           </Text>
           <Pressable
             accessibilityRole="button"
-            onPress={() => handleRestartSession()}
+            disabled={isSwitchingSession}
+            onPress={() => {
+              void handleAtomicSwitchSession();
+            }}
             style={({ pressed }) => [
               styles.bannerActionButton,
               {
                 backgroundColor: theme.colors.accent,
-                opacity: pressed ? 0.85 : 1,
+                opacity: isSwitchingSession ? 0.5 : pressed ? 0.85 : 1,
               },
             ]}
           >
@@ -1095,6 +1806,7 @@ export function GhosttyTerminalPanel({
         ]}
       >
         <GhosttyWebTerminalCanvas
+          key={rendererEpoch}
           ref={terminalRef}
           settings={effectiveSettings}
           paseoThemeColors={theme.colors}
@@ -1104,7 +1816,9 @@ export function GhosttyTerminalPanel({
           onConnect={handleTerminalConnect}
           onSendInput={handleSendInput}
           onResize={handleResize}
-          onBackendChange={setGpuBackend}
+          onBackendChange={handleBackendChange}
+          onRendererError={handleRendererError}
+          onFontWarning={setFontWarning}
           onFontsLoadingChange={handleFontsLoadingChange}
         />
       </View>

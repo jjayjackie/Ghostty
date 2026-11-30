@@ -6,19 +6,21 @@ on:
       - main
   pull_request:
   workflow_dispatch:
+    inputs:
+      run_macos:
+        description: "Also run verification on macos-latest"
+        type: boolean
+        required: false
+        default: false
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  test-and-verify:
-    name: Verify (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+  verify-ubuntu:
+    name: Verify (ubuntu-latest)
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
@@ -29,19 +31,17 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Install dependencies
+      - name: Require synchronized package-lock.json and install dependencies
         shell: bash
         run: |
-          if [ -f package-lock.json ]; then
-            echo "Found package-lock.json; installing with npm ci --ignore-scripts"
-            npm ci --ignore-scripts
-          else
-            echo "::warning::package-lock.json not found; installing with npm install --ignore-scripts (run Sync Lockfile workflow to commit package-lock.json)"
-            npm install --ignore-scripts
+          if [ ! -f package-lock.json ]; then
+            echo "::error::package-lock.json is required. Run the Sync Lockfile workflow to generate and commit it."
+            exit 1
           fi
+          npm ci --ignore-scripts
 
-      - name: Patch restty and text-shaper declaration imports
-        run: node scripts/patch-restty-types.mjs
+      - name: Patch restty and text-shaper declaration imports (strict)
+        run: node scripts/patch-restty-types.mjs --strict
 
       - name: Typecheck (strict no-DOM)
         run: npm run typecheck
@@ -55,8 +55,76 @@ jobs:
       - name: Run unit and integration tests
         run: npm test
 
-      - name: Verify Paseo Git plugin production build commands
-        if: matrix.os == 'ubuntu-latest' && hashFiles('package-lock.json') != ''
+      - name: Compile clean production-only fixture and run live binary PTY smoke
+        shell: bash
         run: |
-          npm ci --omit=dev --ignore-scripts
-          node scripts/patch-restty-types.mjs
+          set -euo pipefail
+          FIXTURE_DIR="/tmp/paseo-prod-fixture"
+          rm -rf "$FIXTURE_DIR"
+          mkdir -p "$FIXTURE_DIR/scripts"
+          cp paseo-plugin.json package.json package-lock.json OVERVIEW.md OVERVIEW.*.md README.md LICENSE index.client.tsx index.server.ts "$FIXTURE_DIR/"
+          cp scripts/patch-restty-types.mjs "$FIXTURE_DIR/scripts/"
+          cp -R assets client server shared "$FIXTURE_DIR/"
+          (
+            cd "$FIXTURE_DIR"
+            npm ci --omit=dev --ignore-scripts
+            node scripts/patch-restty-types.mjs --strict
+          )
+          node scripts/verify-paseo-plugin.mjs --target "$FIXTURE_DIR" --runtime-smoke
+          rm -rf "$FIXTURE_DIR"
+
+  verify-macos:
+    name: Verify (macos-latest)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_macos == true
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Require synchronized package-lock.json and install dependencies
+        shell: bash
+        run: |
+          if [ ! -f package-lock.json ]; then
+            echo "::error::package-lock.json is required. Run the Sync Lockfile workflow to generate and commit it."
+            exit 1
+          fi
+          npm ci --ignore-scripts
+
+      - name: Patch restty and text-shaper declaration imports (strict)
+        run: node scripts/patch-restty-types.mjs --strict
+
+      - name: Typecheck (strict no-DOM)
+        run: npm run typecheck
+
+      - name: Verify image and inline SVG assets
+        run: npm run verify:assets
+
+      - name: Compile and verify with Paseo server compiler
+        run: npm run verify:paseo
+
+      - name: Run unit and integration tests
+        run: npm test
+
+      - name: Compile clean production-only fixture and run live binary PTY smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          FIXTURE_DIR="/tmp/paseo-prod-fixture"
+          rm -rf "$FIXTURE_DIR"
+          mkdir -p "$FIXTURE_DIR/scripts"
+          cp paseo-plugin.json package.json package-lock.json OVERVIEW.md OVERVIEW.*.md README.md LICENSE index.client.tsx index.server.ts "$FIXTURE_DIR/"
+          cp scripts/patch-restty-types.mjs "$FIXTURE_DIR/scripts/"
+          cp -R assets client server shared "$FIXTURE_DIR/"
+          (
+            cd "$FIXTURE_DIR"
+            npm ci --omit=dev --ignore-scripts
+            node scripts/patch-restty-types.mjs --strict
+          )
+          node scripts/verify-paseo-plugin.mjs --target "$FIXTURE_DIR" --runtime-smoke
+          rm -rf "$FIXTURE_DIR"

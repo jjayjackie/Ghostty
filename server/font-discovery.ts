@@ -1,16 +1,22 @@
 import crypto from "node:crypto";
-import fs from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import fs, { type FileHandle } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { FontDescriptor, FontKind } from "../shared/contracts";
 
 export const ALLOWED_FONT_EXTENSIONS: ReadonlySet<string> = new Set([".ttf", ".otf", ".ttc"]);
 export const MAX_FONT_FILE_BYTES = 24 * 1024 * 1024; // 24 MiB (below Paseo's 32 MiB Relay cap)
+export const MIN_FONT_FILE_BYTES = 12;
+export const DEFAULT_MAX_SCANNED_ENTRIES = 4000;
+export const DEFAULT_MAX_SCAN_DURATION_MS = 3000;
+export const DEFAULT_SCAN_CACHE_TTL_MS = 15_000;
+
 const DEFAULT_MAX_SCAN_DEPTH = 4;
-const DEFAULT_MAX_SCANNED_FILES = 4000;
 const DEFAULT_MAX_ALLOWLIST_ENTRIES = 256;
 const FORBIDDEN_PATH_CHAR_PATTERN = /[\0\r\n]/;
 const OPAQUE_FONT_ID_PATTERN = /^[a-f0-9]{24}$/;
+const OPEN_NOFOLLOW_FLAGS = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
 
 export interface FontDiscoveryOptions {
   fontDirs?: readonly string[];
@@ -18,8 +24,11 @@ export interface FontDiscoveryOptions {
   homeDir?: string;
   maxFontBytes?: number;
   maxScanDepth?: number;
-  maxScannedFiles?: number;
+  maxScannedEntries?: number;
+  maxScanDurationMs?: number;
+  scanCacheTtlMs?: number;
   maxAllowlistEntries?: number;
+  now?: () => number;
 }
 
 export interface ListFontsOptions {
@@ -34,6 +43,10 @@ export interface ValidatedFontFile {
   readonly normalizedName: string;
   readonly extension: string;
   readonly bytes: number;
+  readonly dev: number;
+  readonly ino: number;
+  readonly mtimeMs: number;
+  readonly revision: string;
 }
 
 interface RegisteredFont {
@@ -42,6 +55,10 @@ interface RegisteredFont {
   readonly name: string;
   readonly kind: FontKind;
   readonly bytes: number;
+  readonly dev: number;
+  readonly ino: number;
+  readonly mtimeMs: number;
+  readonly revision: string;
 }
 
 const PRIMARY_FAMILY_PRIORITIES: readonly string[] = [
@@ -125,6 +142,46 @@ export function normalizeFontToken(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, "");
 }
 
+/**
+ * Verifies the 4-byte font container magic header on a >= 12-byte buffer:
+ * - `00 01 00 00` (TrueType sfnt)
+ * - `OTTO` (OpenType CFF)
+ * - `ttcf` (TrueType Collection)
+ * - `true` or `typ1` (Apple TrueType / Type 1 sfnt)
+ */
+export function hasValidFontMagicHeader(header: Uint8Array): boolean {
+  if (header.byteLength < MIN_FONT_FILE_BYTES) {
+    return false;
+  }
+  const b0 = header[0];
+  const b1 = header[1];
+  const b2 = header[2];
+  const b3 = header[3];
+
+  // TrueType sfnt: 00 01 00 00
+  if (b0 === 0x00 && b1 === 0x01 && b2 === 0x00 && b3 === 0x00) {
+    return true;
+  }
+  // OpenType CFF: "OTTO"
+  if (b0 === 0x4f && b1 === 0x54 && b2 === 0x54 && b3 === 0x4f) {
+    return true;
+  }
+  // TrueType Collection: "ttcf"
+  if (b0 === 0x74 && b1 === 0x74 && b2 === 0x63 && b3 === 0x66) {
+    return true;
+  }
+  // Apple TrueType: "true"
+  if (b0 === 0x74 && b1 === 0x72 && b2 === 0x75 && b3 === 0x65) {
+    return true;
+  }
+  // Apple Type 1 sfnt: "typ1"
+  if (b0 === 0x74 && b1 === 0x79 && b2 === 0x70 && b3 === 0x31) {
+    return true;
+  }
+
+  return false;
+}
+
 export function getDefaultFontDirectories(
   platform: NodeJS.Platform = process.platform,
   homeDir: string = os.homedir(),
@@ -156,6 +213,19 @@ export function getDefaultFontDirectories(
 
 function createOpaqueFontId(canonicalPath: string): string {
   return crypto.createHash("sha256").update(canonicalPath, "utf8").digest("hex").slice(0, 24);
+}
+
+function createFontRevision(dev: number, ino: number, size: number, mtimeMs: number): string {
+  return crypto
+    .createHash("sha256")
+    .update(`${dev}:${ino}:${size}:${mtimeMs}`, "utf8")
+    .digest("hex")
+    .slice(0, 16);
+}
+
+function isPathInsideRoot(candidatePath: string, canonicalRoot: string): boolean {
+  const rel = path.relative(canonicalRoot, candidatePath);
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
 }
 
 function computeStyleScore(normalizedName: string, extension: string): number {
@@ -251,9 +321,16 @@ export class FontDiscoveryService {
   private readonly homeDir: string;
   private readonly maxFontBytes: number;
   private readonly maxScanDepth: number;
-  private readonly maxScannedFiles: number;
+  private readonly maxScannedEntries: number;
+  private readonly maxScanDurationMs: number;
+  private readonly scanCacheTtlMs: number;
   private readonly maxAllowlistEntries: number;
+  private readonly now: () => number;
   private readonly allowlist = new Map<string, RegisteredFont>();
+  private inflightScan: Promise<ValidatedFontFile[]> | null = null;
+  private cachedScan: { readonly files: ValidatedFontFile[]; readonly expiresAt: number } | null =
+    null;
+  private completedScans = 0;
 
   constructor(options?: FontDiscoveryOptions) {
     this.homeDir = options?.homeDir ?? os.homedir();
@@ -262,22 +339,35 @@ export class FontDiscoveryService {
       ? [...options.fontDirs]
       : getDefaultFontDirectories(platform, this.homeDir);
     this.maxFontBytes = Math.max(
-      1,
+      MIN_FONT_FILE_BYTES,
       Math.floor(options?.maxFontBytes ?? MAX_FONT_FILE_BYTES),
     );
     this.maxScanDepth = Math.max(0, Math.floor(options?.maxScanDepth ?? DEFAULT_MAX_SCAN_DEPTH));
-    this.maxScannedFiles = Math.max(
+    this.maxScannedEntries = Math.max(
       1,
-      Math.floor(options?.maxScannedFiles ?? DEFAULT_MAX_SCANNED_FILES),
+      Math.floor(options?.maxScannedEntries ?? DEFAULT_MAX_SCANNED_ENTRIES),
+    );
+    this.maxScanDurationMs = Math.max(
+      1,
+      Math.floor(options?.maxScanDurationMs ?? DEFAULT_MAX_SCAN_DURATION_MS),
+    );
+    this.scanCacheTtlMs = Math.max(
+      0,
+      Math.floor(options?.scanCacheTtlMs ?? DEFAULT_SCAN_CACHE_TTL_MS),
     );
     this.maxAllowlistEntries = Math.max(
       8,
       Math.floor(options?.maxAllowlistEntries ?? DEFAULT_MAX_ALLOWLIST_ENTRIES),
     );
+    this.now = options?.now ?? (() => Date.now());
   }
 
   get allowlistSize(): number {
     return this.allowlist.size;
+  }
+
+  get completedScanCount(): number {
+    return this.completedScans;
   }
 
   hasFontId(id: string): boolean {
@@ -288,13 +378,19 @@ export class FontDiscoveryService {
     this.allowlist.clear();
   }
 
+  invalidateCache(): void {
+    this.cachedScan = null;
+  }
+
   /**
-   * Strictly validates a user-provided custom font path:
-   * - rejects NUL/CR/LF and `..` segments
+   * Strictly validates a host-configured custom font path:
+   * - rejects NUL/CR/LF before trimming
+   * - rejects raw `..` segments before `path.join` normalization
    * - expands leading `~/` to homeDir
    * - requires an absolute path with `.ttf`/`.otf`/`.ttc` extension on both
    *   lexical path and resolved `realpath`
-   * - requires an existing regular file within `maxFontBytes`
+   * - opens with `O_RDONLY | O_NOFOLLOW`, checks `fstat().isFile()`, size cap,
+   *   and real font magic header bytes (`00 01 00 00`, `OTTO`, `ttcf`, `true`, `typ1`)
    */
   async validateCustomFontPath(rawPath: string): Promise<ValidatedFontFile | null> {
     if (typeof rawPath !== "string" || FORBIDDEN_PATH_CHAR_PATTERN.test(rawPath)) {
@@ -331,16 +427,17 @@ export class FontDiscoveryService {
       return null;
     }
 
-    return this.inspectFontCandidate(expanded);
+    return this.inspectFontCandidate(expanded, null);
   }
 
   /**
    * Discovers local fonts across the four roles (`primary`, `symbol`, `cjk`,
-   * `emoji`), registers them in the internal opaque-ID allowlist, and returns
-   * their descriptors without exposing filesystem paths.
+   * `emoji`), registers them in the internal opaque-ID allowlist bound to
+   * `(dev, ino, size, mtimeMs, revision)`, and returns their descriptors without
+   * exposing filesystem paths.
    */
   async listFonts(options?: ListFontsOptions): Promise<FontDescriptor[]> {
-    const candidates = await this.scanFontDirectories();
+    const candidates = await this.getScannedCandidates();
     const selectedPaths = new Set<string>();
     const descriptors: FontDescriptor[] = [];
 
@@ -352,16 +449,21 @@ export class FontDiscoveryService {
         name: file.name,
         kind,
         bytes: file.bytes,
+        dev: file.dev,
+        ino: file.ino,
+        mtimeMs: file.mtimeMs,
+        revision: file.revision,
       });
       descriptors.push({
         id: file.id,
         name: file.name,
         kind,
         bytes: file.bytes,
+        revision: file.revision,
       });
     };
 
-    // 1. Primary monospace font (custom path takes precedence, then preferredFamily, then built-in ranking)
+    // 1. Primary monospace font (host custom path takes precedence, then preferredFamily, then built-in ranking)
     let primary: ValidatedFontFile | null = null;
     if (options?.customFontPath && options.customFontPath.trim().length > 0) {
       primary = await this.validateCustomFontPath(options.customFontPath);
@@ -434,10 +536,11 @@ export class FontDiscoveryService {
 
   /**
    * Reads raw font bytes strictly for a previously discovered, allowlisted
-   * opaque font ID, re-verifying regular-file status, realpath stability,
-   * allowed extension, and size cap before reading.
+   * opaque font ID via a single `O_RDONLY | O_NOFOLLOW` descriptor, verifying
+   * `fstat()` identity `(dev, ino, size, mtimeMs)`, optional `expectedRevision`,
+   * size cap, and font magic header on the exact same open file descriptor.
    */
-  async readFontById(id: string): Promise<Uint8Array> {
+  async readFontById(id: string, expectedRevision?: string): Promise<Uint8Array> {
     if (typeof id !== "string" || !OPAQUE_FONT_ID_PATTERN.test(id)) {
       throw new Error("Invalid font identifier");
     }
@@ -447,46 +550,104 @@ export class FontDiscoveryService {
       throw new Error("Font identifier is not in the allowlist");
     }
 
-    let realPath: string;
-    try {
-      realPath = await fs.realpath(entry.path);
-    } catch {
-      this.allowlist.delete(id);
-      throw new Error("Registered font file is no longer accessible");
+    if (expectedRevision !== undefined && entry.revision !== expectedRevision) {
+      throw new Error("Font revision mismatch");
     }
 
-    if (realPath !== entry.path) {
-      this.allowlist.delete(id);
-      throw new Error("Registered font path changed unexpectedly");
-    }
-
-    const ext = path.extname(realPath).toLowerCase();
+    const ext = path.extname(entry.path).toLowerCase();
     if (!ALLOWED_FONT_EXTENSIONS.has(ext)) {
       this.allowlist.delete(id);
       throw new Error("Registered font has a disallowed extension");
     }
 
-    const stat = await fs.stat(realPath);
-    if (!stat.isFile()) {
+    let handle: FileHandle;
+    try {
+      handle = await fs.open(entry.path, OPEN_NOFOLLOW_FLAGS);
+    } catch {
       this.allowlist.delete(id);
-      throw new Error("Registered font is not a regular file");
-    }
-    if (stat.size <= 0 || stat.size > this.maxFontBytes) {
-      throw new Error("Registered font exceeds maximum allowed size");
+      throw new Error("Registered font file is no longer accessible");
     }
 
-    const raw = await fs.readFile(realPath);
-    if (raw.byteLength === 0 || raw.byteLength > this.maxFontBytes) {
-      throw new Error("Registered font content exceeds maximum allowed size");
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile()) {
+        this.allowlist.delete(id);
+        throw new Error("Registered font is not a regular file");
+      }
+      if (stat.size < MIN_FONT_FILE_BYTES || stat.size > this.maxFontBytes) {
+        this.allowlist.delete(id);
+        throw new Error("Registered font exceeds maximum allowed size");
+      }
+
+      const currentMtime = Math.trunc(stat.mtimeMs);
+      if (
+        stat.dev !== entry.dev ||
+        stat.ino !== entry.ino ||
+        stat.size !== entry.bytes ||
+        currentMtime !== entry.mtimeMs
+      ) {
+        this.allowlist.delete(id);
+        throw new Error("Registered font file changed after discovery");
+      }
+
+      const out = new Uint8Array(entry.bytes);
+      let offset = 0;
+      while (offset < entry.bytes) {
+        const { bytesRead } = await handle.read(
+          out,
+          offset,
+          entry.bytes - offset,
+          offset,
+        );
+        if (bytesRead <= 0) {
+          this.allowlist.delete(id);
+          throw new Error("Registered font file was truncated during read");
+        }
+        offset += bytesRead;
+      }
+
+      if (!hasValidFontMagicHeader(out)) {
+        this.allowlist.delete(id);
+        throw new Error("Registered font file failed magic header validation");
+      }
+
+      return out;
+    } finally {
+      await handle.close();
+    }
+  }
+
+  private async getScannedCandidates(): Promise<ValidatedFontFile[]> {
+    const now = this.now();
+    if (this.scanCacheTtlMs > 0 && this.cachedScan && now < this.cachedScan.expiresAt) {
+      return this.cachedScan.files;
+    }
+    if (this.inflightScan !== null) {
+      return this.inflightScan;
     }
 
-    const out = new Uint8Array(raw.byteLength);
-    out.set(raw);
-    return out;
+    const scanPromise = this.scanFontDirectories()
+      .then((files) => {
+        this.completedScans++;
+        if (this.scanCacheTtlMs > 0) {
+          this.cachedScan = {
+            files,
+            expiresAt: this.now() + this.scanCacheTtlMs,
+          };
+        }
+        return files;
+      })
+      .finally(() => {
+        if (this.inflightScan === scanPromise) {
+          this.inflightScan = null;
+        }
+      });
+
+    this.inflightScan = scanPromise;
+    return scanPromise;
   }
 
   private registerAllowlistEntry(entry: RegisteredFont): void {
-    // Refresh insertion order for simple FIFO/LRU eviction when cap is exceeded
     if (this.allowlist.has(entry.id)) {
       this.allowlist.delete(entry.id);
     }
@@ -499,11 +660,18 @@ export class FontDiscoveryService {
     }
   }
 
-  private async inspectFontCandidate(candidatePath: string): Promise<ValidatedFontFile | null> {
+  private async inspectFontCandidate(
+    candidatePath: string,
+    canonicalRoot: string | null,
+  ): Promise<ValidatedFontFile | null> {
     let realPath: string;
     try {
       realPath = await fs.realpath(candidatePath);
     } catch {
+      return null;
+    }
+
+    if (canonicalRoot !== null && !isPathInsideRoot(realPath, canonicalRoot)) {
       return null;
     }
 
@@ -512,34 +680,70 @@ export class FontDiscoveryService {
       return null;
     }
 
-    const stat = await fs.stat(realPath).catch(() => null);
-    if (!stat || !stat.isFile() || stat.size <= 0 || stat.size > this.maxFontBytes) {
+    let handle: FileHandle;
+    try {
+      handle = await fs.open(realPath, OPEN_NOFOLLOW_FLAGS);
+    } catch {
       return null;
     }
 
-    const baseName = path.basename(realPath, path.extname(realPath));
-    const normalizedName = normalizeFontToken(baseName);
-    if (normalizedName.length === 0) {
-      return null;
-    }
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.size < MIN_FONT_FILE_BYTES || stat.size > this.maxFontBytes) {
+        return null;
+      }
 
-    return {
-      id: createOpaqueFontId(realPath),
-      path: realPath,
-      name: baseName,
-      normalizedName,
-      extension: realExt,
-      bytes: stat.size,
-    };
+      const header = new Uint8Array(MIN_FONT_FILE_BYTES);
+      const { bytesRead } = await handle.read(header, 0, MIN_FONT_FILE_BYTES, 0);
+      if (bytesRead < MIN_FONT_FILE_BYTES || !hasValidFontMagicHeader(header)) {
+        return null;
+      }
+
+      const baseName = path.basename(realPath, path.extname(realPath));
+      const normalizedName = normalizeFontToken(baseName);
+      if (normalizedName.length === 0) {
+        return null;
+      }
+
+      const mtimeMs = Math.trunc(stat.mtimeMs);
+      const revision = createFontRevision(stat.dev, stat.ino, stat.size, mtimeMs);
+
+      return {
+        id: createOpaqueFontId(realPath),
+        path: realPath,
+        name: baseName,
+        normalizedName,
+        extension: realExt,
+        bytes: stat.size,
+        dev: stat.dev,
+        ino: stat.ino,
+        mtimeMs,
+        revision,
+      };
+    } catch {
+      return null;
+    } finally {
+      await handle.close();
+    }
   }
 
   private async scanFontDirectories(): Promise<ValidatedFontFile[]> {
+    const startedAt = this.now();
     const visitedDirs = new Set<string>();
     const seenFiles = new Set<string>();
     const discovered: ValidatedFontFile[] = [];
+    let scannedEntries = 0;
 
-    const walk = async (dirPath: string, depth: number): Promise<void> => {
-      if (depth > this.maxScanDepth || discovered.length >= this.maxScannedFiles) {
+    const budgetExhausted = (): boolean =>
+      scannedEntries >= this.maxScannedEntries ||
+      this.now() - startedAt >= this.maxScanDurationMs;
+
+    const walk = async (
+      dirPath: string,
+      canonicalRoot: string,
+      depth: number,
+    ): Promise<void> => {
+      if (depth > this.maxScanDepth || budgetExhausted()) {
         return;
       }
 
@@ -547,6 +751,10 @@ export class FontDiscoveryService {
       try {
         realDir = await fs.realpath(dirPath);
       } catch {
+        return;
+      }
+
+      if (realDir !== canonicalRoot && !isPathInsideRoot(realDir, canonicalRoot)) {
         return;
       }
 
@@ -560,32 +768,32 @@ export class FontDiscoveryService {
         return;
       }
 
-      // Deterministic traversal order across filesystems
       entries.sort((a, b) => a.name.localeCompare(b.name));
 
       for (const entry of entries) {
-        if (discovered.length >= this.maxScannedFiles) {
+        if (budgetExhausted()) {
           return;
         }
+        scannedEntries++;
+
         if (entry.name.startsWith(".")) continue;
 
         const fullPath = path.join(realDir, entry.name);
 
+        // Never follow symlinked directories; only allow symlinks whose realpath
+        // resolves to a regular font file strictly inside `canonicalRoot`.
         if (entry.isDirectory()) {
-          await walk(fullPath, depth + 1);
+          await walk(fullPath, canonicalRoot, depth + 1);
           continue;
         }
 
         if (entry.isSymbolicLink()) {
-          const targetStat = await fs.stat(fullPath).catch(() => null);
-          if (!targetStat) {
+          const linkTarget = await fs.realpath(fullPath).catch(() => null);
+          if (!linkTarget || !isPathInsideRoot(linkTarget, canonicalRoot)) {
             continue;
           }
-          if (targetStat.isDirectory()) {
-            await walk(fullPath, depth + 1);
-            continue;
-          }
-          if (!targetStat.isFile()) {
+          const targetStat = await fs.stat(linkTarget).catch(() => null);
+          if (!targetStat || !targetStat.isFile()) {
             continue;
           }
         } else if (!entry.isFile()) {
@@ -595,7 +803,7 @@ export class FontDiscoveryService {
         const ext = path.extname(entry.name).toLowerCase();
         if (!ALLOWED_FONT_EXTENSIONS.has(ext)) continue;
 
-        const validated = await this.inspectFontCandidate(fullPath);
+        const validated = await this.inspectFontCandidate(fullPath, canonicalRoot);
         if (!validated || seenFiles.has(validated.path)) continue;
         seenFiles.add(validated.path);
         discovered.push(validated);
@@ -603,8 +811,18 @@ export class FontDiscoveryService {
     };
 
     for (const dir of this.fontDirs) {
-      if (discovered.length >= this.maxScannedFiles) break;
-      await walk(dir, 0);
+      if (budgetExhausted()) break;
+      let canonicalRoot: string;
+      try {
+        canonicalRoot = await fs.realpath(dir);
+      } catch {
+        continue;
+      }
+      const rootStat = await fs.stat(canonicalRoot).catch(() => null);
+      if (!rootStat || !rootStat.isDirectory()) {
+        continue;
+      }
+      await walk(canonicalRoot, canonicalRoot, 0);
     }
 
     return discovered;

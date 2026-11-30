@@ -5,11 +5,11 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-const ROOT = process.cwd();
 const PASEO_VERSION = "0.18.2";
 const EXPECTED_PLUGIN_ID = "ghostty-terminal";
 const RELAY_CAP_BYTES = 32 * 1024 * 1024;
 const CLIENT_BUNDLE_BUDGET_BYTES = 24 * 1024 * 1024;
+const RUNTIME_SMOKE_TIMEOUT_MS = 10_000;
 
 const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"]);
 
@@ -35,6 +35,32 @@ const FORBIDDEN_OVERVIEW_INSTALL_PATTERNS = [
   { label: "pnpm/yarn/bun add/install", regex: /\b(?:pnpm|yarn|bun)\s+(?:add|install)\b/i },
 ];
 
+function parseCliArgs(argv) {
+  let targetDir = process.cwd();
+  let runtimeSmoke = false;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--runtime-smoke") {
+      runtimeSmoke = true;
+    } else if (arg === "--target") {
+      const next = argv[i + 1];
+      if (!next) {
+        throw new Error("--target requires a directory path");
+      }
+      targetDir = path.resolve(next);
+      i += 1;
+    } else if (arg.startsWith("--target=")) {
+      targetDir = path.resolve(arg.slice("--target=".length));
+    } else {
+      throw new Error(`Unknown CLI argument: ${arg}`);
+    }
+  }
+
+  return { targetDir, runtimeSmoke };
+}
+
+const { targetDir: TARGET_DIR, runtimeSmoke: RUN_RUNTIME_SMOKE } = parseCliArgs(process.argv.slice(2));
 const failures = [];
 
 function fail(message) {
@@ -132,11 +158,11 @@ function lineNumberAt(text, index) {
 }
 
 function verifyClientStaticAudit() {
-  const clientDir = path.join(ROOT, "client");
+  const clientDir = path.join(TARGET_DIR, "client");
   const files = collectSourceFiles(clientDir);
 
   for (const candidate of ["index.client.tsx", "index.client.ts"]) {
-    const full = path.join(ROOT, candidate);
+    const full = path.join(TARGET_DIR, candidate);
     if (fs.existsSync(full)) files.unshift(full);
   }
 
@@ -148,7 +174,7 @@ function verifyClientStaticAudit() {
   let issues = 0;
 
   for (const filePath of files) {
-    const rel = toPosix(path.relative(ROOT, filePath));
+    const rel = toPosix(path.relative(TARGET_DIR, filePath));
     const raw = fs.readFileSync(filePath, "utf8");
     const cleaned = stripComments(raw);
     const lines = cleaned.split(/\r?\n/);
@@ -181,7 +207,7 @@ function verifyClientStaticAudit() {
 }
 
 function verifyOverviewFile(relPath) {
-  const fullPath = path.join(ROOT, relPath);
+  const fullPath = path.join(TARGET_DIR, relPath);
   if (!fs.existsSync(fullPath)) {
     fail(`${relPath} is missing`);
     return;
@@ -269,8 +295,8 @@ function verifyOverviewFile(relPath) {
 }
 
 function verifyMetadataConsistency() {
-  const manifestPath = path.join(ROOT, "paseo-plugin.json");
-  const packagePath = path.join(ROOT, "package.json");
+  const manifestPath = path.join(TARGET_DIR, "paseo-plugin.json");
+  const packagePath = path.join(TARGET_DIR, "package.json");
 
   if (!fs.existsSync(manifestPath)) {
     fail("paseo-plugin.json is missing");
@@ -288,6 +314,12 @@ function verifyMetadataConsistency() {
     fail(`Description mismatch between paseo-plugin.json ("${manifest.description}") and package.json ("${pkg.description}")`);
   } else {
     pass("paseo-plugin.json and package.json descriptions match");
+  }
+
+  if (pkg.private !== true) {
+    fail(`package.json#private must be true for Git-distributed Paseo plugins with build=["npm","ci",...] (got ${JSON.stringify(pkg.private)})`);
+  } else {
+    pass("package.json#private is true (safe for Git distribution)");
   }
 
   if (manifest.translations !== undefined) {
@@ -330,6 +362,194 @@ function verifyMetadataConsistency() {
   }
 }
 
+async function runLiveBinaryPtySmoke(serverEntryFn) {
+  if (process.platform === "win32") {
+    pass("Runtime PTY smoke skipped on win32");
+    return;
+  }
+
+  const handlers = new Map();
+  let registeredSettingsId = null;
+
+  const mockSettings = {
+    renderer: "auto",
+    themeMode: "paseo",
+    builtinTheme: "TokyoNight",
+    customThemeText: "",
+    fontFamily: "JetBrains Mono",
+    fontSize: 14,
+    customFontPath: "",
+    ligatures: true,
+    fontHinting: false,
+    scrollbackMb: 10,
+    defaultShell: "/bin/sh",
+    tmuxAutoAttach: false,
+    tmuxSessionPrefix: "paseo",
+    macOptionIsMeta: true,
+    showResizeOverlay: true,
+  };
+
+  const mockPaseo = {
+    workspaces: {
+      ref(workspaceId) {
+        return {
+          async refresh() {
+            return {
+              id: workspaceId,
+              workspaceDirectory: TARGET_DIR,
+              projectRootPath: TARGET_DIR,
+            };
+          },
+        };
+      },
+    },
+  };
+
+  const mockServer = {
+    registerSettings(def) {
+      registeredSettingsId = def?.id ?? null;
+      return {
+        async read() {
+          return { status: "ready", revision: "ci-smoke-rev-1", values: mockSettings };
+        },
+        subscribe() {
+          return () => {};
+        },
+      };
+    },
+    handle(contract, handler) {
+      handlers.set(contract.name, { contract, handler });
+    },
+  };
+
+  const cleanup = await serverEntryFn(mockServer);
+  if (typeof cleanup !== "function") {
+    throw new Error(`contribute(server) returned ${typeof cleanup}, expected cleanup function`);
+  }
+
+  const abortController = new AbortController();
+  let createdSessionId = null;
+
+  try {
+    if (registeredSettingsId !== "ghostty_terminal_settings") {
+      throw new Error(`Expected registered settings id "ghostty_terminal_settings", got "${registeredSettingsId}"`);
+    }
+
+    const createEntry = handlers.get("ghostty.session.create");
+    const outputEntry = handlers.get("ghostty.session.output");
+    const writeEntry = handlers.get("ghostty.session.write");
+    const closeEntry = handlers.get("ghostty.session.close");
+
+    if (!createEntry || !outputEntry || !writeEntry || !closeEntry) {
+      throw new Error("Compiled serverBundle is missing required session RPC/subscription handlers");
+    }
+
+    const createInput = createEntry.contract.input.parse({
+      workspaceId: "ws-ci-smoke",
+      cols: 80,
+      rows: 24,
+    });
+    const created = await createEntry.handler(createInput, { paseo: mockPaseo });
+    const parsedCreated = createEntry.contract.output.parse(created);
+    createdSessionId = parsedCreated.sessionId;
+
+    const decoder = new TextDecoder("utf-8", { fatal: false });
+    let receivedText = "";
+    let binaryChunkCount = 0;
+    let totalBytes = 0;
+    let resolveMarker;
+    let rejectMarker;
+    const markerSeen = new Promise((resolve, reject) => {
+      resolveMarker = resolve;
+      rejectMarker = reject;
+    });
+
+    const timeout = setTimeout(() => {
+      rejectMarker(
+        new Error(
+          `Timed out after ${RUNTIME_SMOKE_TIMEOUT_MS}ms waiting for executed PTY marker "paseo-ci-ok" (chunks=${binaryChunkCount}, bytes=${totalBytes}, captured=${JSON.stringify(receivedText.slice(-240))})`,
+        ),
+      );
+    }, RUNTIME_SMOKE_TIMEOUT_MS);
+
+    try {
+      const subInput = outputEntry.contract.input.parse({
+        sessionId: createdSessionId,
+        fromOffset: 0,
+      });
+
+      const subResult = outputEntry.handler(subInput, {
+        paseo: mockPaseo,
+        signal: abortController.signal,
+        async push(chunk) {
+          if (!(chunk instanceof Uint8Array)) {
+            throw new Error(`Expected top-level Uint8Array output frame, got ${Object.prototype.toString.call(chunk)}`);
+          }
+          outputEntry.contract.event.parse(chunk);
+          binaryChunkCount += 1;
+          totalBytes += chunk.byteLength;
+          receivedText += decoder.decode(chunk, { stream: true });
+          if (receivedText.includes("paseo-ci-ok")) {
+            resolveMarker();
+          }
+        },
+      });
+
+      if (subResult && typeof subResult.then === "function") {
+        subResult.catch((err) => {
+          if (!abortController.signal.aborted) {
+            rejectMarker(err);
+          }
+        });
+      }
+
+      // Split the marker across printf arguments so TTY echo cannot satisfy the check;
+      // only real shell execution produces "paseo-ci-ok".
+      const writeInput = writeEntry.contract.input.parse({
+        sessionId: createdSessionId,
+        data: "printf '%s-%s\\n' paseo ci-ok\n",
+      });
+      const writeResult = writeEntry.contract.output.parse(
+        await writeEntry.handler(writeInput, { paseo: mockPaseo }),
+      );
+      if (!writeResult.ok) {
+        throw new Error(`writeInputRpc returned ok=false (error=${writeResult.error})`);
+      }
+
+      await markerSeen;
+    } finally {
+      clearTimeout(timeout);
+    }
+
+    abortController.abort();
+    const closeInput = closeEntry.contract.input.parse({ sessionId: createdSessionId });
+    const closeResult = closeEntry.contract.output.parse(
+      await closeEntry.handler(closeInput, { paseo: mockPaseo }),
+    );
+    if (!closeResult.ok) {
+      throw new Error("closeSessionRpc returned ok=false");
+    }
+    createdSessionId = null;
+
+    pass(
+      `Runtime smoke round-trip passed (${parsedCreated.backend}, ${binaryChunkCount} binary Uint8Array chunk(s), ${totalBytes} bytes, verified executed marker "paseo-ci-ok")`,
+    );
+  } finally {
+    abortController.abort();
+    if (createdSessionId) {
+      const closeEntry = handlers.get("ghostty.session.close");
+      if (closeEntry) {
+        try {
+          await closeEntry.handler({ sessionId: createdSessionId }, { paseo: mockPaseo });
+        } catch {
+          // Best-effort close before cleanup
+        }
+      }
+    }
+    await cleanup();
+  }
+}
+
 async function verifyPaseoCompiler() {
   const req = createRequire(import.meta.url);
   const serverEntry = req.resolve("@getpaseo/server");
@@ -342,13 +562,13 @@ async function verifyPaseoCompiler() {
     pathToFileURL(path.join(pluginsDir, "bundle-evaluator.js")).href
   );
 
-  const compiled = await compileDirectoryPlugin(ROOT, PASEO_VERSION);
+  const compiled = await compileDirectoryPlugin(TARGET_DIR, PASEO_VERSION);
   const { manifest, clientBundle, serverBundle } = compiled;
 
   if (manifest?.id !== EXPECTED_PLUGIN_ID) {
     fail(`Compiled manifest.id is "${manifest?.id}", expected "${EXPECTED_PLUGIN_ID}"`);
   } else {
-    pass(`compileDirectoryPlugin succeeded for manifest.id="${manifest.id}" (Paseo ${PASEO_VERSION})`);
+    pass(`compileDirectoryPlugin succeeded for manifest.id="${manifest.id}" (Paseo ${PASEO_VERSION}, target=${TARGET_DIR})`);
   }
 
   if (typeof clientBundle !== "string" || clientBundle.length === 0) {
@@ -375,12 +595,15 @@ async function verifyPaseoCompiler() {
       fail(`evaluateBundle(serverBundle) returned ${typeof serverEntryFn}, expected function`);
     } else {
       pass(`serverBundle compiled & smoke-evaluated cleanly: ${serverKiB} KiB (${serverBytes} bytes, default export is function)`);
+      if (RUN_RUNTIME_SMOKE) {
+        await runLiveBinaryPtySmoke(serverEntryFn);
+      }
     }
   }
 }
 
 async function main() {
-  console.log("=== Paseo Ghostty Terminal Plugin Verification ===");
+  console.log(`=== Paseo Ghostty Terminal Plugin Verification (target=${TARGET_DIR}) ===`);
 
   verifyMetadataConsistency();
   verifyClientStaticAudit();

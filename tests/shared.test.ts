@@ -4,6 +4,7 @@ import {
   createSessionRpc,
   DEFAULT_GHOSTTY_SETTINGS,
   DEFAULT_GHOSTTY_TAB_STATE,
+  formatStreamRecoveryError,
   getSessionRpc,
   ghosttySettings,
   GhosttySettingsSchema,
@@ -11,10 +12,13 @@ import {
   listFontsRpc,
   listSessionsRpc,
   listTmuxSessionsRpc,
+  parseStreamRecoveryError,
   readFontFileRpc,
   resizeSessionRpc,
   sessionOutputSub,
   sessionStatusSub,
+  STREAM_ERROR_OFFSET_GAP_PREFIX,
+  STREAM_ERROR_OVERFLOW_PREFIX,
   writeInputRpc,
 } from "../shared/contracts";
 import { TRANSLATION_RESOURCES } from "../shared/i18n";
@@ -187,7 +191,32 @@ describe("shared/contracts", () => {
       rows: 36,
     });
     expect(
+      createSessionRpc.input.parse({
+        workspaceId: "ws-1",
+        tmuxAttachTarget: "$0",
+        replaceSessionId: "old-session",
+      }),
+    ).toEqual({
+      workspaceId: "ws-1",
+      cols: 120,
+      rows: 36,
+      tmuxAttachTarget: "$0",
+      replaceSessionId: "old-session",
+    });
+    expect(
       createSessionRpc.input.safeParse({ workspaceId: "" }).success,
+    ).toBe(false);
+    expect(
+      createSessionRpc.input.safeParse({
+        workspaceId: "ws-1",
+        tmuxAttachTarget: "",
+      }).success,
+    ).toBe(false);
+    expect(
+      createSessionRpc.input.safeParse({
+        workspaceId: "ws-1",
+        replaceSessionId: "",
+      }).success,
     ).toBe(false);
     expect(
       createSessionRpc.input.safeParse({ workspaceId: "ws-1", cols: 9 })
@@ -206,8 +235,20 @@ describe("shared/contracts", () => {
         backend: "node-pty",
         createdAt: 1_700_000_000_000,
         tmuxSession: null,
+        streamOffset: 0,
       }).success,
     ).toBe(true);
+    expect(
+      createSessionRpc.output.safeParse({
+        sessionId: "s-1",
+        cwd: "/tmp",
+        shell: "/bin/zsh",
+        backend: "node-pty",
+        createdAt: 1_700_000_000_000,
+        tmuxSession: null,
+        streamOffset: -1,
+      }).success,
+    ).toBe(false);
 
     expect(
       getSessionRpc.output.safeParse({
@@ -219,6 +260,22 @@ describe("shared/contracts", () => {
         cols: null,
         rows: null,
         backend: null,
+        streamOffset: null,
+        replayStartOffset: null,
+      }).success,
+    ).toBe(true);
+    expect(
+      getSessionRpc.output.safeParse({
+        exists: true,
+        alive: true,
+        exitCode: null,
+        cwd: "/tmp",
+        shell: "/bin/zsh",
+        cols: 120,
+        rows: 36,
+        backend: "node-pty",
+        streamOffset: 4096,
+        replayStartOffset: 1024,
       }).success,
     ).toBe(true);
 
@@ -247,6 +304,16 @@ describe("shared/contracts", () => {
         data: "a".repeat(262145),
       }).success,
     ).toBe(false);
+    expect(writeInputRpc.output.parse({ ok: true })).toEqual({
+      ok: true,
+      error: null,
+    });
+    expect(
+      writeInputRpc.output.parse({ ok: false, error: "PTY write stalled" }),
+    ).toEqual({
+      ok: false,
+      error: "PTY write stalled",
+    });
 
     expect(
       resizeSessionRpc.input.safeParse({
@@ -269,16 +336,34 @@ describe("shared/contracts", () => {
     expect(
       listTmuxSessionsRpc.output.safeParse({
         available: true,
-        sessions: [{ name: "paseo-ws", windows: 2, attached: false }],
+        sessions: [
+          { id: "$0", name: "paseo-ws", windows: 2, attached: false },
+        ],
       }).success,
     ).toBe(true);
+    expect(
+      listTmuxSessionsRpc.output.safeParse({
+        available: true,
+        sessions: [{ name: "paseo-ws", windows: 2, attached: false }],
+      }).success,
+    ).toBe(false);
   });
 
-  it("enforces top-level Uint8Array wire contracts for binary frames", () => {
+  it("enforces top-level Uint8Array wire contracts, offset resume, and host-owned font settings", () => {
     expect(sessionOutputSub.input.parse({ sessionId: "s-1" })).toEqual({
       sessionId: "s-1",
-      replay: true,
+      fromOffset: 0,
     });
+    expect(
+      sessionOutputSub.input.parse({ sessionId: "s-1", fromOffset: 2048 }),
+    ).toEqual({
+      sessionId: "s-1",
+      fromOffset: 2048,
+    });
+    expect(
+      sessionOutputSub.input.safeParse({ sessionId: "s-1", fromOffset: -1 })
+        .success,
+    ).toBe(false);
 
     const bytes = new Uint8Array([0x1b, 0x5b, 0x33, 0x32, 0x6d]);
     expect(sessionOutputSub.event.safeParse(bytes).success).toBe(true);
@@ -290,14 +375,26 @@ describe("shared/contracts", () => {
     );
     expect(sessionOutputSub.event.safeParse("plain text").success).toBe(false);
 
-    expect(readFontFileRpc.input.safeParse({ id: "font-0" }).success).toBe(
-      true,
-    );
-    expect(readFontFileRpc.input.safeParse({ id: "" }).success).toBe(false);
-    expect(readFontFileRpc.output.safeParse(bytes).success).toBe(true);
-    expect(readFontFileRpc.output.safeParse({ bytes }).success).toBe(false);
-    expect(readFontFileRpc.output.safeParse("base64").success).toBe(false);
+    const parsedFontsInput = listFontsRpc.input.parse({
+      preferredFamily: "Menlo",
+      customFontPath: "/etc/passwd",
+    } as Record<string, unknown>);
+    expect(parsedFontsInput).toEqual({ preferredFamily: "Menlo" });
+    expect("customFontPath" in parsedFontsInput).toBe(false);
 
+    expect(
+      listFontsRpc.output.safeParse({
+        fonts: [
+          {
+            id: "font-0",
+            name: "JetBrainsMono-Regular.ttf",
+            kind: "primary",
+            bytes: 123_456,
+            revision: "rev-1234",
+          },
+        ],
+      }).success,
+    ).toBe(true);
     expect(
       listFontsRpc.output.safeParse({
         fonts: [
@@ -309,7 +406,47 @@ describe("shared/contracts", () => {
           },
         ],
       }).success,
+    ).toBe(false);
+
+    expect(readFontFileRpc.input.safeParse({ id: "font-0" }).success).toBe(
+      true,
+    );
+    expect(
+      readFontFileRpc.input.safeParse({ id: "font-0", revision: "rev-1234" })
+        .success,
     ).toBe(true);
+    expect(
+      readFontFileRpc.input.safeParse({ id: "font-0", revision: "" }).success,
+    ).toBe(false);
+    expect(readFontFileRpc.input.safeParse({ id: "" }).success).toBe(false);
+    expect(readFontFileRpc.output.safeParse(bytes).success).toBe(true);
+    expect(readFontFileRpc.output.safeParse({ bytes }).success).toBe(false);
+    expect(readFontFileRpc.output.safeParse("base64").success).toBe(false);
+  });
+
+  it("formats and parses stream offset-gap and overflow recovery errors", () => {
+    expect(STREAM_ERROR_OFFSET_GAP_PREFIX).toBe("ERR_OFFSET_GAP:");
+    expect(STREAM_ERROR_OVERFLOW_PREFIX).toBe("ERR_BACKPRESSURE_OVERFLOW:");
+
+    expect(
+      parseStreamRecoveryError(formatStreamRecoveryError("offset_gap", 4096)),
+    ).toEqual({ kind: "offset_gap", nextOffset: 4096 });
+    expect(
+      parseStreamRecoveryError(formatStreamRecoveryError("overflow", 16384)),
+    ).toEqual({ kind: "overflow", nextOffset: 16384 });
+    expect(
+      parseStreamRecoveryError("Subscription closed: ERR_OFFSET_GAP:0"),
+    ).toEqual({ kind: "offset_gap", nextOffset: 0 });
+    expect(
+      parseStreamRecoveryError(
+        "ERR_BACKPRESSURE_OVERFLOW:8192 subscriber lagged",
+      ),
+    ).toEqual({ kind: "overflow", nextOffset: 8192 });
+
+    expect(parseStreamRecoveryError("ERR_OFFSET_GAP:-1")).toBeNull();
+    expect(parseStreamRecoveryError("ERR_OFFSET_GAP:12.5")).toBeNull();
+    expect(parseStreamRecoveryError("ERR_OFFSET_GAP:notanumber")).toBeNull();
+    expect(parseStreamRecoveryError("generic error")).toBeNull();
   });
 
   it("validates session status discriminated union events", () => {

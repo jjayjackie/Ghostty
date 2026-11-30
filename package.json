@@ -1,7 +1,7 @@
 {
   "name": "paseo-ghostty-terminal",
   "version": "0.1.0",
-  "private": false,
+  "private": true,
   "license": "MIT",
   "description": "GPU-accelerated Ghostty WASM terminal pane for Paseo workspaces.",
   "repository": {

@@ -23,10 +23,11 @@ import { FontDiscoveryService } from "./server/font-discovery";
 import {
   buildAutoTmuxSessionName,
   buildPtyEnv,
+  buildTmuxControlEnv,
   listTmuxSessions,
   resolveShell,
   resolveTmuxBinary,
-  sanitizeTmuxSessionName,
+  sanitizeTmuxAttachTarget,
 } from "./server/pty-adapter";
 import { SessionManager, scrollbackMbToReplayBytes } from "./server/session-manager";
 
@@ -78,9 +79,16 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
 
   let currentSettings: GhosttySettings = DEFAULT_GHOSTTY_SETTINGS;
 
+  function applySettingsUpdate(next: GhosttySettings): void {
+    if (next.customFontPath !== currentSettings.customFontPath) {
+      fontDiscovery.invalidateCache();
+    }
+    currentSettings = next;
+  }
+
   const unsubscribeSettings = settingsStore.subscribe((state) => {
     if (state.status === "ready") {
-      currentSettings = state.values;
+      applySettingsUpdate(state.values);
     }
   });
 
@@ -88,7 +96,7 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
     try {
       const state = await settingsStore.read();
       if (state.status === "ready") {
-        currentSettings = state.values;
+        applySettingsUpdate(state.values);
       }
     } catch {
       // Keep last known ready settings or defaults
@@ -103,18 +111,18 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
     ]);
 
     const maxReplayBytes = scrollbackMbToReplayBytes(settings.scrollbackMb);
-    const requestedTmux = input.tmuxSession?.trim();
+    const requestedAttachTarget = input.tmuxAttachTarget;
 
     let shell: string;
     let args: string[];
     let env: Record<string, string>;
     let tmuxSession: string | null = null;
 
-    if (requestedTmux && requestedTmux.length > 0) {
-      const sanitized = sanitizeTmuxSessionName(requestedTmux);
-      if (!sanitized) {
+    if (requestedAttachTarget !== undefined) {
+      const sanitizedTarget = sanitizeTmuxAttachTarget(requestedAttachTarget);
+      if (!sanitizedTarget) {
         throw new Error(
-          "Invalid tmux session name: only letters, numbers, '.', '_', and '-' are allowed",
+          "Invalid tmux attach target: expected a tmux session ID ($0) or safe session name",
         );
       }
       const tmuxBinary = resolveTmuxBinary();
@@ -122,9 +130,9 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
         throw new Error("tmux is not installed or could not be found on PATH");
       }
       shell = tmuxBinary;
-      args = ["new-session", "-A", "-s", sanitized];
-      env = buildPtyEnv({ stripTmux: true });
-      tmuxSession = sanitized;
+      args = ["attach-session", "-t", sanitizedTarget];
+      env = buildTmuxControlEnv();
+      tmuxSession = sanitizedTarget;
     } else if (settings.tmuxAutoAttach) {
       const tmuxBinary = resolveTmuxBinary();
       if (tmuxBinary) {
@@ -134,7 +142,7 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
         );
         shell = tmuxBinary;
         args = ["new-session", "-A", "-s", autoSession];
-        env = buildPtyEnv({ stripTmux: true });
+        env = buildTmuxControlEnv();
         tmuxSession = autoSession;
       } else {
         shell = resolveShell(settings.defaultShell);
@@ -157,6 +165,7 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
       env,
       maxReplayBytes,
       tmuxSession,
+      replaceSessionId: input.replaceSessionId,
     });
   });
 
@@ -171,9 +180,7 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
   });
 
   server.handle(writeInputRpc, (input) => {
-    return {
-      ok: sessionManager.write(input.sessionId, input.data),
-    };
+    return sessionManager.write(input.sessionId, input.data);
   });
 
   server.handle(resizeSessionRpc, (input) => {
@@ -188,15 +195,18 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
     };
   });
 
-  // Returning synchronously (not a Promise) keeps Paseo subscriptions open until `signal` aborts.
+  // Synchronously throws on missing session or ERR_OFFSET_GAP (refusing subscription);
+  // otherwise returns a pending Promise that resolves on signal abort and rejects with
+  // ERR_BACKPRESSURE_OVERFLOW on subscriber queue overflow.
   server.handle(sessionOutputSub, (input, { push, signal }) => {
-    sessionManager.subscribeOutput(input.sessionId, {
-      replay: input.replay,
+    return sessionManager.subscribeOutput(input.sessionId, {
+      fromOffset: input.fromOffset,
       push,
       signal,
     });
   });
 
+  // Returning synchronously (void) keeps the status stream open until `signal` aborts.
   server.handle(sessionStatusSub, (input, { push, signal }) => {
     sessionManager.subscribeStatus(input.sessionId, {
       push,
@@ -204,17 +214,18 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
     });
   });
 
+  // Security (M3): `customFontPath` is read EXCLUSIVELY from host settings, never RPC input.
   server.handle(listFontsRpc, async (input) => {
     const settings = await readCurrentSettings();
     const fonts = await fontDiscovery.listFonts({
       preferredFamily: input.preferredFamily ?? settings.fontFamily,
-      customFontPath: input.customFontPath ?? settings.customFontPath,
+      customFontPath: settings.customFontPath,
     });
     return { fonts };
   });
 
   server.handle(readFontFileRpc, async (input) => {
-    return fontDiscovery.readFontById(input.id);
+    return fontDiscovery.readFontById(input.id, input.revision);
   });
 
   server.handle(listTmuxSessionsRpc, async (input, { paseo }) => {

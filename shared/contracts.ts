@@ -9,6 +9,61 @@ import {
 } from "@getpaseo/plugin";
 import { z } from "zod";
 
+export const STREAM_ERROR_OFFSET_GAP_PREFIX = "ERR_OFFSET_GAP:";
+export const STREAM_ERROR_OVERFLOW_PREFIX = "ERR_BACKPRESSURE_OVERFLOW:";
+
+export interface StreamRecoveryError {
+  readonly kind: "offset_gap" | "overflow";
+  readonly nextOffset: number;
+}
+
+export function formatStreamRecoveryError(
+  kind: "offset_gap" | "overflow",
+  nextOffset: number,
+): string {
+  const safeOffset =
+    Number.isSafeInteger(nextOffset) && nextOffset >= 0 ? nextOffset : 0;
+  const prefix =
+    kind === "offset_gap"
+      ? STREAM_ERROR_OFFSET_GAP_PREFIX
+      : STREAM_ERROR_OVERFLOW_PREFIX;
+  return `${prefix}${safeOffset}`;
+}
+
+export function parseStreamRecoveryError(
+  message: string,
+): StreamRecoveryError | null {
+  const gapIndex = message.indexOf(STREAM_ERROR_OFFSET_GAP_PREFIX);
+  const overflowIndex = message.indexOf(STREAM_ERROR_OVERFLOW_PREFIX);
+
+  let kind: "offset_gap" | "overflow" | null = null;
+  let rest = "";
+
+  if (gapIndex !== -1 && (overflowIndex === -1 || gapIndex <= overflowIndex)) {
+    kind = "offset_gap";
+    rest = message.slice(gapIndex + STREAM_ERROR_OFFSET_GAP_PREFIX.length);
+  } else if (overflowIndex !== -1) {
+    kind = "overflow";
+    rest = message.slice(overflowIndex + STREAM_ERROR_OVERFLOW_PREFIX.length);
+  }
+
+  if (!kind) {
+    return null;
+  }
+
+  const match = /^\s*(\d+)(?![.\d])/.exec(rest);
+  if (!match) {
+    return null;
+  }
+
+  const nextOffset = Number(match[1]);
+  if (!Number.isSafeInteger(nextOffset) || nextOffset < 0) {
+    return null;
+  }
+
+  return { kind, nextOffset };
+}
+
 export const GhosttyRendererSchema = z.enum(["auto", "webgpu", "webgl2"]);
 export type GhosttyRenderer = z.output<typeof GhosttyRendererSchema>;
 
@@ -121,11 +176,13 @@ export const FontDescriptorSchema = z.object({
   name: z.string(),
   kind: FontKindSchema,
   bytes: z.number().int(),
+  revision: z.string().min(1),
 });
 
 export type FontDescriptor = z.output<typeof FontDescriptorSchema>;
 
 export const TmuxSessionInfoSchema = z.object({
+  id: z.string().min(1),
   name: z.string(),
   windows: z.number().int(),
   attached: z.boolean(),
@@ -139,7 +196,8 @@ export const createSessionRpc = defineRpc({
     workspaceId: z.string().min(1),
     cols: z.number().int().min(10).max(500).default(120),
     rows: z.number().int().min(4).max(200).default(36),
-    tmuxSession: z.string().max(128).optional(),
+    tmuxAttachTarget: z.string().min(1).max(128).optional(),
+    replaceSessionId: z.string().min(1).optional(),
   }),
   output: z.object({
     sessionId: z.string(),
@@ -148,6 +206,7 @@ export const createSessionRpc = defineRpc({
     backend: PtyBackendSchema,
     createdAt: z.number(),
     tmuxSession: z.string().nullable(),
+    streamOffset: z.number().int().min(0),
   }),
 });
 
@@ -165,6 +224,8 @@ export const getSessionRpc = defineRpc({
     cols: z.number().int().nullable(),
     rows: z.number().int().nullable(),
     backend: PtyBackendSchema.nullable(),
+    streamOffset: z.number().int().min(0).nullable(),
+    replayStartOffset: z.number().int().min(0).nullable(),
   }),
 });
 
@@ -186,6 +247,7 @@ export const writeInputRpc = defineRpc({
   }),
   output: z.object({
     ok: z.boolean(),
+    error: z.string().nullable().default(null),
   }),
 });
 
@@ -215,7 +277,7 @@ export const sessionOutputSub = defineSubscription({
   name: "ghostty.session.output",
   input: z.object({
     sessionId: z.string().min(1),
-    replay: z.boolean().default(true),
+    fromOffset: z.number().int().min(0).default(0),
   }),
   event: z.instanceof(Uint8Array),
 });
@@ -232,7 +294,6 @@ export const listFontsRpc = defineRpc({
   name: "ghostty.fonts.list",
   input: z.object({
     preferredFamily: z.string().max(128).optional(),
-    customFontPath: z.string().max(512).optional(),
   }),
   output: z.object({
     fonts: z.array(FontDescriptorSchema),
@@ -243,6 +304,7 @@ export const readFontFileRpc = defineRpc({
   name: "ghostty.fonts.read",
   input: z.object({
     id: z.string().min(1),
+    revision: z.string().min(1).optional(),
   }),
   output: z.instanceof(Uint8Array),
 });

@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
@@ -6,10 +7,24 @@ import type { Writable } from "node:stream";
 import { execCommand } from "@getpaseo/plugin/server";
 import type { PtyBackend, TmuxSessionInfo } from "../shared/contracts";
 
+export const MAX_PENDING_INPUT_BYTES = 256 * 1024; // 256 KiB
+
+export const TRUSTED_PYTHON_PATHS = [
+  "/usr/bin/python3",
+  "/opt/homebrew/bin/python3",
+  "/usr/local/bin/python3",
+  "/bin/python3",
+] as const;
+
+export interface PtyWriteResult {
+  readonly ok: boolean;
+  readonly error: string | null;
+}
+
 export interface PtyProcess {
   readonly backend: PtyBackend;
   readonly pid: number;
-  write(data: string): void;
+  write(data: string): PtyWriteResult;
   resize(cols: number, rows: number): void;
   kill(signal?: NodeJS.Signals): void;
   onData(cb: (chunk: Uint8Array) => void): () => void;
@@ -24,6 +39,7 @@ export interface SpawnPtyOptions {
   rows: number;
   env?: NodeJS.ProcessEnv;
   preferredBackend?: PtyBackend | "auto";
+  pythonBinary?: string;
 }
 
 export type PtySpawner = (options: SpawnPtyOptions) => PtyProcess;
@@ -43,6 +59,13 @@ export type ExecCommandLike = (
   args: string[],
   options?: { cwd?: string; timeout?: number; env?: NodeJS.ProcessEnv },
 ) => Promise<{ stdout: string; stderr: string }>;
+
+export interface ListTmuxSessionsOptions {
+  exec?: ExecCommandLike;
+  tmuxBinary?: string | null;
+  env?: NodeJS.ProcessEnv;
+  checkExecutable?: (filePath: string) => boolean;
+}
 
 interface NodePtyDisposable {
   dispose(): void;
@@ -77,25 +100,37 @@ const textEncoder = new TextEncoder();
 const DEFAULT_SHELL_CANDIDATES = ["/bin/zsh", "/bin/bash", "/bin/sh"] as const;
 const SIMPLE_COMMAND_NAME_PATTERN = /^[a-zA-Z0-9._-]+$/;
 const TMUX_SESSION_NAME_PATTERN = /^[a-zA-Z0-9._-]+$/;
+const TMUX_ATTACH_TARGET_PATTERN = /^(\$[0-9]+|[a-zA-Z0-9._-]+)$/;
 const MAX_TMUX_SESSION_NAME_LENGTH = 128;
 const FORBIDDEN_PATH_CHAR_PATTERN = /[\0\r\n]/;
 
 /**
- * Self-contained POSIX PTY bridge for environments where native `node-pty`
- * cannot be resolved (for example CI runners or stripped plugin sandboxes).
+ * Self-contained POSIX PTY bridge launched strictly with `python3 -I -S -u -c`
+ * and `cwd: "/"` so untrusted workspaces cannot hijack `sys.path[0]`, `site`,
+ * or `PYTHON*` environment variables.
  *
  * File descriptor layout:
- * - fd 0 (stdin): raw user input forwarded to PTY master
- * - fd 1 (stdout): raw PTY output bytes streamed directly to Node
+ * - fd 0 (stdin): raw user input multiplexed nonblocking into PTY master
+ * - fd 1 (stdout): raw PTY output bytes streamed nonblocking to Node
  * - fd 2 (stderr): Python diagnostics
- * - fd 3 (control): newline-delimited control commands (`R <cols> <rows>\n`)
+ * - fd 3 (control): newline-delimited resize commands (`R <cols> <rows>\n` or `<cols> <rows>\n`)
+ *
+ * argv layout:
+ * - argv[1]: shell executable
+ * - argv[2]: target working directory (applied via `os.chdir` ONLY inside the forked child)
+ * - argv[3]: cols
+ * - argv[4]: rows
+ * - argv[5:]: shell arguments
  */
-const PYTHON_PTY_BRIDGE = [
-  "import errno, fcntl, os, pty, select, signal, struct, sys, termios",
+export const PYTHON_PTY_BRIDGE = [
+  "import errno, fcntl, os, pty, select, signal, struct, sys, termios, time",
   "shell = sys.argv[1]",
-  "cols = max(1, int(sys.argv[2]))",
-  "rows = max(1, int(sys.argv[3]))",
-  "extra_args = sys.argv[4:]",
+  "target_cwd = sys.argv[2]",
+  "cols = max(1, int(sys.argv[3]))",
+  "rows = max(1, int(sys.argv[4]))",
+  "extra_args = sys.argv[5:]",
+  "MAX_PENDING_IN = 262144",
+  "MAX_PENDING_OUT = 1048576",
   "master_fd, slave_fd = pty.openpty()",
   "def set_winsize(fd, r, c):",
   "    try:",
@@ -130,12 +165,19 @@ const PYTHON_PTY_BRIDGE = [
   "        os.close(slave_fd)",
   "    signal.signal(signal.SIGPIPE, signal.SIG_DFL)",
   "    try:",
-  "        os.execvp(shell, [shell] + extra_args)",
+  "        os.chdir(target_cwd)",
+  "    except OSError as exc:",
+  "        sys.stderr.write(f'Failed to chdir to {target_cwd}: {exc}\\n')",
+  "        os._exit(126)",
+  "    child_env = dict(os.environ)",
+  "    child_env['PWD'] = target_cwd",
+  "    try:",
+  "        os.execvpe(shell, [shell] + extra_args, child_env)",
   "    except OSError as exc:",
   "        sys.stderr.write(f'Failed to exec {shell}: {exc}\\n')",
   "        os._exit(127)",
   "os.close(slave_fd)",
-  "def forward_signal(signum, _frame):",
+  "def kill_group(signum):",
   "    try:",
   "        os.killpg(pid, signum)",
   "    except OSError:",
@@ -143,6 +185,8 @@ const PYTHON_PTY_BRIDGE = [
   "            os.kill(pid, signum)",
   "        except OSError:",
   "            pass",
+  "def forward_signal(signum, _frame):",
+  "    kill_group(signum)",
   "for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):",
   "    signal.signal(sig, forward_signal)",
   "def set_nonblocking(fd):",
@@ -152,23 +196,14 @@ const PYTHON_PTY_BRIDGE = [
   "    except OSError:",
   "        return False",
   "set_nonblocking(master_fd)",
+  "set_nonblocking(1)",
   "stdin_open = set_nonblocking(0)",
   "ctrl_open = set_nonblocking(3)",
   "ctrl_buf = b''",
-  "def write_all(fd, data):",
-  "    view = memoryview(data)",
-  "    total = 0",
-  "    while total < len(view):",
-  "        try:",
-  "            written = os.write(fd, view[total:])",
-  "            if written <= 0:",
-  "                return False",
-  "            total += written",
-  "        except BlockingIOError:",
-  "            select.select([], [fd], [], 0.1)",
-  "        except OSError:",
-  "            return False",
-  "    return True",
+  "pending_in = bytearray()",
+  "pending_out = bytearray()",
+  "stdout_open = True",
+  "master_open = True",
   "exit_status = None",
   "def poll_child():",
   "    global exit_status",
@@ -183,35 +218,73 @@ const PYTHON_PTY_BRIDGE = [
   "        exit_status = 0",
   "        return True",
   "    return False",
-  "while True:",
-  "    read_fds = [master_fd]",
-  "    if stdin_open:",
-  "        read_fds.append(0)",
+  "def terminate_and_reap():",
+  "    global exit_status",
+  "    if poll_child():",
+  "        return",
+  "    for sig, wait_sec in ((signal.SIGHUP, 0.3), (signal.SIGTERM, 0.3), (signal.SIGKILL, 0.5)):",
+  "        kill_group(sig)",
+  "        deadline = time.monotonic() + wait_sec",
+  "        while time.monotonic() < deadline:",
+  "            if poll_child():",
+  "                return",
+  "            time.sleep(0.02)",
+  "    if exit_status is None:",
+  "        try:",
+  "            _, exit_status = os.waitpid(pid, 0)",
+  "        except ChildProcessError:",
+  "            exit_status = 0",
+  "while master_open and stdout_open:",
+  "    if not stdin_open and not ctrl_open:",
+  "        terminate_and_reap()",
+  "        break",
+  "    rlist = []",
+  "    wlist = []",
+  "    if len(pending_out) < MAX_PENDING_OUT:",
+  "        rlist.append(master_fd)",
+  "    if stdin_open and (len(pending_in) < MAX_PENDING_IN or not ctrl_open):",
+  "        rlist.append(0)",
   "    if ctrl_open:",
-  "        read_fds.append(3)",
+  "        rlist.append(3)",
+  "    if pending_in:",
+  "        wlist.append(master_fd)",
+  "    if pending_out:",
+  "        wlist.append(1)",
   "    try:",
-  "        ready, _, _ = select.select(read_fds, [], [], 0.15)",
+  "        readable, writable, _ = select.select(rlist, wlist, [], 0.1)",
   "    except InterruptedError:",
   "        continue",
   "    except OSError:",
   "        break",
-  "    if master_fd in ready:",
+  "    if master_fd in readable:",
   "        try:",
   "            chunk = os.read(master_fd, 65536)",
   "        except BlockingIOError:",
   "            chunk = None",
-  "        except OSError as exc:",
-  "            if exc.errno in (errno.EIO, errno.EBADF):",
-  "                break",
-  "            break",
+  "        except OSError:",
+  "            master_open = False",
+  "            chunk = None",
   "        if chunk is not None:",
   "            if not chunk:",
-  "                break",
-  "            if not write_all(1, chunk):",
-  "                break",
-  "    if stdin_open and 0 in ready:",
+  "                master_open = False",
+  "            else:",
+  "                pending_out.extend(chunk)",
+  "    if 1 in writable and pending_out:",
   "        try:",
-  "            data = os.read(0, 65536)",
+  "            written = os.write(1, pending_out[:65536])",
+  "            if written <= 0:",
+  "                stdout_open = False",
+  "            else:",
+  "                del pending_out[:written]",
+  "        except BlockingIOError:",
+  "            pass",
+  "        except OSError:",
+  "            stdout_open = False",
+  "    if stdin_open and 0 in readable:",
+  "        try:",
+  "            avail = MAX_PENDING_IN - len(pending_in)",
+  "            read_len = min(65536, avail) if avail > 0 else 4096",
+  "            data = os.read(0, read_len)",
   "        except BlockingIOError:",
   "            data = None",
   "        except OSError:",
@@ -219,9 +292,18 @@ const PYTHON_PTY_BRIDGE = [
   "        if data is not None:",
   "            if not data:",
   "                stdin_open = False",
-  "            else:",
-  "                write_all(master_fd, data)",
-  "    if ctrl_open and 3 in ready:",
+  "            elif len(pending_in) < MAX_PENDING_IN:",
+  "                pending_in.extend(data[:MAX_PENDING_IN - len(pending_in)])",
+  "    if master_fd in writable and pending_in:",
+  "        try:",
+  "            written = os.write(master_fd, pending_in[:65536])",
+  "            if written > 0:",
+  "                del pending_in[:written]",
+  "        except BlockingIOError:",
+  "            pass",
+  "        except OSError:",
+  "            master_open = False",
+  "    if ctrl_open and 3 in readable:",
   "        try:",
   "            ctrl = os.read(3, 4096)",
   "        except BlockingIOError:",
@@ -233,18 +315,26 @@ const PYTHON_PTY_BRIDGE = [
   "                ctrl_open = False",
   "            else:",
   "                ctrl_buf += ctrl",
+  "                if len(ctrl_buf) > 16384:",
+  "                    ctrl_buf = ctrl_buf[-4096:]",
   "                while b'\\n' in ctrl_buf:",
   "                    line, ctrl_buf = ctrl_buf.split(b'\\n', 1)",
   "                    parts = line.strip().split()",
   "                    if len(parts) == 3 and parts[0] == b'R':",
+  "                        dim_parts = parts[1:3]",
+  "                    elif len(parts) == 2:",
+  "                        dim_parts = parts",
+  "                    else:",
+  "                        dim_parts = None",
+  "                    if dim_parts is not None:",
   "                        try:",
-  "                            new_cols = max(1, min(1000, int(parts[1])))",
-  "                            new_rows = max(1, min(1000, int(parts[2])))",
+  "                            new_cols = max(1, min(1000, int(dim_parts[0])))",
+  "                            new_rows = max(1, min(1000, int(dim_parts[1])))",
   "                            set_winsize(master_fd, new_rows, new_cols)",
   "                        except ValueError:",
   "                            pass",
   "    if poll_child():",
-  "        while True:",
+  "        while master_open:",
   "            try:",
   "                drain_ready, _, _ = select.select([master_fd], [], [], 0.05)",
   "            except OSError:",
@@ -253,16 +343,36 @@ const PYTHON_PTY_BRIDGE = [
   "                break",
   "            try:",
   "                tail = os.read(master_fd, 65536)",
+  "            except BlockingIOError:",
+  "                break",
   "            except OSError:",
   "                break",
   "            if not tail:",
   "                break",
-  "            write_all(1, tail)",
+  "            pending_out.extend(tail)",
   "        break",
+  "flush_deadline = time.monotonic() + 1.0",
+  "while stdout_open and pending_out and time.monotonic() < flush_deadline:",
+  "    try:",
+  "        _, writable, _ = select.select([], [1], [], 0.1)",
+  "    except OSError:",
+  "        break",
+  "    if 1 in writable:",
+  "        try:",
+  "            written = os.write(1, pending_out[:65536])",
+  "            if written <= 0:",
+  "                break",
+  "            del pending_out[:written]",
+  "        except BlockingIOError:",
+  "            pass",
+  "        except OSError:",
+  "            break",
   "try:",
   "    os.close(master_fd)",
   "except OSError:",
   "    pass",
+  "if not stdout_open:",
+  "    terminate_and_reap()",
   "if exit_status is None:",
   "    try:",
   "        _, exit_status = os.waitpid(pid, 0)",
@@ -351,6 +461,39 @@ function resolveValidatedExecutable(
 }
 
 /**
+ * Resolves `python3` strictly from trusted absolute system locations (never
+ * searching untrusted `PATH` directories). Accepts an injectable override for tests.
+ */
+export function resolveTrustedPythonBinary(options?: {
+  overridePath?: string;
+  checkExecutable?: (filePath: string) => boolean;
+}): string {
+  const checkExecutable = options?.checkExecutable ?? isExecutableFile;
+
+  if (options?.overridePath !== undefined) {
+    const candidate = options.overridePath;
+    if (
+      FORBIDDEN_PATH_CHAR_PATTERN.test(candidate) ||
+      !path.isAbsolute(candidate) ||
+      !checkExecutable(candidate)
+    ) {
+      throw new Error(`Invalid trusted python3 override path: ${candidate}`);
+    }
+    return candidate;
+  }
+
+  for (const candidate of TRUSTED_PYTHON_PATHS) {
+    if (checkExecutable(candidate)) {
+      return candidate;
+    }
+  }
+
+  throw new Error(
+    `No trusted system python3 executable found in ${TRUSTED_PYTHON_PATHS.join(", ")}`,
+  );
+}
+
+/**
  * Resolves a validated executable shell path.
  * Rejects control characters (NUL/CR/LF) and relative traversal paths,
  * falling back to `$SHELL`, `/bin/zsh`, `/bin/bash`, `/bin/sh`.
@@ -411,8 +554,16 @@ export function buildPtyEnv(options?: BuildPtyEnvOptions): Record<string, string
 }
 
 /**
+ * Builds a unified environment for tmux CLI queries and session attachment so
+ * `listTmuxSessions` and `createSession` target the exact same tmux server socket.
+ */
+export function buildTmuxControlEnv(baseEnv?: NodeJS.ProcessEnv): Record<string, string> {
+  return buildPtyEnv({ baseEnv, stripTmux: true });
+}
+
+/**
  * Validates a tmux session name against a strict allowlist to prevent
- * argument or shell injection when attaching or creating tmux sessions.
+ * argument or shell injection when creating tmux sessions.
  */
 export function sanitizeTmuxSessionName(name: string): string | null {
   if (FORBIDDEN_PATH_CHAR_PATTERN.test(name)) {
@@ -430,8 +581,28 @@ export function sanitizeTmuxSessionName(name: string): string | null {
 }
 
 /**
- * Builds a deterministic, strictly sanitized tmux session name from a user
- * prefix and workspace ID for `tmuxAutoAttach`.
+ * Validates an existing tmux attach target (strict tmux session ID like `$0`
+ * or safe session name matching `/^[a-zA-Z0-9._-]+$/`).
+ */
+export function sanitizeTmuxAttachTarget(target: string): string | null {
+  if (FORBIDDEN_PATH_CHAR_PATTERN.test(target)) {
+    return null;
+  }
+  const trimmed = target.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > MAX_TMUX_SESSION_NAME_LENGTH ||
+    !TMUX_ATTACH_TARGET_PATTERN.test(trimmed)
+  ) {
+    return null;
+  }
+  return trimmed;
+}
+
+/**
+ * Builds a deterministic, collision-resistant tmux session name for
+ * `tmuxAutoAttach` by combining the sanitized prefix, a workspace slug,
+ * and an 8-hex SHA-256 hash of the full `workspaceId`.
  */
 export function buildAutoTmuxSessionName(prefix: string, workspaceId: string): string {
   const normalizeSegment = (raw: string, fallback: string, maxLen: number): string => {
@@ -443,10 +614,11 @@ export function buildAutoTmuxSessionName(prefix: string, workspaceId: string): s
     return cleaned.length > 0 ? cleaned : fallback;
   };
 
-  const cleanPrefix = normalizeSegment(prefix, "paseo", 32);
-  const cleanWorkspace = normalizeSegment(workspaceId, "default", 32);
-  const combined = `${cleanPrefix}-${cleanWorkspace}`.slice(0, 64);
-  return sanitizeTmuxSessionName(combined) ?? "paseo-default";
+  const cleanPrefix = normalizeSegment(prefix, "paseo", 24);
+  const cleanSlug = normalizeSegment(workspaceId, "ws", 24);
+  const hash = crypto.createHash("sha256").update(workspaceId, "utf8").digest("hex").slice(0, 8);
+  const combined = `${cleanPrefix}-${cleanSlug}-${hash}`.slice(0, 64);
+  return sanitizeTmuxSessionName(combined) ?? `paseo-ws-${hash}`;
 }
 
 /**
@@ -505,7 +677,9 @@ export function loadNodePty(): NodePtyModule | null {
   const pkgName = ["node", "pty"].join("-");
   const serverPkgName = ["@getpaseo", "server"].join("/");
 
-  const tryLoadWith = (loader: ((specifier: string) => unknown) & { resolve?: (specifier: string) => string }): NodePtyModule | null => {
+  const tryLoadWith = (
+    loader: ((specifier: string) => unknown) & { resolve?: (specifier: string) => string },
+  ): NodePtyModule | null => {
     try {
       const mod = loader(pkgName);
       if (isNodePtyModule(mod)) return mod;
@@ -583,7 +757,8 @@ function spawnWithNodePty(nodePty: NodePtyModule, options: SpawnPtyOptions): Pty
     rows,
     cwd: options.cwd,
     env,
-    encoding: "utf8",
+    // On POSIX, `encoding: null` preserves raw binary bytes without premature UTF-8 decoding.
+    encoding: process.platform === "win32" ? "utf8" : null,
   });
 
   const dataListeners = new Set<(chunk: Uint8Array) => void>();
@@ -629,12 +804,34 @@ function spawnWithNodePty(nodePty: NodePtyModule, options: SpawnPtyOptions): Pty
   return {
     backend: "node-pty",
     pid: instance.pid,
-    write(data: string) {
-      if (exited || data.length === 0) return;
+    write(data: string): PtyWriteResult {
+      if (exited) {
+        return { ok: false, error: "Session closed" };
+      }
+      if (data.length === 0) {
+        return { ok: true, error: null };
+      }
+      const byteLen = Buffer.byteLength(data, "utf8");
+      const internalStream = (
+        instance as unknown as {
+          _writeStream?: { writableLength?: number; destroyed?: boolean };
+        }
+      )._writeStream;
+      if (internalStream?.destroyed) {
+        return { ok: false, error: "PTY input stream closed" };
+      }
+      const queuedBytes = internalStream?.writableLength ?? 0;
+      if (queuedBytes + byteLen > MAX_PENDING_INPUT_BYTES) {
+        return { ok: false, error: "Input queue full" };
+      }
       try {
         instance.write(data);
-      } catch {
-        // Ignore writes racing with process exit
+        return { ok: true, error: null };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : "Failed to write to PTY",
+        };
       }
     },
     resize(nextCols: number, nextRows: number) {
@@ -685,12 +882,27 @@ export function spawnPythonPty(options: SpawnPtyOptions): PtyProcess {
   const rows = clampDimension(options.rows, 4, 200, 36);
   const env = buildPtyEnv({ baseEnv: options.env });
   const args = options.args ? [...options.args] : [];
+  const pythonBinary = resolveTrustedPythonBinary({
+    overridePath: options.pythonBinary,
+  });
 
   const child: ChildProcess = spawn(
-    "python3",
-    ["-u", "-c", PYTHON_PTY_BRIDGE, options.shell, String(cols), String(rows), ...args],
+    pythonBinary,
+    [
+      "-I",
+      "-S",
+      "-u",
+      "-c",
+      PYTHON_PTY_BRIDGE,
+      options.shell,
+      options.cwd,
+      String(cols),
+      String(rows),
+      ...args,
+    ],
     {
-      cwd: options.cwd,
+      // NEVER spawn Python inside an untrusted workspace directory
+      cwd: "/",
       env,
       stdio: ["pipe", "pipe", "pipe", "pipe"],
     },
@@ -701,7 +913,20 @@ export function spawnPythonPty(options: SpawnPtyOptions): PtyProcess {
   const stderrStream = child.stderr;
   const ctrlStream = (child.stdio[3] ?? null) as Writable | null;
 
-  stdinStream?.on("error", () => {});
+  let pendingInputBytes = 0;
+  let inputBroken = false;
+  let inputError: string | null = null;
+
+  stdinStream?.on("error", (err) => {
+    inputBroken = true;
+    inputError = err.message || "PTY input stream error";
+  });
+  stdinStream?.on("close", () => {
+    inputBroken = true;
+  });
+  stdinStream?.on("drain", () => {
+    pendingInputBytes = Math.min(pendingInputBytes, stdinStream.writableLength);
+  });
   ctrlStream?.on("error", () => {});
 
   const dataListeners = new Set<(chunk: Uint8Array) => void>();
@@ -738,7 +963,6 @@ export function spawnPythonPty(options: SpawnPtyOptions): PtyProcess {
 
   stdoutStream?.on("data", emitData);
   stderrStream?.on("data", (raw: Buffer | string) => {
-    // Only forward bridge diagnostic output if python itself fails before exec
     const text = typeof raw === "string" ? raw : raw.toString("utf8");
     if (text.trim().length > 0) {
       console.error(`[ghostty-terminal][python-pty] ${text.trim()}`);
@@ -747,6 +971,8 @@ export function spawnPythonPty(options: SpawnPtyOptions): PtyProcess {
 
   child.on("error", (err) => {
     console.error(`[ghostty-terminal][python-pty] spawn error: ${err.message}`);
+    inputBroken = true;
+    inputError = err.message;
     emitExit(127);
   });
 
@@ -763,14 +989,37 @@ export function spawnPythonPty(options: SpawnPtyOptions): PtyProcess {
   return {
     backend: "python-pty",
     pid: child.pid ?? -1,
-    write(data: string) {
-      if (exited || data.length === 0 || !stdinStream || stdinStream.destroyed || !stdinStream.writable) {
-        return;
+    write(data: string): PtyWriteResult {
+      if (exited) {
+        return { ok: false, error: "Session closed" };
       }
+      if (data.length === 0) {
+        return { ok: true, error: null };
+      }
+      if (!stdinStream || stdinStream.destroyed || !stdinStream.writable || inputBroken) {
+        return { ok: false, error: inputError ?? "PTY input stream closed" };
+      }
+      const byteLen = Buffer.byteLength(data, "utf8");
+      const queuedBytes = Math.max(pendingInputBytes, stdinStream.writableLength);
+      if (queuedBytes + byteLen > MAX_PENDING_INPUT_BYTES) {
+        return { ok: false, error: "Input queue full" };
+      }
+      pendingInputBytes += byteLen;
       try {
-        stdinStream.write(data, "utf8");
-      } catch {
-        // Ignore EPIPE racing with exit
+        stdinStream.write(data, "utf8", (err) => {
+          pendingInputBytes = Math.max(0, pendingInputBytes - byteLen);
+          if (err) {
+            inputBroken = true;
+            inputError = err.message || "PTY input write failed";
+          }
+        });
+        return { ok: true, error: null };
+      } catch (err) {
+        pendingInputBytes = Math.max(0, pendingInputBytes - byteLen);
+        inputBroken = true;
+        const message = err instanceof Error ? err.message : "PTY input write failed";
+        inputError = message;
+        return { ok: false, error: message };
       }
     },
     resize(nextCols: number, nextRows: number) {
@@ -816,7 +1065,7 @@ export function spawnPythonPty(options: SpawnPtyOptions): PtyProcess {
 
 /**
  * Spawns a real PTY using dynamically loaded `node-pty` when available,
- * transparently falling back to the POSIX `python3` PTY bridge otherwise.
+ * transparently falling back to the hardened POSIX `python3` PTY bridge otherwise.
  */
 export function spawnPty(options: SpawnPtyOptions): PtyProcess {
   const preference = options.preferredBackend ?? "auto";
@@ -846,19 +1095,34 @@ export function spawnPty(options: SpawnPtyOptions): PtyProcess {
 }
 
 /**
- * Lists active tmux sessions via Paseo's `execCommand`, safely returning
- * `{ available: false, sessions: [] }` if `tmux` is not installed or no
- * tmux server is currently running.
+ * Lists active tmux sessions using the unified `resolveTmuxBinary()` and
+ * `buildTmuxControlEnv()`, safely returning `{ available: false, sessions: [] }`
+ * if `tmux` is not installed or no tmux server is currently running.
  */
 export async function listTmuxSessions(
   cwd: string,
-  exec: ExecCommandLike = execCommand,
+  options?: ListTmuxSessionsOptions,
 ): Promise<TmuxSessionListResult> {
+  const exec = options?.exec ?? execCommand;
+  const env = options?.env ?? process.env;
+  const tmuxBinary =
+    options?.tmuxBinary !== undefined
+      ? options.tmuxBinary
+      : resolveTmuxBinary({ env, checkExecutable: options?.checkExecutable });
+
+  if (!tmuxBinary) {
+    return { available: false, sessions: [] };
+  }
+
   try {
     const { stdout } = await exec(
-      "tmux",
-      ["list-sessions", "-F", "#{session_name}\t#{session_windows}\t#{session_attached}"],
-      { cwd, timeout: 3000 },
+      tmuxBinary,
+      [
+        "list-sessions",
+        "-F",
+        "#{session_id}\t#{session_name}\t#{session_windows}\t#{session_attached}",
+      ],
+      { cwd, timeout: 3000, env: buildTmuxControlEnv(env) },
     );
 
     const sessions: TmuxSessionInfo[] = [];
@@ -866,12 +1130,14 @@ export async function listTmuxSessions(
       const line = rawLine.trim();
       if (line.length === 0) continue;
       const parts = line.split("\t");
-      if (parts.length < 3) continue;
-      const name = parts[0].trim();
-      if (!name) continue;
-      const parsedWindows = Number.parseInt(parts[1], 10);
-      const parsedAttached = Number.parseInt(parts[2], 10);
+      if (parts.length < 4) continue;
+      const id = parts[0].trim();
+      const name = parts[1].trim();
+      if (!id || !name) continue;
+      const parsedWindows = Number.parseInt(parts[2], 10);
+      const parsedAttached = Number.parseInt(parts[3], 10);
       sessions.push({
+        id,
         name,
         windows: Number.isFinite(parsedWindows) && parsedWindows >= 0 ? parsedWindows : 1,
         attached: Number.isFinite(parsedAttached) && parsedAttached > 0,

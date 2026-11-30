@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   sync-lockfile:
-    name: Generate and commit package-lock.json
+    name: Generate, verify, and commit package-lock.json
     runs-on: ubuntu-latest
 
     steps:
@@ -22,6 +22,24 @@ jobs:
 
       - name: Generate package-lock.json
         run: npm install --package-lock-only --ignore-scripts
+
+      - name: Install from generated package-lock.json
+        run: npm ci --ignore-scripts
+
+      - name: Patch restty and text-shaper declaration imports (strict)
+        run: node scripts/patch-restty-types.mjs --strict
+
+      - name: Typecheck (strict no-DOM)
+        run: npm run typecheck
+
+      - name: Verify image and inline SVG assets
+        run: npm run verify:assets
+
+      - name: Compile and verify with Paseo server compiler
+        run: npm run verify:paseo
+
+      - name: Run unit and integration tests
+        run: npm test
 
       - name: Commit updated package-lock.json
         shell: bash

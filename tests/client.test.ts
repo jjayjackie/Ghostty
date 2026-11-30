@@ -49,8 +49,14 @@ import contribute from "../index.client";
 import { GHOSTTY_PLUGIN_ICON, GHOSTTY_SVG } from "../client/icon";
 import {
   getAvailableBuiltinGhosttyThemes,
+  isTerminalAutoReply,
+  isTerminalKeyTarget,
   isWebHost,
+  mapMacOptionKeyToMetaSequence,
   resolveGhosttyTheme,
+  type WebElementLike,
+  type WebEventTargetLike,
+  type WebKeyboardEventLike,
 } from "../client/web";
 import { DEFAULT_GHOSTTY_SETTINGS } from "../shared/contracts";
 import type { PaseoThemePaletteInput } from "../shared/themes";
@@ -161,6 +167,24 @@ function stripComments(source: string): string {
   return out;
 }
 
+function makeKeyEvent(
+  overrides: Partial<WebKeyboardEventLike> = {},
+): WebKeyboardEventLike {
+  return {
+    altKey: true,
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false,
+    key: "b",
+    code: "KeyB",
+    isComposing: false,
+    target: null,
+    preventDefault: vi.fn(),
+    stopPropagation: vi.fn(),
+    ...overrides,
+  };
+}
+
 afterEach(() => {
   mockPlatform.OS = "ios";
   if ("document" in globalThis) {
@@ -194,7 +218,7 @@ describe("client/icon.ts", () => {
   });
 });
 
-describe("client static DOM and Node isolation", () => {
+describe("client static DOM, Node isolation, and safety invariants", () => {
   it("contains zero node:* imports across all client files and isolates DOM globals to client/web.ts", () => {
     const clientFiles = collectClientSourceFiles();
     expect(clientFiles.length).toBeGreaterThanOrEqual(4);
@@ -226,6 +250,24 @@ describe("client static DOM and Node isolation", () => {
       }
     }
   });
+
+  it("disables Restty default context menu, avoids live setRenderer calls, and never sends customFontPath in listFonts", () => {
+    const webSource = stripComments(
+      fs.readFileSync(path.join(ROOT, "client/web.ts"), "utf8"),
+    );
+    expect(webSource).toMatch(/\bdefaultContextMenu\s*:\s*false\b/);
+    expect(webSource).toMatch(/\bcontextMenu\s*:\s*null\b/);
+    expect(webSource).not.toMatch(/\.setRenderer\s*\(/);
+    expect(webSource).not.toMatch(/\.sendInput\s*\(/);
+
+    const panelSource = stripComments(
+      fs.readFileSync(path.join(ROOT, "client/terminal-panel.tsx"), "utf8"),
+    );
+    expect(panelSource).not.toMatch(
+      /\blistFonts\s*\(\s*\{[^}]*\bcustomFontPath\b/s,
+    );
+    expect(panelSource).toMatch(/\breadFontFile\s*\(\s*\{[^}]*\brevision\b/s);
+  });
 });
 
 describe("client/web.ts pure helpers", () => {
@@ -241,6 +283,151 @@ describe("client/web.ts pure helpers", () => {
 
     Reflect.set(globalThis, "document", {});
     expect(isWebHost()).toBe(true);
+  });
+
+  it("scopes terminal keyboard target detection strictly to terminal IME/canvas elements", () => {
+    const insideSet = new Set<WebEventTargetLike>();
+    const container: WebElementLike = {
+      tagName: "DIV",
+      className: "xterm ghostty-terminal-surface",
+      contains(node) {
+        return node === container || (node != null && insideSet.has(node));
+      },
+    };
+
+    const imeTextarea: WebEventTargetLike = {
+      tagName: "TEXTAREA",
+      className: "ghostty-ime-input",
+      closest: () => null,
+    };
+    const canvas: WebEventTargetLike = {
+      tagName: "CANVAS",
+      className: "ghostty-canvas",
+      closest: () => null,
+    };
+    const pane: WebEventTargetLike = {
+      tagName: "DIV",
+      className: "ghostty-pane xterm",
+      closest: () => null,
+    };
+    const searchInput: WebEventTargetLike = {
+      tagName: "INPUT",
+      className: "restty-search-input",
+      closest: () => ({ tagName: "DIV" }),
+    };
+    const searchContainerTarget: WebEventTargetLike = {
+      tagName: "DIV",
+      className: "ghostty-pane",
+      closest: () => ({ tagName: "DIV" }),
+    };
+    const plainTextarea: WebEventTargetLike = {
+      tagName: "TEXTAREA",
+      className: "notes-editor",
+      closest: () => null,
+    };
+    const buttonTarget: WebEventTargetLike = {
+      tagName: "BUTTON",
+      className: "ghostty-pane",
+      closest: () => null,
+    };
+    const contentEditableDiv: WebEventTargetLike = {
+      tagName: "DIV",
+      className: "ghostty-pane",
+      isContentEditable: true,
+      closest: () => null,
+    };
+    const outsideCanvas: WebEventTargetLike = {
+      tagName: "CANVAS",
+      className: "ghostty-canvas",
+      closest: () => null,
+    };
+
+    for (const el of [
+      imeTextarea,
+      canvas,
+      pane,
+      searchInput,
+      searchContainerTarget,
+      plainTextarea,
+      buttonTarget,
+      contentEditableDiv,
+    ]) {
+      insideSet.add(el);
+    }
+
+    expect(isTerminalKeyTarget(container, container)).toBe(true);
+    expect(isTerminalKeyTarget(imeTextarea, container)).toBe(true);
+    expect(isTerminalKeyTarget(canvas, container)).toBe(true);
+    expect(isTerminalKeyTarget(pane, container)).toBe(true);
+
+    expect(isTerminalKeyTarget(null, container)).toBe(false);
+    expect(isTerminalKeyTarget(undefined, container)).toBe(false);
+    expect(isTerminalKeyTarget(outsideCanvas, container)).toBe(false);
+    expect(isTerminalKeyTarget(searchInput, container)).toBe(false);
+    expect(isTerminalKeyTarget(searchContainerTarget, container)).toBe(false);
+    expect(isTerminalKeyTarget(plainTextarea, container)).toBe(false);
+    expect(isTerminalKeyTarget(buttonTarget, container)).toBe(false);
+    expect(isTerminalKeyTarget(contentEditableDiv, container)).toBe(false);
+  });
+
+  it("maps macOS Option key combinations to Escape-prefixed Meta sequences", () => {
+    expect(mapMacOptionKeyToMetaSequence(makeKeyEvent({ code: "KeyB" }))).toBe(
+      "\x1bb",
+    );
+    expect(
+      mapMacOptionKeyToMetaSequence(
+        makeKeyEvent({ code: "KeyB", shiftKey: true }),
+      ),
+    ).toBe("\x1bB");
+    expect(
+      mapMacOptionKeyToMetaSequence(makeKeyEvent({ code: "Digit1" })),
+    ).toBe("\x1b1");
+    expect(
+      mapMacOptionKeyToMetaSequence(
+        makeKeyEvent({ code: "Digit1", shiftKey: true }),
+      ),
+    ).toBe("\x1b!");
+    expect(
+      mapMacOptionKeyToMetaSequence(makeKeyEvent({ code: "Backspace" })),
+    ).toBe("\x1b\x7f");
+    expect(
+      mapMacOptionKeyToMetaSequence(
+        makeKeyEvent({ code: "Period", shiftKey: true }),
+      ),
+    ).toBe("\x1b>");
+
+    expect(
+      mapMacOptionKeyToMetaSequence(makeKeyEvent({ isComposing: true })),
+    ).toBeNull();
+    expect(
+      mapMacOptionKeyToMetaSequence(makeKeyEvent({ altKey: false })),
+    ).toBeNull();
+    expect(
+      mapMacOptionKeyToMetaSequence(makeKeyEvent({ ctrlKey: true })),
+    ).toBeNull();
+    expect(
+      mapMacOptionKeyToMetaSequence(makeKeyEvent({ metaKey: true })),
+    ).toBeNull();
+    expect(
+      mapMacOptionKeyToMetaSequence(makeKeyEvent({ code: "F1" })),
+    ).toBeNull();
+  });
+
+  it("identifies terminal auto-reply escape sequences without blocking normal user input", () => {
+    expect(isTerminalAutoReply("\x1b[?62;1;2;6c")).toBe(true);
+    expect(isTerminalAutoReply("\x1b[>1;10;0c")).toBe(true);
+    expect(isTerminalAutoReply("\x1b[12;34R")).toBe(true);
+    expect(isTerminalAutoReply("\x1b[?2004;2$y")).toBe(true);
+    expect(isTerminalAutoReply("\x1b[?0u")).toBe(true);
+    expect(isTerminalAutoReply("\x1b]10;rgb:ffff/ffff/ffff\x1b\\")).toBe(true);
+    expect(isTerminalAutoReply("\x1bP1+r544e\x1b\\")).toBe(true);
+    expect(isTerminalAutoReply("\x1b_Gi=1;OK\x1b\\")).toBe(true);
+
+    expect(isTerminalAutoReply("")).toBe(false);
+    expect(isTerminalAutoReply("ls -la\n")).toBe(false);
+    expect(isTerminalAutoReply("\x1b[A")).toBe(false);
+    expect(isTerminalAutoReply("\x1bb")).toBe(false);
+    expect(isTerminalAutoReply("\x1b[200~hello\x1b[201~")).toBe(false);
   });
 
   it("lists built-in Ghostty themes from restty", () => {

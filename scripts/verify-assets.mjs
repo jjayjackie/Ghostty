@@ -2,11 +2,34 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import zlib from "node:zlib";
 
 const ROOT = process.cwd();
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const SVG_MAX_BYTES = 64 * 1024;
 const EXTERNAL_HREF = /\s(?:href|xlink:href)\s*=\s*(?:(["'])(.*?)\1|([^\s>]+))/gi;
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n += 1) {
+    let c = n;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+const ADAM7_PASSES = [
+  [0, 0, 8, 8],
+  [4, 0, 8, 8],
+  [0, 4, 4, 8],
+  [2, 0, 4, 4],
+  [0, 2, 2, 4],
+  [1, 0, 2, 2],
+  [0, 1, 1, 2],
+];
 
 const failures = [];
 
@@ -17,6 +40,14 @@ function fail(message) {
 
 function pass(message) {
   console.log(`PASS: ${message}`);
+}
+
+function crc32(bytes) {
+  let c = 0xffffffff;
+  for (let i = 0; i < bytes.length; i += 1) {
+    c = CRC32_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
 }
 
 function isSafeRelativeAssetPath(assetPath) {
@@ -32,17 +63,159 @@ function isSafeRelativeAssetPath(assetPath) {
   );
 }
 
-function readPngDimensions(buf) {
-  if (buf.length < 24 || !buf.subarray(0, 8).equals(PNG_SIGNATURE)) {
+function getPngChannels(colorType, bitDepth) {
+  switch (colorType) {
+    case 0:
+      if (![1, 2, 4, 8, 16].includes(bitDepth)) {
+        throw new Error(`Invalid bitDepth ${bitDepth} for grayscale PNG`);
+      }
+      return 1;
+    case 2:
+      if (![8, 16].includes(bitDepth)) {
+        throw new Error(`Invalid bitDepth ${bitDepth} for RGB PNG`);
+      }
+      return 3;
+    case 3:
+      if (![1, 2, 4, 8].includes(bitDepth)) {
+        throw new Error(`Invalid bitDepth ${bitDepth} for indexed PNG`);
+      }
+      return 1;
+    case 4:
+      if (![8, 16].includes(bitDepth)) {
+        throw new Error(`Invalid bitDepth ${bitDepth} for grayscale+alpha PNG`);
+      }
+      return 2;
+    case 6:
+      if (![8, 16].includes(bitDepth)) {
+        throw new Error(`Invalid bitDepth ${bitDepth} for RGBA PNG`);
+      }
+      return 4;
+    default:
+      throw new Error(`Unsupported PNG colorType ${colorType}`);
+  }
+}
+
+function expectedDecodedPngBytes(width, height, bitDepth, colorType, interlace) {
+  const channels = getPngChannels(colorType, bitDepth);
+  if (interlace === 0) {
+    return height * (1 + Math.ceil((width * channels * bitDepth) / 8));
+  }
+  if (interlace === 1) {
+    let total = 0;
+    for (const [x0, y0, dx, dy] of ADAM7_PASSES) {
+      const passW = width > x0 ? Math.ceil((width - x0) / dx) : 0;
+      const passH = height > y0 ? Math.ceil((height - y0) / dy) : 0;
+      if (passW > 0 && passH > 0) {
+        total += passH * (1 + Math.ceil((passW * channels * bitDepth) / 8));
+      }
+    }
+    return total;
+  }
+  throw new Error(`Unsupported PNG interlace method ${interlace}`);
+}
+
+function readAndValidatePng(buf) {
+  if (buf.length < 8 || !buf.subarray(0, 8).equals(PNG_SIGNATURE)) {
     return null;
   }
-  if (buf.toString("ascii", 12, 16) !== "IHDR") {
-    throw new Error("Invalid PNG: first chunk is not IHDR");
+  if (buf.length < 33) {
+    throw new Error("Truncated PNG file (shorter than minimum valid PNG)");
   }
+
+  let offset = 8;
+  let chunkCount = 0;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  let interlace = 0;
+  let sawIhdr = false;
+  let sawIend = false;
+  const idatChunks = [];
+
+  while (offset < buf.length) {
+    if (offset + 12 > buf.length) {
+      throw new Error(`Truncated PNG chunk header at byte ${offset}`);
+    }
+    const length = buf.readUInt32BE(offset);
+    const type = buf.toString("ascii", offset + 4, offset + 8);
+    if (!/^[A-Za-z]{4}$/.test(type)) {
+      throw new Error(`Invalid PNG chunk type "${type}"`);
+    }
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + length;
+    const crcEnd = dataEnd + 4;
+    if (crcEnd > buf.length) {
+      throw new Error(`Truncated PNG chunk "${type}" (expected ${crcEnd} bytes, got ${buf.length})`);
+    }
+
+    const expectedCrc = buf.readUInt32BE(dataEnd);
+    const actualCrc = crc32(buf.subarray(offset + 4, dataEnd));
+    if (actualCrc !== expectedCrc) {
+      throw new Error(
+        `CRC32 mismatch in PNG chunk "${type}" (expected 0x${expectedCrc.toString(16)}, got 0x${actualCrc.toString(16)})`,
+      );
+    }
+
+    const data = buf.subarray(dataStart, dataEnd);
+    if (chunkCount === 0) {
+      if (type !== "IHDR" || length !== 13) {
+        throw new Error("First PNG chunk must be a 13-byte IHDR");
+      }
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      bitDepth = data[8];
+      colorType = data[9];
+      const compression = data[10];
+      const filter = data[11];
+      interlace = data[12];
+      if (width === 0 || height === 0) {
+        throw new Error(`Invalid PNG dimensions ${width}x${height}`);
+      }
+      if (compression !== 0 || filter !== 0) {
+        throw new Error(`Unsupported PNG compression/filter (${compression}/${filter})`);
+      }
+      sawIhdr = true;
+    } else if (type === "IHDR") {
+      throw new Error("Duplicate IHDR chunk");
+    } else if (type === "IDAT") {
+      idatChunks.push(data);
+    } else if (type === "IEND") {
+      if (length !== 0) {
+        throw new Error(`IEND chunk must have length 0 (got ${length})`);
+      }
+      sawIend = true;
+      offset = crcEnd;
+      chunkCount += 1;
+      break;
+    }
+
+    offset = crcEnd;
+    chunkCount += 1;
+  }
+
+  if (!sawIhdr) throw new Error("Missing IHDR chunk");
+  if (!sawIend) throw new Error("Missing IEND chunk");
+  if (offset !== buf.length) {
+    throw new Error(`Unexpected ${buf.length - offset} trailing byte(s) after IEND`);
+  }
+  if (idatChunks.length === 0) throw new Error("Missing IDAT chunks");
+
+  const expectedBytes = expectedDecodedPngBytes(width, height, bitDepth, colorType, interlace);
+  const inflated = zlib.inflateSync(Buffer.concat(idatChunks));
+  if (inflated.length !== expectedBytes) {
+    throw new Error(
+      `Decoded IDAT length ${inflated.length} does not match expected ${expectedBytes} bytes for ${width}x${height} (bitDepth=${bitDepth}, colorType=${colorType}, interlace=${interlace})`,
+    );
+  }
+
   return {
     format: "png",
-    width: buf.readUInt32BE(16),
-    height: buf.readUInt32BE(20),
+    width,
+    height,
+    bitDepth,
+    colorType,
+    chunkCount,
   };
 }
 
@@ -115,7 +288,7 @@ function readWebpDimensions(buf) {
 }
 
 function readImageDimensions(buf) {
-  return readPngDimensions(buf) ?? readJpegDimensions(buf) ?? readWebpDimensions(buf);
+  return readAndValidatePng(buf) ?? readJpegDimensions(buf) ?? readWebpDimensions(buf);
 }
 
 function fallbackFindSvgIconProblem(svg) {
@@ -192,7 +365,7 @@ function verifyIconAsset(manifest) {
   const buf = fs.readFileSync(iconPath);
   let dims;
   try {
-    dims = readPngDimensions(buf);
+    dims = readAndValidatePng(buf);
   } catch (err) {
     fail(`${iconRel}: ${err instanceof Error ? err.message : String(err)}`);
     return;
@@ -213,7 +386,9 @@ function verifyIconAsset(manifest) {
     return;
   }
 
-  pass(`${iconRel}: valid PNG ${dims.width}x${dims.height} (${(buf.length / 1024).toFixed(1)} KiB)`);
+  pass(
+    `${iconRel}: valid PNG ${dims.width}x${dims.height} (${dims.chunkCount} CRC-verified chunks, IDAT inflated, ${(buf.length / 1024).toFixed(1)} KiB)`,
+  );
 }
 
 function verifyMediaAssets(manifest) {
@@ -266,8 +441,10 @@ function verifyMediaAssets(manifest) {
       continue;
     }
 
+    const pngExtra =
+      dims.format === "png" ? `${dims.chunkCount} CRC-verified chunks, IDAT inflated, ` : "";
     pass(
-      `${entry}: valid ${dims.format.toUpperCase()} ${dims.width}x${dims.height} (ratio ${ratio.toFixed(3)}, ${(buf.length / 1024).toFixed(1)} KiB)`,
+      `${entry}: valid ${dims.format.toUpperCase()} ${dims.width}x${dims.height} (ratio ${ratio.toFixed(3)}, ${pngExtra}${(buf.length / 1024).toFixed(1)} KiB)`,
     );
   }
 }

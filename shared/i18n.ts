@@ -16,6 +16,8 @@ export const TRANSLATION_RESOURCES = {
       theme: "Theme",
       fontIncrease: "Increase font size",
       fontDecrease: "Decrease font size",
+      endSession: "End",
+      reinitRenderer: "Reload GPU",
     },
     status: {
       connecting: "Connecting to shell...",
@@ -34,6 +36,15 @@ export const TRANSLATION_RESOURCES = {
       tmuxAttached: "Attached to tmux session {{name}}",
       tmuxUnavailable: "tmux is not available on this host",
       noTmuxSessions: "No active tmux sessions",
+      rendererUnavailable:
+        "GPU renderer unavailable ({{backend}}). Check WebGPU/WebGL2 support or switch renderer in settings.",
+      fontMissing:
+        "No usable local monospace font was found on the daemon host. Set a Custom Font Path in Ghostty Terminal settings.",
+      resyncing: "Resyncing terminal stream...",
+      inputFailed: "Failed to send input: {{message}}",
+      switchFailed:
+        "Could not start new session ({{message}}); kept current shell.",
+      sessionEnded: "Session ended.",
     },
     mobile: {
       title: "Desktop browser required",
@@ -47,6 +58,9 @@ export const TRANSLATION_RESOURCES = {
       saved: "Settings saved",
       saveFailed: "Failed to save settings: {{error}}",
       resetConfirm: "Settings reset to defaults",
+      appliesNextSessionHint:
+        "Applies when opening a new terminal tab or reloading the renderer.",
+      validationError: "Fix invalid numeric fields before saving.",
       sections: {
         rendering: "Rendering",
         appearance: "Theme & Appearance",
@@ -156,6 +170,8 @@ export const TRANSLATION_RESOURCES = {
       theme: "主题",
       fontIncrease: "增大字号",
       fontDecrease: "减小字号",
+      endSession: "结束",
+      reinitRenderer: "重载渲染",
     },
     status: {
       connecting: "正在连接终端...",
@@ -174,6 +190,14 @@ export const TRANSLATION_RESOURCES = {
       tmuxAttached: "已连接到 tmux 会话 {{name}}",
       tmuxUnavailable: "当前主机未安装或不可用 tmux",
       noTmuxSessions: "当前没有活动中的 tmux 会话",
+      rendererUnavailable:
+        "GPU 渲染器不可用（{{backend}}）。请检查 WebGPU/WebGL2 支持或在设置中切换渲染器。",
+      fontMissing:
+        "守护进程主机未找到可用的本地等宽字体，请在 Ghostty 终端设置中指定自定义字体路径。",
+      resyncing: "正在重新同步终端流...",
+      inputFailed: "发送输入失败：{{message}}",
+      switchFailed: "无法启动新会话（{{message}}），已保留当前终端。",
+      sessionEnded: "会话已结束。",
     },
     mobile: {
       title: "需要桌面浏览器环境",
@@ -187,6 +211,8 @@ export const TRANSLATION_RESOURCES = {
       saved: "设置已保存",
       saveFailed: "保存设置失败：{{error}}",
       resetConfirm: "已恢复默认设置",
+      appliesNextSessionHint: "新建终端标签页或重载渲染器后生效。",
+      validationError: "请先修正无效的数值字段后再保存。",
       sections: {
         rendering: "渲染",
         appearance: "主题与外观",

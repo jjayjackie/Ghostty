@@ -43,12 +43,14 @@ interface WebResizeObserverConstructorLike {
   new (callback: () => void): WebResizeObserverLike;
 }
 
-interface WebEventTargetLike {
+export interface WebEventTargetLike {
   readonly tagName?: string;
   readonly className?: string;
+  readonly isContentEditable?: boolean;
+  closest?(selector: string): WebEventTargetLike | null;
 }
 
-interface WebKeyboardEventLike {
+export interface WebKeyboardEventLike {
   readonly altKey: boolean;
   readonly ctrlKey: boolean;
   readonly metaKey: boolean;
@@ -61,7 +63,8 @@ interface WebKeyboardEventLike {
   stopPropagation(): void;
 }
 
-interface WebElementLike {
+export interface WebElementLike extends WebEventTargetLike {
+  contains?(node: WebEventTargetLike | null | undefined): boolean;
   addEventListener?(
     type: string,
     listener: (event: WebKeyboardEventLike) => void,
@@ -114,6 +117,8 @@ export interface GhosttyWebTerminalHandle {
   notifyExit(code: number): void;
   notifyError(message: string): void;
   resetDecoder(): void;
+  resetForReplay(): void;
+  setSuppressReplies(suppress: boolean): void;
   toggleSearch(): void;
   clearScreen(): void;
   copySelection(): Promise<boolean>;
@@ -130,14 +135,20 @@ export interface GhosttyWebTerminalCanvasProps {
   readonly fontReloadKey: string;
   readonly loadFonts: () => Promise<LocalFontBuffer[]>;
   readonly onConnect: (info: TerminalConnectInfo) => void;
-  readonly onSendInput: (data: string) => void;
+  readonly onSendInput: (data: string) => boolean;
   readonly onResize: (cols: number, rows: number) => void;
   readonly onDisconnect?: () => void;
   readonly onBackendChange?: (backend: string) => void;
+  readonly onRendererError?: (backend: string, message?: string) => void;
+  readonly onFontWarning?: (missing: boolean) => void;
   readonly onFontsLoadingChange?: (loading: boolean) => void;
 }
 
 const DIV_ELEMENT_TAG: string = "div";
+const RENDERER_INIT_DEADLINE_MS = 1800;
+const RENDERER_CHECK_INTERVALS_MS: readonly number[] = [
+  0, 50, 150, 350, 750, 1250, 1800,
+];
 
 const CONTAINER_STYLE: Readonly<Record<string, string | number>> = {
   position: "relative",
@@ -151,7 +162,9 @@ const CONTAINER_STYLE: Readonly<Record<string, string | number>> = {
   outline: "none",
 };
 
-const MAC_OPTION_DIGIT_MAP: Readonly<Record<string, readonly [string, string]>> = {
+const MAC_OPTION_DIGIT_MAP: Readonly<
+  Record<string, readonly [string, string]>
+> = {
   Digit0: ["0", ")"],
   Digit1: ["1", "!"],
   Digit2: ["2", "@"],
@@ -191,6 +204,11 @@ function isMacWebHost(): boolean {
   const nav = getWebGlobals().navigator;
   const platformText = `${nav?.platform ?? ""} ${nav?.userAgent ?? ""}`;
   return /mac|darwin/i.test(platformText);
+}
+
+function isReadyGpuBackend(backend: string): boolean {
+  const normalized = backend.trim().toLowerCase();
+  return normalized === "webgpu" || normalized === "webgl2" || normalized === "webgl";
 }
 
 function fallbackDecodeUtf8(chunk: Uint8Array): string {
@@ -246,17 +264,72 @@ function ensureLocalOnlyFonts(
   return [{ family, local: "require" }];
 }
 
-function mapMacOptionKeyToMetaSequence(
+function hasClassToken(className: string | undefined, token: string): boolean {
+  if (!className) {
+    return false;
+  }
+  return className.split(/\s+/).includes(token);
+}
+
+/**
+ * Returns true only when the keyboard event target belongs to this terminal's
+ * IME input or pane canvas, and explicitly excludes search inputs and non-terminal controls.
+ */
+export function isTerminalKeyTarget(
+  target: WebEventTargetLike | null | undefined,
+  container: WebElementLike | null | undefined,
+): boolean {
+  if (!target) {
+    return false;
+  }
+  if (container?.contains && !container.contains(target)) {
+    return false;
+  }
+
+  const tagName = target.tagName?.toUpperCase() ?? "";
+  if (
+    tagName === "INPUT" ||
+    tagName === "SELECT" ||
+    tagName === "BUTTON" ||
+    tagName === "A"
+  ) {
+    return false;
+  }
+
+  if (
+    target.closest?.(
+      "[class*='search'], [data-restty-search], [role='dialog'], [role='menu']",
+    )
+  ) {
+    return false;
+  }
+
+  const className =
+    typeof target.className === "string" ? target.className : "";
+  if (hasClassToken(className, "ghostty-ime-input")) {
+    return true;
+  }
+
+  if (tagName === "TEXTAREA" || target.isContentEditable) {
+    return false;
+  }
+
+  return (
+    target === container ||
+    tagName === "CANVAS" ||
+    hasClassToken(className, "ghostty-canvas") ||
+    hasClassToken(className, "ghostty-pane") ||
+    hasClassToken(className, "ghostty-terminal-surface")
+  );
+}
+
+export function mapMacOptionKeyToMetaSequence(
   event: WebKeyboardEventLike,
 ): string | null {
   if (event.isComposing) {
     return null;
   }
   if (!event.altKey || event.ctrlKey || event.metaKey) {
-    return null;
-  }
-  const targetTag = event.target?.tagName?.toUpperCase();
-  if (targetTag === "INPUT") {
     return null;
   }
 
@@ -276,6 +349,31 @@ function mapMacOptionKeyToMetaSequence(
   }
 
   return null;
+}
+
+/**
+ * Matches emulator-generated terminal query replies (DA1/DA2/DSR/CPR/DECRQM/OSC/DCS/APC)
+ * that must be suppressed while replaying historical PTY output into the WASM engine.
+ */
+export function isTerminalAutoReply(data: string): boolean {
+  if (!data.startsWith("\x1b")) {
+    return false;
+  }
+  if (
+    /^\x1b\[[?>=<]?[0-9;]*[cnRt]$/.test(data) ||
+    /^\x1b\[\??[0-9;]+\$y$/.test(data) ||
+    /^\x1b\[\?[0-9]+u$/.test(data)
+  ) {
+    return true;
+  }
+  if (
+    data.startsWith("\x1b]") ||
+    data.startsWith("\x1bP") ||
+    data.startsWith("\x1b_")
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export function getAvailableBuiltinGhosttyThemes(): readonly string[] {
@@ -349,6 +447,8 @@ export const GhosttyWebTerminalCanvas = forwardRef<
     onResize,
     onDisconnect,
     onBackendChange,
+    onRendererError,
+    onFontWarning,
     onFontsLoadingChange,
   } = props;
 
@@ -356,10 +456,12 @@ export const GhosttyWebTerminalCanvas = forwardRef<
   const resttyRef = useRef<Restty | null>(null);
   const ptyCallbacksRef = useRef<PtyCallbacks | null>(null);
   const ptyConnectedRef = useRef<boolean>(false);
+  const suppressRepliesRef = useRef<boolean>(false);
   const decoderRef = useRef<Utf8StreamDecoder>(createUtf8StreamDecoder());
   const pendingChunksRef = useRef<Uint8Array[]>([]);
   const pendingShellRef = useRef<string | null>(null);
   const lastLoadedFontKeyRef = useRef<string | null>(null);
+  const fontApplyGenRef = useRef<number>(0);
   const lastReportedBackendRef = useRef<string>("");
 
   const settingsRef = useRef<GhosttySettings>(settings);
@@ -391,6 +493,12 @@ export const GhosttyWebTerminalCanvas = forwardRef<
 
   const onBackendChangeRef = useRef(onBackendChange);
   onBackendChangeRef.current = onBackendChange;
+
+  const onRendererErrorRef = useRef(onRendererError);
+  onRendererErrorRef.current = onRendererError;
+
+  const onFontWarningRef = useRef(onFontWarning);
+  onFontWarningRef.current = onFontWarning;
 
   const onFontsLoadingChangeRef = useRef(onFontsLoadingChange);
   onFontsLoadingChangeRef.current = onFontsLoadingChange;
@@ -455,6 +563,16 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         decoderRef.current.reset();
         pendingChunksRef.current = [];
       },
+      resetForReplay(): void {
+        suppressRepliesRef.current = true;
+        decoderRef.current.reset();
+        pendingChunksRef.current = [];
+        ptyCallbacksRef.current?.onData?.("\x1bc");
+        resttyRef.current?.clearScreen();
+      },
+      setSuppressReplies(suppress: boolean): void {
+        suppressRepliesRef.current = suppress;
+      },
       toggleSearch(): void {
         resttyRef.current?.toggleSearch();
       },
@@ -509,40 +627,73 @@ export const GhosttyWebTerminalCanvas = forwardRef<
     let disposed = false;
     let resizeObserver: WebResizeObserverLike | null = null;
     let resizeRafId: number | null = null;
-    const backendTimers: ReturnType<typeof setTimeout>[] = [];
+    const initTimers: ReturnType<typeof setTimeout>[] = [];
     const macHost = isMacWebHost();
 
-    const reportBackend = (instance: Restty) => {
+    const clearInitTimers = () => {
+      while (initTimers.length > 0) {
+        const timer = initTimers.pop();
+        if (timer !== undefined) {
+          clearTimeout(timer);
+        }
+      }
+    };
+
+    const inspectBackend = (instance: Restty, isDeadline: boolean): boolean => {
+      let backend = "";
       try {
-        const backend = instance.getBackend();
-        if (backend && backend !== lastReportedBackendRef.current) {
+        backend = instance.getBackend() ?? "";
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        onBackendChangeRef.current?.("none");
+        onRendererErrorRef.current?.("none", msg);
+        return true;
+      }
+
+      if (isReadyGpuBackend(backend)) {
+        if (backend !== lastReportedBackendRef.current) {
           lastReportedBackendRef.current = backend;
           onBackendChangeRef.current?.(backend);
         }
-      } catch {
-        // Ignore transient backend queries before GPU context settles.
+        instance.updateSize(true);
+        return true;
       }
+
+      if (isDeadline) {
+        const finalBackend = backend.trim() || "none";
+        lastReportedBackendRef.current = finalBackend;
+        onBackendChangeRef.current?.(finalBackend);
+        onRendererErrorRef.current?.(finalBackend);
+        return true;
+      }
+
+      return false;
     };
 
     const handleKeyDown = (event: WebKeyboardEventLike) => {
       if (!macHost || !settingsRef.current.macOptionIsMeta) {
         return;
       }
-      const instance = resttyRef.current;
-      if (!instance) {
+      if (!ptyConnectedRef.current || !resttyRef.current) {
+        return;
+      }
+      if (!isTerminalKeyTarget(event.target, container)) {
         return;
       }
       const sequence = mapMacOptionKeyToMetaSequence(event);
       if (!sequence) {
         return;
       }
-      event.preventDefault();
-      event.stopPropagation();
-      instance.sendInput(sequence, "mac-option-meta");
+      const sent = onSendInputRef.current(sequence);
+      if (sent) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
     };
 
     const mountRestty = async () => {
       const initialFontKey = fontReloadKeyRef.current;
+      const fontGen = ++fontApplyGenRef.current;
 
       onFontsLoadingChangeRef.current?.(true);
       let loadedFonts: LocalFontBuffer[] = [];
@@ -556,9 +707,15 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         }
       }
 
-      if (disposed || containerRef.current !== container) {
+      if (
+        disposed ||
+        containerRef.current !== container ||
+        fontGen !== fontApplyGenRef.current
+      ) {
         return;
       }
+
+      onFontWarningRef.current?.(loadedFonts.length === 0);
 
       const initialSettings = settingsRef.current;
       const initialColors = paseoThemeColorsRef.current;
@@ -609,8 +766,10 @@ export const GhosttyWebTerminalCanvas = forwardRef<
           if (!data) {
             return false;
           }
-          onSendInputRef.current(data);
-          return true;
+          if (suppressRepliesRef.current && isTerminalAutoReply(data)) {
+            return false;
+          }
+          return onSendInputRef.current(data);
         },
         resize(cols: number, rows: number, _meta?: PtyResizeMeta): boolean {
           if (
@@ -643,7 +802,8 @@ export const GhosttyWebTerminalCanvas = forwardRef<
             enabled: true,
             shortcut: true,
           },
-          defaultContextMenu: true,
+          defaultContextMenu: false,
+          contextMenu: null,
           paneDom: {
             paneClassName: "ghostty-pane xterm",
             canvasClassName: "ghostty-canvas",
@@ -667,7 +827,16 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         },
       };
 
-      const restty = new Restty(config);
+      let restty: Restty;
+      try {
+        restty = new Restty(config);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        onBackendChangeRef.current?.("none");
+        onRendererErrorRef.current?.("none", message);
+        return;
+      }
+
       if (disposed) {
         try {
           restty.destroy();
@@ -705,34 +874,51 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         resizeObserver.observe(container);
       }
 
-      restty.connectPty("");
-      restty.updateSize(true);
-      reportBackend(restty);
+      try {
+        restty.connectPty("");
+        restty.updateSize(true);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        onBackendChangeRef.current?.("none");
+        onRendererErrorRef.current?.("none", message);
+        return;
+      }
 
-      if (fontReloadKeyRef.current !== initialFontKey) {
-        const nextFontKey = fontReloadKeyRef.current;
-        void loadFontsRef
-          .current()
-          .then((nextFonts) => {
+      if (!inspectBackend(restty, false)) {
+        for (const delayMs of RENDERER_CHECK_INTERVALS_MS) {
+          const isDeadline = delayMs >= RENDERER_INIT_DEADLINE_MS;
+          const timer = setTimeout(() => {
             if (disposed || resttyRef.current !== restty) {
               return;
             }
+            if (inspectBackend(restty, isDeadline)) {
+              clearInitTimers();
+            }
+          }, delayMs);
+          initTimers.push(timer);
+        }
+      }
+
+      if (fontReloadKeyRef.current !== initialFontKey) {
+        const nextFontKey = fontReloadKeyRef.current;
+        const reloadGen = ++fontApplyGenRef.current;
+        void loadFontsRef
+          .current()
+          .then((nextFonts) => {
+            if (
+              disposed ||
+              resttyRef.current !== restty ||
+              reloadGen !== fontApplyGenRef.current
+            ) {
+              return;
+            }
             lastLoadedFontKeyRef.current = nextFontKey;
+            onFontWarningRef.current?.(nextFonts.length === 0);
             return restty.setFonts(
               ensureLocalOnlyFonts(nextFonts, settingsRef.current.fontFamily),
             );
           })
           .catch(() => undefined);
-      }
-
-      for (const delayMs of [60, 250, 900]) {
-        const timer = setTimeout(() => {
-          if (!disposed && resttyRef.current === restty) {
-            reportBackend(restty);
-            restty.updateSize(true);
-          }
-        }, delayMs);
-        backendTimers.push(timer);
       }
     };
 
@@ -740,9 +926,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
 
     return () => {
       disposed = true;
-      for (const timer of backendTimers) {
-        clearTimeout(timer);
-      }
+      clearInitTimers();
       if (resizeRafId !== null) {
         getWebGlobals().cancelAnimationFrame?.(resizeRafId);
         resizeRafId = null;
@@ -757,6 +941,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       resttyRef.current = null;
       ptyCallbacksRef.current = null;
       ptyConnectedRef.current = false;
+      suppressRepliesRef.current = false;
 
       if (activeInstance) {
         try {
@@ -803,26 +988,6 @@ export const GhosttyWebTerminalCanvas = forwardRef<
     if (!instance) {
       return;
     }
-    instance.setRenderer(settings.renderer);
-    const timer = setTimeout(() => {
-      const current = resttyRef.current;
-      if (!current) {
-        return;
-      }
-      const backend = current.getBackend();
-      if (backend && backend !== lastReportedBackendRef.current) {
-        lastReportedBackendRef.current = backend;
-        onBackendChangeRef.current?.(backend);
-      }
-    }, 120);
-    return () => clearTimeout(timer);
-  }, [settings.renderer]);
-
-  useEffect(() => {
-    const instance = resttyRef.current;
-    if (!instance) {
-      return;
-    }
     const nextTheme = resolveGhosttyTheme(
       settings,
       paseoThemeColors,
@@ -856,15 +1021,21 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       return;
     }
     let cancelled = false;
+    const gen = ++fontApplyGenRef.current;
     onFontsLoadingChangeRef.current?.(true);
 
     void loadFontsRef
       .current()
       .then((loadedFonts) => {
-        if (cancelled || resttyRef.current !== instance) {
+        if (
+          cancelled ||
+          resttyRef.current !== instance ||
+          gen !== fontApplyGenRef.current
+        ) {
           return;
         }
         lastLoadedFontKeyRef.current = fontReloadKey;
+        onFontWarningRef.current?.(loadedFonts.length === 0);
         const resolved = ensureLocalOnlyFonts(
           loadedFonts,
           settingsRef.current.fontFamily,
@@ -873,7 +1044,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       })
       .catch(() => undefined)
       .finally(() => {
-        if (!cancelled) {
+        if (!cancelled && gen === fontApplyGenRef.current) {
           onFontsLoadingChangeRef.current?.(false);
         }
       });
