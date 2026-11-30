@@ -554,6 +554,8 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
     });
   }
 
+  const seenSessionTypes = [];
+
   child.on("message", (msg) => {
     if (!msg || typeof msg !== "object") return;
 
@@ -567,9 +569,15 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
       if (frame.type === "hello") {
         sendSession({
           type: "status",
-          payload: { status: "server_info", serverId: "ci-smoke", version: PASEO_VERSION },
+          payload: {
+            status: "server_info",
+            serverId: "ci-smoke",
+            version: PASEO_VERSION,
+            features: { ownedSubscriptions: true },
+          },
         });
       } else if (frame.type === "session" && frame.message?.type === "fetch_workspaces_request") {
+        seenSessionTypes.push("fetch_workspaces_request");
         sendSession({
           type: "fetch_workspaces_response",
           payload: {
@@ -594,6 +602,8 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
             pageInfo: { nextCursor: null, prevCursor: null, hasMore: false },
           },
         });
+      } else if (frame.type === "session" && typeof frame.message?.type === "string") {
+        seenSessionTypes.push(frame.message.type);
       }
       return;
     }
@@ -659,7 +669,11 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
       pendingRequests.set(requestId, { resolve, reject });
     });
     child.send({ type: "invoke", requestId, method, input });
-    return withTimeout(promise, RUNTIME_SMOKE_TIMEOUT_MS, `worker RPC ${method}`);
+    return withTimeout(
+      promise,
+      RUNTIME_SMOKE_TIMEOUT_MS,
+      `worker RPC ${method} (seenSessionTypes=${JSON.stringify(seenSessionTypes)}, stderr=${JSON.stringify(stderrBuf.trim())})`,
+    );
   }
 
   async function openSubscription(method, input, handlersObj) {
