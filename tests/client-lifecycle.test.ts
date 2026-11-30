@@ -609,6 +609,7 @@ function createPanelHarness(initialSessionId: string | null = null) {
 
   const hostId = `host-test-${hostCounter++}`;
   const props: PluginWorkspacePanelProps = {
+    context: "workspace",
     workspaceId: "ws-1",
     params: {},
     revision: 1,
