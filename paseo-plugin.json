@@ -1,0 +1,23 @@
+{
+  "id": "ghostty-terminal",
+  "name": "Ghostty Terminal",
+  "description": "GPU-accelerated Ghostty WASM terminal pane for Paseo workspaces.",
+  "translations": {
+    "zh-CN": {
+      "name": "Ghostty 终端",
+      "description": "基于 Ghostty WASM 的 GPU 加速 Paseo 工作区终端面板。"
+    }
+  },
+  "icon": "assets/icon.png",
+  "media": [
+    "assets/screenshot-main.png",
+    "assets/screenshot-settings.png"
+  ],
+  "requirements": {
+    "paseo": ">=0.18.0"
+  },
+  "build": [
+    ["npm", "ci", "--omit=dev", "--ignore-scripts"],
+    ["node", "scripts/patch-restty-types.mjs"]
+  ]
+}

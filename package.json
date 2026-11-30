@@ -1,0 +1,59 @@
+{
+  "name": "paseo-ghostty-terminal",
+  "version": "0.1.0",
+  "private": false,
+  "license": "MIT",
+  "description": "GPU-accelerated Ghostty WASM terminal pane for Paseo workspaces.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jjayjackie/paseo-ghostty-terminal.git"
+  },
+  "homepage": "https://github.com/jjayjackie/paseo-ghostty-terminal#readme",
+  "bugs": {
+    "url": "https://github.com/jjayjackie/paseo-ghostty-terminal/issues"
+  },
+  "keywords": [
+    "paseo",
+    "paseo-plugin",
+    "ghostty",
+    "terminal",
+    "wasm",
+    "webgpu",
+    "restty"
+  ],
+  "files": [
+    "paseo-plugin.json",
+    "OVERVIEW.md",
+    "OVERVIEW.*.md",
+    "README.md",
+    "LICENSE",
+    "assets/",
+    "index.client.tsx",
+    "index.server.ts",
+    "client/",
+    "server/",
+    "shared/",
+    "scripts/patch-restty-types.mjs"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "verify:paseo": "node scripts/verify-paseo-plugin.mjs",
+    "verify:assets": "node scripts/verify-assets.mjs"
+  },
+  "dependencies": {
+    "restty": "0.3.0"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "0.18.2",
+    "@getpaseo/server": "0.18.2",
+    "@tanstack/react-query": "^5.90.11",
+    "@types/node": "^22.15.0",
+    "@types/react": "~19.2.0",
+    "react": "19.1.0",
+    "react-native": "0.81.5",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2",
+    "zod": "^4.4.3"
+  }
+}

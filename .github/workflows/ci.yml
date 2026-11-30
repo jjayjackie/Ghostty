@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test-and-verify:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          if [ -f package-lock.json ]; then
+            echo "Found package-lock.json; installing with npm ci --ignore-scripts"
+            npm ci --ignore-scripts
+          else
+            echo "::warning::package-lock.json not found; installing with npm install --ignore-scripts (run Sync Lockfile workflow to commit package-lock.json)"
+            npm install --ignore-scripts
+          fi
+
+      - name: Patch restty and text-shaper declaration imports
+        run: node scripts/patch-restty-types.mjs
+
+      - name: Typecheck (strict no-DOM)
+        run: npm run typecheck
+
+      - name: Verify image and inline SVG assets
+        run: npm run verify:assets
+
+      - name: Compile and verify with Paseo server compiler
+        run: npm run verify:paseo
+
+      - name: Run unit and integration tests
+        run: npm test
+
+      - name: Verify Paseo Git plugin production build commands
+        if: matrix.os == 'ubuntu-latest' && hashFiles('package-lock.json') != ''
+        run: |
+          npm ci --omit=dev --ignore-scripts
+          node scripts/patch-restty-types.mjs

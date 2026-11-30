@@ -1,0 +1,501 @@
+import { describe, expect, it } from "vitest";
+import {
+  closeSessionRpc,
+  createSessionRpc,
+  DEFAULT_GHOSTTY_SETTINGS,
+  DEFAULT_GHOSTTY_TAB_STATE,
+  getSessionRpc,
+  ghosttySettings,
+  GhosttySettingsSchema,
+  GhosttyTabStateSchema,
+  listFontsRpc,
+  listSessionsRpc,
+  listTmuxSessionsRpc,
+  readFontFileRpc,
+  resizeSessionRpc,
+  sessionOutputSub,
+  sessionStatusSub,
+  writeInputRpc,
+} from "../shared/contracts";
+import { TRANSLATION_RESOURCES } from "../shared/i18n";
+import {
+  buildPaseoGhosttyThemeText,
+  CURATED_GHOSTTY_THEMES,
+  isLightColor,
+  mixRgb,
+  parseCssColorToRgb,
+  relativeLuminance,
+  rgbToHex,
+  type PaseoThemePaletteInput,
+} from "../shared/themes";
+
+const RPC_NAME_PATTERN = /^[a-z][a-z0-9._-]*$/;
+const SETTINGS_ID_PATTERN = /^[a-z][a-z0-9_-]*$/;
+
+function flattenTranslations(
+  node: Readonly<Record<string, unknown>>,
+  prefix = "",
+): Map<string, string> {
+  const result = new Map<string, string>();
+  for (const [key, value] of Object.entries(node)) {
+    expect(key.length).toBeGreaterThan(0);
+    expect(key).not.toContain(".");
+    expect(["__proto__", "constructor", "prototype"]).not.toContain(key);
+    const fullKey = prefix ? `${prefix}.${key}` : key;
+    if (typeof value === "string") {
+      result.set(fullKey, value);
+    } else if (value && typeof value === "object" && !Array.isArray(value)) {
+      for (const [nestedKey, nestedValue] of flattenTranslations(
+        value as Readonly<Record<string, unknown>>,
+        fullKey,
+      )) {
+        result.set(nestedKey, nestedValue);
+      }
+    } else {
+      throw new Error(`Unexpected translation value at ${fullKey}`);
+    }
+  }
+  return result;
+}
+
+function extractPlaceholders(template: string): string[] {
+  const names = new Set<string>();
+  for (const match of template.matchAll(/{{-?\s*([^},\s]+)(?:[^}]*)}}/g)) {
+    if (match[1]) {
+      names.add(match[1]);
+    }
+  }
+  return [...names].sort();
+}
+
+describe("shared/contracts", () => {
+  it("parses default settings matching DEFAULT_GHOSTTY_SETTINGS", () => {
+    const parsed = GhosttySettingsSchema.parse({});
+    expect(parsed).toEqual(DEFAULT_GHOSTTY_SETTINGS);
+    expect(ghosttySettings.id).toMatch(SETTINGS_ID_PATTERN);
+    expect(ghosttySettings.scope).toBe("host");
+    expect(ghosttySettings.version).toBe(1);
+    expect(ghosttySettings.schema).toBe(GhosttySettingsSchema);
+  });
+
+  it("enforces settings bounds and rejects invalid values", () => {
+    expect(
+      GhosttySettingsSchema.safeParse({ fontSize: 8, scrollbackMb: 1 }).success,
+    ).toBe(true);
+    expect(
+      GhosttySettingsSchema.safeParse({ fontSize: 36, scrollbackMb: 100 })
+        .success,
+    ).toBe(true);
+
+    expect(GhosttySettingsSchema.safeParse({ fontSize: 7 }).success).toBe(
+      false,
+    );
+    expect(GhosttySettingsSchema.safeParse({ fontSize: 37 }).success).toBe(
+      false,
+    );
+    expect(GhosttySettingsSchema.safeParse({ fontSize: 14.5 }).success).toBe(
+      false,
+    );
+    expect(GhosttySettingsSchema.safeParse({ scrollbackMb: 0 }).success).toBe(
+      false,
+    );
+    expect(GhosttySettingsSchema.safeParse({ scrollbackMb: 101 }).success).toBe(
+      false,
+    );
+    expect(
+      GhosttySettingsSchema.safeParse({ renderer: "canvas2d" }).success,
+    ).toBe(false);
+    expect(
+      GhosttySettingsSchema.safeParse({ themeMode: "system" }).success,
+    ).toBe(false);
+    expect(
+      GhosttySettingsSchema.safeParse({
+        customThemeText: "a".repeat(16385),
+      }).success,
+    ).toBe(false);
+    expect(
+      GhosttySettingsSchema.safeParse({
+        fontFamily: "x".repeat(129),
+      }).success,
+    ).toBe(false);
+    expect(
+      GhosttySettingsSchema.safeParse({
+        customFontPath: "/".repeat(513),
+      }).success,
+    ).toBe(false);
+    expect(
+      GhosttySettingsSchema.safeParse({
+        defaultShell: "/".repeat(257),
+      }).success,
+    ).toBe(false);
+    expect(
+      GhosttySettingsSchema.safeParse({
+        tmuxSessionPrefix: "p".repeat(65),
+      }).success,
+    ).toBe(false);
+  });
+
+  it("validates GhosttyTabState as strict JSON-compatible tab state", () => {
+    const emptyParsed = GhosttyTabStateSchema.parse({});
+    expect(emptyParsed).toEqual(DEFAULT_GHOSTTY_TAB_STATE);
+
+    const partialParsed = GhosttyTabStateSchema.parse({
+      sessionId: "sess-123",
+    });
+    expect(partialParsed).toEqual({
+      sessionId: "sess-123",
+      title: null,
+      themeOverride: null,
+    });
+
+    const roundTripped: unknown = JSON.parse(JSON.stringify(partialParsed));
+    expect(roundTripped).toEqual(partialParsed);
+    for (const value of Object.values(partialParsed)) {
+      expect(value).not.toBeUndefined();
+    }
+  });
+
+  it("registers valid, unique Paseo RPC and subscription names", () => {
+    const contracts = [
+      createSessionRpc,
+      getSessionRpc,
+      listSessionsRpc,
+      writeInputRpc,
+      resizeSessionRpc,
+      closeSessionRpc,
+      sessionOutputSub,
+      sessionStatusSub,
+      listFontsRpc,
+      readFontFileRpc,
+      listTmuxSessionsRpc,
+    ];
+
+    const names = contracts.map((contract) => contract.name);
+    for (const name of names) {
+      expect(name).toMatch(RPC_NAME_PATTERN);
+    }
+    expect(new Set(names).size).toBe(names.length);
+  });
+
+  it("validates session RPC inputs and outputs", () => {
+    const createdInput = createSessionRpc.input.parse({
+      workspaceId: "ws-1",
+    });
+    expect(createdInput).toEqual({
+      workspaceId: "ws-1",
+      cols: 120,
+      rows: 36,
+    });
+    expect(
+      createSessionRpc.input.safeParse({ workspaceId: "" }).success,
+    ).toBe(false);
+    expect(
+      createSessionRpc.input.safeParse({ workspaceId: "ws-1", cols: 9 })
+        .success,
+    ).toBe(false);
+    expect(
+      createSessionRpc.input.safeParse({ workspaceId: "ws-1", rows: 201 })
+        .success,
+    ).toBe(false);
+
+    expect(
+      createSessionRpc.output.safeParse({
+        sessionId: "s-1",
+        cwd: "/tmp",
+        shell: "/bin/zsh",
+        backend: "node-pty",
+        createdAt: 1_700_000_000_000,
+        tmuxSession: null,
+      }).success,
+    ).toBe(true);
+
+    expect(
+      getSessionRpc.output.safeParse({
+        exists: false,
+        alive: false,
+        exitCode: null,
+        cwd: null,
+        shell: null,
+        cols: null,
+        rows: null,
+        backend: null,
+      }).success,
+    ).toBe(true);
+
+    expect(
+      listSessionsRpc.output.safeParse({
+        sessions: [
+          {
+            sessionId: "s-1",
+            workspaceId: "ws-1",
+            cwd: "/tmp",
+            shell: "/bin/bash",
+            alive: true,
+            exitCode: null,
+            createdAt: 1_700_000_000_000,
+          },
+        ],
+      }).success,
+    ).toBe(true);
+
+    expect(
+      writeInputRpc.input.safeParse({ sessionId: "s-1", data: "ls\n" }).success,
+    ).toBe(true);
+    expect(
+      writeInputRpc.input.safeParse({
+        sessionId: "s-1",
+        data: "a".repeat(262145),
+      }).success,
+    ).toBe(false);
+
+    expect(
+      resizeSessionRpc.input.safeParse({
+        sessionId: "s-1",
+        cols: 80,
+        rows: 24,
+      }).success,
+    ).toBe(true);
+    expect(
+      resizeSessionRpc.input.safeParse({
+        sessionId: "s-1",
+        cols: 501,
+        rows: 24,
+      }).success,
+    ).toBe(false);
+
+    expect(
+      closeSessionRpc.input.safeParse({ sessionId: "s-1" }).success,
+    ).toBe(true);
+    expect(
+      listTmuxSessionsRpc.output.safeParse({
+        available: true,
+        sessions: [{ name: "paseo-ws", windows: 2, attached: false }],
+      }).success,
+    ).toBe(true);
+  });
+
+  it("enforces top-level Uint8Array wire contracts for binary frames", () => {
+    expect(sessionOutputSub.input.parse({ sessionId: "s-1" })).toEqual({
+      sessionId: "s-1",
+      replay: true,
+    });
+
+    const bytes = new Uint8Array([0x1b, 0x5b, 0x33, 0x32, 0x6d]);
+    expect(sessionOutputSub.event.safeParse(bytes).success).toBe(true);
+    expect(
+      sessionOutputSub.event.safeParse(Buffer.from("hello", "utf8")).success,
+    ).toBe(true);
+    expect(sessionOutputSub.event.safeParse({ data: bytes }).success).toBe(
+      false,
+    );
+    expect(sessionOutputSub.event.safeParse("plain text").success).toBe(false);
+
+    expect(readFontFileRpc.input.safeParse({ id: "font-0" }).success).toBe(
+      true,
+    );
+    expect(readFontFileRpc.input.safeParse({ id: "" }).success).toBe(false);
+    expect(readFontFileRpc.output.safeParse(bytes).success).toBe(true);
+    expect(readFontFileRpc.output.safeParse({ bytes }).success).toBe(false);
+    expect(readFontFileRpc.output.safeParse("base64").success).toBe(false);
+
+    expect(
+      listFontsRpc.output.safeParse({
+        fonts: [
+          {
+            id: "font-0",
+            name: "JetBrainsMono-Regular.ttf",
+            kind: "primary",
+            bytes: 123_456,
+          },
+        ],
+      }).success,
+    ).toBe(true);
+  });
+
+  it("validates session status discriminated union events", () => {
+    expect(
+      sessionStatusSub.event.safeParse({
+        type: "connected",
+        shell: "/bin/zsh",
+        cwd: "/tmp",
+        backend: "python-pty",
+      }).success,
+    ).toBe(true);
+    expect(
+      sessionStatusSub.event.safeParse({ type: "exit", exitCode: 0 }).success,
+    ).toBe(true);
+    expect(
+      sessionStatusSub.event.safeParse({
+        type: "error",
+        message: "PTY failed",
+      }).success,
+    ).toBe(true);
+    expect(
+      sessionStatusSub.event.safeParse({ type: "unknown" }).success,
+    ).toBe(false);
+  });
+});
+
+describe("shared/themes", () => {
+  it("exports curated Ghostty themes including TokyoNight", () => {
+    expect(CURATED_GHOSTTY_THEMES.length).toBeGreaterThanOrEqual(10);
+    expect(CURATED_GHOSTTY_THEMES).toContain("TokyoNight");
+    expect(CURATED_GHOSTTY_THEMES).toContain("Catppuccin Mocha");
+  });
+
+  it("parses hex, rgb, rgba, and CSS Color 4 strings into RGB", () => {
+    expect(parseCssColorToRgb("#0af")).toEqual({ r: 0, g: 170, b: 255 });
+    expect(parseCssColorToRgb("#0af8")).toEqual({ r: 0, g: 170, b: 255 });
+    expect(parseCssColorToRgb("#1a1b26")).toEqual({ r: 26, g: 27, b: 38 });
+    expect(parseCssColorToRgb("#1a1b26cc")).toEqual({ r: 26, g: 27, b: 38 });
+    expect(parseCssColorToRgb("rgb(17, 24, 39)")).toEqual({
+      r: 17,
+      g: 24,
+      b: 39,
+    });
+    expect(parseCssColorToRgb("rgba(255, 128, 0, 0.5)")).toEqual({
+      r: 255,
+      g: 128,
+      b: 0,
+    });
+    expect(parseCssColorToRgb("rgb(100% 50% 0% / 0.8)")).toEqual({
+      r: 255,
+      g: 128,
+      b: 0,
+    });
+
+    expect(parseCssColorToRgb("")).toBeNull();
+    expect(parseCssColorToRgb("#12")).toBeNull();
+    expect(parseCssColorToRgb("#gggggg")).toBeNull();
+    expect(parseCssColorToRgb("rgb(foo, 0, 0)")).toBeNull();
+    expect(parseCssColorToRgb("hsl(210, 50%, 50%)")).toBeNull();
+  });
+
+  it("computes luminance, light/dark detection, hex conversion, and mixing", () => {
+    expect(rgbToHex({ r: 26, g: 27, b: 38 })).toBe("#1a1b26");
+    expect(relativeLuminance({ r: 0, g: 0, b: 0 })).toBe(0);
+    expect(relativeLuminance({ r: 255, g: 255, b: 255 })).toBeCloseTo(1, 5);
+    expect(isLightColor("#111318")).toBe(false);
+    expect(isLightColor("rgb(24, 24, 37)")).toBe(false);
+    expect(isLightColor("#f8fafc")).toBe(true);
+    expect(isLightColor("rgba(250, 250, 250, 0.95)")).toBe(true);
+    expect(isLightColor("not-a-color")).toBe(false);
+
+    expect(
+      mixRgb({ r: 0, g: 0, b: 0 }, { r: 200, g: 100, b: 50 }, 0.5),
+    ).toEqual({ r: 100, g: 50, b: 25 });
+  });
+
+  it("builds valid Ghostty theme text for dark and light Paseo themes", () => {
+    const darkPalette: PaseoThemePaletteInput = {
+      surface0: "#111318",
+      surface1: "#1a1e26",
+      surface2: "#252b37",
+      border: "#30363d",
+      foreground: "#e6edf3",
+      foregroundMuted: "#7d8590",
+      accent: "#7aa2f7",
+      accentForeground: "#111318",
+      statusSuccess: "#9ece6a",
+      statusWarning: "#e0af68",
+      statusDanger: "#f7768e",
+    };
+
+    const lightPalette: PaseoThemePaletteInput = {
+      surface0: "rgb(248, 250, 252)",
+      surface1: "#f1f5f9",
+      surface2: "#e2e8f0",
+      border: "#cbd5e1",
+      foreground: "#18181b",
+      foregroundMuted: "#64748b",
+      accent: "#2563eb",
+      accentForeground: "#ffffff",
+      statusSuccess: "#15803d",
+      statusWarning: "#b45309",
+      statusDanger: "#dc2626",
+    };
+
+    const expectedKeys = [
+      "background",
+      "foreground",
+      "cursor-color",
+      "cursor-text",
+      "selection-background",
+      "selection-foreground",
+      "search-background",
+      "search-foreground",
+      "search-selected-background",
+      "search-selected-foreground",
+    ];
+
+    for (const [label, palette, expectedBg] of [
+      ["dark", darkPalette, "#111318"],
+      ["light", lightPalette, "#f8fafc"],
+    ] as const) {
+      const text = buildPaseoGhosttyThemeText(palette);
+      const lines = text.split("\n");
+      expect(lines.length, `${label} theme line count`).toBe(26);
+
+      const kv = new Map<string, string>();
+      const ansi = new Map<number, string>();
+
+      for (const line of lines) {
+        if (line.startsWith("palette = ")) {
+          const match = /^palette = (\d+)=(#[0-9a-f]{6})$/.exec(line);
+          expect(match, `valid palette line: ${line}`).not.toBeNull();
+          if (match) {
+            ansi.set(Number(match[1]), match[2]);
+          }
+        } else {
+          const match = /^([a-z-]+) = (#[0-9a-f]{6})$/.exec(line);
+          expect(match, `valid key-value line: ${line}`).not.toBeNull();
+          if (match) {
+            kv.set(match[1], match[2]);
+          }
+        }
+      }
+
+      for (const key of expectedKeys) {
+        expect(kv.has(key), `${label} has key ${key}`).toBe(true);
+      }
+      expect(kv.get("background")).toBe(expectedBg);
+
+      expect(ansi.size).toBe(16);
+      for (let i = 0; i < 16; i += 1) {
+        expect(ansi.has(i), `${label} has palette index ${i}`).toBe(true);
+      }
+    }
+  });
+});
+
+describe("shared/i18n", () => {
+  it("uses canonical BCP-47 locale keys and includes en and zh-CN", () => {
+    const locales = Object.keys(TRANSLATION_RESOURCES);
+    expect(locales).toContain("en");
+    expect(locales).toContain("zh-CN");
+
+    for (const locale of locales) {
+      expect(Intl.getCanonicalLocales(locale)[0]).toBe(locale);
+    }
+  });
+
+  it("maintains exact key parity and placeholder parity between en and zh-CN", () => {
+    const enFlat = flattenTranslations(TRANSLATION_RESOURCES.en);
+    const zhFlat = flattenTranslations(TRANSLATION_RESOURCES["zh-CN"]);
+
+    expect(enFlat.size).toBeGreaterThan(0);
+    expect([...zhFlat.keys()].sort()).toEqual([...enFlat.keys()].sort());
+
+    for (const [key, enText] of enFlat) {
+      const zhText = zhFlat.get(key);
+      expect(enText.trim().length, `en.${key} non-empty`).toBeGreaterThan(0);
+      expect(zhText?.trim().length, `zh-CN.${key} non-empty`).toBeGreaterThan(
+        0,
+      );
+      expect(
+        extractPlaceholders(zhText ?? ""),
+        `placeholder parity for ${key}`,
+      ).toEqual(extractPlaceholders(enText));
+    }
+  });
+});
