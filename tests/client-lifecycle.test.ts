@@ -1146,11 +1146,11 @@ vi.mock("restty", async (importOriginal) => {
     }
     async copySelectionToClipboard(): Promise<boolean> {
       this.copyCalls += 1;
-      return true;
+      return false;
     }
     async pasteFromClipboard(): Promise<boolean> {
       this.pasteCalls += 1;
-      return true;
+      return false;
     }
 
     destroy(): void {
