@@ -609,11 +609,23 @@ function notifyWebGpuDeviceLost(reason: string): void {
 
 function createManagedResttyRuntimeSession(): ResttyRuntimeSession {
   const shared = getDefaultResttyRuntimeSession();
+  const sharedGetFontResourceStore = shared.getFontResourceStore;
+  const sharedAddWasmLogListener = shared.addWasmLogListener;
+  const sharedRemoveWasmLogListener = shared.removeWasmLogListener;
   return {
     getWasm: () => shared.getWasm(),
-    getFontResourceStore: () => shared.getFontResourceStore(),
-    addWasmLogListener: (listener) => shared.addWasmLogListener(listener),
-    removeWasmLogListener: (listener) => shared.removeWasmLogListener(listener),
+    ...(sharedGetFontResourceStore
+      ? { getFontResourceStore: () => sharedGetFontResourceStore() }
+      : {}),
+    ...(sharedAddWasmLogListener
+      ? { addWasmLogListener: (listener) => sharedAddWasmLogListener(listener) }
+      : {}),
+    ...(sharedRemoveWasmLogListener
+      ? {
+          removeWasmLogListener: (listener) =>
+            sharedRemoveWasmLogListener(listener),
+        }
+      : {}),
     getWebGPUCore: (canvas) => {
       if (!managedWebGpuSession || !managedWebGpuCorePromise) {
         const nextSession = createResttyRuntimeSession();
