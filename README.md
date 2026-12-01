@@ -40,7 +40,7 @@
 - **Native-Grade CJK & Icons:** Auto-calibrated CJK/Latin typography (`SF Mono`, `Menlo`, `PingFang SC`, up to 256 MiB TTC with streaming single-face extraction & 2 MiB chunked transfer) plus zero-CDN bundled Nerd Fonts, Powerline, and Color Emoji.
 - **Universal Terminal Keyboard Engine:** Full Kitty Keyboard Protocol (`CSI u`), xterm `modifyOtherKeys`, `DECCKM`, and complete `Alt`/`Ctrl` support — every current and future shortcut in `claude`, `codex`, `agy`, `vim`, and `tmux` works out of the box.
 - **Effortless Screenshot & File Import:** Paste screenshots from Windows (`Win+V`, Snipaste, ShareX) or macOS clipboard managers (Paste, Maccy, Raycast, CleanShot, PixPin) or drag-and-drop files across local and remote hosts.
-- **Minimal Paseo-Native Design:** Clean single **Ghostty** item in Paseo's `+` menu, edge-to-edge Minimal Mode, Paseo theme sync, themed right-click menu (**Copy**, **Paste**, **Find**, **Clear**), and zero top-bar-blocking toasts.
+- **Minimal Paseo-Native Design:** Clean single **Ghostty** item in Paseo's `+` menu, edge-to-edge Minimal Mode, an auto-appearing multi-session switcher strip (`0px` hidden for 1 session; compact `[title ×]` + `[+]` bar when 2+ concurrent sessions run via `Terminal`, profiles, or clicking top-bar **Ghostty** while visible), Paseo theme sync, themed right-click menu (**Copy**, **Paste**, **Find**, **Clear**), and zero top-bar-blocking toasts.
 - **Bilingual & Built-in Diagnostics:** Native English & 简体中文 interface with live **Font Diagnostics** right inside Settings.
 
 ---
@@ -79,7 +79,7 @@ Full **Kitty Keyboard Protocol (`CSI u`)**, xterm **`modifyOtherKeys`**, and **`
   <img src="assets/screenshot-settings.png" alt="Ghostty settings in Paseo" width="100%" />
 </p>
 
-Sensible defaults require zero tuning: **Minimal Mode** on, **Paseo Theme Sync** on, **Font Hinting** on, and **auto-calibrated CJK & Latin fonts** with a live **Font Diagnostics** panel.
+Sensible defaults require zero tuning: **Minimal Mode** on, **Paseo Theme Sync** on, **4-stage crisp rendering** always on (with **Font Hinting** off by default to avoid TrueType bytecode glyph artifacts), and **auto-calibrated CJK & Latin fonts** with a live **Font Diagnostics** panel.
 
 <details>
 <summary><strong>Full Settings Reference (22 host-scoped options)</strong></summary>
@@ -100,7 +100,7 @@ Sensible defaults require zero tuning: **Minimal Mode** on, **Paseo Theme Sync**
 | `lineHeight` | `0.9`–`1.8` | `1.0` | Row height multiplier (calibrated live without remounting GPU). |
 | `cellWidth` | `0.85`–`1.25` | `1.0` | Cell width multiplier (calibrated live without remounting GPU). |
 | `ligatures` | `boolean` | `true` | Enable programming ligatures. |
-| `fontHinting` | `boolean` | `true` | Enable DPR-adaptive font hinting (`normal` < 1.75x, `light` on Retina). |
+| `fontHinting` | `boolean` | `false` | Optional `restty` font hinting preference (off by default to avoid TrueType bytecode glyph artifacts; 4-stage crisp rendering is always active). |
 | `scrollbackMb` | `1`–`100` | `10` | Client-side Ghostty scrollback cap in megabytes. |
 | `defaultShell` | `string` | `""` | Optional shell binary path (empty = daemon login shell). |
 | `tmuxAutoAttach` | `boolean` | `false` | Automatically attach or create a workspace-scoped `tmux` session. |
@@ -108,7 +108,7 @@ Sensible defaults require zero tuning: **Minimal Mode** on, **Paseo Theme Sync**
 | `macOptionIsMeta` | `boolean` | `true` | Send `Esc` Meta sequences for macOS Option+Key combinations. |
 | `showResizeOverlay` | `boolean` | `true` | Briefly display terminal grid dimensions while resizing. |
 | `minimalMode` | `boolean` | `true` | Hide the top status/action toolbar for an edge-to-edge terminal canvas. |
-| `showHeaderLauncher` | `boolean` | `true` | Show the one-click **Ghostty** button in each workspace header. |
+| `showHeaderLauncher` | `boolean` | `true` | Show the one-click **Ghostty** button in each workspace header (focuses when hidden; spawns a new concurrent session when already visible). |
 | `useGhosttyForPaseoTerminal` | `boolean` | `false` | Route interactive Paseo `Terminal` & `Terminal profiles` launches into Ghostty (`PASEO_GHOSTTY_BYPASS=1` opts out; agent/script/worktree terminals untouched). |
 
 </details>

@@ -4,6 +4,15 @@ export const TRANSLATION_RESOURCES = {
       title: "Ghostty Terminal",
       openCommand: "Open Ghostty Terminal",
       settingsTitle: "Ghostty Terminal",
+      sessions: {
+        newSession: "New session",
+        closeSession: "Close session",
+        switchSession: "Switch to {{title}}",
+        sessionClosed: "Session ended",
+        sessionMissing: "Session no longer exists",
+        capacityEvicted:
+          "Closed oldest background session to stay within the 8-session limit.",
+      },
     },
     toolbar: {
       search: "Find",
@@ -149,7 +158,7 @@ export const TRANSLATION_RESOURCES = {
         },
         fontHinting: {
           label: "Font hinting",
-          hint: "Sharper stems on low-DPI screens; keep disabled on Retina displays.",
+          hint: "Crisp rendering (integer-advance nearest-neighbor snapping, 1:1 physical-pixel snapping, stem-contrast LUT, linear alpha blending) is always enabled. Toggles restty's hinting preference (off by default to avoid TrueType bytecode glyph artifacts).",
         },
         scrollbackMb: {
           label: "Scrollback memory (MB)",
@@ -194,6 +203,14 @@ export const TRANSLATION_RESOURCES = {
       title: "Ghostty 终端",
       openCommand: "打开 Ghostty 终端",
       settingsTitle: "Ghostty 终端",
+      sessions: {
+        newSession: "新建会话",
+        closeSession: "关闭会话",
+        switchSession: "切换到 {{title}}",
+        sessionClosed: "会话已结束",
+        sessionMissing: "该会话已不存在",
+        capacityEvicted: "已关闭最早的后台会话以保持在 8 会话上限内。",
+      },
     },
     toolbar: {
       search: "搜索",
@@ -337,7 +354,7 @@ export const TRANSLATION_RESOURCES = {
         },
         fontHinting: {
           label: "字体微调 (Hinting)",
-          hint: "在低 DPI 屏幕上增强笔画清晰度；Retina 显示屏建议保持关闭。",
+          hint: "锐利渲染管线（整数步进最近邻对齐、1:1 物理像素对齐、笔画对比度 LUT 与线性 Alpha 混合）始终启用；此选项仅切换 restty 的微调偏好（默认关闭以避免 TrueType 字节码字形异常）。",
         },
         scrollbackMb: {
           label: "回滚缓冲区大小 (MB)",

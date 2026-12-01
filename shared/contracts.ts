@@ -96,7 +96,7 @@ export const GhosttySettingsSchema = z.object({
   lineHeight: z.number().min(0.9).max(1.8).default(1.0),
   cellWidth: z.number().min(0.85).max(1.25).default(1.0),
   ligatures: z.boolean().default(true),
-  fontHinting: z.boolean().default(true),
+  fontHinting: z.boolean().default(false),
   scrollbackMb: z.number().int().min(1).max(100).default(10),
   defaultShell: z.string().max(256).default(""),
   tmuxAutoAttach: z.boolean().default(false),
@@ -123,7 +123,7 @@ export const DEFAULT_GHOSTTY_SETTINGS: GhosttySettings = {
   lineHeight: 1.0,
   cellWidth: 1.0,
   ligatures: true,
-  fontHinting: true,
+  fontHinting: false,
   scrollbackMb: 10,
   defaultShell: "",
   tmuxAutoAttach: false,
@@ -144,11 +144,12 @@ export const ghosttySettings = defineSettings({
 
 /**
  * Tab state persisted by Paseo's `useTabState(tab, schema, defaultState)`.
- * All fields resolve to non-undefined `JsonValue` types (`string | boolean | null`)
+ * All fields resolve to non-undefined `JsonValue` types (`string | string[] | boolean | null`)
  * so `GhosttyTabState` satisfies Paseo's strict `T extends JsonValue` constraint.
  */
 export const GhosttyTabStateSchema = z.object({
   sessionId: z.string().nullable().default(null),
+  sessionIds: z.array(z.string()).max(8).default([]),
   title: z.string().nullable().default(null),
   themeOverride: z.string().nullable().default(null),
   initialized: z.boolean().default(false),
@@ -158,6 +159,7 @@ export type GhosttyTabState = z.output<typeof GhosttyTabStateSchema>;
 
 export const DEFAULT_GHOSTTY_TAB_STATE: GhosttyTabState = {
   sessionId: null,
+  sessionIds: [],
   title: null,
   themeOverride: null,
   initialized: false,

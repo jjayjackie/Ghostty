@@ -117,8 +117,11 @@ describe("shared/contracts", () => {
   it("parses default settings matching DEFAULT_GHOSTTY_SETTINGS", () => {
     const parsed = GhosttySettingsSchema.parse({});
     expect(parsed).toEqual(DEFAULT_GHOSTTY_SETTINGS);
-    expect(parsed.fontHinting).toBe(true);
-    expect(DEFAULT_GHOSTTY_SETTINGS.fontHinting).toBe(true);
+    expect(parsed.fontHinting).toBe(false);
+    expect(DEFAULT_GHOSTTY_SETTINGS.fontHinting).toBe(false);
+    expect(GhosttySettingsSchema.parse({ fontHinting: true }).fontHinting).toBe(
+      true,
+    );
     expect(ghosttySettings.id).toMatch(SETTINGS_ID_PATTERN);
     expect(ghosttySettings.scope).toBe("host");
     expect(ghosttySettings.version).toBe(1);
@@ -227,12 +230,15 @@ describe("shared/contracts", () => {
     const emptyParsed = GhosttyTabStateSchema.parse({});
     expect(emptyParsed).toEqual(DEFAULT_GHOSTTY_TAB_STATE);
     expect(emptyParsed.initialized).toBe(false);
+    expect(emptyParsed.sessionIds).toEqual([]);
 
+    // Backwards-compatible parse of legacy persisted tab state without sessionIds
     const partialParsed = GhosttyTabStateSchema.parse({
       sessionId: "sess-123",
     });
     expect(partialParsed).toEqual({
       sessionId: "sess-123",
+      sessionIds: [],
       title: null,
       themeOverride: null,
       initialized: false,
@@ -240,9 +246,22 @@ describe("shared/contracts", () => {
 
     const initializedParsed = GhosttyTabStateSchema.parse({
       sessionId: "sess-123",
+      sessionIds: ["sess-123", "sess-456"],
       initialized: true,
     });
     expect(initializedParsed.initialized).toBe(true);
+    expect(initializedParsed.sessionIds).toEqual(["sess-123", "sess-456"]);
+
+    expect(
+      GhosttyTabStateSchema.safeParse({
+        sessionIds: Array.from({ length: 8 }, (_, i) => `sess-${i}`),
+      }).success,
+    ).toBe(true);
+    expect(
+      GhosttyTabStateSchema.safeParse({
+        sessionIds: Array.from({ length: 9 }, (_, i) => `sess-${i}`),
+      }).success,
+    ).toBe(false);
 
     const roundTripped: unknown = JSON.parse(JSON.stringify(initializedParsed));
     expect(roundTripped).toEqual(initializedParsed);

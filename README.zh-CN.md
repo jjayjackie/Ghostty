@@ -40,7 +40,7 @@
 - **原生级中英混排与图标：** 自动校准中英文字体比例（支持 `SF Mono`、`Menlo`、`PingFang SC` 及最高 256 MiB TTC 流式单字面抽离与 2 MiB 分片传输），并内置零 CDN 的 Nerd Fonts、Powerline 与彩色 Emoji。
 - **通用终端快捷键引擎：** 完整实现 Kitty 键盘协议（`CSI u`）、xterm `modifyOtherKeys`、`DECCKM` 与全量 `Alt`/`Ctrl` 组合编码 —— `claude`、`codex`、`agy`、`vim`、`tmux` 的所有现有及未来快捷键均开箱即用。
 - **丝滑的截图与文件导入：** 支持 Windows（`Win+V`、Snipaste、ShareX）与 macOS 剪贴板工具（Paste、Maccy、Raycast、CleanShot、PixPin）截图粘贴及文件拖放，全面兼容本地与远端主机。
-- **极简的 Paseo 原生体验：** Paseo `+` 菜单中仅保留单一 **Ghostty** 入口，默认无边框精简模式，自动同步 Paseo 主题，提供主题化右键菜单（**复制**、**粘贴**、**搜索**、**清屏**）且绝不弹出遮挡顶栏的悬浮 Toast。
+- **极简的 Paseo 原生体验：** Paseo `+` 菜单中仅保留单一 **Ghostty** 入口，默认无边框精简模式，内置自动显隐多会话切换条（单会话 `0px` 隐藏；通过 `Terminal`、配置档或已可见时点击顶栏 **Ghostty** 启动 2 个及以上并发会话时自动出现紧凑 `[标题 ×]` + `[+]` 栏，回落至 1 个会话自动隐藏），自动同步 Paseo 主题，提供主题化右键菜单（**复制**、**粘贴**、**搜索**、**清屏**）且绝不弹出遮挡顶栏的悬浮 Toast。
 - **双语界面与内置诊断：** 原生支持简体中文与英文界面，设置页内置实时 **字体诊断** 视图。
 
 ---
@@ -79,7 +79,7 @@ paseo plugin install https://github.com/jjayjackie/paseo-ghostty-terminal
   <img src="assets/screenshot-settings.png" alt="Paseo 中的 Ghostty 设置页" width="100%" />
 </p>
 
-开箱即用的合理默认值无需手动调参：默认开启 **精简模式**、**同步 Paseo 主题**、**字体微调** 及 **中英字体自动校准**，并附带实时 **字体诊断** 面板。
+开箱即用的合理默认值无需手动调参：默认开启 **精简模式**、**同步 Paseo 主题**、始终启用的 **四级锐化渲染**（默认关闭 **字体微调** 以避免 TrueType 字节码字形伪影）及 **中英字体自动校准**，并附带实时 **字体诊断** 面板。
 
 <details>
 <summary><strong>完整设置项参考（22 项主机级配置）</strong></summary>
@@ -100,7 +100,7 @@ paseo plugin install https://github.com/jjayjackie/paseo-ghostty-terminal
 | `lineHeight` | `0.9`–`1.8` | `1.0` | 行高倍率（实时生效，无需重载 GPU）。 |
 | `cellWidth` | `0.85`–`1.25` | `1.0` | 单元格宽度倍率（实时生效，无需重载 GPU）。 |
 | `ligatures` | `boolean` | `true` | 开启编程连字。 |
-| `fontHinting` | `boolean` | `true` | 开启 DPR 自适应字体微调（`< 1.75x` 使用 `normal`，Retina 使用 `light`）。 |
+| `fontHinting` | `boolean` | `false` | 可选开启 `restty` 字体微调偏好（默认关闭以避免 TrueType 字节码字形伪影；四级锐化渲染始终开启）。 |
 | `scrollbackMb` | `1`–`100` | `10` | 客户端 Ghostty 回滚缓冲区大小上限（MB）。 |
 | `defaultShell` | `string` | `""` | 可选的 Shell 可执行文件路径（留空则使用守护进程登录 Shell）。 |
 | `tmuxAutoAttach` | `boolean` | `false` | 自动附加或创建工作区专属 `tmux` 会话。 |
@@ -108,7 +108,7 @@ paseo plugin install https://github.com/jjayjackie/paseo-ghostty-terminal
 | `macOptionIsMeta` | `boolean` | `true` | 将 macOS `Option+键` 发送为 `Esc` Meta 转义序列。 |
 | `showResizeOverlay` | `boolean` | `true` | 调整尺寸时短暂显示当前行列数浮层。 |
 | `minimalMode` | `boolean` | `true` | 隐藏顶部状态与操作工具栏，提供纯净无边框终端画布。 |
-| `showHeaderLauncher` | `boolean` | `true` | 在工作区顶栏显示一键 **Ghostty** 快捷按钮。 |
+| `showHeaderLauncher` | `boolean` | `true` | 在工作区顶栏显示一键 **Ghostty** 快捷按钮（面板隐藏时切换聚焦；已可见时新建并发会话）。 |
 | `useGhosttyForPaseoTerminal` | `boolean` | `false` | 将交互式 Paseo 终端与 `Terminal profiles` 启动路由至 Ghostty（设置 `PASEO_GHOSTTY_BYPASS=1` 可按次跳过，不影响智能体/脚本/工作树终端）。 |
 
 </details>

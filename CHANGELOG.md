@@ -8,7 +8,7 @@ All notable changes to **Ghostty for Paseo** (`ghostty-terminal`) are documented
 
 - **Automatic CJK / Latin typography calibration & razor-sharp rendering**
   - Switched `restty` to `em` font sizing with automatic optical CJK scaling (preventing oversized CJK height downscale blur) and 2-cell width normalization so Chinese and Latin characters align naturally with zero manual tuning.
-  - Added 1:1 physical-pixel canvas snapping (`canvas.width / dpr` x `canvas.height / dpr`), integer-advance primary font snapping for true `NEAREST` 1:1 glyph sampling across all `(fontSize, dpr)` combinations, dark-theme linear WebGPU blending, runtime RGBA mono-glyph stem-contrast LUT (preserving color emoji & Kitty graphics), and build-time `buildAtlas` hinting forwarding for `restty` / `text-shaper`.
+  - Added an always-active 4-stage crispness pipeline: 1:1 physical-pixel canvas snapping (`canvas.width / dpr` x `canvas.height / dpr`), integer-advance primary font snapping for true `NEAREST` 1:1 glyph sampling across all `(fontSize, dpr)` combinations, dark-theme linear WebGPU blending, and runtime RGBA mono-glyph stem-contrast LUT (preserving color emoji & Kitty graphics).
   - Added optional typography controls in Settings: **CJK Font Family**, **CJK Font Scale** (`0.75`–`1.35`), **Line Height** (`0.9`–`1.8`), and **Cell Width** (`0.85`–`1.25`), applied live without restarting the GPU renderer.
   - Added macOS `Terminal.app` bundled font root discovery so macOS 14+ hosts automatically pick crisp `SF-Mono-Regular.otf`.
 - **Large font & TTC support (up to 256 MiB) + Font Diagnostics**
@@ -25,11 +25,14 @@ All notable changes to **Ghostty for Paseo** (`ghostty-terminal`) are documented
 ### Changed
 
 - **Renamed display name to `Ghostty`**: Updated manifest and bilingual UI display titles to **Ghostty** (keeping plugin ID `ghostty-terminal` unchanged).
-- **Enabled font hinting by default**: Changed `fontHinting` default to `true` paired with DPR-adaptive hint targeting (`normal` below `1.75x`, `light` on Retina).
-- **Clean single-menu-entry architecture**: Removed dynamic `terminal-2`..`terminal-9` overflow panel registrations so Paseo's `+` menu shows strictly one **Ghostty** entry (cleaning up any legacy overflow storage keys on startup) while keeping zero internal sub-tab bar and zero host-overlay toasts.
-- **Reliable Paseo Terminal takeover**: Kept all active workspaces eligible for `Launch Paseo Terminals in Ghostty` even when a Ghostty tab is already open, focusing and attaching user-initiated launches cleanly.
+- **Default `fontHinting` set to `false` with clean `.d.ts`-only patching**: Kept the 4-stage crispness pipeline always enabled while leaving `text-shaper@0.1.28`'s runtime `buildAtlas` untouched so its TrueType bytecode hinting VM never corrupts uppercase `M` diagonal stems (even when `fontHinting: true` was previously saved).
+- **Clean single-menu-entry architecture & auto-appearing multi-session switcher strip**: Removed dynamic `terminal-2`..`terminal-9` overflow panel registrations so Paseo's `+` menu shows strictly one **Ghostty** entry (cleaning up any legacy overflow storage keys on startup), with zero host-overlay toasts. Single-session tabs stay completely edge-to-edge (`0px` hidden); opening 2–8 concurrent sessions (via `Terminal` / `Terminal profiles` takeover, Command Center profiles, `[+]`, or clicking the workspace header **Ghostty** button while already visible) reveals a compact 28px pill bar (`[title ×]` + `[+]`) that auto-hides back to `0px` upon returning to 1 session.
+- **Reliable Paseo Terminal takeover**: Kept all active workspaces eligible for `Launch Paseo Terminals in Ghostty` even when a Ghostty tab is already open, settling claims via idempotent 2-phase `"confirm"` -> `"attached"` lease ACKs and preserving existing live PTYs in the multi-session switcher strip.
 
 ### Fixed
+
+- Fixed uppercase `M` displaying a filled inverted white triangle in its top V counter caused by `text-shaper@0.1.28`'s TrueType bytecode hinting VM.
+- Fixed clicking the workspace header **Ghostty** quick-launch button while a Ghostty terminal is already visible so it spawns a new concurrent shell session inside the multi-session strip (while clicking it when hidden focuses Ghostty cleanly).
 
 - Fixed clipboard image paste failing when clipboard managers also populate single-line `text/plain` filenames/URLs, when clipboard popups briefly return focus to `document.body`, or when Windows `Ctrl+V` was intercepted before the native `paste` event fired.
 - Fixed startup panel occupancy reporting during initial font loading and prevented transient WebGL2 probe failures from permanently caching `gpuSupported = false`.

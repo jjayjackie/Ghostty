@@ -565,9 +565,13 @@ vi.mock("react-native", async () => {
     },
     View: ({
       children,
+      testID,
+      accessibilityRole,
       onLayout,
     }: {
       children?: ReactNode;
+      testID?: string;
+      accessibilityRole?: string;
       onLayout?: (event: DomLayoutEventLike) => void;
     }) => {
       const nodeRef = React.useRef<DomElementLike | null>(null);
@@ -590,7 +594,9 @@ vi.mock("react-native", async () => {
         "div",
         {
           ref: setRef,
+          role: accessibilityRole,
           "data-rn": "View",
+          ...(testID ? { "data-testid": testID } : {}),
           ...(onLayout ? { "data-has-onlayout": "1" } : {}),
         },
         children,
@@ -600,21 +606,36 @@ vi.mock("react-native", async () => {
       React.createElement("span", { "data-rn": "Text" }, children),
     Pressable: ({
       children,
+      testID,
       onPress,
       disabled,
+      accessibilityRole,
       accessibilityLabel,
+      accessibilityState,
     }: {
       children?: ReactNode;
+      testID?: string;
       onPress?: () => void;
       disabled?: boolean;
+      accessibilityRole?: string;
       accessibilityLabel?: string;
+      accessibilityState?: { readonly selected?: boolean };
     }) =>
       React.createElement(
         "button",
         {
           type: "button",
+          role:
+            accessibilityRole && accessibilityRole !== "button"
+              ? accessibilityRole
+              : undefined,
           disabled: Boolean(disabled),
           "aria-label": accessibilityLabel,
+          ...(accessibilityState &&
+          typeof accessibilityState.selected === "boolean"
+            ? { "aria-selected": String(accessibilityState.selected) }
+            : {}),
+          ...(testID ? { "data-testid": testID } : {}),
           onClick: () => {
             if (!disabled) {
               onPress?.();
@@ -1455,6 +1476,7 @@ function createPanelHarness(
     readonly panelId?: string;
     readonly hostId?: string;
     readonly hostLabel?: string;
+    readonly sessionIds?: readonly string[];
     readonly onOpenNewTab?: (
       workspaceId: string,
       profileId?: string,
@@ -1491,6 +1513,11 @@ function createPanelHarness(
 
   let persistedTabState: GhosttyTabState = {
     sessionId: initialSessionId,
+    sessionIds: options.sessionIds
+      ? [...options.sessionIds]
+      : initialSessionId
+        ? [initialSessionId]
+        : [],
     title: null,
     themeOverride: null,
     initialized: options.initialized ?? initialSessionId !== null,
@@ -8464,7 +8491,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
         typeof inst.config.terminal === "function"
           ? undefined
           : inst.config.terminal;
-      expect(termCfg?.fontHinting).toBe(true);
+      expect(termCfg?.fontHinting).toBe(false);
       expect(termCfg?.fontHintTarget).toBe("normal");
 
       globals.dispatchEvent?.(new globals.Event!("resize"));
@@ -8911,30 +8938,27 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     }
   });
 
-  it("R4-H1 & R4-M1: busy takeover preserves displaced live PTY in bounded stack with Return/End/Dismiss banner, evicts oldest past cap via closeSessionRpc, and preserves targeted takeover across transient getSession backoff retries", async () => {
+  it("Option 1 (Multi-Session Switcher Strip) & R4-M1: hides strip at 0px with 1 session, auto-appears on takeover/add with pill switch & close, enforces 8-session eviction cap, hydrates tabState.sessionIds on remount, and protects background sessions from sibling orphan reaping", async () => {
     const liveSessions = new Map<
       string,
-      { readonly title: string; readonly shell: string; alive: boolean }
+      { readonly title: string | null; readonly shell: string; alive: boolean }
     >();
-    liveSessions.set("sess-1", { title: "zsh", shell: "/bin/zsh", alive: true });
-    liveSessions.set("sess-takeover-1", {
-      title: "Codex Job 1",
-      shell: "/usr/local/bin/codex",
+    liveSessions.set("sess-1", { title: null, shell: "/bin/zsh", alive: true });
+    for (let i = 1; i <= 9; i += 1) {
+      liveSessions.set(`sess-takeover-${i}`, {
+        title: `Codex Job ${i}`,
+        shell: "/usr/local/bin/codex",
+        alive: true,
+      });
+    }
+    liveSessions.set("sess-hydrate-a", {
+      title: "Hydrate A",
+      shell: "/bin/zsh",
       alive: true,
     });
-    liveSessions.set("sess-takeover-2", {
-      title: "Codex Job 2",
-      shell: "/usr/local/bin/codex",
-      alive: true,
-    });
-    liveSessions.set("sess-takeover-3", {
-      title: "Codex Job 3",
-      shell: "/usr/local/bin/codex",
-      alive: true,
-    });
-    liveSessions.set("sess-takeover-4", {
-      title: "Codex Job 4",
-      shell: "/usr/local/bin/codex",
+    liveSessions.set("sess-hydrate-b", {
+      title: "Hydrate B",
+      shell: "/usr/local/bin/claude",
       alive: true,
     });
 
@@ -8958,6 +8982,22 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
         pendingServerLaunches.delete(input.requestId);
       }
       return { ok: true };
+    });
+    harness.customRpcHandlers.set("ghostty.session.create", (input) => {
+      const sid = harness.nextSessionId();
+      liveSessions.set(sid, { title: null, shell: "/bin/zsh", alive: true });
+      return {
+        sessionId: sid,
+        cwd: "/workspace/demo",
+        shell: "/bin/zsh",
+        backend: "node-pty",
+        createdAt: Date.now(),
+        tmuxSession: null,
+        title:
+          typeof input.profileId === "string" ? input.profileId : null,
+        streamOffset: 0,
+        ready: true,
+      };
     });
     harness.customRpcHandlers.set("ghostty.session.get", (input) => {
       const sid = String(input.sessionId ?? "");
@@ -8993,9 +9033,14 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     const panel = createPanelHarness(null, { minimalMode: true, panelId: "terminal" });
     await panel.mount();
     expect(panel.getTabState().sessionId).toBe("sess-1");
+    expect(panel.getTabState().sessionIds).toEqual(["sess-1"]);
+    // With 1 session, ghostty-session-strip MUST NOT render (0px invisible!)
+    expect(
+      panel.container.querySelector?.('[data-testid="ghostty-session-strip"]'),
+    ).toBeNull();
 
-    // 1. R4-M1: Busy takeover with transient getSession failure retries with
-    // preferredRequestId AND allowReplaceBusy: true until attached!
+    // 1. R4-M1 + Option 1: Busy takeover with transient getSession failure retries
+    // automatically and auto-reveals ghostty-session-strip with BOTH sessions!
     const launch1: GhosttyLaunchEvent = {
       requestId: "req-takeover-1",
       workspaceId: "ws-1",
@@ -9014,34 +9059,97 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       wakeMountedPanelForTakeover("ws-1", launch1.requestId, "terminal");
     });
 
-    // Wait for backoff retry (~250ms) to succeed automatically while busy!
     await waitForCondition(
       () =>
         panel.getTabState().sessionId === "sess-takeover-1" &&
-        (panel.container.textContent ?? "").includes("Switched to Codex Job 1"),
+        Boolean(
+          panel.container.querySelector?.('[data-testid="ghostty-session-strip"]'),
+        ),
       2500,
     );
     expect(panel.getTabState().sessionId).toBe("sess-takeover-1");
+    expect(panel.getTabState().sessionIds).toEqual(["sess-1", "sess-takeover-1"]);
+    expect(
+      panel.container.querySelector?.('[data-testid="ghostty-session-tab-sess-1"]'),
+    ).toBeTruthy();
+    expect(
+      panel.container.querySelector?.(
+        '[data-testid="ghostty-session-tab-sess-takeover-1"]',
+      ),
+    ).toBeTruthy();
+    expect(
+      panel.container.querySelector?.('[data-testid="ghostty-session-add"]'),
+    ).toBeTruthy();
 
-    // R4-H1: Displaced banner shows Switched to Codex Job 1 with Return / End / Dismiss
-    expect(panel.container.textContent ?? "").toContain("Switched to Codex Job 1");
-    expect(panel.container.textContent ?? "").toContain("Return to");
-    expect(panel.container.textContent ?? "").toContain("End");
+    // 2. Orphan protection: mounting a 2nd Ghostty tab with markRevealOpen MUST pass
+    // BOTH Tab 1's active AND background sessions in excludeSessionIds to cleanup-detached!
+    harness.rpcCalls.length = 0;
+    markRevealOpen("ws-1", "terminal-tab2");
+    const panel2 = createPanelHarness(null, {
+      initialized: false,
+      minimalMode: true,
+      panelId: "terminal-tab2",
+    });
+    await panel2.mount();
+    const cleanupCall = harness.rpcCalls.find(
+      (c) => c.method === "ghostty.sessions.cleanup-detached",
+    );
+    expect(cleanupCall).toBeDefined();
+    const excludedIds = Array.isArray(cleanupCall?.input.excludeSessionIds)
+      ? (cleanupCall!.input.excludeSessionIds as string[])
+      : [];
+    expect(excludedIds).toContain("sess-1");
+    expect(excludedIds).toContain("sess-takeover-1");
+    await panel2.unmount();
 
-    // Clicking Return switches back to sess-1 AND saves sess-takeover-1 as displaced!
+    // 3. Clicking pill 1 switches active view back to sess-1 seamlessly!
     await act(async () => {
-      findButton(panel.container, "Return to zsh").click();
+      panel.container
+        .querySelector?.('[data-testid="ghostty-session-tab-sess-1"]')
+        ?.click();
     });
     await flushAsync(16);
     expect(panel.getTabState().sessionId).toBe("sess-1");
-    expect(panel.container.textContent ?? "").toContain("Return to Codex Job 1");
+    expect(panel.getTabState().sessionIds).toEqual(["sess-1", "sess-takeover-1"]);
 
-    // Clicking End on displaced Codex Job 1 calls closeSessionRpc and clears banner!
+    // 4. Clicking [+] spawns a 3rd concurrent live shell, then clicking × on the
+    // active 3rd pill closes it via closeSessionRpc and switches back automatically!
+    await act(async () => {
+      panel.container
+        .querySelector?.('[data-testid="ghostty-session-add"]')
+        ?.click();
+    });
+    await flushAsync(16);
+    const addedSessionId = panel.getTabState().sessionId;
+    expect(addedSessionId).toBeTruthy();
+    expect(addedSessionId).not.toBe("sess-1");
+    expect(addedSessionId).not.toBe("sess-takeover-1");
+    expect(panel.getTabState().sessionIds).toHaveLength(3);
+
     harness.rpcCalls.length = 0;
     await act(async () => {
-      findButton(panel.container, "End Codex Job 1").click();
+      panel.container
+        .querySelector?.(`[data-testid="ghostty-session-close-${addedSessionId}"]`)
+        ?.click();
     });
-    await flushAsync(12);
+    await flushAsync(16);
+    expect(
+      harness.rpcCalls.some(
+        (c) =>
+          c.method === "ghostty.session.close" &&
+          c.input.sessionId === addedSessionId,
+      ),
+    ).toBe(true);
+    expect(panel.getTabState().sessionIds).toEqual(["sess-1", "sess-takeover-1"]);
+
+    // 5. Clicking × on Codex Job 1 closes it and drops session count to 1 -> strip hides back to 0px!
+    harness.rpcCalls.length = 0;
+    await act(async () => {
+      panel.container
+        .querySelector?.('[data-testid="ghostty-session-close-sess-takeover-1"]')
+        ?.click();
+    });
+    await flushAsync(16);
     expect(
       harness.rpcCalls.some(
         (c) =>
@@ -9049,11 +9157,16 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
           c.input.sessionId === "sess-takeover-1",
       ),
     ).toBe(true);
-    expect(panel.container.textContent ?? "").not.toContain("Return to Codex Job 1");
+    expect(panel.getTabState().sessionId).toBe("sess-1");
+    expect(panel.getTabState().sessionIds).toEqual(["sess-1"]);
+    expect(
+      panel.container.querySelector?.('[data-testid="ghostty-session-strip"]'),
+    ).toBeNull();
 
-    // 2. R4-H1 Bounded cap (max 3 displaced): 4 sequential takeovers evict & close oldest (sess-1)!
+    // 6. MAX_PANEL_SESSIONS = 8 cap: 8 sequential takeovers (9 total) evict & close oldest (sess-1)!
     liveSessions.get("sess-takeover-1")!.alive = true;
-    for (const num of [1, 2, 3, 4] as const) {
+    harness.rpcCalls.length = 0;
+    for (const num of [1, 2, 3, 4, 5, 6, 7, 8] as const) {
       const reqId = `req-cap-${num}`;
       const sid = `sess-takeover-${num}`;
       pendingServerLaunches.set(reqId, {
@@ -9078,6 +9191,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       );
       expect(panel.getTabState().sessionId).toBe(sid);
     }
+    expect(panel.getTabState().sessionIds).toHaveLength(8);
     expect(
       harness.rpcCalls.some(
         (c) =>
@@ -9087,6 +9201,30 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     ).toBe(true);
 
     await panel.unmount();
+
+    // 7. Remount hydration: persisted tabState.sessionIds verifies background sessions via getSessionRpc,
+    // keeps live sess-hydrate-b in strip, and prunes missing sess-hydrate-gone cleanly!
+    const remounted = createPanelHarness("sess-hydrate-a", {
+      initialized: true,
+      minimalMode: true,
+      panelId: "terminal-hydrate",
+      sessionIds: ["sess-hydrate-a", "sess-hydrate-b", "sess-hydrate-gone"],
+    });
+    await remounted.mount();
+    await waitForCondition(
+      () =>
+        Boolean(
+          remounted.container.querySelector?.(
+            '[data-testid="ghostty-session-strip"]',
+          ),
+        ) && remounted.getTabState().sessionIds.length === 2,
+      2000,
+    );
+    expect(remounted.getTabState().sessionIds).toEqual([
+      "sess-hydrate-a",
+      "sess-hydrate-b",
+    ]);
+    await remounted.unmount();
   });
 
   it("R4-H3, R4-M4, R4-M6, R4-L3: session-bound import never writes into a replacement PTY, checks live bracketedPaste & writeInput.ok, sends sampleSha256/sampleBytes, blocks remote URI-only drops, and enforces batch limits", async () => {

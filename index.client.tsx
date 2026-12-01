@@ -15,6 +15,7 @@ import {
   clearWorkspacePanelState,
   findAvailablePanelForWorkspace,
   getLaunchTargetPanel,
+  isMountedPanelVisibleInWorkspace,
   isPanelIdMountedAnywhere,
   isPanelIdMountedInWorkspace,
   listEvictedPanelSessionsForWorkspace,
@@ -24,6 +25,7 @@ import {
   setLaunchTargetPanel,
   subscribePanelOccupancyChange,
   wakeMountedPanelForLaunch,
+  wakeMountedPanelForNewSession,
   wakeMountedPanelForNewShell,
   wakeMountedPanelForTakeover,
   type AvailablePanelResult,
@@ -475,8 +477,19 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
       openResolvedSlotForNewShell(workspaceId, resolved);
       return;
     }
-    // Primary "terminal" is already active/busy or evicted-alive -> focus it
-    // cleanly without triggering orphan cleanup or registering overflow slots.
+    // Option 1 (Multi-Session Strip): If Ghostty is ALREADY mounted, busy, and
+    // currently VISIBLE (user is already looking at Ghostty and clicked the
+    // top-bar Quick-Launch button), spawn a new concurrent shell session right
+    // inside Ghostty (auto-revealing the 28px session strip). If Ghostty is
+    // hidden (e.g. user is on Agent/Diff tab) or evicted, simply focus it!
+    if (
+      isPanelIdMountedInWorkspace(workspaceId, PANEL_ID) &&
+      isMountedPanelVisibleInWorkspace(workspaceId, PANEL_ID)
+    ) {
+      if (wakeMountedPanelForNewSession(workspaceId, PANEL_ID)) {
+        return;
+      }
+    }
     focusWorkspaceGhosttyPanel(workspaceId);
     if (
       listEvictedPanelSessionsForWorkspace(workspaceId).length > 0 &&
@@ -501,10 +514,11 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
       }
       resolved = resolvePrimaryTargetForLaunch(workspaceId);
     }
-    if (!resolved) {
-      // Primary "terminal" is already active in this workspace: focus it and
-      // display a non-blocking inline hint without clobbering the running PTY
-      // or spawning an unattached orphan session.
+    const mountedBusyTakeover =
+      !resolved && isPanelIdMountedInWorkspace(workspaceId, PANEL_ID);
+    if (!resolved && !mountedBusyTakeover) {
+      // Primary "terminal" is evicted-alive or reserved in-flight: focus it and
+      // display a non-blocking inline hint without spawning an orphan PTY.
       publishPendingPanelNotice({
         workspaceId,
         targetPanelId: PANEL_ID,
@@ -514,6 +528,8 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
       focusWorkspaceGhosttyPanel(workspaceId);
       return;
     }
+    const targetPanelId = resolved ? resolved.panelId : PANEL_ID;
+    const reservationId = resolved ? resolved.reservationId : "";
 
     const matchedProfile = profileId
       ? cachedProfiles.find((p) => p.id === profileId)
@@ -534,7 +550,7 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
           workspaceId,
           cols: 120,
           rows: 36,
-          ownerPanelId: resolved.panelId,
+          ownerPanelId: targetPanelId,
           ...(profileId ? { profileId } : {}),
         });
         if (disposed) {
@@ -543,7 +559,9 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
               .rpc(closeSessionRpc, { sessionId: created.sessionId })
               .catch(() => undefined);
           }
-          releasePanelSlotReservation(resolved.reservationId);
+          if (reservationId) {
+            releasePanelSlotReservation(reservationId);
+          }
           return;
         }
         if (!created.ready) {
@@ -564,19 +582,25 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
           streamOffset: created.streamOffset,
         };
       } catch (err) {
-        releasePanelSlotReservation(resolved.reservationId);
+        if (reservationId) {
+          releasePanelSlotReservation(reservationId);
+        }
         // R3-M7: Never silently fall back to opening a default shell when a
         // Command Center profile launch fails; surface the exact error inline
         // inside the target panel with a Retry Profile action.
         const message = err instanceof Error ? err.message : String(err);
         publishPendingLaunchError({
           workspaceId,
-          targetPanelId: resolved.panelId,
+          targetPanelId,
           profileId,
           profileName: matchedProfile?.name ?? null,
           message,
         });
-        openWorkspaceGhosttyPanel(workspaceId, resolved.panelId);
+        if (mountedBusyTakeover) {
+          focusWorkspaceGhosttyPanel(workspaceId);
+        } else {
+          openWorkspaceGhosttyPanel(workspaceId, targetPanelId);
+        }
         return;
       }
     }
@@ -586,7 +610,9 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
           .rpc(closeSessionRpc, { sessionId: createdLaunch.sessionId })
           .catch(() => undefined);
       }
-      releasePanelSlotReservation(resolved.reservationId);
+      if (reservationId) {
+        releasePanelSlotReservation(reservationId);
+      }
       return;
     }
 
@@ -600,14 +626,24 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
         cwd: createdLaunch.cwd,
         backend: createdLaunch.backend,
         streamOffset: createdLaunch.streamOffset,
-        targetPanelId: resolved.panelId,
+        targetPanelId,
       });
       publishedClientLaunchId = published.id;
+      if (mountedBusyTakeover) {
+        setLaunchTargetPanel(published.id, targetPanelId, workspaceId, {
+          takeover: true,
+        });
+      }
     }
-    const opened = openWorkspaceGhosttyPanel(workspaceId, resolved.panelId);
+    const opened = mountedBusyTakeover
+      ? focusWorkspaceGhosttyPanel(workspaceId)
+      : openWorkspaceGhosttyPanel(workspaceId, targetPanelId);
     if (!opened) {
-      releasePanelSlotReservation(resolved.reservationId);
+      if (reservationId) {
+        releasePanelSlotReservation(reservationId);
+      }
       if (publishedClientLaunchId) {
+        clearLaunchTargetPanel(publishedClientLaunchId);
         const unclaimed = claimPendingClientLaunch(
           workspaceId,
           publishedClientLaunchId,
@@ -628,7 +664,17 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
       }
       return;
     }
-    if (resolved.alreadyMountedIdle) {
+    if (mountedBusyTakeover) {
+      if (publishedClientLaunchId) {
+        wakeMountedPanelForTakeover(
+          workspaceId,
+          publishedClientLaunchId,
+          targetPanelId,
+        );
+      } else {
+        wakeMountedPanelForNewSession(workspaceId, targetPanelId);
+      }
+    } else if (resolved?.alreadyMountedIdle) {
       if (resolved.wakeForLaunch) {
         resolved.wakeForLaunch();
       } else {

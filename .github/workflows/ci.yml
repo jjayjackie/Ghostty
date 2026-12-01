@@ -18,54 +18,6 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  detect-macos-changes:
-    name: Detect macOS-relevant changes
-    if: github.event_name == 'pull_request' || github.event_name == 'push'
-    runs-on: ubuntu-latest
-    outputs:
-      run_macos: ${{ steps.filter.outputs.run_macos }}
-
-    steps:
-      - name: Checkout repository (full history for diff)
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Check diff for macOS-relevant paths
-        id: filter
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
-          PUSH_BEFORE: ${{ github.event.before }}
-          PUSH_AFTER: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          ZERO_SHA="0000000000000000000000000000000000000000"
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            if [ -z "$PR_BASE" ] || ! git cat-file -e "${PR_BASE}^{commit}" 2>/dev/null; then
-              echo "PR base SHA missing or unreachable; defaulting run_macos=true."
-              echo "run_macos=true" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            CHANGED="$(git diff --name-only "${PR_BASE}...${PR_HEAD}")"
-          elif [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "$ZERO_SHA" ] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
-            CHANGED="$(git diff --name-only "${PUSH_BEFORE}..${PUSH_AFTER}")"
-          else
-            # Initial branch push, force-push, or shallow history where previous SHA is missing/unreachable: fail open to macOS verification.
-            echo "Previous push SHA missing, all-zeros, or unreachable; defaulting run_macos=true."
-            echo "run_macos=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "Changed files:"
-          echo "$CHANGED"
-          if echo "$CHANGED" | grep -Eq '^(client/.*|server/.*|shared/.*|scripts/.*|tests/.*|index\.client\.tsx|index\.server\.ts|paseo-plugin\.json|package\.json|package-lock\.json|tsconfig\.json|tsup\.config\.[^/]+|vitest\.config\.[^/]+|\.github/workflows/ci\.yml)$'; then
-            echo "run_macos=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "run_macos=false" >> "$GITHUB_OUTPUT"
-          fi
-
   verify-ubuntu:
     name: Verify (ubuntu-latest)
     runs-on: ubuntu-latest
@@ -124,8 +76,9 @@ jobs:
 
   verify-macos:
     name: Verify (macos-latest)
-    needs: [detect-macos-changes]
-    if: always() && ((github.event_name == 'workflow_dispatch' && inputs.run_macos == true) || ((github.event_name == 'pull_request' || github.event_name == 'push') && needs.detect-macos-changes.outputs.run_macos == 'true'))
+    # Temporarily skipped on push/pull_request due to GitHub Actions macOS arm64 runner capacity constraints;
+    # trigger manually via workflow_dispatch with run_macos=true when macOS verification is needed.
+    if: github.event_name == 'workflow_dispatch' && inputs.run_macos == true
     runs-on: macos-latest
     timeout-minutes: 20
     continue-on-error: false

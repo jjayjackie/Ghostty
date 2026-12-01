@@ -66,6 +66,7 @@ import {
   clearPanelSlotReservationForPanel,
   consumeRevealOpen,
   getLaunchTargetPanel,
+  getProtectedSessionIdsForWorkspace,
   getRequestIdsTargetedToOtherPanels,
   getTakeoverRequestIdsForPanel,
   getTargetedRequestIdsForPanel,
@@ -344,7 +345,7 @@ export const FONT_CHUNK_BYTES = 2 * 1024 * 1024;
 export const CHUNKED_FONT_THRESHOLD_BYTES = 4 * 1024 * 1024;
 export const MAX_ATTACHMENT_BYTES = 24 * 1024 * 1024;
 export const ATTACHMENT_CHUNK_BYTES = 2 * 1024 * 1024;
-export const MAX_DISPLACED_SESSIONS = 3;
+export const MAX_PANEL_SESSIONS = 8;
 export const LOCAL_FILE_VERIFY_SAMPLE_BYTES = 65536;
 const PENDING_TAKEOVER_TTL_MS = 60_000;
 const FONT_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -362,11 +363,11 @@ const INPUT_ERROR_TOAST_COOLDOWN_MS = 3000;
 let nextPanelInstanceId = 0;
 let nextAttachmentUploadSeq = 0;
 
-export interface DisplacedSessionEntry {
+export interface PanelSessionEntry {
   readonly sessionId: string;
   readonly title: string | null;
   readonly shell: string;
-  readonly displacedAt: number;
+  readonly alive: boolean;
 }
 
 interface PendingTakeoverState {
@@ -1663,10 +1664,17 @@ export function GhosttyTerminalPanel({
   const pendingLaunchLeaseRef = useRef<PendingLaunchLease | null>(null);
   const pendingFinalAckLeaseRef = useRef<PendingLaunchLease | null>(null);
   const pendingTakeoverRef = useRef<PendingTakeoverState | null>(null);
-  const [displacedSessions, setDisplacedSessions] = useState<
-    readonly DisplacedSessionEntry[]
+  const [panelSessions, setPanelSessions] = useState<
+    readonly PanelSessionEntry[]
   >([]);
-  const displacedSessionsRef = useRef<readonly DisplacedSessionEntry[]>([]);
+  const panelSessionsRef = useRef<readonly PanelSessionEntry[]>([]);
+  const hydratedBackgroundSessionsRef = useRef<boolean>(false);
+  const handleLaunchNewSessionRef = useRef<
+    (profile?: { readonly id: string; readonly name: string }) => Promise<void>
+  >(async () => undefined);
+  const handleEndSessionRef = useRef<() => Promise<void>>(
+    async () => undefined,
+  );
   const bootstrapInFlightRef = useRef<boolean>(false);
   const launchDrainInFlightRef = useRef<boolean>(false);
   const launchDrainQueuedRef = useRef<boolean>(false);
@@ -2362,50 +2370,227 @@ export function GhosttyTerminalPanel({
     [finalizePendingAckLease, panelId, settleLaunchLease],
   );
 
-  const pushDisplacedSession = useCallback(
-    (entry: DisplacedSessionEntry) => {
-      const filtered = displacedSessionsRef.current.filter(
-        (item) => item.sessionId !== entry.sessionId,
-      );
-      const next = [...filtered, entry];
-      while (next.length > MAX_DISPLACED_SESSIONS) {
-        const evicted = next.shift();
+  const computePersistedSessionIds = useCallback(
+    (
+      list: readonly PanelSessionEntry[],
+      activeId: string | null,
+    ): string[] => {
+      const out: string[] = [];
+      const seen = new Set<string>();
+      for (const item of list) {
+        if (item.sessionId && !seen.has(item.sessionId)) {
+          seen.add(item.sessionId);
+          out.push(item.sessionId);
+        }
+      }
+      if (activeId && !seen.has(activeId)) {
+        out.push(activeId);
+      }
+      return out.slice(0, MAX_PANEL_SESSIONS);
+    },
+    [],
+  );
+
+  const upsertPanelSession = useCallback(
+    (
+      entry: PanelSessionEntry,
+      opts?: { readonly replaceSessionId?: string | null },
+    ): readonly PanelSessionEntry[] => {
+      const prev = panelSessionsRef.current;
+      let next: PanelSessionEntry[];
+      const replaceId = opts?.replaceSessionId ?? null;
+      if (replaceId && replaceId !== entry.sessionId) {
+        const replaceIdx = prev.findIndex((s) => s.sessionId === replaceId);
+        const filtered = prev.filter((s) => s.sessionId !== entry.sessionId);
+        if (replaceIdx >= 0) {
+          const targetIdx = filtered.findIndex(
+            (s) => s.sessionId === replaceId,
+          );
+          if (targetIdx >= 0) {
+            next = [...filtered];
+            next[targetIdx] = entry;
+          } else {
+            next = [...filtered, entry];
+          }
+        } else {
+          next = [...filtered, entry];
+        }
+      } else {
+        const existingIdx = prev.findIndex(
+          (s) => s.sessionId === entry.sessionId,
+        );
+        if (existingIdx >= 0) {
+          next = [...prev];
+          next[existingIdx] = {
+            ...prev[existingIdx]!,
+            title: entry.title ?? prev[existingIdx]!.title,
+            shell: entry.shell || prev[existingIdx]!.shell,
+            alive: entry.alive,
+          };
+        } else {
+          next = [...prev, entry];
+        }
+      }
+
+      let evictedAny = false;
+      while (next.length > MAX_PANEL_SESSIONS) {
+        // Evict oldest exited inactive session first; else oldest inactive session.
+        let evictIdx = next.findIndex(
+          (s) => !s.alive && s.sessionId !== entry.sessionId,
+        );
+        if (evictIdx < 0) {
+          evictIdx = next.findIndex((s) => s.sessionId !== entry.sessionId);
+        }
+        if (evictIdx < 0) {
+          break;
+        }
+        const [evicted] = next.splice(evictIdx, 1);
         if (evicted) {
+          evictedAny = true;
           void closeSession({ sessionId: evicted.sessionId }).catch(
             () => undefined,
           );
         }
       }
-      displacedSessionsRef.current = next;
-      setDisplacedSessions(next);
+
+      panelSessionsRef.current = next;
+      setPanelSessions(next);
+      if (evictedAny && !unmountedRef.current) {
+        showInlineNotice(t("panel.sessions.capacityEvicted"), "info");
+      }
+      return next;
     },
-    [closeSession],
+    [closeSession, showInlineNotice, t],
   );
 
-  const removeDisplacedSession = useCallback((sessionId: string) => {
-    const prev = displacedSessionsRef.current;
-    if (!prev.some((item) => item.sessionId === sessionId)) {
-      return;
-    }
-    const next = prev.filter((item) => item.sessionId !== sessionId);
-    displacedSessionsRef.current = next;
-    setDisplacedSessions(next);
-  }, []);
+  const removePanelSession = useCallback(
+    (sessionId: string): readonly PanelSessionEntry[] => {
+      const prev = panelSessionsRef.current;
+      if (!prev.some((item) => item.sessionId === sessionId)) {
+        return prev;
+      }
+      const next = prev.filter((item) => item.sessionId !== sessionId);
+      panelSessionsRef.current = next;
+      setPanelSessions(next);
+      return next;
+    },
+    [],
+  );
+
+  const markPanelSessionExited = useCallback(
+    (sessionId: string): readonly PanelSessionEntry[] => {
+      const prev = panelSessionsRef.current;
+      const idx = prev.findIndex((item) => item.sessionId === sessionId);
+      if (idx < 0) {
+        return prev;
+      }
+      if (!prev[idx]!.alive) {
+        return prev;
+      }
+      const next = [...prev];
+      next[idx] = { ...prev[idx]!, alive: false };
+      panelSessionsRef.current = next;
+      setPanelSessions(next);
+      return next;
+    },
+    [],
+  );
+
+  const hydrateBackgroundPanelSessions = useCallback(
+    async (activeId: string | null, savedIds: readonly string[]) => {
+      const uniqueBgIds: string[] = [];
+      const seen = new Set<string>();
+      if (activeId) {
+        seen.add(activeId);
+      }
+      for (const rawId of savedIds) {
+        const trimmed = typeof rawId === "string" ? rawId.trim() : "";
+        if (trimmed && !seen.has(trimmed)) {
+          seen.add(trimmed);
+          uniqueBgIds.push(trimmed);
+        }
+      }
+      if (uniqueBgIds.length === 0) {
+        return;
+      }
+      const verified = new Map<string, PanelSessionEntry>();
+      for (const bgId of uniqueBgIds) {
+        if (unmountedRef.current) {
+          return;
+        }
+        try {
+          const info = await getSession({ sessionId: bgId });
+          if (unmountedRef.current) {
+            return;
+          }
+          if (info.exists) {
+            verified.set(bgId, {
+              sessionId: bgId,
+              title: info.title ?? null,
+              shell: info.shell ? basenameFromPath(info.shell) : "",
+              alive: Boolean(info.alive),
+            });
+          }
+        } catch {
+          // Skip unresolvable background session IDs on transient RPC error.
+        }
+      }
+      if (unmountedRef.current) {
+        return;
+      }
+      // Rebuild ordered panelSessions preserving saved order where available +
+      // any sessions added concurrently during hydration.
+      const current = panelSessionsRef.current;
+      const currentById = new Map(current.map((item) => [item.sessionId, item]));
+      const ordered: PanelSessionEntry[] = [];
+      const added = new Set<string>();
+      for (const rawId of savedIds) {
+        const trimmed = typeof rawId === "string" ? rawId.trim() : "";
+        if (!trimmed || added.has(trimmed)) {
+          continue;
+        }
+        const entry = currentById.get(trimmed) ?? verified.get(trimmed);
+        if (entry) {
+          added.add(trimmed);
+          ordered.push(entry);
+        }
+      }
+      for (const item of current) {
+        if (!added.has(item.sessionId)) {
+          added.add(item.sessionId);
+          ordered.push(item);
+        }
+      }
+      const capped = ordered.slice(0, MAX_PANEL_SESSIONS);
+      panelSessionsRef.current = capped;
+      setPanelSessions(capped);
+      const nextIds = computePersistedSessionIds(
+        capped,
+        activeSessionIdRef.current,
+      );
+      setTabState({
+        ...tabStateRef.current,
+        sessionIds: nextIds,
+      });
+    },
+    [computePersistedSessionIds, getSession, setTabState],
+  );
 
   /**
-   * Attaches this 1-to-1 Ghostty terminal panel to an already-running workspace
-   * PTY session (e.g. claimed Paseo Terminal takeover or pre-created profile launch).
+   * Attaches this Ghostty terminal panel to an already-running workspace PTY
+   * session (e.g. claimed Paseo Terminal takeover, Command Center profile
+   * launch, or switching sessions in the auto-appearing multi-session strip).
    * R4-H2: Recoverable 2-phase lease ACK:
    * 1. Calls `settleLaunchLeaseAsync(opts.launchLease, "confirm", panelId)` BEFORE
    *    binding local state (validating ownership while extending server lease to
    *    30s WITHOUT deleting the pending launch!).
-   * 2. Binds `activeSessionIdRef`, persists `tabState.sessionId`, mounts
-   *    `sessionOutputSub`, and records `pendingFinalAckLeaseRef.current`.
+   * 2. Binds `activeSessionIdRef`, persists `tabState.sessionId` + `sessionIds`,
+   *    mounts `sessionOutputSub`, and records `pendingFinalAckLeaseRef.current`.
    * 3. Finalizes idempotent `"attached"` once `sessionOutputSub` reaches `live`,
    *    receives its first frame, or intentionally unmounts after binding.
-   * R4-H1: When replacing a live PTY via explicit takeover (`preserveDisplacedSession`),
-   * saves the displaced session into a bounded recoverable stack instead of
-   * silently abandoning/orphaning it!
+   * Option 1 (Multi-Session Strip): When `preservePreviousSession` is true, keeps
+   * the previous session(s) ALIVE in `panelSessions` (capped at 8) so the 28px
+   * switcher strip auto-appears cleanly whenever >= 2 sessions exist!
    */
   const attachExistingSession = useCallback(
     async (
@@ -2416,8 +2601,9 @@ export function GhosttyTerminalPanel({
         readonly outerBootstrapAttempt?: number;
         readonly launchLease?: LaunchLeaseDescriptor;
         readonly deferLeaseRelease?: boolean;
-        readonly preserveDisplacedSession?: boolean;
+        readonly preservePreviousSession?: boolean;
         readonly onLeaseAckAttempted?: () => void;
+        readonly onMissingOrDead?: (kind: "missing" | "dead") => void;
         readonly onAttachFailure?: (
           reason: "missing_or_dead" | "rpc_error",
         ) => void;
@@ -2434,6 +2620,7 @@ export function GhosttyTerminalPanel({
         return false;
       }
       if (!targetSessionId) {
+        opts.onMissingOrDead?.("missing");
         opts.onAttachFailure?.("missing_or_dead");
         releaseLeaseOnAbort();
         return false;
@@ -2453,6 +2640,7 @@ export function GhosttyTerminalPanel({
           return false;
         }
         if (!existing.exists || !existing.alive) {
+          opts.onMissingOrDead?.(existing.exists ? "dead" : "missing");
           opts.onAttachFailure?.("missing_or_dead");
           releaseLeaseOnAbort();
           return false;
@@ -2490,24 +2678,22 @@ export function GhosttyTerminalPanel({
         const startOffset = existing.replayStartOffset ?? 0;
         const nextGen = ++nextSessionGenRef.current;
 
-        // R4-H1: Preserve the previous live PTY in our bounded recoverable
-        // displacedSessions stack whenever takeover switches away from a live job!
+        // Preserve previous live session in ordered `panelSessions` before
+        // switching active view so concurrent jobs stay one click away!
         const prevSessionId = activeSessionIdRef.current;
         if (
-          opts.preserveDisplacedSession === true &&
+          opts.preservePreviousSession === true &&
           prevSessionId !== null &&
           prevSessionId !== targetSessionId &&
-          connectionStatusRef.current !== "exited" &&
           connectionStatusRef.current !== "ended"
         ) {
-          pushDisplacedSession({
+          upsertPanelSession({
             sessionId: prevSessionId,
             title: sessionTitleRef.current,
             shell: shellLabelRef.current,
-            displacedAt: Date.now(),
+            alive: connectionStatusRef.current !== "exited",
           });
         }
-        removeDisplacedSession(targetSessionId);
 
         // Settle any previous bound session's pending final ACK before switching.
         finalizePendingAckLease();
@@ -2560,6 +2746,20 @@ export function GhosttyTerminalPanel({
         resetResizeSync(serverSize);
 
         const resolvedTitle = existing.title ?? opts.titleHint ?? null;
+        const resolvedShell = existing.shell
+          ? basenameFromPath(existing.shell)
+          : "";
+        const nextSessions = upsertPanelSession({
+          sessionId: targetSessionId,
+          title: resolvedTitle,
+          shell: resolvedShell,
+          alive: true,
+        });
+        const nextSessionIds = computePersistedSessionIds(
+          nextSessions,
+          targetSessionId,
+        );
+
         setIsResyncing(false);
         setResyncExhausted(false);
         setHistoryGapNotice(false);
@@ -2576,7 +2776,7 @@ export function GhosttyTerminalPanel({
         setActiveSessionId(targetSessionId);
         setSuspendingForReload(false);
         setConnectionStatus("connected");
-        setShellLabel(existing.shell ? basenameFromPath(existing.shell) : "");
+        setShellLabel(resolvedShell);
         setCwdLabel(existing.cwd ?? "");
         setPtyBackend(existing.backend);
         setSessionTitle(resolvedTitle);
@@ -2584,6 +2784,7 @@ export function GhosttyTerminalPanel({
         setTabState({
           ...tabStateRef.current,
           sessionId: targetSessionId,
+          sessionIds: nextSessionIds,
           title: resolvedTitle,
           initialized: true,
         });
@@ -2616,64 +2817,102 @@ export function GhosttyTerminalPanel({
       cancelActiveProvisionalHandover,
       clearInlineNotice,
       clearLaunchAttachFailure,
+      computePersistedSessionIds,
       finalizePendingAckLease,
       flushDesiredResize,
       getSession,
       panelId,
-      pushDisplacedSession,
       releasePendingLaunchLease,
-      removeDisplacedSession,
       resetActiveStartupDelivery,
       resetResizeSync,
       setTabState,
       settleLaunchLease,
       settleLaunchLeaseAsync,
       tab,
+      upsertPanelSession,
       workspaceId,
     ],
   );
 
-  const handleReturnToDisplacedSession = useCallback(
-    async (entry: DisplacedSessionEntry) => {
-      if (unmountedRef.current) {
+  const handleSwitchPanelSession = useCallback(
+    async (entry: PanelSessionEntry) => {
+      if (unmountedRef.current || isSwitchingSession || endingSession) {
         return;
       }
-      const curId = activeSessionIdRef.current;
-      const curAlive =
-        curId !== null &&
-        curId !== entry.sessionId &&
-        connectionStatusRef.current !== "exited" &&
-        connectionStatusRef.current !== "ended";
+      if (entry.sessionId === activeSessionIdRef.current) {
+        terminalRef.current?.focus();
+        return;
+      }
+      let missingKind: "missing" | "dead" | null = null;
       const ok = await attachExistingSession(entry.sessionId, {
         mode: "reconstruct",
         titleHint: entry.title,
-        preserveDisplacedSession: curAlive,
+        preservePreviousSession: true,
+        onMissingOrDead: (kind) => {
+          missingKind = kind;
+        },
       });
       if (!ok && !unmountedRef.current) {
-        removeDisplacedSession(entry.sessionId);
-        showInlineNotice(t("status.sessionEnded"), "info");
+        const remaining = removePanelSession(entry.sessionId);
+        setTabState({
+          ...tabStateRef.current,
+          sessionIds: computePersistedSessionIds(
+            remaining,
+            activeSessionIdRef.current,
+          ),
+        });
+        showInlineNotice(
+          missingKind === "dead"
+            ? t("panel.sessions.sessionClosed")
+            : t("panel.sessions.sessionMissing"),
+          "info",
+        );
       }
     },
-    [attachExistingSession, removeDisplacedSession, showInlineNotice, t],
+    [
+      attachExistingSession,
+      computePersistedSessionIds,
+      endingSession,
+      isSwitchingSession,
+      removePanelSession,
+      setTabState,
+      showInlineNotice,
+      t,
+    ],
   );
 
-  const handleEndDisplacedSession = useCallback(
-    async (entry: DisplacedSessionEntry) => {
-      removeDisplacedSession(entry.sessionId);
+  const handleClosePanelSession = useCallback(
+    async (entry: PanelSessionEntry) => {
+      if (unmountedRef.current || isSwitchingSession || endingSession) {
+        return;
+      }
+      if (entry.sessionId === activeSessionIdRef.current) {
+        await handleEndSessionRef.current();
+        return;
+      }
+      const remaining = removePanelSession(entry.sessionId);
+      setTabState({
+        ...tabStateRef.current,
+        sessionIds: computePersistedSessionIds(
+          remaining,
+          activeSessionIdRef.current,
+        ),
+      });
       try {
         await closeSession({ sessionId: entry.sessionId });
       } catch {
-        // Ignore already-closed displaced session errors.
+        // Ignore already-closed background session errors.
       }
+      terminalRef.current?.focus();
     },
-    [closeSession, removeDisplacedSession],
-  );
-
-  const handleDismissDisplacedSession = useCallback(
-    (entry: DisplacedSessionEntry) => {
-      removeDisplacedSession(entry.sessionId);
-    },
-    [removeDisplacedSession],
+    [
+      closeSession,
+      computePersistedSessionIds,
+      endingSession,
+      isSwitchingSession,
+      removePanelSession,
+      setTabState,
+    ],
   );
 
   /**
@@ -2719,13 +2958,27 @@ export function GhosttyTerminalPanel({
     clearEvictedPanelSession(workspaceId, panelId);
     return () => {
       clearPanelSlotReservationForPanel(workspaceId, panelId);
-      const liveSessionId = activeSessionIdRef.current;
+      const liveIds: string[] = [];
+      const seen = new Set<string>();
+      const activeLiveId = activeSessionIdRef.current;
       if (
-        liveSessionId !== null &&
+        activeLiveId !== null &&
         connectionStatusRef.current !== "ended" &&
         connectionStatusRef.current !== "exited"
       ) {
-        recordEvictedPanelSession(workspaceId, panelId, liveSessionId);
+        seen.add(activeLiveId);
+        liveIds.push(activeLiveId);
+      }
+      for (const entry of panelSessionsRef.current) {
+        if (entry.alive && entry.sessionId && !seen.has(entry.sessionId)) {
+          seen.add(entry.sessionId);
+          liveIds.push(entry.sessionId);
+        }
+      }
+      if (liveIds.length > 0) {
+        recordEvictedPanelSession(workspaceId, panelId, liveIds[0]!, {
+          sessionIds: liveIds,
+        });
       }
     };
   }, [panelId, workspaceId]);
@@ -3179,10 +3432,21 @@ export function GhosttyTerminalPanel({
         }
         orphansCleaned = true;
         freshTabCleanedRef.current = true;
+        const protectedIds = getProtectedSessionIdsForWorkspace(
+          workspaceId,
+          `panel-${panelIdRef.current}`,
+        );
+        const mergedExclude = [
+          ...new Set([
+            ...excludeSessionIds,
+            ...panelSessionsRef.current.map((s) => s.sessionId),
+            ...protectedIds,
+          ]),
+        ];
         await cleanupDetachedSessions({
           workspaceId,
           ownerPanelId: panelId,
-          excludeSessionIds,
+          excludeSessionIds: mergedExclude,
         }).catch(() => undefined);
         return checkAttemptValid();
       };
@@ -3222,15 +3486,27 @@ export function GhosttyTerminalPanel({
         }
       }
 
-      // 1. Drain client-bridge FIFO queue first (skipped during explicit busy
-      // server-takeover wakes so we attach the targeted Paseo Terminal launch).
-      while (!allowReplaceBusy && totalClaims < MAX_DRAIN_CLAIMS_PER_PASS) {
+      // 1. Drain client-bridge FIFO queue first (when allowReplaceBusy is true,
+      // only claim an explicitly targeted preferredRequestId such as a Command
+      // Center profile launch so unrelated client launches are never drained).
+      let triedTargetedClientOnBusy = false;
+      while (
+        (!allowReplaceBusy ||
+          (Boolean(opts?.preferredRequestId) && !triedTargetedClientOnBusy)) &&
+        totalClaims < MAX_DRAIN_CLAIMS_PER_PASS
+      ) {
         if (!checkAttemptValid()) {
           return false;
         }
+        const targetClientReqId = allowReplaceBusy
+          ? opts?.preferredRequestId
+          : undefined;
+        if (allowReplaceBusy) {
+          triedTargetedClientOnBusy = true;
+        }
         const claimedClient = claimPendingClientLaunch(
           workspaceId,
-          undefined,
+          targetClientReqId,
           excludedClientIds,
           panelId,
         );
@@ -3275,6 +3551,7 @@ export function GhosttyTerminalPanel({
             titleHint: claimedClient.launch.title,
             outerBootstrapAttempt: opts?.outerBootstrapAttempt,
             launchLease: clientLease,
+            preservePreviousSession: allowReplaceBusy,
             onAttachFailure: (reason) => {
               const failureState = recordLaunchAttachFailure(
                 "client",
@@ -3448,7 +3725,7 @@ export function GhosttyTerminalPanel({
               outerBootstrapAttempt: opts?.outerBootstrapAttempt,
               launchLease: serverLease,
               deferLeaseRelease: true,
-              preserveDisplacedSession: allowReplaceBusy,
+              preservePreviousSession: allowReplaceBusy,
               onLeaseAckAttempted: () => {
                 leaseAckState.attempted = true;
               },
@@ -3641,6 +3918,26 @@ export function GhosttyTerminalPanel({
           return;
         }
 
+        // Capture any persisted multi-session IDs before Step 0.5 takeover or
+        // Step 1 restore mutates tabState, so concurrent background sessions
+        // survive workspace switches and Paseo LRU remounts.
+        const persistedSavedIds: string[] = [];
+        const seenSavedIds = new Set<string>();
+        for (const rawId of tabStateRef.current.sessionIds ?? []) {
+          const trimmed = typeof rawId === "string" ? rawId.trim() : "";
+          if (trimmed && !seenSavedIds.has(trimmed)) {
+            seenSavedIds.add(trimmed);
+            persistedSavedIds.push(trimmed);
+          }
+        }
+        if (
+          tabStateRef.current.sessionId &&
+          !seenSavedIds.has(tabStateRef.current.sessionId)
+        ) {
+          seenSavedIds.add(tabStateRef.current.sessionId);
+          persistedSavedIds.unshift(tabStateRef.current.sessionId);
+        }
+
         // 0.5 (Issue 1): If this panel just remounted (e.g. after LRU eviction)
         // specifically to handle a user-initiated Paseo Terminal takeover launch
         // routed to `(workspaceId, panelId)`, claim that takeover launch FIRST!
@@ -3655,15 +3952,34 @@ export function GhosttyTerminalPanel({
             allowReplaceBusy: true,
           });
           if (attachedTakeover || attempt !== bootstrapAttemptRef.current) {
+            if (
+              attachedTakeover &&
+              persistedSavedIds.length > 0 &&
+              !hydratedBackgroundSessionsRef.current
+            ) {
+              hydratedBackgroundSessionsRef.current = true;
+              void hydrateBackgroundPanelSessions(
+                activeSessionIdRef.current,
+                persistedSavedIds,
+              );
+            }
             return;
           }
         }
 
-        // 1. If this Paseo tab already owns a persisted sessionId (e.g. Cmd+R
-        // reload or tab revisit), restore its own live session FIRST so it
-        // never steals a pending launch targeted for another Ghostty tab.
-        const savedSessionId = tabStateRef.current.sessionId;
-        if (savedSessionId && savedSessionId.length > 0) {
+        // 1. If this Paseo tab already owns a persisted sessionId (or surviving
+        // background sessionIds from multi-session mode), restore its own live
+        // session FIRST so it never steals a pending launch for another tab.
+        const restoreCandidates: string[] = [];
+        if (tabStateRef.current.sessionId) {
+          restoreCandidates.push(tabStateRef.current.sessionId);
+        }
+        for (const candidateId of persistedSavedIds) {
+          if (!restoreCandidates.includes(candidateId)) {
+            restoreCandidates.push(candidateId);
+          }
+        }
+        for (const savedSessionId of restoreCandidates) {
           try {
             const existing = await getSession({ sessionId: savedSessionId });
             if (attempt !== bootstrapAttemptRef.current) {
@@ -3679,6 +3995,19 @@ export function GhosttyTerminalPanel({
               // even on initial attach so wrapped rings never trigger ERR_OFFSET_GAP.
               const startOffset = existing.replayStartOffset ?? 0;
               const nextGen = ++nextSessionGenRef.current;
+              const resolvedShell = existing.shell
+                ? basenameFromPath(existing.shell)
+                : "";
+              const nextSessions = upsertPanelSession({
+                sessionId: savedSessionId,
+                title: existing.title ?? null,
+                shell: resolvedShell,
+                alive: true,
+              });
+              const nextSessionIds = computePersistedSessionIds(
+                nextSessions,
+                savedSessionId,
+              );
 
               clearPanelSlotReservationForPanel(workspaceId, panelId);
               clearEvictedPanelSession(workspaceId, panelId);
@@ -3714,20 +4043,35 @@ export function GhosttyTerminalPanel({
               setActiveSessionId(savedSessionId);
               setSuspendingForReload(false);
               setConnectionStatus("connected");
-              setShellLabel(
-                existing.shell ? basenameFromPath(existing.shell) : "",
-              );
+              setShellLabel(resolvedShell);
               setCwdLabel(existing.cwd ?? "");
               setPtyBackend(existing.backend);
               setSessionTitle(existing.title ?? null);
               tab.setModified(false);
-              if (!tabStateRef.current.initialized) {
+              if (
+                !tabStateRef.current.initialized ||
+                tabStateRef.current.sessionId !== savedSessionId
+              ) {
                 setTabState({
                   ...tabStateRef.current,
                   sessionId: savedSessionId,
+                  sessionIds:
+                    persistedSavedIds.length > 1
+                      ? persistedSavedIds.slice(0, MAX_PANEL_SESSIONS)
+                      : nextSessionIds,
                   title: existing.title ?? null,
                   initialized: true,
                 });
+              }
+              if (
+                persistedSavedIds.length > 1 &&
+                !hydratedBackgroundSessionsRef.current
+              ) {
+                hydratedBackgroundSessionsRef.current = true;
+                void hydrateBackgroundPanelSessions(
+                  savedSessionId,
+                  persistedSavedIds,
+                );
               }
               terminalRef.current?.notifyConnected(existing.shell ?? "shell");
 
@@ -3742,7 +4086,7 @@ export function GhosttyTerminalPanel({
               return;
             }
           } catch {
-            // Existing session lookup failed; fall through to launch drain / new session.
+            // Existing session lookup failed; try next candidate or fall through.
           }
         }
 
@@ -3817,10 +4161,21 @@ export function GhosttyTerminalPanel({
         activeStatusRetryCountRef.current = 0;
         bumpSubNonce();
         bumpStatusSubNonce();
+        const createdShell = basenameFromPath(created.shell);
+        const createdSessions = upsertPanelSession({
+          sessionId: created.sessionId,
+          title: created.title ?? null,
+          shell: createdShell,
+          alive: true,
+        });
+        const createdSessionIds = computePersistedSessionIds(
+          createdSessions,
+          created.sessionId,
+        );
         setActiveSessionId(created.sessionId);
         setSuspendingForReload(false);
         setConnectionStatus("connected");
-        setShellLabel(basenameFromPath(created.shell));
+        setShellLabel(createdShell);
         setCwdLabel(created.cwd);
         setPtyBackend(created.backend);
         setSessionTitle(created.title ?? null);
@@ -3828,6 +4183,7 @@ export function GhosttyTerminalPanel({
         setTabState({
           ...tabStateRef.current,
           sessionId: created.sessionId,
+          sessionIds: createdSessionIds,
           title: created.title ?? null,
           initialized: true,
         });
@@ -3874,10 +4230,12 @@ export function GhosttyTerminalPanel({
       bumpStatusSubNonce,
       bumpSubNonce,
       closeSession,
+      computePersistedSessionIds,
       createSession,
       drainPendingLaunchesOnce,
       flushDesiredResize,
       getSession,
+      hydrateBackgroundPanelSessions,
       isPanelBusy,
       panelId,
       releasePendingLaunchLease,
@@ -3886,6 +4244,7 @@ export function GhosttyTerminalPanel({
       scheduleLaunchDrain,
       setTabState,
       tab,
+      upsertPanelSession,
       workspaceId,
     ],
   );
@@ -4647,9 +5006,23 @@ export function GhosttyTerminalPanel({
       setActiveStatusViewerId(target.statusViewerId);
       setStreamFromOffset(target.streamOffset);
       setStreamMode("initial");
+      const handedShell = basenameFromPath(target.shell);
+      const handedSessions = upsertPanelSession(
+        {
+          sessionId: target.sessionId,
+          title: null,
+          shell: handedShell,
+          alive: true,
+        },
+        { replaceSessionId: previousSessionId },
+      );
+      const handedSessionIds = computePersistedSessionIds(
+        handedSessions,
+        target.sessionId,
+      );
       setActiveSessionId(target.sessionId);
       setConnectionStatus("connected");
-      setShellLabel(basenameFromPath(target.shell));
+      setShellLabel(handedShell);
       setCwdLabel(target.cwd);
       setPtyBackend(target.backend);
       setIsSwitchingSession(false);
@@ -4658,6 +5031,7 @@ export function GhosttyTerminalPanel({
       setTabState({
         ...tabStateRef.current,
         sessionId: target.sessionId,
+        sessionIds: handedSessionIds,
         initialized: true,
       });
 
@@ -4992,6 +5366,10 @@ export function GhosttyTerminalPanel({
    */
   const markSessionTerminallyEnded = useCallback(() => {
     bootstrapAttemptRef.current += 1;
+    const prevEndedId = activeSessionIdRef.current;
+    const remainingAfterTerm = prevEndedId
+      ? removePanelSession(prevEndedId)
+      : panelSessionsRef.current;
     consumePendingLaunchLeaseForSession();
     clearEvictedPanelSession(workspaceId, panelId);
     clearInlineNotice();
@@ -5023,6 +5401,7 @@ export function GhosttyTerminalPanel({
     setTabState({
       ...tabStateRef.current,
       sessionId: null,
+      sessionIds: computePersistedSessionIds(remainingAfterTerm, null),
     });
     terminalRef.current?.notifyDisconnected();
   }, [
@@ -5279,6 +5658,7 @@ export function GhosttyTerminalPanel({
       ) {
         consumePendingLaunchLeaseForSession(sessionId);
         clearEvictedPanelSession(workspaceId, panelId);
+        markPanelSessionExited(sessionId);
         isResyncingRef.current = false;
         clearResizeRetryTimer();
         connectionStatusRef.current = "exited";
@@ -5337,6 +5717,7 @@ export function GhosttyTerminalPanel({
       if (event.type === "exit") {
         consumePendingLaunchLeaseForSession(sessionId);
         clearEvictedPanelSession(workspaceId, panelId);
+        markPanelSessionExited(sessionId);
         isResyncingRef.current = false;
         clearResizeRetryTimer();
         connectionStatusRef.current = "exited";
@@ -5463,6 +5844,7 @@ export function GhosttyTerminalPanel({
           }
           if (!info.alive) {
             clearEvictedPanelSession(workspaceId, panelId);
+            markPanelSessionExited(sessionId);
             isResyncingRef.current = false;
             clearResizeRetryTimer();
             connectionStatusRef.current = "exited";
@@ -6159,15 +6541,32 @@ export function GhosttyTerminalPanel({
         setStreamMode("initial");
         bumpSubNonce();
         bumpStatusSubNonce();
+        const restartedShell = basenameFromPath(created.shell);
+        const restartedSessions = upsertPanelSession(
+          {
+            sessionId: created.sessionId,
+            title: created.title ?? null,
+            shell: restartedShell,
+            alive: true,
+          },
+          { replaceSessionId: previousSessionId },
+        );
+        const restartedSessionIds = computePersistedSessionIds(
+          restartedSessions,
+          created.sessionId,
+        );
         setActiveSessionId(created.sessionId);
         setConnectionStatus("connected");
-        setShellLabel(basenameFromPath(created.shell));
+        setShellLabel(restartedShell);
         setCwdLabel(created.cwd);
         setPtyBackend(created.backend);
+        setSessionTitle(created.title ?? null);
         tab.setModified(false);
         setTabState({
           ...tabStateRef.current,
           sessionId: created.sessionId,
+          sessionIds: restartedSessionIds,
+          title: created.title ?? null,
           initialized: true,
         });
         clearInlineNotice();
@@ -6254,6 +6653,12 @@ export function GhosttyTerminalPanel({
         return;
       }
 
+      const prevSessionsList = panelSessionsRef.current;
+      const closedIdx = prevSessionsList.findIndex(
+        (item) => item.sessionId === sessionIdToClose,
+      );
+      const remainingAfterClose = removePanelSession(sessionIdToClose);
+
       bootstrapAttemptRef.current += 1;
       consumePendingLaunchLeaseForSession(sessionIdToClose);
       activeSessionGenRef.current = ++nextSessionGenRef.current;
@@ -6271,6 +6676,33 @@ export function GhosttyTerminalPanel({
       connectionStatusRef.current = "ended";
       exitCodeRef.current = null;
 
+      // Option 1 (Multi-Session Strip): If concurrent background sessions remain
+      // in this tab, switch immediately to the adjacent remaining session!
+      if (remainingAfterClose.length > 0) {
+        const preferredIdx = Math.min(
+          closedIdx >= 0 ? closedIdx : remainingAfterClose.length - 1,
+          remainingAfterClose.length - 1,
+        );
+        const orderedCandidates: PanelSessionEntry[] = [
+          remainingAfterClose[preferredIdx]!,
+          ...remainingAfterClose.filter((_, i) => i !== preferredIdx),
+        ];
+        for (const candidate of orderedCandidates) {
+          if (unmountedRef.current) {
+            return;
+          }
+          const switched = await attachExistingSession(candidate.sessionId, {
+            mode: "reconstruct",
+            titleHint: candidate.title,
+            preservePreviousSession: false,
+          });
+          if (switched) {
+            return;
+          }
+          removePanelSession(candidate.sessionId);
+        }
+      }
+
       setIsResyncing(false);
       setResyncExhausted(false);
       setHistoryGapNotice(false);
@@ -6286,6 +6718,7 @@ export function GhosttyTerminalPanel({
       setTabState({
         ...tabStateRef.current,
         sessionId: null,
+        sessionIds: [],
       });
       terminalRef.current?.notifyDisconnected();
     } catch (err) {
@@ -6295,6 +6728,7 @@ export function GhosttyTerminalPanel({
       setEndingSession(false);
     }
   }, [
+    attachExistingSession,
     cancelActiveProvisionalHandover,
     clearInlineNotice,
     closeSession,
@@ -6303,6 +6737,7 @@ export function GhosttyTerminalPanel({
     getSession,
     isSwitchingSession,
     panelId,
+    removePanelSession,
     resetActiveStartupDelivery,
     resetResizeSync,
     setTabState,
@@ -6311,6 +6746,7 @@ export function GhosttyTerminalPanel({
     tab,
     workspaceId,
   ]);
+  handleEndSessionRef.current = handleEndSession;
 
   /**
    * R2-H4 + BR1-H4: Suspend active & provisional subscriptions BEFORE
@@ -6647,6 +7083,23 @@ export function GhosttyTerminalPanel({
         clearPanelSlotReservationForPanel(workspaceId, panelId);
         clearEvictedPanelSession(workspaceId, panelId);
         setRetryProfileTarget(null);
+
+        // Preserve any existing live session in `panelSessions` so adding a
+        // concurrent shell or profile auto-reveals the multi-session strip!
+        const prevLiveId = activeSessionIdRef.current;
+        if (
+          prevLiveId !== null &&
+          prevLiveId !== created.sessionId &&
+          connectionStatusRef.current !== "ended"
+        ) {
+          upsertPanelSession({
+            sessionId: prevLiveId,
+            title: sessionTitleRef.current,
+            shell: shellLabelRef.current,
+            alive: connectionStatusRef.current !== "exited",
+          });
+        }
+
         const nextGen = ++nextSessionGenRef.current;
         terminalRef.current?.setAllowAutoReplies(false);
         terminalRef.current?.resetForReplay();
@@ -6665,6 +7118,17 @@ export function GhosttyTerminalPanel({
         resetResizeSync({ sessionId: created.sessionId, cols, rows });
 
         const resolvedTitle = created.title ?? profile?.name ?? null;
+        const resolvedShell = basenameFromPath(created.shell);
+        const nextSessions = upsertPanelSession({
+          sessionId: created.sessionId,
+          title: resolvedTitle,
+          shell: resolvedShell,
+          alive: true,
+        });
+        const nextSessionIds = computePersistedSessionIds(
+          nextSessions,
+          created.sessionId,
+        );
         setIsResyncing(false);
         setResyncExhausted(false);
         setHistoryGapNotice(false);
@@ -6680,7 +7144,7 @@ export function GhosttyTerminalPanel({
         bumpStatusSubNonce();
         setActiveSessionId(created.sessionId);
         setConnectionStatus("connected");
-        setShellLabel(basenameFromPath(created.shell));
+        setShellLabel(resolvedShell);
         setCwdLabel(created.cwd);
         setPtyBackend(created.backend);
         setSessionTitle(resolvedTitle);
@@ -6688,6 +7152,7 @@ export function GhosttyTerminalPanel({
         setTabState({
           ...tabStateRef.current,
           sessionId: created.sessionId,
+          sessionIds: nextSessionIds,
           title: resolvedTitle,
           initialized: true,
         });
@@ -6717,6 +7182,7 @@ export function GhosttyTerminalPanel({
       cancelActiveProvisionalHandover,
       clearInlineNotice,
       closeSession,
+      computePersistedSessionIds,
       createSession,
       endingSession,
       gpuBackend,
@@ -6732,9 +7198,11 @@ export function GhosttyTerminalPanel({
       showInlineNotice,
       t,
       tab,
+      upsertPanelSession,
       workspaceId,
     ],
   );
+  handleLaunchNewSessionRef.current = handleLaunchNewSession;
 
   const handleLaunchEvent = useCallback(
     (event: GhosttyLaunchEvent) => {
@@ -6874,7 +7342,10 @@ export function GhosttyTerminalPanel({
       workspaceId,
       panelId,
       isBusy: () => isPanelBusy(),
+      isVisible: () => terminalRef.current?.isVisible() ?? false,
       getActiveSessionId: () => activeSessionIdRef.current,
+      getOwnedSessionIds: () =>
+        panelSessionsRef.current.map((entry) => entry.sessionId),
       wakeForLaunch: (requestId?: string) => {
         if (unmountedRef.current || isPanelBusy()) {
           return;
@@ -6896,6 +7367,12 @@ export function GhosttyTerminalPanel({
           return;
         }
         void bootstrapSessionRef.current(gridSizeRef.current);
+      },
+      wakeForNewSession: () => {
+        if (unmountedRef.current || rendererErrorRef.current !== null) {
+          return;
+        }
+        void handleLaunchNewSessionRef.current();
       },
     });
   }, [isPanelBusy, panelId, webSupported, workspaceId]);
@@ -7139,6 +7616,137 @@ export function GhosttyTerminalPanel({
         onLaunchEvent={handleLaunchEvent}
         onLive={handleLaunchSubLive}
       />
+
+      {panelSessions.length >= 2 ? (
+        <View
+          testID="ghostty-session-strip"
+          accessibilityRole="tablist"
+          style={[
+            styles.sessionStrip,
+            {
+              backgroundColor: theme.colors.surface1,
+              borderBottomColor: theme.colors.border,
+            },
+          ]}
+        >
+          <View style={styles.sessionStripList}>
+            {panelSessions.map((entry) => {
+              const isActive = entry.sessionId === activeSessionId;
+              const label =
+                entry.title || entry.shell || entry.sessionId.slice(0, 8);
+              const dotColor = !entry.alive
+                ? theme.colors.foregroundMuted
+                : isActive
+                  ? theme.colors.statusSuccess
+                  : theme.colors.accent;
+              return (
+                <View
+                  key={entry.sessionId}
+                  testID={`ghostty-session-pill-${entry.sessionId}`}
+                  style={[
+                    styles.sessionPill,
+                    {
+                      backgroundColor: isActive
+                        ? theme.colors.surface2
+                        : "transparent",
+                      borderColor: isActive
+                        ? theme.colors.accent
+                        : theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Pressable
+                    testID={`ghostty-session-tab-${entry.sessionId}`}
+                    accessibilityRole="tab"
+                    accessibilityState={{ selected: isActive }}
+                    accessibilityLabel={t("panel.sessions.switchSession", {
+                      title: label,
+                    })}
+                    disabled={isSwitchingSession || endingSession}
+                    onPress={() => {
+                      void handleSwitchPanelSession(entry);
+                    }}
+                    style={({ pressed }) => [
+                      styles.sessionPillMain,
+                      { opacity: pressed ? 0.75 : 1 },
+                    ]}
+                  >
+                    <View
+                      style={[
+                        styles.sessionPillDot,
+                        { backgroundColor: dotColor },
+                      ]}
+                    />
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        styles.sessionPillLabel,
+                        {
+                          color: isActive
+                            ? theme.colors.foreground
+                            : theme.colors.foregroundMuted,
+                          fontWeight: isActive ? "600" : "500",
+                        },
+                      ]}
+                    >
+                      {label}
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    testID={`ghostty-session-close-${entry.sessionId}`}
+                    accessibilityRole="button"
+                    accessibilityLabel={`${t("panel.sessions.closeSession")}: ${label}`}
+                    disabled={isSwitchingSession || endingSession}
+                    onPress={() => {
+                      void handleClosePanelSession(entry);
+                    }}
+                    style={({ pressed }) => [
+                      styles.sessionPillClose,
+                      { opacity: pressed ? 0.65 : 1 },
+                    ]}
+                  >
+                    <Icon
+                      name="X"
+                      size={11}
+                      color={
+                        isActive
+                          ? theme.colors.foreground
+                          : theme.colors.foregroundMuted
+                      }
+                    />
+                  </Pressable>
+                </View>
+              );
+            })}
+          </View>
+          <Pressable
+            testID="ghostty-session-add"
+            accessibilityRole="button"
+            accessibilityLabel={t("panel.sessions.newSession")}
+            disabled={
+              isSwitchingSession || endingSession || rendererError !== null
+            }
+            onPress={() => {
+              void handleLaunchNewSession();
+            }}
+            style={({ pressed }) => [
+              styles.sessionStripAddButton,
+              {
+                borderColor: theme.colors.border,
+                backgroundColor: pressed
+                  ? theme.colors.surface0
+                  : theme.colors.surface2,
+                opacity:
+                  isSwitchingSession || endingSession || rendererError !== null
+                    ? 0.45
+                    : 1,
+              },
+            ]}
+          >
+            <Icon name="Plus" size={12} color={theme.colors.foreground} />
+          </Pressable>
+        </View>
+      ) : null}
 
       {!isMinimalMode ? (
         <View
@@ -7653,119 +8261,6 @@ export function GhosttyTerminalPanel({
           </Pressable>
         </View>
       ) : null}
-
-      {displacedSessions.length > 0 ? (() => {
-        const topDisplaced = displacedSessions[displacedSessions.length - 1]!;
-        const nextLabel = sessionTitle || shellLabel || "Ghostty";
-        const prevLabel =
-          topDisplaced.title ||
-          topDisplaced.shell ||
-          topDisplaced.sessionId.slice(0, 8);
-        return (
-          <View
-            accessibilityLabel="Displaced terminal session"
-            style={[
-              styles.statusBanner,
-              {
-                backgroundColor: theme.colors.surface1,
-                borderBottomColor: theme.colors.accent,
-              },
-            ]}
-          >
-            <Text
-              numberOfLines={1}
-              style={[
-                styles.statusBannerText,
-                { color: theme.colors.foreground },
-              ]}
-            >
-              {t("displaced.switchedTo", { next: nextLabel })}
-            </Text>
-            <View style={styles.bannerActionsRow}>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={t("displaced.returnTo", {
-                  prev: prevLabel,
-                })}
-                disabled={isSwitchingSession || endingSession}
-                onPress={() => {
-                  void handleReturnToDisplacedSession(topDisplaced);
-                }}
-                style={({ pressed }) => [
-                  styles.bannerActionButton,
-                  {
-                    backgroundColor: theme.colors.accent,
-                    opacity:
-                      isSwitchingSession || endingSession
-                        ? 0.5
-                        : pressed
-                          ? 0.85
-                          : 1,
-                  },
-                ]}
-              >
-                <Text
-                  style={[
-                    styles.bannerActionText,
-                    { color: theme.colors.accentForeground },
-                  ]}
-                >
-                  {t("displaced.returnTo", { prev: prevLabel })}
-                </Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={t("displaced.endPrev", {
-                  prev: prevLabel,
-                })}
-                onPress={() => {
-                  void handleEndDisplacedSession(topDisplaced);
-                }}
-                style={({ pressed }) => [
-                  styles.bannerSecondaryButton,
-                  {
-                    borderColor: theme.colors.border,
-                    backgroundColor: pressed
-                      ? theme.colors.surface0
-                      : theme.colors.surface2,
-                  },
-                ]}
-              >
-                <Text
-                  style={[
-                    styles.bannerActionText,
-                    { color: theme.colors.statusDanger },
-                  ]}
-                >
-                  {t("displaced.endPrev", { prev: prevLabel })}
-                </Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={t("displaced.dismiss")}
-                onPress={() => {
-                  handleDismissDisplacedSession(topDisplaced);
-                }}
-                style={({ pressed }) => [
-                  styles.bannerDismissButton,
-                  {
-                    borderColor: theme.colors.border,
-                    backgroundColor: pressed
-                      ? theme.colors.surface0
-                      : theme.colors.surface2,
-                  },
-                ]}
-              >
-                <Icon
-                  name="X"
-                  size={12}
-                  color={theme.colors.foregroundMuted}
-                />
-              </Pressable>
-            </View>
-          </View>
-        );
-      })() : null}
 
       {inlineNotice !== null ? (
         <View
@@ -8308,6 +8803,68 @@ const styles = StyleSheet.create({
     padding: 4,
     borderRadius: 6,
     borderWidth: 1,
+  },
+  sessionStrip: {
+    height: 28,
+    minHeight: 28,
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: 6,
+    gap: 6,
+    borderBottomWidth: 1,
+    flexShrink: 0,
+  },
+  sessionStripList: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    overflow: "scroll",
+  },
+  sessionPill: {
+    height: 22,
+    flexDirection: "row",
+    alignItems: "center",
+    borderRadius: 6,
+    borderWidth: 1,
+    paddingLeft: 7,
+    paddingRight: 3,
+    gap: 4,
+    maxWidth: 180,
+    flexShrink: 0,
+  },
+  sessionPillMain: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    minWidth: 0,
+    flexShrink: 1,
+    paddingVertical: 2,
+  },
+  sessionPillDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    flexShrink: 0,
+  },
+  sessionPillLabel: {
+    fontSize: 11,
+    lineHeight: 14,
+  },
+  sessionPillClose: {
+    padding: 2,
+    borderRadius: 4,
+    flexShrink: 0,
+  },
+  sessionStripAddButton: {
+    width: 22,
+    height: 22,
+    borderRadius: 6,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
   },
   terminalSurfaceHost: {
     position: "relative",

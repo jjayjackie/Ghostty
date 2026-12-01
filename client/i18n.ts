@@ -55,10 +55,6 @@ const CLIENT_TRANSLATION_RESOURCES = {
         "Show the Ghostty launcher button in the workspace header.",
       fields: {
         ...TRANSLATION_RESOURCES.en.settings.fields,
-        fontHinting: {
-          ...TRANSLATION_RESOURCES.en.settings.fields.fontHinting,
-          hint: "Crisp glyph stem alignment with DPR-adaptive hinting (normal on 1x-1.5x displays, light on Retina).",
-        },
         reset: {
           ...TRANSLATION_RESOURCES.en.settings.fields.reset,
           hint: "Restore all Ghostty settings to defaults.",
@@ -158,10 +154,6 @@ const CLIENT_TRANSLATION_RESOURCES = {
         "在工作区顶部栏显示 Ghostty 快速启动按钮。",
       fields: {
         ...TRANSLATION_RESOURCES["zh-CN"].settings.fields,
-        fontHinting: {
-          ...TRANSLATION_RESOURCES["zh-CN"].settings.fields.fontHinting,
-          hint: "开启按 DPR 自适应的清晰字形微调（1x-1.5x 屏使用 normal，Retina 屏使用 light）。",
-        },
         reset: {
           ...TRANSLATION_RESOURCES["zh-CN"].settings.fields.reset,
           hint: "将所有 Ghostty 设置恢复为默认值。",

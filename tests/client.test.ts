@@ -69,7 +69,9 @@ import {
   clearPanelSlotReservationForPanel,
   getEvictedPanelSession,
   getLaunchTargetPanel,
+  getProtectedSessionIdsForWorkspace,
   getTakeoverRequestIdsForPanel,
+  isMountedPanelVisibleInWorkspace,
   isPanelSlotReserved,
   isPrimaryPanelOccupiedInWorkspace,
   notifyPanelBusyStateChanged,
@@ -77,6 +79,7 @@ import {
   registerMountedPanel,
   resetPanelRegistryForTests,
   subscribePanelOccupancyChange,
+  wakeMountedPanelForNewSession,
   wakeMountedPanelForTakeover,
 } from "../client/panel-registry";
 import {
@@ -3224,22 +3227,30 @@ describe("index.client.tsx registration contract", () => {
       expect(wakePrimaryNewShell).not.toHaveBeenCalled();
       expect([...registeredPanels.keys()]).toEqual(["terminal"]);
 
-      // Command Center profile while busy focuses "terminal" + publishes "panel.busyProfileHint" with ZERO orphan PTYs!
+      // Option 1: Command Center profile while primary "terminal" is mounted & busy spawns
+      // the profile PTY and routes it via wakeForTakeover so it opens as a concurrent session!
       openedPanels.length = 0;
       createdPayloads.length = 0;
+      wakePrimaryTakeover.mockClear();
       const profileCmd = commandItems.get("launch-profile-prof-claude");
       expect(profileCmd).toBeDefined();
       await profileCmd!.onSelect({ workspace: { id: "ws-clean" } });
-      expect(createdPayloads).toHaveLength(0);
+      expect(createdPayloads).toHaveLength(1);
+      expect(createdPayloads[0]?.profileId).toBe("prof-claude");
       expect(openedPanels).toEqual([
         { panelId: "terminal", opts: { workspaceId: "ws-clean" } },
       ]);
-      expect(consumePendingPanelNotice("ws-clean", "terminal")).toMatchObject({
-        workspaceId: "ws-clean",
-        targetPanelId: "terminal",
-        messageKey: "panel.busyProfileHint",
-        variant: "info",
-      });
+      expect(wakePrimaryTakeover).toHaveBeenCalledTimes(1);
+      const claimedProfileLaunch = claimPendingClientLaunch("ws-clean");
+      expect(claimedProfileLaunch?.launch.title).toBe("Claude Limited");
+      if (claimedProfileLaunch) {
+        ackPendingClientLaunch(
+          "ws-clean",
+          claimedProfileLaunch.launch.id,
+          claimedProfileLaunch.claimId,
+          "attached",
+        );
+      }
 
       // 4. Ending session / becoming idle keeps ws-clean subscribed cleanly!
       primaryBusy = false;
@@ -5342,7 +5353,9 @@ describe("Terminal mode state, complete keyboard shortcut matrix, and screenshot
     expect(patchedOob).not.toBe(oobCmap);
   });
 
-  it("R4-L5: scripts/patch-restty-types.mjs --strict verifies ALL targeted runtime files and fails non-zero when 0 hinting sites match", () => {
+  it("patch-restty-types.mjs --strict patches .d.ts imports strictly while leaving buildAtlas runtime JS untouched (preventing TrueType bytecode uppercase M corruption)", () => {
+    expect(DEFAULT_GHOSTTY_SETTINGS.fontHinting).toBe(false);
+
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ghostty-patch-strict-"));
     try {
       const resttyDist = path.join(tmpDir, "node_modules", "restty", "dist");
@@ -5361,40 +5374,159 @@ describe("Terminal mode state, complete keyboard shortcut matrix, and screenshot
       );
       const unpatchedJs =
         'function buildAtlas(font, glyphs, opts) { let { fontSize: s, hintTarget: h = "auto" } = opts; return rasterizeGlyph(font, 1, s, { padding: 0, pixelMode: pm, hintTarget: h, sizeMode: sm }); }\n';
-      fs.writeFileSync(path.join(resttyDist, "chunk-abc123.js"), unpatchedJs);
-      fs.writeFileSync(path.join(resttyDist, "restty.esm.js"), unpatchedJs);
-      fs.writeFileSync(path.join(textShaperDist, "index.js"), unpatchedJs);
+      const chunkPath = path.join(resttyDist, "chunk-abc123.js");
+      const esmPath = path.join(resttyDist, "restty.esm.js");
+      const shaperPath = path.join(textShaperDist, "index.js");
+      fs.writeFileSync(chunkPath, unpatchedJs);
+      fs.writeFileSync(esmPath, unpatchedJs);
+      fs.writeFileSync(shaperPath, unpatchedJs);
 
       const scriptPath = path.join(ROOT, "scripts", "patch-restty-types.mjs");
-      // 1st run patches all 3 targeted runtime files and exits 0
+      // 1st run patches .d.ts imports and exits 0 while leaving runtime JS untouched
       const run1 = spawnSync(process.execPath, [scriptPath, "--strict"], {
         cwd: tmpDir,
         encoding: "utf8",
       });
       expect(run1.status, run1.stderr).toBe(0);
-      expect(run1.stdout).toContain("3 buildAtlas hinting patch(es)");
+      expect(fs.readFileSync(path.join(panesDir, "types.d.ts"), "utf8")).toContain(
+        'import("../../runtime/core/api")',
+      );
+      expect(fs.readFileSync(path.join(textShaperDist, "index.d.ts"), "utf8")).toBe(
+        'export * from "./types";\n',
+      );
+      expect(fs.readFileSync(chunkPath, "utf8")).toBe(unpatchedJs);
+      expect(fs.readFileSync(esmPath, "utf8")).toBe(unpatchedJs);
+      expect(fs.readFileSync(shaperPath, "utf8")).toBe(unpatchedJs);
 
-      // 2nd run verifies all 3 are already forwarding hinting and exits 0
+      // 2nd run is idempotent and exits 0
       const run2 = spawnSync(process.execPath, [scriptPath, "--strict"], {
         cwd: tmpDir,
         encoding: "utf8",
       });
       expect(run2.status, run2.stderr).toBe(0);
-      expect(run2.stdout).toContain("3 already verified");
+      expect(run2.stdout).toContain("0 file(s) updated");
 
-      // If a targeted runtime file has 0 matching sites under --strict, exit non-zero!
-      fs.writeFileSync(
-        path.join(textShaperDist, "index.js"),
-        "export function unrelated() { return 42; }\n",
-      );
+      // Missing text-shaper .d.ts files under --strict must still fail non-zero
+      fs.rmSync(path.join(textShaperDist, "index.d.ts"));
       const runFail = spawnSync(process.execPath, [scriptPath, "--strict"], {
         cwd: tmpDir,
         encoding: "utf8",
       });
       expect(runFail.status).not.toBe(0);
-      expect(runFail.stderr).toMatch(/matched 0 buildAtlas hinting sites/i);
+      expect(runFail.stderr).toMatch(/Expected at least one \.d\.ts file in text-shaper\/dist/i);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("Option 1 (Multi-Session Strip): top-bar Ghostty button focuses when hidden, wakes wakeForNewSession when visible, and getProtectedSessionIdsForWorkspace protects all mounted + evicted background sessions", async () => {
+    const prevDoc = Reflect.get(globalThis, "document");
+    Reflect.set(globalThis, "document", { createElement: () => ({}) });
+    mockPlatform.OS = "web";
+    resetPanelRegistryForTests();
+
+    try {
+      const openedPanels: Array<{ panelId: string; wsId: string }> = [];
+      let headerOnPress: (() => void) | undefined;
+      const mockClient = {
+        addWorkspacePanel: vi.fn(() => vi.fn()),
+        addCommandCenterItem: vi.fn(() => vi.fn()),
+        addSettingsScreen: vi.fn(() => vi.fn()),
+        addHeaderButton: vi.fn(
+          (reg: {
+            workspaceId: string;
+            button: { behavior: { onPress?: () => void } };
+          }) => {
+            headerOnPress = reg.button.behavior.onPress;
+            return { update: vi.fn(), remove: vi.fn() };
+          },
+        ),
+        openPanel: vi.fn((panelId: string, opts?: { workspaceId?: string }) => {
+          openedPanels.push({ panelId, wsId: opts?.workspaceId ?? "" });
+        }),
+        openSettings: vi.fn(),
+        subscribe: vi.fn(() => vi.fn()),
+        rpc: vi.fn(async (contract: { name?: string }) => {
+          if (contract?.name === "ghostty.profiles.list") {
+            return {
+              profiles: [],
+              useGhosttyForPaseoTerminal: false,
+              showHeaderLauncher: true,
+              minimalMode: true,
+            };
+          }
+          return { ok: true, sessions: [] };
+        }),
+        paseo: {
+          workspaces: {
+            list: vi.fn(async () => ({
+              entries: [{ id: "ws-multi", archivedAt: null }],
+            })),
+            subscribe: vi.fn(() => vi.fn()),
+          },
+        },
+      } as unknown as PluginClientContext;
+
+      const cleanup = contribute(mockClient);
+      for (let i = 0; i < 6; i += 1) {
+        await Promise.resolve();
+      }
+      expect(headerOnPress).toBeDefined();
+
+      let panelVisible = false;
+      const wakeNewSession = vi.fn();
+      const unreg = registerMountedPanel({
+        instanceId: "panel-multi-1",
+        workspaceId: "ws-multi",
+        panelId: "terminal",
+        isBusy: () => true,
+        isVisible: () => panelVisible,
+        getActiveSessionId: () => "sess-active-1",
+        getOwnedSessionIds: () => ["sess-active-1", "sess-bg-2", "sess-bg-3"],
+        wakeForLaunch: vi.fn(),
+        wakeForNewSession: wakeNewSession,
+      });
+
+      // 1. When mounted, busy, and HIDDEN -> clicking top-bar Ghostty focuses without spawning new session
+      expect(isMountedPanelVisibleInWorkspace("ws-multi", "terminal")).toBe(false);
+      headerOnPress!();
+      expect(openedPanels).toEqual([{ panelId: "terminal", wsId: "ws-multi" }]);
+      expect(wakeNewSession).not.toHaveBeenCalled();
+
+      // 2. When mounted, busy, and VISIBLE -> clicking top-bar Ghostty spawns a new concurrent session!
+      openedPanels.length = 0;
+      panelVisible = true;
+      expect(isMountedPanelVisibleInWorkspace("ws-multi", "terminal")).toBe(true);
+      headerOnPress!();
+      expect(wakeNewSession).toHaveBeenCalledTimes(1);
+      expect(openedPanels).toEqual([]);
+      expect(wakeMountedPanelForNewSession("ws-multi", "terminal")).toBe(true);
+      expect(wakeNewSession).toHaveBeenCalledTimes(2);
+
+      // 3. Protected session IDs cover all mounted owned sessions AND multi-session evicted entries
+      recordEvictedPanelSession("ws-multi", "terminal-ev", "sess-ev-1", {
+        sessionIds: ["sess-ev-1", "sess-ev-2"],
+      });
+      expect(getProtectedSessionIdsForWorkspace("ws-multi").sort()).toEqual([
+        "sess-active-1",
+        "sess-bg-2",
+        "sess-bg-3",
+        "sess-ev-1",
+        "sess-ev-2",
+      ]);
+      expect(
+        getProtectedSessionIdsForWorkspace("ws-multi", "panel-multi-1").sort(),
+      ).toEqual(["sess-ev-1", "sess-ev-2"]);
+
+      unreg();
+      void cleanup();
+    } finally {
+      resetPanelRegistryForTests();
+      if (prevDoc === undefined) {
+        Reflect.deleteProperty(globalThis, "document");
+      } else {
+        Reflect.set(globalThis, "document", prevDoc);
+      }
     }
   });
 });

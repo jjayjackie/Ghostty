@@ -452,6 +452,126 @@ function extractExpectedRowGlyphBand(
 }
 
 /**
+ * Verifies that rendered uppercase 'M' glyphs (written as "M M M M M" on a dedicated row)
+ * have bright left/right vertical outer stems, lower-center V apex ink, AND an open dark
+ * hollow top-center V counter — catching text-shaper TrueType bytecode hinting corruption
+ * (filled inverted white triangle in the top-center counter of 'M').
+ */
+function assertUppercaseMGlyphsHollowCounter(
+  decodedPng,
+  expectedRow1Based,
+  cellHeightPng,
+  label,
+) {
+  const band = extractExpectedRowGlyphBand(decodedPng, expectedRow1Based, cellHeightPng);
+  if (band.litPixels < 60 || band.width < 40 || band.height < 10) {
+    throw new Error(
+      `${label}: uppercase 'M' probe row rendered blank or too small (lit=${band.litPixels}px, ${band.width}x${band.height})`,
+    );
+  }
+  const colLit = new Uint8Array(band.width);
+  for (let x = 0; x < band.width; x += 1) {
+    for (let y = 0; y < band.height; y += 1) {
+      if (band.bitmap[y * band.width + x]) {
+        colLit[x] = 1;
+        break;
+      }
+    }
+  }
+  // Segment horizontal glyph runs, merging <= 2px AA breaks while keeping full space cells separate.
+  const runs = [];
+  let inRun = false;
+  let runStart = 0;
+  let lastLitX = 0;
+  for (let x = 0; x < band.width; x += 1) {
+    if (colLit[x]) {
+      if (!inRun) {
+        inRun = true;
+        runStart = x;
+      }
+      lastLitX = x;
+    } else if (inRun && x - lastLitX > 2) {
+      runs.push({ x0: runStart, x1: lastLitX });
+      inRun = false;
+    }
+  }
+  if (inRun) {
+    runs.push({ x0: runStart, x1: lastLitX });
+  }
+  if (runs.length !== 5) {
+    throw new Error(
+      `${label}: expected 5 segmented uppercase 'M' glyphs from "M M M M M", found ${runs.length} (${JSON.stringify(runs)})`,
+    );
+  }
+
+  const metrics = [];
+  for (let idx = 0; idx < runs.length; idx += 1) {
+    const { x0, x1 } = runs[idx];
+    const w = x1 - x0 + 1;
+    let gy0 = band.height;
+    let gy1 = -1;
+    for (let y = 0; y < band.height; y += 1) {
+      for (let x = x0; x <= x1; x += 1) {
+        if (band.bitmap[y * band.width + x]) {
+          if (y < gy0) gy0 = y;
+          if (y > gy1) gy1 = y;
+        }
+      }
+    }
+    const gh = gy1 - gy0 + 1;
+    if (w < 6 || gh < 10) {
+      throw new Error(`${label}: glyph #${idx + 1} box too small (${w}x${gh})`);
+    }
+    const regionFill = (rx0, rx1, ry0, ry1) => {
+      let lit = 0;
+      let total = 0;
+      for (let y = gy0 + ry0; y <= gy0 + ry1; y += 1) {
+        for (let x = x0 + rx0; x <= x0 + rx1; x += 1) {
+          total += 1;
+          if (band.bitmap[y * band.width + x]) lit += 1;
+        }
+      }
+      return total > 0 ? lit / total : 0;
+    };
+    const leftStemFill = regionFill(0, Math.max(0, Math.floor((w - 1) * 0.22)), 0, gh - 1);
+    const rightStemFill = regionFill(Math.min(w - 1, Math.ceil((w - 1) * 0.78)), w - 1, 0, gh - 1);
+    const cx0 = Math.round((w - 1) * 0.38);
+    const cx1 = Math.round((w - 1) * 0.62);
+    const topCenterFill = regionFill(cx0, cx1, 0, Math.max(1, Math.floor((gh - 1) * 0.22)));
+    const centerApexFill = regionFill(
+      cx0,
+      cx1,
+      Math.floor((gh - 1) * 0.35),
+      Math.ceil((gh - 1) * 0.85),
+    );
+    metrics.push({
+      w,
+      h: gh,
+      leftStemFill: Number(leftStemFill.toFixed(2)),
+      rightStemFill: Number(rightStemFill.toFixed(2)),
+      topCenterFill: Number(topCenterFill.toFixed(2)),
+      centerApexFill: Number(centerApexFill.toFixed(2)),
+    });
+    if (leftStemFill < 0.45 || rightStemFill < 0.45) {
+      throw new Error(
+        `${label}: uppercase 'M' #${idx + 1} missing bright outer vertical stems (${JSON.stringify(metrics[idx])})`,
+      );
+    }
+    if (topCenterFill > 0.25) {
+      throw new Error(
+        `${label}: uppercase 'M' #${idx + 1} top-center V counter is FILLED (TrueType bytecode inverted-triangle regression! ${JSON.stringify(metrics[idx])})`,
+      );
+    }
+    if (centerApexFill < 0.12 || centerApexFill <= topCenterFill) {
+      throw new Error(
+        `${label}: uppercase 'M' #${idx + 1} missing lower-center V apex ink (${JSON.stringify(metrics[idx])})`,
+      );
+    }
+  }
+  return metrics;
+}
+
+/**
  * Browser harness mounting the compiled production `clientBundle` inside Paseo 0.18.2's
  * REAL production client providers:
  * - `@getpaseo/client/internal/daemon-client` (`DaemonClient` + `OwnedSubscriptions` + binary WS)
@@ -484,7 +604,7 @@ function buildBrowserBootstrapScript(workspaceDir) {
   const E2E = {
     mounted: false,
     mountError: null,
-    tabState: { sessionId: null, title: null, themeOverride: null, initialized: false },
+    tabState: { sessionId: null, sessionIds: [], title: null, themeOverride: null, initialized: false },
     toasts: [],
     openPanelCalls: [],
     activeSubStates: Object.create(null),
@@ -607,7 +727,7 @@ function buildBrowserBootstrapScript(workspaceDir) {
     }
 
     const View = React.forwardRef(function View(
-      { style, testID, pointerEvents, onLayout, children },
+      { style, testID, pointerEvents, accessibilityRole, onLayout, children },
       ref,
     ) {
       const innerRef = React.useRef(null);
@@ -656,7 +776,17 @@ function buildBrowserBootstrapScript(workspaceDir) {
         minHeight: 0,
       });
       if (pointerEvents) css.pointerEvents = pointerEvents;
-      return React.createElement("div", { ref: setRefs, "data-rn": "View", "data-testid": testID, style: css }, children);
+      return React.createElement(
+        "div",
+        {
+          ref: setRefs,
+          role: accessibilityRole,
+          "data-rn": "View",
+          "data-testid": testID,
+          style: css,
+        },
+        children,
+      );
     });
 
     const Text = React.forwardRef(function Text({ style, testID, children }, ref) {
@@ -665,7 +795,7 @@ function buildBrowserBootstrapScript(workspaceDir) {
     });
 
     const Pressable = React.forwardRef(function Pressable(
-      { style, testID, disabled, accessibilityLabel, onPress, children },
+      { style, testID, disabled, accessibilityRole, accessibilityLabel, accessibilityState, onPress, children },
       ref,
     ) {
       const resolvedStyle = typeof style === "function" ? style({ pressed: false }) : style;
@@ -685,8 +815,13 @@ function buildBrowserBootstrapScript(workspaceDir) {
         {
           ref,
           type: "button",
+          role: accessibilityRole && accessibilityRole !== "button" ? accessibilityRole : undefined,
           disabled: Boolean(disabled),
           "aria-label": accessibilityLabel,
+          "aria-selected":
+            accessibilityState && typeof accessibilityState.selected === "boolean"
+              ? String(accessibilityState.selected)
+              : undefined,
           "data-testid": testID,
           style: css,
           onClick: () => {
@@ -3659,6 +3794,50 @@ async function main() {
       cjkVisualDetail = `cjk="${cjkFontLoaded.name}" (${cjkFontLoaded.bytes} B${cjkFontLoaded.chunked ? ", chunked" : ""}) hRatio=${heightRatio.toFixed(2)} cjkW=${pureCjkBand.width}px`;
     }
 
+    // Step A4.1b: Real-Chromium uppercase 'M' hollow top-center V counter regression check
+    // (verifies BOTH default fontHinting=false AND persisted fontHinting=true never fill 'M's top V counter!).
+    const mProbeWrite = await invokeWorkerRpc("ghostty.session.write", {
+      sessionId: initialSessionId,
+      data: `printf '\\033[2J\\033[2;1HM M M M M\\033[4;1H%s-%s\\033[${stepA4PromptRow};1H' glyph m-ok\n`,
+    });
+    if (!mProbeWrite?.ok) {
+      throw new Error(`Step A4.1b uppercase 'M' probe write failed: ${JSON.stringify(mProbeWrite)}`);
+    }
+    await assertMarkersInResttyWasmFind(cdp, ["glyph-m-ok"], getDiagnostics);
+    await sleep(220);
+
+    const captureMRowAndVerify = async (label) => {
+      const mClipHeightCss = Math.min(
+        Math.floor(stepA4Layout.canvasRect.height),
+        Math.ceil(3.5 * stepA4CellHeightCss),
+      );
+      const mShot = await cdp.sendPage("Page.captureScreenshot", {
+        format: "png",
+        clip: {
+          x: Math.max(0, Math.floor(stepA4Layout.canvasRect.x)),
+          y: Math.max(0, Math.floor(stepA4Layout.canvasRect.y)),
+          width: Math.min(Math.floor(stepA4Layout.canvasRect.width), 360),
+          height: mClipHeightCss,
+          scale: 1,
+        },
+      });
+      const decodedM = decodePngPixels(Buffer.from(mShot.data, "base64"));
+      const mScaleY = decodedM.height / Math.max(1, mClipHeightCss);
+      return assertUppercaseMGlyphsHollowCounter(
+        decodedM,
+        2,
+        stepA4CellHeightCss * mScaleY,
+        label,
+      );
+    };
+    const mMetricsDefault = await captureMRowAndVerify("Step A4.1b (fontHinting=false)");
+    await cdp.evaluate("window.__paseoE2E.setSettingsPatch({ fontHinting: true })");
+    await sleep(250);
+    const mMetricsHintingOn = await captureMRowAndVerify("Step A4.1b (fontHinting=true)");
+    await cdp.evaluate("window.__paseoE2E.setSettingsPatch({ fontHinting: false })");
+    await sleep(100);
+    const mCheckDetail = `M-counter hollow (off=${mMetricsDefault[0].topCenterFill}, on=${mMetricsHintingOn[0].topCenterFill})`;
+
     // Step A4.2: Live SFNT hhea/hmtx lineHeight + cellWidth calibration without remounting <canvas>!
     const primarySfntLoaded = loadedFonts.find(
       (f) =>
@@ -4077,7 +4256,7 @@ async function main() {
     });
 
     pass(
-      `Browser E2E Step A4 passed (mixed CJK/English row rendered non-overlapping [${cjkVisualDetail}], ${sfntMetricDetail}, chunkedFontReads=${chunkedFontReadCount}, Shift+Enter -> '\\x1b\\r', screenshot PNG pasted over binary 0x22 WS [${binaryInputFrameCount} frame(s)] -> temp file ${path.basename(stepA4ImportState.uploaded.path)} (${uploadedStat.size} B) injected into live PTY, R4-M10 keydown->clipboard.read() vs paste race deduped to 1/1 (${path.basename(raceUploaded.path)}), 0 toasts)`,
+      `Browser E2E Step A4 passed (mixed CJK/English row rendered non-overlapping [${cjkVisualDetail}], ${mCheckDetail}, ${sfntMetricDetail}, chunkedFontReads=${chunkedFontReadCount}, Shift+Enter -> '\\x1b\\r', screenshot PNG pasted over binary 0x22 WS [${binaryInputFrameCount} frame(s)] -> temp file ${path.basename(stepA4ImportState.uploaded.path)} (${uploadedStat.size} B) injected into live PTY, R4-M10 keydown->clipboard.read() vs paste race deduped to 1/1 (${path.basename(raceUploaded.path)}), 0 toasts)`,
     );
 
     // === Step B: Atomic handover rollback on staging output subscription rpc_error + canvas/sub identity survival ===
@@ -4574,7 +4753,7 @@ async function main() {
       `Browser E2E Step C4 passed (WebGPU probe: available=${webgpuAdapterInfo.available} [${webgpuAdapterInfo.reason}]; real stalled WebGL2 draw-loop on resume detected by pane-scoped frame-progress watchdog -> auto-recovered fresh 4-edge full-bleed canvas=${stallRecovered.layout.canvasWidth}x${stallRecovered.layout.canvasHeight} on SAME PTY ${initialSessionId}, ${stallPixelStats.distinctColors}+ RGB colors, right/bottom edges themed, WASM Find verified BOTH "after-stall-recover-ok" 1/1 AND "after-gpu-recover-ok" 1/1, 0 uncaught page exceptions)`,
     );
 
-    // === Step C5 (R4-L6 + R4-H1 + R4-H2): Host-backed openPanel/subscribe Takeover + 2-Phase Lease ACK + Recoverable Displaced Banner ===
+    // === Step C5 (Option 1 Multi-Session Strip + R4-L6 + R4-H2): 0px Hidden Single-Session -> Host-Backed openPanel/subscribe Takeover -> 2-Phase Lease ACK -> Auto-Appearing 28px Session Strip Switch / Add / Close -> Auto-Hide 0px ===
     await waitFor(
       "Step C5: contribute(mockClient) registered host-backed ghostty.launch.events subscription with canOpenPanel=true for ws-browser-e2e",
       STEP_TIMEOUT_MS,
@@ -4592,6 +4771,14 @@ async function main() {
       },
       getDiagnostics,
     );
+
+    // 1. With 1 active session, ghostty-session-strip MUST NOT render (0px completely invisible!)
+    const preStripExists = await cdp.evaluate(
+      `Boolean(document.querySelector('[data-testid="ghostty-session-strip"]'))`,
+    );
+    if (preStripExists) {
+      throw new Error(`Step C5: expected ghostty-session-strip to be hidden (0px) with 1 session\nDiagnostics: ${await getDiagnostics()}`);
+    }
 
     const takeoverCreated = await invokeWorkerRpc("ghostty.session.create", {
       workspaceId: "ws-browser-e2e",
@@ -4635,23 +4822,27 @@ async function main() {
     }
 
     const takeoverAttached = await waitFor(
-      "Step C5: host-backed subscribe -> openPanel('terminal') -> 2-phase confirm/attached ACK -> displaced session banner",
+      "Step C5: host-backed subscribe -> openPanel('terminal') -> 2-phase confirm/attached ACK -> auto-appearing 28px ghostty-session-strip",
       STEP_TIMEOUT_MS,
       async () => {
         const snap = await cdp.evaluate(`(() => {
           const e2e = window.__paseoE2E;
           const outSub = e2e?.getActiveOutputSubInfo?.() || null;
-          const bodyText = document.body?.innerText || "";
-          const buttons = Array.from(document.querySelectorAll("button"));
-          const returnBtn = buttons.find((b) => (b.getAttribute("aria-label") || "").startsWith("Return to "));
-          const endBtn = buttons.find((b) => (b.getAttribute("aria-label") || "").startsWith("End "));
+          const strip = document.querySelector('[data-testid="ghostty-session-strip"]');
+          const origTab = document.querySelector('[data-testid="ghostty-session-tab-${initialSessionId}"]');
+          const takeoverTab = document.querySelector('[data-testid="ghostty-session-tab-${takeoverSessionId}"]');
+          const addBtn = document.querySelector('[data-testid="ghostty-session-add"]');
           return {
             sessionId: e2e?.tabState?.sessionId || null,
+            sessionIds: e2e?.tabState?.sessionIds || [],
             outputLive: outSub?.status === "live" && outSub?.sessionId === ${JSON.stringify(takeoverSessionId)},
             openPanelCalls: (e2e?.openPanelCalls || []).slice(${openPanelBeforeTakeover}),
-            hasSwitchedBanner: bodyText.includes("Switched to "),
-            returnLabel: returnBtn ? returnBtn.getAttribute("aria-label") : null,
-            endLabel: endBtn ? endBtn.getAttribute("aria-label") : null,
+            stripRole: strip ? strip.getAttribute("role") : null,
+            stripHeight: strip ? Math.round(strip.getBoundingClientRect().height) : 0,
+            hasOrigTab: Boolean(origTab),
+            hasTakeoverTab: Boolean(takeoverTab),
+            takeoverSelected: takeoverTab ? takeoverTab.getAttribute("aria-selected") === "true" : false,
+            hasAddBtn: Boolean(addBtn),
           };
         })()`);
         const ackOutcomes = e2ePendingTakeover.acks.map((a) => a.outcome);
@@ -4660,9 +4851,13 @@ async function main() {
           snap.sessionId === takeoverSessionId &&
           snap.outputLive &&
           snap.openPanelCalls.some((c) => c.panelId === "terminal" && c.workspaceId === "ws-browser-e2e") &&
-          snap.hasSwitchedBanner &&
-          snap.returnLabel &&
-          snap.endLabel &&
+          snap.stripRole === "tablist" &&
+          snap.stripHeight >= 24 &&
+          snap.stripHeight <= 34 &&
+          snap.hasOrigTab &&
+          snap.hasTakeoverTab &&
+          snap.takeoverSelected &&
+          snap.hasAddBtn &&
           ackOutcomes.includes("confirm") &&
           ackOutcomes.includes("attached")
         ) {
@@ -4685,43 +4880,47 @@ async function main() {
     }
     if (closedSessionIds.includes(initialSessionId)) {
       throw new Error(
-        `Step C5 (R4-H1): busy takeover closed previous live session ${initialSessionId} instead of keeping it recoverable!`,
+        `Step C5: busy takeover closed previous live session ${initialSessionId} instead of keeping it alive in ghostty-session-strip!`,
+      );
+    }
+    if (
+      !takeoverAttached.sessionIds.includes(initialSessionId) ||
+      !takeoverAttached.sessionIds.includes(takeoverSessionId)
+    ) {
+      throw new Error(
+        `Step C5: expected tabState.sessionIds to persist both sessions, got ${JSON.stringify(takeoverAttached.sessionIds)}`,
       );
     }
 
     await typeTerminalCommandViaCdp(cdp, "printf %s-%s takeover live-ok\n");
     await assertMarkersInResttyWasmFind(cdp, ["takeover-live-ok"], getDiagnostics);
 
-    // Click Return on the displaced session banner to switch back to original live PTY!
-    const clickedReturn = await cdp.evaluate(`(() => {
-      const btn = Array.from(document.querySelectorAll("button")).find((b) =>
-        (b.getAttribute("aria-label") || "").startsWith("Return to "),
-      );
+    // 2. Click original session pill in ghostty-session-strip to switch back to original live PTY!
+    const clickedOrigPill = await cdp.evaluate(`(() => {
+      const btn = document.querySelector('[data-testid="ghostty-session-tab-${initialSessionId}"]');
       if (!btn || btn.disabled) return false;
       btn.click();
       return true;
     })()`);
-    if (!clickedReturn) {
-      throw new Error(`Step C5 (R4-H1): Return button not clickable\nDiagnostics: ${await getDiagnostics()}`);
+    if (!clickedOrigPill) {
+      throw new Error(`Step C5: original session pill not clickable\nDiagnostics: ${await getDiagnostics()}`);
     }
 
     await waitFor(
-      "Step C5 (R4-H1): Return switches active panel back to original live PTY and tracks takeover PTY in banner",
+      "Step C5: clicking original session pill switches active view back to original live PTY",
       STEP_TIMEOUT_MS,
       async () => {
         const snap = await cdp.evaluate(`(() => {
           const e2e = window.__paseoE2E;
           const outSub = e2e?.getActiveOutputSubInfo?.() || null;
-          const endBtn = Array.from(document.querySelectorAll("button")).find((b) =>
-            (b.getAttribute("aria-label") || "").startsWith("End "),
-          );
+          const origTab = document.querySelector('[data-testid="ghostty-session-tab-${initialSessionId}"]');
           return {
             sessionId: e2e?.tabState?.sessionId || null,
             outputLive: outSub?.status === "live" && outSub?.sessionId === ${JSON.stringify(initialSessionId)},
-            endLabel: endBtn ? endBtn.getAttribute("aria-label") : null,
+            origSelected: origTab ? origTab.getAttribute("aria-selected") === "true" : false,
           };
         })()`);
-        return snap?.sessionId === initialSessionId && snap.outputLive && snap.endLabel ? snap : null;
+        return snap?.sessionId === initialSessionId && snap.outputLive && snap.origSelected ? snap : null;
       },
       getDiagnostics,
     );
@@ -4729,34 +4928,105 @@ async function main() {
     await typeTerminalCommandViaCdp(cdp, "printf %s-%s return orig-ok\n");
     await assertMarkersInResttyWasmFind(cdp, ["return-orig-ok"], getDiagnostics);
 
-    // Click End on the displaced session banner to explicitly close the takeover PTY and clear the banner!
-    const clickedEndDisplaced = await cdp.evaluate(`(() => {
-      const returnBtn = Array.from(document.querySelectorAll("button")).find((b) =>
-        (b.getAttribute("aria-label") || "").startsWith("Return to "),
-      );
-      const scope = returnBtn?.parentElement || document;
-      const btn = Array.from(scope.querySelectorAll("button")).find((b) =>
-        (b.getAttribute("aria-label") || "").startsWith("End "),
-      );
+    // 3. Click trailing [+] button on ghostty-session-strip to spawn a 3rd concurrent live shell!
+    const createdBeforeAdd = createdSessionIds.length;
+    const clickedAddBtn = await cdp.evaluate(`(() => {
+      const btn = document.querySelector('[data-testid="ghostty-session-add"]');
       if (!btn || btn.disabled) return false;
       btn.click();
       return true;
     })()`);
-    if (!clickedEndDisplaced) {
-      throw new Error(`Step C5 (R4-H1): End displaced session button not clickable\nDiagnostics: ${await getDiagnostics()}`);
+    if (!clickedAddBtn) {
+      throw new Error(`Step C5: ghostty-session-add [+] button not clickable\nDiagnostics: ${await getDiagnostics()}`);
+    }
+
+    const addedThirdSession = await waitFor(
+      "Step C5: clicking [+] spawns a 3rd concurrent live shell in ghostty-session-strip",
+      STEP_TIMEOUT_MS,
+      async () => {
+        if (createdSessionIds.length <= createdBeforeAdd) return null;
+        const addedId = createdSessionIds[createdSessionIds.length - 1];
+        const snap = await cdp.evaluate(`(() => {
+          const e2e = window.__paseoE2E;
+          const outSub = e2e?.getActiveOutputSubInfo?.() || null;
+          const pills = document.querySelectorAll('[data-testid^="ghostty-session-pill-"]').length;
+          return {
+            sessionId: e2e?.tabState?.sessionId || null,
+            outputLive: outSub?.status === "live" && outSub?.sessionId === ${JSON.stringify(addedId)},
+            pills,
+          };
+        })()`);
+        return snap?.sessionId === addedId && snap.outputLive && snap.pills === 3 ? { addedId, ...snap } : null;
+      },
+      getDiagnostics,
+    );
+
+    // 4. Close ACTIVE 3rd session via pill '×' -> closes PTY and auto-switches to an adjacent remaining session!
+    const clickedCloseThird = await cdp.evaluate(`(() => {
+      const btn = document.querySelector('[data-testid="ghostty-session-close-${addedThirdSession.addedId}"]');
+      if (!btn || btn.disabled) return false;
+      btn.click();
+      return true;
+    })()`);
+    if (!clickedCloseThird) {
+      throw new Error(`Step C5: close button on 3rd pill not clickable\nDiagnostics: ${await getDiagnostics()}`);
+    }
+    await waitFor(
+      "Step C5: closing active 3rd pill calls closeSessionRpc and auto-switches to remaining session",
+      STEP_TIMEOUT_MS,
+      async () => {
+        if (!closedSessionIds.includes(addedThirdSession.addedId)) return null;
+        const snap = await cdp.evaluate(`(() => {
+          const e2e = window.__paseoE2E;
+          const outSub = e2e?.getActiveOutputSubInfo?.() || null;
+          const pills = document.querySelectorAll('[data-testid^="ghostty-session-pill-"]').length;
+          const sid = e2e?.tabState?.sessionId || null;
+          const closeTakeoverBtn = document.querySelector('[data-testid="ghostty-session-close-${takeoverSessionId}"]');
+          return {
+            sessionId: sid,
+            outputLive: outSub?.status === "live" && outSub?.sessionId === sid,
+            pills,
+            closeTakeoverEnabled: Boolean(closeTakeoverBtn && !closeTakeoverBtn.disabled),
+          };
+        })()`);
+        return snap &&
+          (snap.sessionId === initialSessionId || snap.sessionId === takeoverSessionId) &&
+          snap.outputLive &&
+          snap.pills === 2 &&
+          snap.closeTakeoverEnabled
+          ? snap
+          : null;
+      },
+      getDiagnostics,
+    );
+
+    // 5. Close takeover session via pill '×' -> closes PTY, ensures original PTY active, and auto-hides strip back to 0px!
+    const clickedCloseTakeover = await cdp.evaluate(`(() => {
+      const btn = document.querySelector('[data-testid="ghostty-session-close-${takeoverSessionId}"]');
+      if (!btn || btn.disabled) return false;
+      btn.click();
+      return true;
+    })()`);
+    if (!clickedCloseTakeover) {
+      throw new Error(`Step C5: close button on takeover pill not clickable\nDiagnostics: ${await getDiagnostics()}`);
     }
 
     await waitFor(
-      "Step C5 (R4-H1): End button explicitly closes displaced takeover PTY and clears banner",
+      "Step C5: closing takeover pill drops count to 1 -> auto-hides ghostty-session-strip cleanly back to 0px with original PTY active",
       STEP_TIMEOUT_MS,
       async () => {
         if (!closedSessionIds.includes(takeoverSessionId)) return null;
-        const stillHasBanner = await cdp.evaluate(`(() => {
-          return Array.from(document.querySelectorAll("button")).some((b) =>
-            (b.getAttribute("aria-label") || "").startsWith("Return to "),
-          );
+        const snap = await cdp.evaluate(`(() => {
+          const e2e = window.__paseoE2E;
+          const outSub = e2e?.getActiveOutputSubInfo?.() || null;
+          const strip = document.querySelector('[data-testid="ghostty-session-strip"]');
+          return {
+            sessionId: e2e?.tabState?.sessionId || null,
+            outputLive: outSub?.status === "live" && outSub?.sessionId === ${JSON.stringify(initialSessionId)},
+            stripGone: !strip,
+          };
         })()`);
-        return !stillHasBanner ? true : null;
+        return snap?.sessionId === initialSessionId && snap.outputLive && snap.stripGone ? snap : null;
       },
       getDiagnostics,
     );
@@ -4767,7 +5037,7 @@ async function main() {
     }
 
     pass(
-      `Browser E2E Step C5 passed (host-backed subscribe -> openPanel('terminal') takeover attached real PTY ${takeoverSessionId}, 2-phase lease ACK=${JSON.stringify(ackOutcomes)}, R4-H1 banner preserved ${initialSessionId} -> verified "takeover-live-ok" 1/1 -> Return restored ${initialSessionId} & verified "return-orig-ok" 1/1 -> End explicitly closed ${takeoverSessionId}, 0 uncaught page exceptions)`,
+      `Browser E2E Step C5 passed (1 session -> 0px hidden strip; host-backed subscribe -> openPanel('terminal') takeover attached real PTY ${takeoverSessionId}, 2-phase lease ACK=${JSON.stringify(ackOutcomes)}, 28px ghostty-session-strip auto-appeared with 2 pills + [+] -> verified "takeover-live-ok" 1/1 -> pill switch restored ${initialSessionId} & verified "return-orig-ok" 1/1 -> [+] spawned 3rd live PTY ${addedThirdSession.addedId} -> pill × closed active 3rd & background takeover PTYs -> strip auto-hid cleanly to 0px, 0 uncaught page exceptions)`,
     );
 
     // === Step D: Clean DaemonClient + Chrome pipe close + graceful plugin-process.js shutdown (exit code 0) ===

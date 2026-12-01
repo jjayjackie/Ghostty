@@ -3,10 +3,13 @@ export interface MountedPanelRegistration {
   readonly workspaceId: string;
   readonly panelId: string;
   readonly isBusy: () => boolean;
+  readonly isVisible?: () => boolean;
   readonly getActiveSessionId?: () => string | null;
+  readonly getOwnedSessionIds?: () => readonly string[];
   readonly wakeForLaunch: (requestId?: string) => void;
   readonly wakeForTakeover?: (requestId: string) => void;
   readonly wakeForNewShell?: () => void;
+  readonly wakeForNewSession?: () => void;
 }
 
 export interface AvailablePanelResult {
@@ -20,6 +23,7 @@ export interface EvictedPanelSessionEntry {
   readonly workspaceId: string;
   readonly panelId: string;
   readonly sessionId: string;
+  readonly sessionIds?: readonly string[];
   readonly evictedAt: number;
 }
 
@@ -130,7 +134,12 @@ export function recordEvictedPanelSession(
   workspaceId: string,
   panelId: string,
   sessionId: string,
-  now: number = Date.now(),
+  nowOrOptions:
+    | number
+    | {
+        readonly now?: number;
+        readonly sessionIds?: readonly string[];
+      } = Date.now(),
 ): void {
   const ws = workspaceId.trim();
   const pid = panelId.trim();
@@ -138,10 +147,28 @@ export function recordEvictedPanelSession(
   if (!ws || !pid || !sid) {
     return;
   }
+  const now =
+    typeof nowOrOptions === "number"
+      ? nowOrOptions
+      : (nowOrOptions.now ?? Date.now());
+  const extraIds =
+    typeof nowOrOptions === "object" && nowOrOptions !== null
+      ? (nowOrOptions.sessionIds ?? [])
+      : [];
+  const dedupedIds: string[] = [sid];
+  const seen = new Set<string>([sid]);
+  for (const candidate of extraIds) {
+    const trimmed = typeof candidate === "string" ? candidate.trim() : "";
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      dedupedIds.push(trimmed);
+    }
+  }
   evictedAlivePanels.set(slotKey(ws, pid), {
     workspaceId: ws,
     panelId: pid,
     sessionId: sid,
+    sessionIds: dedupedIds,
     evictedAt: now,
   });
   notifyPanelOccupancyChange();
@@ -184,6 +211,125 @@ export function listEvictedPanelSessionsForWorkspace(
     }
   }
   return out;
+}
+
+/**
+ * Returns ALL session IDs currently owned by mounted panels OR evicted panels
+ * in `workspaceId` so orphan reaping on another tab NEVER closes a concurrent
+ * background session belonging to another Ghostty tab.
+ */
+export function getProtectedSessionIdsForWorkspace(
+  workspaceId: string,
+  excludeInstanceId?: string,
+): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const addId = (raw: string | null | undefined) => {
+    const trimmed = typeof raw === "string" ? raw.trim() : "";
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  };
+  for (const entry of mountedPanels.values()) {
+    if (entry.workspaceId !== workspaceId) {
+      continue;
+    }
+    if (excludeInstanceId && entry.instanceId === excludeInstanceId) {
+      continue;
+    }
+    try {
+      const active = entry.getActiveSessionId?.();
+      addId(active);
+    } catch {
+      // Isolate panel getter errors.
+    }
+    try {
+      const owned = entry.getOwnedSessionIds?.();
+      if (Array.isArray(owned)) {
+        for (const id of owned) {
+          addId(id);
+        }
+      }
+    } catch {
+      // Isolate panel getter errors.
+    }
+  }
+  for (const entry of evictedAlivePanels.values()) {
+    if (entry.workspaceId !== workspaceId) {
+      continue;
+    }
+    addId(entry.sessionId);
+    if (Array.isArray(entry.sessionIds)) {
+      for (const id of entry.sessionIds) {
+        addId(id);
+      }
+    }
+  }
+  return out;
+}
+
+export function isMountedPanelVisibleInWorkspace(
+  workspaceId: string,
+  panelId: string = PRIMARY_PANEL_ID,
+): boolean {
+  for (const entry of mountedPanels.values()) {
+    if (entry.workspaceId !== workspaceId || entry.panelId !== panelId) {
+      continue;
+    }
+    if (typeof entry.isVisible !== "function") {
+      continue;
+    }
+    try {
+      if (entry.isVisible()) {
+        return true;
+      }
+    } catch {
+      // Isolate visibility check errors.
+    }
+  }
+  return false;
+}
+
+export function wakeMountedPanelForNewSession(
+  workspaceId: string,
+  panelId: string = PRIMARY_PANEL_ID,
+): boolean {
+  let fallbackCandidate: MountedPanelRegistration | null = null;
+  for (const entry of mountedPanels.values()) {
+    if (entry.workspaceId !== workspaceId || entry.panelId !== panelId) {
+      continue;
+    }
+    let visible = false;
+    try {
+      visible = typeof entry.isVisible === "function" && entry.isVisible();
+    } catch {
+      visible = false;
+    }
+    if (visible && typeof entry.wakeForNewSession === "function") {
+      try {
+        entry.wakeForNewSession();
+      } catch {
+        // Isolate panel wake errors.
+      }
+      return true;
+    }
+    if (
+      fallbackCandidate === null &&
+      typeof entry.wakeForNewSession === "function"
+    ) {
+      fallbackCandidate = entry;
+    }
+  }
+  if (fallbackCandidate?.wakeForNewSession) {
+    try {
+      fallbackCandidate.wakeForNewSession();
+    } catch {
+      // Isolate panel wake errors.
+    }
+    return true;
+  }
+  return false;
 }
 
 /**

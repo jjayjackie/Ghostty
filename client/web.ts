@@ -483,6 +483,7 @@ export interface GhosttyWebTerminalHandle {
   copySelection(): Promise<boolean>;
   pasteClipboard(): Promise<boolean>;
   isBracketedPasteEnabled(): boolean;
+  isVisible(): boolean;
   focus(): void;
   fit(): void;
   getBackend(): string;
@@ -4231,6 +4232,9 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       isBracketedPasteEnabled(): boolean {
         return terminalModeStateRef.current.bracketedPaste;
       },
+      isVisible(): boolean {
+        return isContainerVisible(containerRef.current);
+      },
       focus(): void {
         resttyRef.current?.focus();
       },
@@ -5650,7 +5654,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
           isInsideExcludedControl(
             target,
             container,
-            ".restty-pane-search, [data-restty-search-bar], [role='menu'], [data-testid='ghostty-context-menu']",
+            ".restty-pane-search, [data-restty-search-bar], [role='menu'], [data-testid='ghostty-context-menu'], [data-testid='ghostty-session-strip'], [role='tablist']",
             activePaneRef?.container,
           )
         ) {
@@ -5688,7 +5692,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
           isInsideExcludedControl(
             target,
             container,
-            "[class*='search'], [data-restty-search], [role='dialog'], [role='menu']",
+            "[class*='search'], [data-restty-search], [role='dialog'], [role='menu'], [data-testid='ghostty-session-strip'], [role='tablist']",
             activePaneRef?.container,
           )
         ) {
