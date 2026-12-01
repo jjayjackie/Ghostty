@@ -2988,11 +2988,15 @@ export function GhosttyTerminalPanel({
     // R7-M1: Always include ALL unresolved saved session IDs (even for a solo
     // 1-session saved tab!) until getSessionRpc returns an authoritative answer!
     for (const unresolvedId of unresolvedSavedSessionIdsRef.current) {
-      pushId(unresolvedId);
+      if (!explicitlyClosedSessionIdsRef.current.has(unresolvedId)) {
+        pushId(unresolvedId);
+      }
     }
     if (!hydratedBackgroundSessionsRef.current) {
       for (const savedId of pendingSavedSessionIdsRef.current) {
-        pushId(savedId);
+        if (!explicitlyClosedSessionIdsRef.current.has(savedId)) {
+          pushId(savedId);
+        }
       }
     }
     return out.slice(0, MAX_PERSISTED_TAB_SESSION_IDS);
@@ -3376,21 +3380,29 @@ export function GhosttyTerminalPanel({
         }
       };
       for (const unresolvedId of unresolvedSavedSessionIdsRef.current) {
-        pushId(unresolvedId);
+        if (!explicitlyClosedSessionIdsRef.current.has(unresolvedId)) {
+          pushId(unresolvedId);
+        }
       }
       if (!hydratedBackgroundSessionsRef.current) {
         for (const savedId of pendingSavedSessionIdsRef.current) {
-          pushId(savedId);
+          if (!explicitlyClosedSessionIdsRef.current.has(savedId)) {
+            pushId(savedId);
+          }
         }
       }
       for (const item of list) {
         pushId(item.sessionId);
       }
       for (const closingId of closingSessionIdsRef.current) {
-        pushId(closingId);
+        if (!explicitlyClosedSessionIdsRef.current.has(closingId)) {
+          pushId(closingId);
+        }
       }
       for (const evictingId of evictingSessionIdsRef.current) {
-        pushId(evictingId);
+        if (!explicitlyClosedSessionIdsRef.current.has(evictingId)) {
+          pushId(evictingId);
+        }
       }
       pushId(activeId);
       if (out.length <= MAX_PERSISTED_TAB_SESSION_IDS) {
