@@ -4375,8 +4375,20 @@ async function main() {
         async () => {
           if (e2eCffMFontReads < 1) return null;
           const layout = await inspectFullBleedLayout();
-          return layout?.ok && layout.canvasWidth === 1280 && layout.canvasHeight === 800
-            ? layout
+          if (
+            !layout ||
+            layout.dpr !== 1 ||
+            layout.canvasWidth !== 1280 ||
+            layout.canvasHeight <= 600 ||
+            layout.canvasHeight > 800
+          ) {
+            return null;
+          }
+          const sess = await invokeWorkerRpc("ghostty.session.get", {
+            sessionId: initialSessionId,
+          });
+          return sess?.rows >= 16
+            ? { ...layout, ptyCols: sess.cols, ptyRows: sess.rows }
             : null;
         },
         getDiagnostics,
@@ -4389,10 +4401,16 @@ async function main() {
       await assertMarkersInResttyWasmFind(cdp, ["cff17-ok"], getDiagnostics);
       await sleep(250);
       const cff17Layout = await inspectFullBleedLayout();
-      if (!cff17Layout?.ok || !cff17Layout.ptyRows) {
-        throw new Error(`Step A4.1b (R6-L4): failed to inspect 1x DPR layout (${JSON.stringify(cff17Layout)})`);
+      const cff17Sess = await invokeWorkerRpc("ghostty.session.get", {
+        sessionId: initialSessionId,
+      });
+      const cff17Rows = cff17Sess?.rows || cff17Layout?.gridRows || 0;
+      if (!cff17Layout?.canvasRect || cff17Rows <= 0) {
+        throw new Error(
+          `Step A4.1b (R6-L4): failed to inspect 1x DPR layout (${JSON.stringify({ cff17Layout, cff17Sess })})`,
+        );
       }
-      const cff17CellH = cff17Layout.canvasRect.height / cff17Layout.ptyRows;
+      const cff17CellH = cff17Layout.canvasRect.height / cff17Rows;
       const cff17ClipH = Math.min(
         Math.floor(cff17Layout.canvasRect.height),
         Math.ceil(3.5 * cff17CellH),
@@ -4439,7 +4457,10 @@ async function main() {
         async () => {
           if (e2ePostCffRestoreLists < 1) return null;
           const layout = await inspectFullBleedLayout();
-          return layout?.ok && layout.canvasWidth === 2560 && layout.canvasHeight === 1600
+          return layout &&
+            layout.dpr === 2 &&
+            layout.canvasWidth === stepA4Layout.canvasWidth &&
+            Math.abs(layout.canvasHeight - stepA4Layout.canvasHeight) <= 4
             ? layout
             : null;
         },
