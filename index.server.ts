@@ -755,7 +755,7 @@ export function buildTakeoverWrapArgv(
   socketPath: string,
   takeoverToken: string,
   options?: BuildTakeoverWrapArgvOptions,
-): string[] {
+): readonly [executable: string, ...args: string[]] {
   const platform = options?.platform ?? process.platform;
   const runtimeExecPath = options?.execPath ?? process.execPath;
   const isElectronRuntime =
