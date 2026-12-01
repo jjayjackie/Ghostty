@@ -8474,7 +8474,7 @@ describe("index.server.ts contribute()", () => {
         sessionId: s2.sessionId,
         exists: false,
         alive: false,
-        exitCode: null,
+        exitCode: 0,
         title: null,
       });
 
