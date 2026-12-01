@@ -1518,11 +1518,20 @@ async function main() {
           );
           const surfaces = Array.from(document.querySelectorAll('[data-testid="terminal-surface"]'));
           const bodyText = document.body?.innerText || "";
+          const activeSessionId = e2e?.tabState?.sessionId || null;
+          const outputLive =
+            Boolean(activeSessionId) &&
+            e2e?.activeSubStates?.["ghostty.session.output:" + activeSessionId] === "live";
           return {
-            sessionId: e2e?.tabState?.sessionId || null,
+            sessionId: activeSessionId,
             hasSwitchFailedToast,
             surfaceCount: surfaces.length,
-            stillConnected: bodyText.includes("Connected") && !bodyText.includes("Session ended"),
+            stillConnected:
+              outputLive &&
+              /(WebGPU|WebGL2)/.test(bodyText) &&
+              !bodyText.includes("Session ended") &&
+              !bodyText.includes("Process exited") &&
+              !bodyText.includes("GPU renderer unavailable"),
           };
         })()`);
 
