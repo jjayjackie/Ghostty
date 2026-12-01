@@ -2677,8 +2677,8 @@ export function GhosttyTerminalPanel({
             onAttachFailure: (reason) => {
               const failureState = recordLaunchAttachFailure(
                 "client",
-                claimedClient.launch.id,
-                claimedClient.launch.sessionId,
+                clientLease.requestId,
+                clientLease.sessionId,
               );
               if (reason === "rpc_error") {
                 recordTransientRetry(failureState);
@@ -2728,25 +2728,26 @@ export function GhosttyTerminalPanel({
             }
             break;
           }
+          const serverLaunch = claimedServer.launch;
           totalClaims += 1;
           const serverClaimId =
-            claimedServer.claimId ?? claimedServer.launch.requestId;
+            claimedServer.claimId ?? serverLaunch.requestId;
           const serverLease: LaunchLeaseDescriptor = {
-            requestId: claimedServer.launch.requestId,
+            requestId: serverLaunch.requestId,
             claimId: serverClaimId,
-            sessionId: claimedServer.launch.sessionId,
+            sessionId: serverLaunch.sessionId,
             source: "server",
           };
-          if (attemptedServerIds.has(claimedServer.launch.requestId)) {
+          if (attemptedServerIds.has(serverLaunch.requestId)) {
             deferredServerReleases.push(serverLease);
             break;
           }
-          attemptedServerIds.add(claimedServer.launch.requestId);
+          attemptedServerIds.add(serverLaunch.requestId);
           if (
             isLaunchIneligible(
               "server",
-              claimedServer.launch.requestId,
-              claimedServer.launch.sessionId,
+              serverLaunch.requestId,
+              serverLaunch.sessionId,
               Date.now(),
             )
           ) {
@@ -2755,7 +2756,7 @@ export function GhosttyTerminalPanel({
           }
 
           const stillValidAfterCleanup = await runFreshOrphanCleanupOnce([
-            claimedServer.launch.sessionId,
+            serverLaunch.sessionId,
           ]);
           if (!stillValidAfterCleanup) {
             deferredServerReleases.push(serverLease);
@@ -2763,12 +2764,12 @@ export function GhosttyTerminalPanel({
           }
 
           const attached = await attachExistingSession(
-            claimedServer.launch.sessionId,
+            serverLaunch.sessionId,
             {
               mode: "initial",
-              titleHint: claimedServer.launch.title,
+              titleHint: serverLaunch.title,
               toastMessage: t("status.launchedFromPaseo", {
-                name: claimedServer.launch.title,
+                name: serverLaunch.title,
               }),
               outerBootstrapAttempt: opts?.outerBootstrapAttempt,
               launchLease: serverLease,
@@ -2776,8 +2777,8 @@ export function GhosttyTerminalPanel({
               onAttachFailure: (reason) => {
                 const failureState = recordLaunchAttachFailure(
                   "server",
-                  claimedServer.launch.requestId,
-                  claimedServer.launch.sessionId,
+                  serverLease.requestId,
+                  serverLease.sessionId,
                 );
                 if (reason === "rpc_error") {
                   recordTransientRetry(failureState);
