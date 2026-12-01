@@ -2309,13 +2309,12 @@ async function main() {
       cdp.close();
     }
     if (chromeProc && chromeProc.exitCode === null && chromeProc.signalCode === null) {
+      const chromeExitPromise = new Promise((resolve) => chromeProc.once("exit", () => resolve(true)));
       chromeProc.kill("SIGTERM");
-      const chromeExited = await Promise.race([
-        new Promise((resolve) => chromeProc.once("exit", () => resolve(true))),
-        sleep(2000).then(() => false),
-      ]);
+      const chromeExited = await Promise.race([chromeExitPromise, sleep(2000).then(() => false)]);
       if (!chromeExited && chromeProc.exitCode === null && chromeProc.signalCode === null) {
         chromeProc.kill("SIGKILL");
+        await Promise.race([chromeExitPromise, sleep(1000)]);
       }
     }
     if (httpServer) {
@@ -2337,8 +2336,16 @@ async function main() {
         await workerClosePromise;
       }
     }
-    fs.rmSync(chromeProfileDir, { recursive: true, force: true });
-    fs.rmSync(settingsDir, { recursive: true, force: true });
+    try {
+      fs.rmSync(chromeProfileDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    } catch {
+      // ignore transient Chrome helper teardown locks on /tmp profile dir
+    }
+    try {
+      fs.rmSync(settingsDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    } catch {
+      // ignore
+    }
   }
 }
 
