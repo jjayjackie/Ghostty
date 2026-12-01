@@ -3662,16 +3662,17 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
     );
   }
 
-  // Clean Single-Menu-Entry Architecture:
-  // 1. Legacy overflow panel keys MUST be cleared from localStorage on startup and ZERO terminal-2..9 registered!
+  // Clean Single-Menu-Entry Architecture + R5-M16:
+  // 1. Daemon's own legacy overflow key MUST be cleared from localStorage on startup
+  //    (while preserving unscoped v1 / other-daemon keys) and ZERO terminal-2..9 registered!
   if (
-    sandboxStorageMap.has("paseo.ghostty.overflowPanels.v1") ||
+    !sandboxStorageMap.has("paseo.ghostty.overflowPanels.v1") ||
     sandboxStorageMap.has("paseo.ghostty.overflowPanels.v2:sandbox-daemon-1") ||
     panels.size !== 1 ||
     !panels.has("terminal")
   ) {
     throw new Error(
-      `Single-Menu-Entry: legacy overflow keys not cleared or extra panels registered (panels=${JSON.stringify([...panels.keys()])}, storage=${JSON.stringify([...sandboxStorageMap.keys()])})`,
+      `Single-Menu-Entry: legacy overflow keys not scoped/cleared or extra panels registered (panels=${JSON.stringify([...panels.keys()])}, storage=${JSON.stringify([...sandboxStorageMap.keys()])})`,
     );
   }
 
