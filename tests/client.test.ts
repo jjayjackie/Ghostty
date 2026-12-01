@@ -92,6 +92,7 @@ import {
   STREAM_FLAG_REPLAY_END,
   STREAM_FLAG_SESSION_ALIVE,
   STREAM_FLAG_SESSION_EXITED,
+  STREAM_FLAG_STARTUP_PROBE,
 } from "../shared/stream-frame";
 import type { PaseoThemePaletteInput } from "../shared/themes";
 
@@ -849,43 +850,101 @@ describe("client/terminal-panel.tsx Round 3/4/5/6/7 coordinators and UTF-8 recon
     expect(resolveRecoverySubscribeMode(false, false)).toBe("continue");
   });
 
-  it("distinguishes wrapped-ring stale reconnects from genuine gaps via decideGapRecovery (R7-H1)", () => {
+  it("distinguishes preserved-renderer resumes from genuine gaps across live, partial-reconstruction, and pending-initial modes via decideGapRecovery (R7-H1 + R8-M3)", () => {
     // Live mounted renderer at appliedOffset >= ringStartOffset resumes without resetting emulator
     expect(decideGapRecovery(2000, 500, false)).toEqual({
       action: "resume_from_applied",
       nextOffset: 2000,
+      nextMode: "continue",
     });
     expect(decideGapRecovery(500, 500, false)).toEqual({
       action: "resume_from_applied",
       nextOffset: 500,
+      nextMode: "continue",
     });
     expect(decideGapRecovery(0, 0, false)).toEqual({
       action: "resume_from_applied",
       nextOffset: 0,
+      nextMode: "continue",
     });
 
-    // Genuine gap (appliedOffset < ringStartOffset) or active reconstruction requires reset to ringStartOffset
+    // R8-M3: Partial reconstruction & pending initial attach with preserved renderer and
+    // appliedOffset >= ringStartOffset ALSO preserve the canvas and retain mode!
+    expect(decideGapRecovery(2000, 500, true)).toEqual({
+      action: "resume_from_applied",
+      nextOffset: 2000,
+      nextMode: "reconstruct",
+    });
+    expect(
+      decideGapRecovery(2000, 500, {
+        isReconstructing: true,
+        isInitialPending: false,
+        rendererPreserved: true,
+      }),
+    ).toEqual({
+      action: "resume_from_applied",
+      nextOffset: 2000,
+      nextMode: "reconstruct",
+    });
+    expect(
+      decideGapRecovery(2000, 500, {
+        isReconstructing: true,
+        isInitialPending: true,
+        rendererPreserved: true,
+      }),
+    ).toEqual({
+      action: "resume_from_applied",
+      nextOffset: 2000,
+      nextMode: "initial",
+    });
+    expect(decideGapRecovery(0, 0, true)).toEqual({
+      action: "resume_from_applied",
+      nextOffset: 0,
+      nextMode: "reconstruct",
+    });
+
+    // Genuine gap (appliedOffset < ringStartOffset) resets to ringStartOffset while keeping
+    // "initial" when startup is still pending
     expect(decideGapRecovery(200, 500, false)).toEqual({
       action: "reset_to_ring_start",
       nextOffset: 500,
+      nextMode: "reconstruct",
     });
-    expect(decideGapRecovery(2000, 500, true)).toEqual({
+    expect(
+      decideGapRecovery(200, 500, {
+        isReconstructing: true,
+        isInitialPending: true,
+        rendererPreserved: true,
+      }),
+    ).toEqual({
       action: "reset_to_ring_start",
       nextOffset: 500,
+      nextMode: "initial",
     });
-    expect(decideGapRecovery(0, 0, true)).toEqual({
+
+    // Unpreserved renderer always resets even when appliedOffset >= ringStartOffset
+    expect(
+      decideGapRecovery(2000, 500, {
+        isReconstructing: false,
+        isInitialPending: false,
+        rendererPreserved: false,
+      }),
+    ).toEqual({
       action: "reset_to_ring_start",
-      nextOffset: 0,
+      nextOffset: 500,
+      nextMode: "reconstruct",
     });
 
     // Negative / non-integer inputs clamp defensively to 0
     expect(decideGapRecovery(-10, 500, false)).toEqual({
       action: "reset_to_ring_start",
       nextOffset: 500,
+      nextMode: "reconstruct",
     });
     expect(decideGapRecovery(100, -1, false)).toEqual({
       action: "resume_from_applied",
       nextOffset: 100,
+      nextMode: "continue",
     });
   });
 
@@ -1048,6 +1107,38 @@ describe("client/terminal-panel.tsx Round 3/4/5/6/7 coordinators and UTF-8 recon
     // Once status subscription ALSO reaches live, canCommit() unlocks to true
     expect(buf.markStatusLive()).toBe(true);
     expect(buf.canCommit()).toBe(true);
+
+    // R8-M2: invalidateReadiness() immediately revokes commit readiness until both channels re-confirm live
+    buf.invalidateReadiness();
+    expect(buf.canCommit()).toBe(false);
+    expect(buf.markLive()).toBe(false);
+    expect(buf.markStatusLive()).toBe(true);
+    expect(buf.canCommit()).toBe(true);
+
+    // R8-M1: STREAM_FLAG_STARTUP_PROBE returns out-of-band probe metadata without advancing offset or queuing bytes
+    const probePayload = enc.encode("\x1b[c");
+    const probeRes = buf.pushRawFrame(
+      encodeStreamFrame({
+        flags:
+          STREAM_FLAG_PRIMARY_VIEWER |
+          STREAM_FLAG_INITIAL |
+          STREAM_FLAG_STARTUP_PROBE |
+          STREAM_FLAG_SESSION_ALIVE,
+        offset: 8,
+        streamGeneration: 3,
+        payload: probePayload,
+      }),
+    );
+    expect(probeRes.kind).toBe("startup_probe");
+    expect(probeRes.canCommit).toBe(true);
+    expect(probeRes.startupProbe).toEqual({
+      bytes: probePayload,
+      streamGeneration: 3,
+      appliedOffset: 8,
+      isPrimaryViewer: true,
+      isInitial: true,
+    });
+    expect(buf.getAppliedOffset()).toBe(8);
 
     // Live frame staged before commit drains in exact order
     expect(

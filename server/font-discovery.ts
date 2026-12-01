@@ -21,6 +21,7 @@ const DEFAULT_MAX_ALLOWLIST_ENTRIES = 256;
 const DEFAULT_FONT_DISPOSE_TIMEOUT_MS = 2000;
 const HELPER_GROUP_SIGTERM_GRACE_MS = 250;
 const HELPER_GROUP_POLL_INTERVAL_MS = 25;
+const DEFAULT_QUARANTINE_POLL_INTERVAL_MS = 250;
 const PYTHON_READ_TIMEOUT_MS = 15_000;
 const PYTHON_SCAN_MAX_STDOUT_BYTES = 8 * 1024 * 1024;
 const FORBIDDEN_PATH_CHAR_PATTERN = /[\0\r\n]/;
@@ -124,6 +125,10 @@ export interface FontDiscoveryOptions {
    * Optional override for process-group cleanup hard deadline after timeout/cap kills.
    */
   helperCleanupTimeoutMs?: number;
+  /**
+   * Optional override for quarantined process-group watcher poll interval (default 250ms).
+   */
+  quarantinePollIntervalMs?: number;
   /**
    * Optional test hook replacing `terminateHelperGroup` for deterministic stuck-slot tests.
    */
@@ -975,6 +980,7 @@ export class FontDiscoveryService {
   private readonly helperTimeoutMsOverride: number | undefined;
   private readonly helperCleanupGraceMs: number;
   private readonly helperCleanupTimeoutMs: number;
+  private readonly quarantinePollIntervalMs: number;
   private readonly terminateHelperGroupOverride:
     | ((pgid: number, graceMs: number, maxWaitMs: number) => Promise<boolean>)
     | undefined;
@@ -985,7 +991,9 @@ export class FontDiscoveryService {
   private readonly helperSlotQueue: HelperSlotWaiter[] = [];
   private readonly activeHelpers = new Set<ChildProcess>();
   private readonly activeHelperGroups = new Set<number>();
+  private readonly quarantinedHelperGroups = new Set<number>();
   private readonly helperExitPromises = new Map<ChildProcess, Promise<void>>();
+  private quarantineWatchTimer: ReturnType<typeof setInterval> | null = null;
   private inflightScan: Promise<ValidatedFontFile[]> | null = null;
   private cachedScan: { readonly files: ValidatedFontFile[]; readonly expiresAt: number } | null =
     null;
@@ -1054,6 +1062,11 @@ export class FontDiscoveryService {
       Number.isFinite(options.helperCleanupTimeoutMs)
         ? Math.max(50, Math.floor(options.helperCleanupTimeoutMs))
         : 1000;
+    this.quarantinePollIntervalMs =
+      options?.quarantinePollIntervalMs !== undefined &&
+      Number.isFinite(options.quarantinePollIntervalMs)
+        ? Math.max(10, Math.floor(options.quarantinePollIntervalMs))
+        : DEFAULT_QUARANTINE_POLL_INTERVAL_MS;
     this.terminateHelperGroupOverride = options?.terminateHelperGroupOverride;
   }
 
@@ -1103,6 +1116,14 @@ export class FontDiscoveryService {
 
   get activeHelperGroupCount(): number {
     return this.activeHelperGroups.size;
+  }
+
+  get quarantinedHelperGroupCount(): number {
+    return this.quarantinedHelperGroups.size;
+  }
+
+  get hasActiveQuarantineWatcher(): boolean {
+    return this.quarantineWatchTimer !== null;
   }
 
   get lastScannedEntryCount(): number {
@@ -1225,12 +1246,17 @@ export class FontDiscoveryService {
     this.disposed = true;
     this.cachedScan = null;
     this.allowlist.clear();
+    this.stopQuarantineWatcher();
     const disposeErr = new Error("Font discovery service is disposed");
     this.rejectAllQueuedReads(disposeErr);
     this.rejectAllQueuedHelperSlots(disposeErr);
 
     const helpers = [...this.activeHelpers];
-    const pgids = new Set<number>(this.activeHelperGroups);
+    const pgids = new Set<number>([
+      ...this.activeHelperGroups,
+      ...this.quarantinedHelperGroups,
+    ]);
+    this.quarantinedHelperGroups.clear();
     for (const helper of helpers) {
       if (process.platform !== "win32" && typeof helper.pid === "number" && helper.pid > 0) {
         pgids.add(helper.pid);
@@ -1367,12 +1393,69 @@ export class FontDiscoveryService {
     }
   }
 
-  private markHelperSlotStuck(): void {
+  private quarantineHelperGroup(pgid: number): boolean {
+    if (this.disposed || this.quarantinedHelperGroups.has(pgid)) {
+      return false;
+    }
+    this.quarantinedHelperGroups.add(pgid);
+    this.activeHelperGroups.add(pgid);
     this.stuckHelperSlots++;
     if (this.stuckHelperSlots >= this.maxConcurrentHelpers) {
       this.rejectAllQueuedHelperSlots(
         new Error("All font discovery helper slots are exhausted by unresponsive process groups"),
       );
+    }
+    this.ensureQuarantineWatcher();
+    return true;
+  }
+
+  private ensureQuarantineWatcher(): void {
+    if (this.disposed || this.quarantineWatchTimer !== null || this.quarantinedHelperGroups.size === 0) {
+      return;
+    }
+    const timer = setInterval(() => {
+      this.pollQuarantinedHelperGroups();
+    }, this.quarantinePollIntervalMs);
+    timer.unref?.();
+    this.quarantineWatchTimer = timer;
+  }
+
+  private stopQuarantineWatcher(): void {
+    if (this.quarantineWatchTimer !== null) {
+      clearInterval(this.quarantineWatchTimer);
+      this.quarantineWatchTimer = null;
+    }
+  }
+
+  private releaseQuarantinedHelperGroup(pgid: number): void {
+    if (!this.quarantinedHelperGroups.delete(pgid)) {
+      return;
+    }
+    this.activeHelperGroups.delete(pgid);
+    this.stuckHelperSlots = Math.max(0, this.stuckHelperSlots - 1);
+    this.releaseHelperSlot();
+  }
+
+  private pollQuarantinedHelperGroups(): void {
+    if (this.disposed || this.quarantinedHelperGroups.size === 0) {
+      this.stopQuarantineWatcher();
+      return;
+    }
+    for (const pgid of [...this.quarantinedHelperGroups]) {
+      if (!isProcessGroupAlive(pgid)) {
+        this.releaseQuarantinedHelperGroup(pgid);
+        continue;
+      }
+      try {
+        process.kill(-pgid, "SIGKILL");
+      } catch {
+        if (!isProcessGroupAlive(pgid)) {
+          this.releaseQuarantinedHelperGroup(pgid);
+        }
+      }
+    }
+    if (this.quarantinedHelperGroups.size === 0) {
+      this.stopQuarantineWatcher();
     }
   }
 
@@ -1456,7 +1539,7 @@ export class FontDiscoveryService {
       pgid: null,
       requiresGroupTermination: false,
     };
-    let slotStuck = false;
+    let slotQuarantined = false;
 
     try {
       if (this.disposed) {
@@ -1476,7 +1559,11 @@ export class FontDiscoveryService {
           ? this.helperTimeoutMsOverride
           : Math.max(250, options.timeoutMs);
 
-      return await new Promise((resolve, reject) => {
+      const helperResult = await new Promise<{
+        readonly stdout: Uint8Array;
+        readonly stderr: string;
+        readonly exitCode: number;
+      }>((resolve, reject) => {
         const child = spawn(
           options.pythonBinary,
           ["-I", "-S", "-u", "-c", options.script, ...options.args],
@@ -1505,7 +1592,7 @@ export class FontDiscoveryService {
         if (pgid !== null) {
           if (this.activeHelperGroups.size > 0) {
             for (const existingPgid of [...this.activeHelperGroups]) {
-              if (!isProcessGroupAlive(existingPgid)) {
+              if (!this.quarantinedHelperGroups.has(existingPgid) && !isProcessGroupAlive(existingPgid)) {
                 this.activeHelperGroups.delete(existingPgid);
               }
             }
@@ -1523,9 +1610,12 @@ export class FontDiscoveryService {
         const untrackChild = (): void => {
           this.activeHelpers.delete(child);
           this.helperExitPromises.delete(child);
-          // R6-L1: Only clear the process group when `process.kill(-pgid, 0)` confirms ESRCH;
-          // if a grandchild survived leader exit, keep pgid tracked so dispose() reaps it!
-          if (pgid !== null && !this.disposed && !isProcessGroupAlive(pgid)) {
+          if (
+            pgid !== null &&
+            !this.disposed &&
+            !this.quarantinedHelperGroups.has(pgid) &&
+            !isProcessGroupAlive(pgid)
+          ) {
             this.activeHelperGroups.delete(pgid);
           }
           resolveExit();
@@ -1613,29 +1703,54 @@ export class FontDiscoveryService {
           finishResolve(typeof code === "number" ? code : 1);
         });
       });
-    } catch (err) {
-      // R7-M4: Hold the helper semaphore slot until process-group termination is
-      // actually confirmed via ESRCH; if the cleanup deadline expires with the group
-      // still alive, permanently hold this slot (reducing capacity) instead of releasing it.
-      if (runState.requiresGroupTermination) {
-        let terminated = true;
-        if (runState.pgid !== null) {
-          terminated = await this.terminateHelperGroup(
+
+      // R8-M5: On normal leader completion (`close` with code 0 or non-zero), verify
+      // no descendant survived in the spawned process group before releasing the slot.
+      // Reap any surviving descendants inline, or quarantine the pgid & slot if it
+      // survives past the inline cleanup deadline.
+      if (runState.pgid !== null) {
+        if (isProcessGroupAlive(runState.pgid)) {
+          const terminated = await this.terminateHelperGroup(
             runState.pgid,
             this.helperCleanupGraceMs,
             this.helperCleanupTimeoutMs,
           );
-        } else if (runState.child !== null) {
-          terminateHelperChild(runState.child, "SIGKILL", true);
+          if (!terminated) {
+            slotQuarantined = this.quarantineHelperGroup(runState.pgid);
+          }
+        } else {
+          this.activeHelperGroups.delete(runState.pgid);
         }
-        if (!terminated) {
-          slotStuck = true;
-          this.markHelperSlotStuck();
+      }
+
+      return helperResult;
+    } catch (err) {
+      // R7-M4 & R8-M5: Hold the helper semaphore slot across ALL error paths
+      // (timeout, output cap, spawn error, dispose) until process-group termination
+      // is confirmed via ESRCH, or quarantine pgid & slot if the deadline expires.
+      if (!this.disposed) {
+        if (runState.pgid !== null) {
+          const mustTerminate =
+            runState.requiresGroupTermination || isProcessGroupAlive(runState.pgid);
+          if (mustTerminate) {
+            const terminated = await this.terminateHelperGroup(
+              runState.pgid,
+              this.helperCleanupGraceMs,
+              this.helperCleanupTimeoutMs,
+            );
+            if (!terminated) {
+              slotQuarantined = this.quarantineHelperGroup(runState.pgid);
+            }
+          } else {
+            this.activeHelperGroups.delete(runState.pgid);
+          }
+        } else if (runState.requiresGroupTermination && runState.child !== null) {
+          terminateHelperChild(runState.child, "SIGKILL", true);
         }
       }
       throw err;
     } finally {
-      if (!slotStuck) {
+      if (!slotQuarantined) {
         this.releaseHelperSlot();
       }
     }

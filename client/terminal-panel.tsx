@@ -15,6 +15,7 @@ import {
   GhosttyTabStateSchema,
   ackInitialAttachRpc,
   closeSessionRpc,
+  confirmHandoverRpc,
   createSessionRpc,
   formatStreamRecoveryError,
   getSessionRpc,
@@ -36,16 +37,23 @@ import {
   type StreamSubscribeMode,
   type TmuxSessionInfo,
 } from "../shared/contracts";
-import { decodeStreamFrame, reconcileStreamFrame } from "../shared/stream-frame";
+import {
+  computeStartupReplyKey,
+  decodeStreamFrame,
+  extractStartupQueryReplies,
+  reconcileStreamFrame,
+} from "../shared/stream-frame";
 import { CURATED_GHOSTTY_THEMES } from "../shared/themes";
 import { useGhosttyTranslation } from "./i18n";
 import { GHOSTTY_PLUGIN_ICON } from "./icon";
 import {
   GhosttyWebTerminalCanvas,
   isWebHost,
+  subscribeWebOfflineEvent,
   type GhosttyWebTerminalHandle,
   type LocalFontBuffer,
   type TerminalConnectInfo,
+  type TerminalInputMeta,
 } from "./web";
 
 type ConnectionStatus =
@@ -67,6 +75,20 @@ interface RendererMountConfig {
   readonly showResizeOverlay: boolean;
 }
 
+interface SessionGridSize {
+  readonly sessionId: string;
+  readonly cols: number;
+  readonly rows: number;
+}
+
+interface ActiveStartupDeliveryState {
+  sessionId: string | null;
+  sessionGen: number;
+  readonly kindCounts: Map<string, number>;
+  readonly pendingReplyPromises: Promise<boolean>[];
+  ackInFlight: boolean;
+}
+
 interface ProvisionalHandoverTarget {
   readonly slotId: number;
   readonly handoverId: number;
@@ -74,6 +96,8 @@ interface ProvisionalHandoverTarget {
   readonly sessionGen: number;
   readonly subNonce: number;
   readonly statusSubNonce: number;
+  readonly outputViewerId: string;
+  readonly statusViewerId: string;
   readonly shell: string;
   readonly cwd: string;
   readonly backend: PtyBackend;
@@ -84,6 +108,15 @@ interface ProvisionalHandoverTarget {
   rendererReady: boolean;
   canvasConnectedNotified: boolean;
   reconstructing: boolean;
+  outputHasBeenLive: boolean;
+  statusHasBeenLive: boolean;
+  initialAckRequired: boolean;
+  initialAckConfirmed: boolean;
+  startupAckInFlight: boolean;
+  startupFailed: boolean;
+  confirmingHandover: boolean;
+  readonly startupReplyKindCounts: Map<string, number>;
+  readonly pendingStartupReplyPromises: Promise<boolean>[];
   gpuBackend: string;
   fontWarning: boolean;
   observedCols: number | null;
@@ -112,10 +145,25 @@ export interface StagedHandoverFrame {
   readonly isPostReplayEnd: boolean;
 }
 
+export interface StagedHandoverStartupProbe {
+  readonly bytes: Uint8Array;
+  readonly streamGeneration: number;
+  readonly appliedOffset: number;
+  readonly isPrimaryViewer: boolean;
+  readonly isInitial: boolean;
+}
+
 export interface StagedHandoverPushResult {
-  readonly kind: "invalid" | "duplicate" | "staged" | "gap" | "exited";
+  readonly kind:
+    | "invalid"
+    | "duplicate"
+    | "staged"
+    | "gap"
+    | "exited"
+    | "startup_probe";
   readonly canCommit: boolean;
   readonly overflowed: boolean;
+  readonly startupProbe?: StagedHandoverStartupProbe;
 }
 
 export interface StagedHandoverDrainResult {
@@ -129,6 +177,7 @@ export interface StagedHandoverDrainResult {
 export interface StagedHandoverBuffer {
   markLive(): boolean;
   markStatusLive(): boolean;
+  invalidateReadiness(): void;
   pushRawFrame(rawChunk: Uint8Array): StagedHandoverPushResult;
   canCommit(): boolean;
   isOverflowed(): boolean;
@@ -139,9 +188,23 @@ export interface StagedHandoverBuffer {
   drain(): StagedHandoverDrainResult;
 }
 
+export interface GapRecoveryOptions {
+  readonly isReconstructing: boolean;
+  readonly isInitialPending?: boolean;
+  readonly rendererPreserved?: boolean;
+}
+
 export type GapRecoveryDecision =
-  | { readonly action: "resume_from_applied"; readonly nextOffset: number }
-  | { readonly action: "reset_to_ring_start"; readonly nextOffset: number };
+  | {
+      readonly action: "resume_from_applied";
+      readonly nextOffset: number;
+      readonly nextMode: StreamSubscribeMode;
+    }
+  | {
+      readonly action: "reset_to_ring_start";
+      readonly nextOffset: number;
+      readonly nextMode: StreamSubscribeMode;
+    };
 
 export type ResyncDecision =
   | { readonly action: "ignore" }
@@ -163,13 +226,40 @@ export interface ResyncTracker {
 
 export const MAX_STAGED_HANDOVER_BYTES = 512 * 1024;
 export const HANDOVER_TIMEOUT_MS = 10_000;
+export const HANDOVER_CONFIRM_TIMEOUT_MS = 5_000;
 export const MAX_CONCURRENT_FONT_FETCHES = 2;
+export const STARTUP_REPLY_BACKOFF_MS: readonly number[] = [50, 100, 200, 400];
+export const ACK_INITIAL_BACKOFF_MS: readonly number[] = [50, 100, 200, 400];
+export const RESIZE_RETRY_BACKOFF_MS: readonly number[] = [100, 250, 500, 1000];
 
 const MAX_FONT_CACHE_BYTES = 32 * 1024 * 1024;
 const FONT_CACHE_TTL_MS = 5 * 60 * 1000;
 const MAX_CONSECUTIVE_RESYNC_ATTEMPTS = 5;
 const MAX_CONSECUTIVE_STATUS_SUB_RETRIES = 5;
+const MAX_STARTUP_REPLY_ATTEMPTS = 4;
+const MAX_ACK_INITIAL_ATTEMPTS = 4;
 const INPUT_ERROR_TOAST_COOLDOWN_MS = 3000;
+
+let nextPanelInstanceId = 0;
+
+function createViewerId(
+  panelId: number,
+  channel: "out" | "sts",
+  slotId: number,
+  nonce: number,
+): string {
+  return `${channel}-p${panelId}-s${slotId}-n${nonce}`;
+}
+
+function allocateStartupReplyId(
+  kindCounts: Map<string, number>,
+  reply: string,
+): string {
+  const baseKey = computeStartupReplyKey(reply, 0);
+  const occurrenceIndex = kindCounts.get(baseKey) ?? 0;
+  kindCounts.set(baseKey, occurrenceIndex + 1);
+  return computeStartupReplyKey(reply, occurrenceIndex);
+}
 
 /**
  * R5-M5: Runs an async worker over items with bounded concurrency while
@@ -255,15 +345,16 @@ export function resolveRecoverySubscribeMode(
 }
 
 /**
- * R7-H1: Distinguishes a stale-input reconnect after replay-ring wrap (where
- * the live mounted renderer is already at appliedOffset >= ringStartOffset and
- * can resume seamlessly in "continue" mode without resetting scrollback/TUI
- * state) from a genuine unrecoverable gap requiring emulator reset.
+ * R7-H1 + R8-M3: Distinguishes a stale-input reconnect after replay-ring wrap
+ * (where the same mounted renderer is preserved at appliedOffset >= ringStartOffset
+ * and can resume seamlessly without resetting scrollback/TUI state, preserving
+ * "initial", "reconstruct", or "continue" mode) from a genuine unrecoverable
+ * gap requiring emulator reset.
  */
 export function decideGapRecovery(
   appliedOffset: number,
   ringStartOffset: number,
-  isReconstructing: boolean,
+  optionsOrIsReconstructing: boolean | GapRecoveryOptions = false,
 ): GapRecoveryDecision {
   const safeApplied =
     Number.isSafeInteger(appliedOffset) && appliedOffset >= 0
@@ -273,19 +364,41 @@ export function decideGapRecovery(
     Number.isSafeInteger(ringStartOffset) && ringStartOffset >= 0
       ? ringStartOffset
       : 0;
-  if (!isReconstructing && safeApplied >= safeRingStart) {
-    return { action: "resume_from_applied", nextOffset: safeApplied };
+  const isReconstructing =
+    typeof optionsOrIsReconstructing === "boolean"
+      ? optionsOrIsReconstructing
+      : optionsOrIsReconstructing.isReconstructing;
+  const isInitialPending =
+    typeof optionsOrIsReconstructing === "boolean"
+      ? false
+      : Boolean(optionsOrIsReconstructing.isInitialPending);
+  const rendererPreserved =
+    typeof optionsOrIsReconstructing === "boolean"
+      ? true
+      : optionsOrIsReconstructing.rendererPreserved !== false;
+
+  if (rendererPreserved && safeApplied >= safeRingStart) {
+    return {
+      action: "resume_from_applied",
+      nextOffset: safeApplied,
+      nextMode: resolveRecoverySubscribeMode(isInitialPending, isReconstructing),
+    };
   }
-  return { action: "reset_to_ring_start", nextOffset: safeRingStart };
+  return {
+    action: "reset_to_ring_start",
+    nextOffset: safeRingStart,
+    nextMode: isInitialPending ? "initial" : "reconstruct",
+  };
 }
 
 /**
- * R3-H1 + R4-H1 + R6-M1 + R7-M1 + R7-M2: Bounded staging buffer for
- * provisional handover subscriptions. Holds incoming GTF\x01 frames off-screen
- * without touching the active terminal until BOTH output AND status
- * subscriptions are live AND an ordered STREAM_FLAG_REPLAY_END |
- * STREAM_FLAG_SESSION_ALIVE boundary (with isSessionExited === false AND
- * overflowed === false) is observed on the output stream.
+ * R3-H1 + R4-H1 + R6-M1 + R7-M1 + R7-M2 + R8-M1 + R8-M2: Bounded staging buffer
+ * for provisional handover subscriptions. Holds incoming GTF\x01 frames
+ * off-screen without touching the active terminal until BOTH output AND status
+ * subscriptions are live (revokable via `invalidateReadiness()`) AND an ordered
+ * STREAM_FLAG_REPLAY_END | STREAM_FLAG_SESSION_ALIVE boundary (with
+ * isSessionExited === false AND overflowed === false) is observed on the output
+ * stream.
  */
 export function createStagedHandoverBuffer(
   maxBytes: number = MAX_STAGED_HANDOVER_BYTES,
@@ -317,6 +430,10 @@ export function createStagedHandoverBuffer(
       isStatusLive = true;
       return canCommit();
     },
+    invalidateReadiness(): void {
+      isLive = false;
+      isStatusLive = false;
+    },
     pushRawFrame(rawChunk: Uint8Array): StagedHandoverPushResult {
       if (sessionExited) {
         return { kind: "exited", canCommit: false, overflowed };
@@ -333,6 +450,22 @@ export function createStagedHandoverBuffer(
       }
       if (reconciled.kind === "gap") {
         return { kind: "gap", canCommit: false, overflowed };
+      }
+
+      if (reconciled.isStartupProbe) {
+        lastPrimaryViewer = reconciled.isPrimaryViewer;
+        return {
+          kind: "startup_probe",
+          canCommit: canCommit(),
+          overflowed,
+          startupProbe: {
+            bytes: reconciled.bytes,
+            streamGeneration: frame.streamGeneration,
+            appliedOffset,
+            isPrimaryViewer: reconciled.isPrimaryViewer,
+            isInitial: reconciled.isInitial,
+          },
+        };
       }
 
       appliedOffset = reconciled.nextOffset;
@@ -656,6 +789,8 @@ interface SlotSubscriptionEntry {
   readonly sessionGen: number;
   readonly subNonce: number;
   readonly statusSubNonce: number;
+  readonly outputViewerId: string;
+  readonly statusViewerId: string;
   readonly fromOffset: number;
   readonly mode: StreamSubscribeMode;
 }
@@ -665,6 +800,7 @@ interface SlotStatusSubRunnerProps {
   readonly sessionId: string;
   readonly sessionGen: number;
   readonly statusSubNonce: number;
+  readonly viewerId: string;
   readonly onStatus: (
     slotId: number,
     sessionId: string,
@@ -682,15 +818,17 @@ interface SlotStatusSubRunnerProps {
 }
 
 /**
- * R7-M2: Isolated status-subscription runner keyed independently by
- * statusSubNonce so active status-only errors can recover without ever
- * unmounting or disturbing a healthy binary output subscription.
+ * R7-M2 + R8-M2: Isolated status-subscription runner keyed independently by
+ * statusSubNonce with a stable per-subscription `viewerId` so active
+ * status-only errors can recover without disturbing a healthy binary output
+ * subscription and handover confirmation can verify active registration.
  */
 function SlotStatusSubRunner({
   slotId,
   sessionId,
   sessionGen,
   statusSubNonce,
+  viewerId,
   onStatus,
   onStatusSubStateChange,
 }: SlotStatusSubRunnerProps) {
@@ -699,7 +837,10 @@ function SlotStatusSubRunner({
   const onStatusStateRef = useRef(onStatusSubStateChange);
   onStatusStateRef.current = onStatusSubStateChange;
 
-  const statusInput = useMemo(() => ({ sessionId }), [sessionId]);
+  const statusInput = useMemo(
+    () => ({ sessionId, viewerId }),
+    [sessionId, viewerId],
+  );
 
   const handleStatus = useCallback(
     (event: SessionStatusEvent) => {
@@ -735,6 +876,8 @@ interface SlotSessionSubscriberProps {
   readonly sessionGen: number;
   readonly subNonce: number;
   readonly statusSubNonce: number;
+  readonly outputViewerId: string;
+  readonly statusViewerId: string;
   readonly fromOffset: number;
   readonly mode: StreamSubscribeMode;
   readonly onLive: (
@@ -787,11 +930,11 @@ interface SlotSessionSubscriberProps {
 }
 
 /**
- * R6-H1 + R7-M2: Unified keyed per-slot subscriber for both active and
- * off-screen staging slots. Preserving slotId:subNonce and statusSubNonce
- * across staging -> active promotion keeps BOTH already-live output and status
- * streams mounted continuously with zero unmount or resubscription gap, while
- * isolating status recovery into <SlotStatusSubRunner key={statusSubNonce} />.
+ * R6-H1 + R7-M2 + R8-M2: Unified keyed per-slot subscriber for both active and
+ * off-screen staging slots. Preserving slotId:subNonce, statusSubNonce, and
+ * viewerIds across staging -> active promotion keeps BOTH already-live output
+ * and status streams mounted continuously with zero unmount or resubscription
+ * gap, while isolating status recovery into <SlotStatusSubRunner />.
  */
 function SlotSessionSubscriber({
   slotId,
@@ -800,6 +943,8 @@ function SlotSessionSubscriber({
   sessionGen,
   subNonce,
   statusSubNonce,
+  outputViewerId,
+  statusViewerId,
   fromOffset,
   mode,
   onLive,
@@ -822,8 +967,8 @@ function SlotSessionSubscriber({
   onOutputClosedRef.current = onOutputSubscriptionClosed;
 
   const outputInput = useMemo(
-    () => ({ sessionId, fromOffset, mode }),
-    [sessionId, fromOffset, mode],
+    () => ({ sessionId, fromOffset, mode, viewerId: outputViewerId }),
+    [sessionId, fromOffset, mode, outputViewerId],
   );
 
   const handleOutput = useCallback(
@@ -869,6 +1014,7 @@ function SlotSessionSubscriber({
       sessionId={sessionId}
       sessionGen={sessionGen}
       statusSubNonce={statusSubNonce}
+      viewerId={statusViewerId}
       onStatus={onStatus}
       onStatusSubStateChange={onStatusSubStateChange}
     />
@@ -949,6 +1095,7 @@ export function GhosttyTerminalPanel({
   const resizeSession = useRpc(resizeSessionRpc);
   const closeSession = useRpc(closeSessionRpc);
   const ackInitialAttach = useRpc(ackInitialAttachRpc);
+  const confirmHandover = useRpc(confirmHandoverRpc);
   const listFonts = useRpc(listFontsRpc);
   const readFontFile = useRpc(readFontFileRpc);
   const listTmuxSessions = useRpc(listTmuxSessionsRpc);
@@ -961,6 +1108,11 @@ export function GhosttyTerminalPanel({
       ? settingsState.values
       : DEFAULT_GHOSTTY_SETTINGS;
 
+  const panelIdRef = useRef<number>(0);
+  if (panelIdRef.current === 0) {
+    panelIdRef.current = ++nextPanelInstanceId;
+  }
+
   const terminalRef = useRef<GhosttyWebTerminalHandle | null>(null);
   const nextSlotIdRef = useRef<number>(1);
   const [activeSlotId, setActiveSlotId] = useState<number>(1);
@@ -972,6 +1124,9 @@ export function GhosttyTerminalPanel({
     Map<number, (handle: GhosttyWebTerminalHandle | null) => void>
   >(new Map());
   const unmountedRef = useRef<boolean>(false);
+  const pendingRetryTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(
+    new Set(),
+  );
 
   const activeSessionIdRef = useRef<string | null>(null);
   const nextSessionGenRef = useRef<number>(0);
@@ -980,6 +1135,12 @@ export function GhosttyTerminalPanel({
   const activeSubNonceRef = useRef<number>(0);
   const nextStatusSubNonceRef = useRef<number>(0);
   const activeStatusSubNonceRef = useRef<number>(0);
+  const activeOutputViewerIdRef = useRef<string>(
+    createViewerId(panelIdRef.current, "out", 1, 0),
+  );
+  const activeStatusViewerIdRef = useRef<string>(
+    createViewerId(panelIdRef.current, "sts", 1, 0),
+  );
   const activeOutputSubStatusRef = useRef<string>("connecting");
   const activeStatusRetryCountRef = useRef<number>(0);
   const tabStateRef = useRef<GhosttyTabState>(tabState);
@@ -987,13 +1148,17 @@ export function GhosttyTerminalPanel({
 
   const effectiveSettingsRef = useRef<GhosttySettings>(effectiveSettings);
   effectiveSettingsRef.current = effectiveSettings;
+  const themeColorsRef = useRef(theme.colors);
+  themeColorsRef.current = theme.colors;
 
   const gridSizeRef = useRef<GridDimensions>({ cols: 120, rows: 36 });
-  const lastSentSizeRef = useRef<{
-    sessionId: string;
-    cols: number;
-    rows: number;
-  } | null>(null);
+  const desiredSizeRef = useRef<SessionGridSize | null>(null);
+  const acknowledgedSizeRef = useRef<SessionGridSize | null>(null);
+  const resizeInFlightRef = useRef<SessionGridSize | null>(null);
+  const resizeRetryCountRef = useRef<number>(0);
+  const resizeRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
   const bootstrapAttemptRef = useRef<number>(0);
   const appliedOffsetRef = useRef<number>(0);
   const resyncTrackerRef = useRef<ResyncTracker>(
@@ -1005,6 +1170,13 @@ export function GhosttyTerminalPanel({
   const activeInitialAttachCompletedRef = useRef<boolean>(false);
   const isPrimaryViewerRef = useRef<boolean>(false);
   const lastInputErrorToastAtRef = useRef<number>(0);
+  const activeStartupDeliveryRef = useRef<ActiveStartupDeliveryState>({
+    sessionId: null,
+    sessionGen: 0,
+    kindCounts: new Map<string, number>(),
+    pendingReplyPromises: [],
+    ackInFlight: false,
+  });
 
   const handoverIdRef = useRef<number>(0);
   const provisionalTargetRef = useRef<ProvisionalHandoverTarget | null>(null);
@@ -1017,6 +1189,12 @@ export function GhosttyTerminalPanel({
     useState<StreamSubscribeMode>("reconstruct");
   const [resubscribeNonce, setResubscribeNonce] = useState<number>(0);
   const [activeStatusSubNonce, setActiveStatusSubNonce] = useState<number>(0);
+  const [activeOutputViewerId, setActiveOutputViewerId] = useState<string>(
+    () => activeOutputViewerIdRef.current,
+  );
+  const [activeStatusViewerId, setActiveStatusViewerId] = useState<string>(
+    () => activeStatusViewerIdRef.current,
+  );
   const [provisionalTarget, setProvisionalTarget] =
     useState<ProvisionalHandoverTarget | null>(null);
 
@@ -1079,17 +1257,296 @@ export function GhosttyTerminalPanel({
     return cb;
   }, []);
 
+  const clearResizeRetryTimer = useCallback(() => {
+    if (resizeRetryTimerRef.current !== null) {
+      clearTimeout(resizeRetryTimerRef.current);
+      resizeRetryTimerRef.current = null;
+    }
+  }, []);
+
+  const resetResizeSync = useCallback(
+    (acknowledged: SessionGridSize | null) => {
+      clearResizeRetryTimer();
+      desiredSizeRef.current = acknowledged;
+      acknowledgedSizeRef.current = acknowledged;
+      resizeInFlightRef.current = null;
+      resizeRetryCountRef.current = 0;
+    },
+    [clearResizeRetryTimer],
+  );
+
+  const flushDesiredResizeRef = useRef<(resetRetries?: boolean) => void>(
+    () => undefined,
+  );
+
+  /**
+   * R8-M4: Reliable resize synchronization tracking desiredSizeRef and
+   * acknowledgedSizeRef separately. Never caches a failed/rejected resize,
+   * schedules bounded retries, coalesces newer desired sizes while in flight,
+   * and flushes immediately on stream recovery/reconnect.
+   */
+  const flushDesiredResize = useCallback(
+    (resetRetries: boolean = false) => {
+      if (unmountedRef.current) {
+        return;
+      }
+      const desired = desiredSizeRef.current;
+      if (!desired || desired.sessionId !== activeSessionIdRef.current) {
+        clearResizeRetryTimer();
+        return;
+      }
+      if (
+        connectionStatusRef.current === "exited" ||
+        connectionStatusRef.current === "ended"
+      ) {
+        clearResizeRetryTimer();
+        return;
+      }
+      if (resetRetries) {
+        clearResizeRetryTimer();
+        resizeRetryCountRef.current = 0;
+      }
+
+      const acknowledged = acknowledgedSizeRef.current;
+      if (
+        acknowledged &&
+        acknowledged.sessionId === desired.sessionId &&
+        acknowledged.cols === desired.cols &&
+        acknowledged.rows === desired.rows
+      ) {
+        clearResizeRetryTimer();
+        return;
+      }
+
+      const inFlight = resizeInFlightRef.current;
+      if (inFlight && inFlight.sessionId === desired.sessionId) {
+        return;
+      }
+
+      clearResizeRetryTimer();
+      const target: SessionGridSize = desired;
+      resizeInFlightRef.current = target;
+
+      const scheduleRetryOrFlush = () => {
+        if (
+          unmountedRef.current ||
+          activeSessionIdRef.current !== target.sessionId
+        ) {
+          return;
+        }
+        const latestDesired = desiredSizeRef.current;
+        if (
+          latestDesired &&
+          latestDesired.sessionId === target.sessionId &&
+          (latestDesired.cols !== target.cols ||
+            latestDesired.rows !== target.rows)
+        ) {
+          flushDesiredResizeRef.current(true);
+          return;
+        }
+        if (resizeRetryCountRef.current < RESIZE_RETRY_BACKOFF_MS.length) {
+          const delayMs =
+            RESIZE_RETRY_BACKOFF_MS[resizeRetryCountRef.current];
+          resizeRetryCountRef.current += 1;
+          resizeRetryTimerRef.current = setTimeout(() => {
+            resizeRetryTimerRef.current = null;
+            flushDesiredResizeRef.current(false);
+          }, delayMs);
+        }
+      };
+
+      void resizeSession({
+        sessionId: target.sessionId,
+        cols: target.cols,
+        rows: target.rows,
+      }).then(
+        (result) => {
+          if (resizeInFlightRef.current === target) {
+            resizeInFlightRef.current = null;
+          }
+          if (
+            unmountedRef.current ||
+            activeSessionIdRef.current !== target.sessionId
+          ) {
+            return;
+          }
+          if (result.ok) {
+            acknowledgedSizeRef.current = target;
+            resizeRetryCountRef.current = 0;
+            const latestDesired = desiredSizeRef.current;
+            if (
+              latestDesired &&
+              latestDesired.sessionId === target.sessionId &&
+              (latestDesired.cols !== target.cols ||
+                latestDesired.rows !== target.rows)
+            ) {
+              flushDesiredResizeRef.current(false);
+            }
+            return;
+          }
+          scheduleRetryOrFlush();
+        },
+        () => {
+          if (resizeInFlightRef.current === target) {
+            resizeInFlightRef.current = null;
+          }
+          scheduleRetryOrFlush();
+        },
+      );
+    },
+    [clearResizeRetryTimer, resizeSession],
+  );
+  flushDesiredResizeRef.current = flushDesiredResize;
+
+  const waitCancellable = useCallback(
+    (ms: number, isStillValid: () => boolean): Promise<boolean> => {
+      if (unmountedRef.current || !isStillValid()) {
+        return Promise.resolve(false);
+      }
+      return new Promise<boolean>((resolve) => {
+        const timer = setTimeout(() => {
+          pendingRetryTimersRef.current.delete(timer);
+          resolve(!unmountedRef.current && isStillValid());
+        }, ms);
+        pendingRetryTimersRef.current.add(timer);
+      });
+    },
+    [],
+  );
+
+  const resetActiveStartupDelivery = useCallback(
+    (sessionId: string | null, sessionGen: number) => {
+      const delivery = activeStartupDeliveryRef.current;
+      delivery.sessionId = sessionId;
+      delivery.sessionGen = sessionGen;
+      delivery.kindCounts.clear();
+      delivery.pendingReplyPromises.length = 0;
+      delivery.ackInFlight = false;
+    },
+    [],
+  );
+
+  /**
+   * R8-H1 + R8-M1: Delivers an idempotent startup reply with bounded
+   * exponential backoff, reusing the exact same canonical `replyId` across
+   * retries whenever `writeInput` rejects or resolves `{ ok: false }`.
+   */
+  const writeStartupReplyWithRetry = useCallback(
+    async (
+      sessionId: string,
+      data: string,
+      replyId: string,
+      isStillValid: () => boolean,
+    ): Promise<boolean> => {
+      for (let attempt = 0; attempt < MAX_STARTUP_REPLY_ATTEMPTS; attempt += 1) {
+        if (unmountedRef.current || !isStillValid()) {
+          return false;
+        }
+        try {
+          const result = await writeInput({ sessionId, data, replyId });
+          if (result.ok) {
+            return true;
+          }
+        } catch {
+          // Retry transient write rejections while attempts remain.
+        }
+        if (attempt + 1 < MAX_STARTUP_REPLY_ATTEMPTS) {
+          const delayMs =
+            STARTUP_REPLY_BACKOFF_MS[
+              Math.min(attempt, STARTUP_REPLY_BACKOFF_MS.length - 1)
+            ];
+          const shouldContinue = await waitCancellable(delayMs, isStillValid);
+          if (!shouldContinue) {
+            return false;
+          }
+        }
+      }
+      return false;
+    },
+    [waitCancellable, writeInput],
+  );
+
+  const ackInitialAttachWithRetry = useCallback(
+    async (
+      sessionId: string,
+      streamGeneration: number,
+      appliedOffset: number,
+      isStillValid: () => boolean,
+    ): Promise<boolean> => {
+      for (let attempt = 0; attempt < MAX_ACK_INITIAL_ATTEMPTS; attempt += 1) {
+        if (unmountedRef.current || !isStillValid()) {
+          return false;
+        }
+        try {
+          const result = await ackInitialAttach({
+            sessionId,
+            streamGeneration,
+            appliedOffset,
+          });
+          if (result.ok) {
+            return true;
+          }
+        } catch {
+          // Retry transient ack rejections while attempts remain.
+        }
+        if (attempt + 1 < MAX_ACK_INITIAL_ATTEMPTS) {
+          const delayMs =
+            ACK_INITIAL_BACKOFF_MS[
+              Math.min(attempt, ACK_INITIAL_BACKOFF_MS.length - 1)
+            ];
+          const shouldContinue = await waitCancellable(delayMs, isStillValid);
+          if (!shouldContinue) {
+            return false;
+          }
+        }
+      }
+      return false;
+    },
+    [ackInitialAttach, waitCancellable],
+  );
+
+  const waitForReplyPromises = useCallback(
+    async (promises: Promise<boolean>[]): Promise<boolean> => {
+      let allSucceeded = true;
+      while (promises.length > 0) {
+        const batch = promises.splice(0, promises.length);
+        const results = await Promise.all(batch);
+        if (results.some((ok) => !ok)) {
+          allSucceeded = false;
+        }
+      }
+      return allSucceeded;
+    },
+    [],
+  );
+
   const bumpSubNonce = useCallback((): number => {
     const next = ++nextSubNonceRef.current;
+    const nextViewerId = createViewerId(
+      panelIdRef.current,
+      "out",
+      activeSlotIdRef.current,
+      next,
+    );
     activeSubNonceRef.current = next;
+    activeOutputViewerIdRef.current = nextViewerId;
     activeOutputSubStatusRef.current = "connecting";
+    setActiveOutputViewerId(nextViewerId);
     setResubscribeNonce(next);
     return next;
   }, []);
 
   const bumpStatusSubNonce = useCallback((): number => {
     const next = ++nextStatusSubNonceRef.current;
+    const nextViewerId = createViewerId(
+      panelIdRef.current,
+      "sts",
+      activeSlotIdRef.current,
+      next,
+    );
     activeStatusSubNonceRef.current = next;
+    activeStatusViewerIdRef.current = nextViewerId;
+    setActiveStatusViewerId(nextViewerId);
     setActiveStatusSubNonce(next);
     return next;
   }, []);
@@ -1100,6 +1557,7 @@ export function GhosttyTerminalPanel({
       if (!target || target.handoverId !== handoverId) {
         return;
       }
+      provisionalBufferRef.current?.invalidateReadiness();
       provisionalTargetRef.current = null;
       provisionalBufferRef.current = null;
       setProvisionalTarget(null);
@@ -1145,12 +1603,31 @@ export function GhosttyTerminalPanel({
     };
   }, [provisionalTarget]);
 
+  /**
+   * R8-M2: Revoke staging handover readiness immediately if the host browser
+   * reports an `offline` connectivity transition.
+   */
+  useEffect(() => {
+    if (!webSupported) {
+      return;
+    }
+    return subscribeWebOfflineEvent(() => {
+      provisionalBufferRef.current?.invalidateReadiness();
+    });
+  }, [webSupported]);
+
   useEffect(() => {
     unmountedRef.current = false;
     return () => {
       unmountedRef.current = true;
       bootstrapAttemptRef.current += 1;
+      clearResizeRetryTimer();
+      for (const timer of pendingRetryTimersRef.current) {
+        clearTimeout(timer);
+      }
+      pendingRetryTimersRef.current.clear();
       const pending = provisionalTargetRef.current;
+      provisionalBufferRef.current?.invalidateReadiness();
       provisionalTargetRef.current = null;
       provisionalBufferRef.current = null;
       if (pending) {
@@ -1159,7 +1636,7 @@ export function GhosttyTerminalPanel({
         );
       }
     };
-  }, [closeSession]);
+  }, [clearResizeRetryTimer, closeSession]);
 
   useEffect(() => {
     if (settingsState.status === "loading" || !webSupported) {
@@ -1287,28 +1764,37 @@ export function GhosttyTerminalPanel({
       setResyncExhausted(false);
 
       if (decision.recovery.kind === "offset_gap") {
+        const isInitialPending =
+          activeInitialAttachRequestedRef.current &&
+          !activeInitialAttachCompletedRef.current;
         const gapPlan = decideGapRecovery(
           appliedOffsetRef.current,
           decision.recovery.nextOffset,
-          isReconstructingRef.current,
+          {
+            isReconstructing: isReconstructingRef.current,
+            isInitialPending,
+            rendererPreserved: rendererReadyRef.current,
+          },
         );
         if (gapPlan.action === "resume_from_applied") {
-          // R7-H1: Stale-input reconnect after ring wrap while our mounted live
-          // renderer is already at appliedOffset >= ringStartOffset — resume
-          // seamlessly in "continue" mode WITHOUT resetting the emulator!
+          // R7-H1 + R8-M3: Same mounted renderer is preserved at
+          // appliedOffset >= ringStartOffset — preserve canvas, retain
+          // reconstruction/initial-attach state, and resume without reset!
           resyncTrackerRef.current.setRequestedOffset(gapPlan.nextOffset);
           setStreamFromOffset(gapPlan.nextOffset);
-          setStreamMode("continue");
+          setStreamMode(gapPlan.nextMode);
         } else {
           terminalRef.current?.setAllowAutoReplies(false);
           terminalRef.current?.resetForReplay();
           appliedOffsetRef.current = gapPlan.nextOffset;
           resyncTrackerRef.current.setRequestedOffset(gapPlan.nextOffset);
           isReconstructingRef.current = true;
-          activeInitialAttachCompletedRef.current = true;
+          if (!isInitialPending) {
+            activeInitialAttachCompletedRef.current = true;
+          }
           setHistoryGapNotice(true);
           setStreamFromOffset(gapPlan.nextOffset);
-          setStreamMode("reconstruct");
+          setStreamMode(gapPlan.nextMode);
         }
       } else {
         setStreamFromOffset(appliedOffsetRef.current);
@@ -1373,14 +1859,20 @@ export function GhosttyTerminalPanel({
         isReconstructingRef.current = true;
         activeInitialAttachRequestedRef.current = false;
         activeInitialAttachCompletedRef.current = true;
+        resetActiveStartupDelivery(sessionId, activeSessionGenRef.current);
         terminalRef.current?.setAllowAutoReplies(false);
         terminalRef.current?.resetDecoder();
 
         if (info.exists && info.alive) {
           terminalRef.current?.notifyConnected(info.shell ?? "shell");
+          const serverSize: SessionGridSize | null =
+            info.cols !== null && info.rows !== null
+              ? { sessionId, cols: info.cols, rows: info.rows }
+              : null;
+          resetResizeSync(serverSize);
           if (info.cols !== cols || info.rows !== rows) {
-            lastSentSizeRef.current = { sessionId, cols, rows };
-            void resizeSession({ sessionId, cols, rows }).catch(() => undefined);
+            desiredSizeRef.current = { sessionId, cols, rows };
+            flushDesiredResize(true);
           }
         }
 
@@ -1402,6 +1894,7 @@ export function GhosttyTerminalPanel({
         isReconstructingRef.current = true;
         activeInitialAttachRequestedRef.current = false;
         activeInitialAttachCompletedRef.current = true;
+        resetActiveStartupDelivery(sessionId, activeSessionGenRef.current);
         terminalRef.current?.setAllowAutoReplies(false);
         terminalRef.current?.resetDecoder();
         setStreamFromOffset(0);
@@ -1412,7 +1905,14 @@ export function GhosttyTerminalPanel({
         setSuspendingForReload(false);
       }
     },
-    [bumpStatusSubNonce, bumpSubNonce, getSession, resizeSession],
+    [
+      bumpStatusSubNonce,
+      bumpSubNonce,
+      flushDesiredResize,
+      getSession,
+      resetActiveStartupDelivery,
+      resetResizeSync,
+    ],
   );
 
   const bootstrapSession = useCallback(
@@ -1451,9 +1951,20 @@ export function GhosttyTerminalPanel({
               isReconstructingRef.current = true;
               activeInitialAttachRequestedRef.current = false;
               activeInitialAttachCompletedRef.current = true;
+              resetActiveStartupDelivery(savedSessionId, nextGen);
               connectionStatusRef.current = "connected";
               terminalRef.current?.setAllowAutoReplies(false);
               terminalRef.current?.resetDecoder();
+
+              const serverSize: SessionGridSize | null =
+                existing.cols !== null && existing.rows !== null
+                  ? {
+                      sessionId: savedSessionId,
+                      cols: existing.cols,
+                      rows: existing.rows,
+                    }
+                  : null;
+              resetResizeSync(serverSize);
 
               setActiveSessionGen(nextGen);
               setStreamFromOffset(startOffset);
@@ -1473,16 +1984,12 @@ export function GhosttyTerminalPanel({
               terminalRef.current?.notifyConnected(existing.shell ?? "shell");
 
               if (existing.cols !== cols || existing.rows !== rows) {
-                lastSentSizeRef.current = {
+                desiredSizeRef.current = {
                   sessionId: savedSessionId,
                   cols,
                   rows,
                 };
-                void resizeSession({
-                  sessionId: savedSessionId,
-                  cols,
-                  rows,
-                }).catch(() => undefined);
+                flushDesiredResize(true);
               }
               return;
             }
@@ -1514,16 +2021,17 @@ export function GhosttyTerminalPanel({
         const nextGen = ++nextSessionGenRef.current;
         activeSessionIdRef.current = created.sessionId;
         activeSessionGenRef.current = nextGen;
-        lastSentSizeRef.current = {
+        resetResizeSync({
           sessionId: created.sessionId,
           cols,
           rows,
-        };
+        });
         appliedOffsetRef.current = created.streamOffset;
         resyncTrackerRef.current.reset(created.streamOffset);
         isReconstructingRef.current = true;
         activeInitialAttachRequestedRef.current = true;
         activeInitialAttachCompletedRef.current = false;
+        resetActiveStartupDelivery(created.sessionId, nextGen);
         connectionStatusRef.current = "connected";
         terminalRef.current?.setAllowAutoReplies(false);
         terminalRef.current?.resetDecoder();
@@ -1555,6 +2063,8 @@ export function GhosttyTerminalPanel({
         }
         const message = err instanceof Error ? err.message : String(err);
         activeSessionIdRef.current = null;
+        resetResizeSync(null);
+        resetActiveStartupDelivery(null, 0);
         connectionStatusRef.current = "error";
         setActiveSessionId(null);
         setSuspendingForReload(false);
@@ -1568,8 +2078,10 @@ export function GhosttyTerminalPanel({
       bumpSubNonce,
       closeSession,
       createSession,
+      flushDesiredResize,
       getSession,
-      resizeSession,
+      resetActiveStartupDelivery,
+      resetResizeSync,
       setTabState,
       tab,
       workspaceId,
@@ -1600,7 +2112,7 @@ export function GhosttyTerminalPanel({
   );
 
   const handleSendInput = useCallback(
-    (data: string): boolean => {
+    (data: string, meta?: TerminalInputMeta): boolean => {
       const sessionId = activeSessionIdRef.current;
       if (
         !sessionId ||
@@ -1610,6 +2122,37 @@ export function GhosttyTerminalPanel({
       ) {
         return false;
       }
+
+      // R8-H1: Emulator-generated replies produced during initial startup use
+      // deterministic canonical `replyId` keys with idempotent bounded retry
+      // and gate `ackInitialAttachRpc` until every reply is accepted `{ ok: true }`.
+      if (
+        meta?.isEmulatorReply === true &&
+        activeInitialAttachRequestedRef.current &&
+        !activeInitialAttachCompletedRef.current &&
+        isReconstructingRef.current
+      ) {
+        const sessionGen = activeSessionGenRef.current;
+        const delivery = activeStartupDeliveryRef.current;
+        if (
+          delivery.sessionId !== sessionId ||
+          delivery.sessionGen !== sessionGen
+        ) {
+          resetActiveStartupDelivery(sessionId, sessionGen);
+        }
+        const replyId = allocateStartupReplyId(delivery.kindCounts, data);
+        const deliveryPromise = writeStartupReplyWithRetry(
+          sessionId,
+          data,
+          replyId,
+          () =>
+            activeSessionIdRef.current === sessionId &&
+            activeSessionGenRef.current === sessionGen,
+        );
+        delivery.pendingReplyPromises.push(deliveryPromise);
+        return true;
+      }
+
       void writeInput({ sessionId, data }).then(
         (result) => {
           if (!result.ok) {
@@ -1623,7 +2166,12 @@ export function GhosttyTerminalPanel({
       );
       return true;
     },
-    [reportInputFailure, writeInput],
+    [
+      reportInputFailure,
+      resetActiveStartupDelivery,
+      writeInput,
+      writeStartupReplyWithRetry,
+    ],
   );
 
   const handleResize = useCallback(
@@ -1641,30 +2189,96 @@ export function GhosttyTerminalPanel({
       if (!sessionId) {
         return;
       }
-      const prevSent = lastSentSizeRef.current;
-      if (
-        prevSent &&
-        prevSent.sessionId === sessionId &&
-        prevSent.cols === nextCols &&
-        prevSent.rows === nextRows
-      ) {
-        return;
-      }
-      lastSentSizeRef.current = { sessionId, cols: nextCols, rows: nextRows };
-      void resizeSession({
+      desiredSizeRef.current = {
         sessionId,
         cols: nextCols,
         rows: nextRows,
-      }).catch(() => undefined);
+      };
+      flushDesiredResize(true);
     },
-    [resizeSession],
+    [flushDesiredResize],
+  );
+
+  const tryCommitProvisionalHandoverRef = useRef<(handoverId: number) => void>(
+    () => undefined,
   );
 
   /**
-   * R6-M1 + R7-M1: Drains all currently buffered staging frames directly into
-   * the already-ready off-screen staging canvas, honoring initial startup query
-   * replies (computeSuppressReplies), and sends ackInitialAttachRpc ONLY AFTER
-   * the ready renderer has processed the boundary and submitted startup replies.
+   * R8-H1: Waits for ALL tracked staging startup reply RPCs to resolve
+   * `{ ok: true }`, then sends `ackInitialAttachRpc` with bounded retry, and
+   * only unlocks handover confirmation once both succeed. Permanent failure
+   * aborts the provisional handover cleanly without touching the active slot.
+   */
+  const finalizeStagingStartupAck = useCallback(
+    (
+      handoverId: number,
+      sessionId: string,
+      streamGeneration: number,
+      appliedOffset: number,
+    ) => {
+      const target = provisionalTargetRef.current;
+      if (!target || target.handoverId !== handoverId) {
+        return;
+      }
+      if (target.startupAckInFlight || target.initialAckConfirmed) {
+        return;
+      }
+      target.initialAckRequired = true;
+      target.startupAckInFlight = true;
+
+      const isStagingStillValid = () =>
+        provisionalTargetRef.current?.handoverId === handoverId &&
+        provisionalTargetRef.current?.sessionId === sessionId;
+
+      void (async () => {
+        const allRepliesOk = await waitForReplyPromises(
+          target.pendingStartupReplyPromises,
+        );
+        if (!isStagingStillValid()) {
+          return;
+        }
+        if (!allRepliesOk) {
+          target.startupAckInFlight = false;
+          target.startupFailed = true;
+          abortProvisionalHandoverRef.current(
+            handoverId,
+            "Failed to deliver replacement session startup replies",
+          );
+          return;
+        }
+
+        const acked = await ackInitialAttachWithRetry(
+          sessionId,
+          streamGeneration,
+          appliedOffset,
+          isStagingStillValid,
+        );
+        if (!isStagingStillValid()) {
+          return;
+        }
+        target.startupAckInFlight = false;
+        if (!acked) {
+          target.startupFailed = true;
+          abortProvisionalHandoverRef.current(
+            handoverId,
+            "Failed to acknowledge replacement session startup",
+          );
+          return;
+        }
+
+        target.initialAckConfirmed = true;
+        tryCommitProvisionalHandoverRef.current(handoverId);
+      })();
+    },
+    [ackInitialAttachWithRetry, waitForReplyPromises],
+  );
+
+  /**
+   * R6-M1 + R7-M1 + R8-H1: Drains all currently buffered staging frames
+   * directly into the already-ready off-screen staging canvas, honoring initial
+   * startup query replies (computeSuppressReplies), and kicks off the gated
+   * startup-reply -> ackInitialAttachRpc pipeline strictly AFTER the ready
+   * renderer has processed the boundary and queued startup replies.
    */
   const drainBufferedFramesToStagingCanvas = useCallback(
     (
@@ -1709,28 +2323,31 @@ export function GhosttyTerminalPanel({
       );
       const pendingAck = buffer.consumePendingInitialAck();
       if (pendingAck) {
-        void ackInitialAttach({
-          sessionId: target.sessionId,
-          streamGeneration: pendingAck.streamGeneration,
-          appliedOffset: pendingAck.appliedOffset,
-        }).catch(() => undefined);
+        finalizeStagingStartupAck(
+          target.handoverId,
+          target.sessionId,
+          pendingAck.streamGeneration,
+          pendingAck.appliedOffset,
+        );
       }
     },
-    [ackInitialAttach],
+    [finalizeStagingStartupAck],
   );
 
   /**
-   * R3-H1 + R4-H1 + R5-H1 + R6-H1 + R6-M1: Atomic zero-gap handover promotion.
-   * Commits ONLY when ALL hold:
+   * R3-H1 + R4-H1 + R5-H1 + R6-H1 + R6-M1 + R8-H1 + R8-M2: Atomic zero-gap
+   * handover promotion. Invoked ONLY AFTER:
    * 1. Off-screen staging canvas reported onRendererReady,
-   * 2. Off-screen unified <SlotSessionSubscriber> reached live AND received
-   *    STREAM_FLAG_REPLAY_END | STREAM_FLAG_SESSION_ALIVE with zero overflow, AND
-   * 3. All staged frames have been drained directly into the staging canvas.
-   * Promotes target.slotId / target.sessionGen / target.subNonce / target.streamOffset
-   * with the EXACT same React keys and subscription inputs so BOTH the ready Restty
-   * instance AND its already-live subscriptions remain continuously mounted (ZERO
-   * resubscription gap!), persists tabState.sessionId, unmounts the previous slot,
-   * and ONLY THEN closes the previous PTY in the background.
+   * 2. BOTH staging output & status subscriptions are live + ordered
+   *    STREAM_FLAG_REPLAY_END | STREAM_FLAG_SESSION_ALIVE received with zero overflow,
+   * 3. All startup replies & ackInitialAttachRpc succeeded `{ ok: true }`, AND
+   * 4. Fresh bounded `confirmHandoverRpc` resolved `{ ok: true, confirmed: true }`
+   *    with readiness re-verified afterward.
+   * Promotes target.slotId / sessionGen / subNonce / statusSubNonce / viewerIds
+   * with the EXACT same React keys and subscription inputs so BOTH the ready
+   * Restty instance AND its already-live subscriptions remain continuously
+   * mounted (ZERO resubscription gap!), persists tabState.sessionId, unmounts
+   * the previous slot, and ONLY THEN closes the previous PTY in the background.
    */
   const commitProvisionalHandover = useCallback(
     (handoverId: number) => {
@@ -1740,7 +2357,8 @@ export function GhosttyTerminalPanel({
         !target ||
         !buffer ||
         target.handoverId !== handoverId ||
-        !target.rendererReady
+        !target.rendererReady ||
+        target.startupFailed
       ) {
         return;
       }
@@ -1753,7 +2371,10 @@ export function GhosttyTerminalPanel({
         return;
       }
 
-      if (!buffer.canCommit()) {
+      if (
+        !buffer.canCommit() ||
+        (target.initialAckRequired && !target.initialAckConfirmed)
+      ) {
         return;
       }
 
@@ -1781,23 +2402,26 @@ export function GhosttyTerminalPanel({
 
       // Promote slot, session, and subscription refs synchronously with the
       // EXACT same (slotId, sessionId, sessionGen, subNonce, statusSubNonce,
-      // fromOffset, mode) so the unified <SlotSessionSubscriber> +
-      // <SlotStatusSubRunner> never unmount or resubscribe.
+      // outputViewerId, statusViewerId, fromOffset, mode) so the unified
+      // <SlotSessionSubscriber> + <SlotStatusSubRunner> never unmount or
+      // resubscribe.
       activeSlotIdRef.current = target.slotId;
       terminalRef.current = stagingHandle;
       activeSessionIdRef.current = target.sessionId;
       activeSessionGenRef.current = target.sessionGen;
       activeSubNonceRef.current = target.subNonce;
       activeStatusSubNonceRef.current = target.statusSubNonce;
+      activeOutputViewerIdRef.current = target.outputViewerId;
+      activeStatusViewerIdRef.current = target.statusViewerId;
       activeOutputSubStatusRef.current = "live";
       activeStatusRetryCountRef.current = 0;
       connectionStatusRef.current = "connected";
       exitCodeRef.current = null;
-      lastSentSizeRef.current = {
+      resetResizeSync({
         sessionId: target.sessionId,
         cols: target.cols,
         rows: target.rows,
-      };
+      });
 
       appliedOffsetRef.current = appliedOffset;
       resyncTrackerRef.current.reset(appliedOffset);
@@ -1805,6 +2429,7 @@ export function GhosttyTerminalPanel({
       isReconstructingRef.current = false;
       activeInitialAttachRequestedRef.current = true;
       activeInitialAttachCompletedRef.current = true;
+      resetActiveStartupDelivery(target.sessionId, target.sessionGen);
       isPrimaryViewerRef.current = primaryViewer;
       stagingHandle.setAllowAutoReplies(primaryViewer);
 
@@ -1817,16 +2442,12 @@ export function GhosttyTerminalPanel({
       if (promotedCols !== target.cols || promotedRows !== target.rows) {
         gridSizeRef.current = { cols: promotedCols, rows: promotedRows };
         setGridSize({ cols: promotedCols, rows: promotedRows });
-        lastSentSizeRef.current = {
+        desiredSizeRef.current = {
           sessionId: target.sessionId,
           cols: promotedCols,
           rows: promotedRows,
         };
-        void resizeSession({
-          sessionId: target.sessionId,
-          cols: promotedCols,
-          rows: promotedRows,
-        }).catch(() => undefined);
+        flushDesiredResize(true);
       }
 
       rendererReadyRef.current = true;
@@ -1845,6 +2466,8 @@ export function GhosttyTerminalPanel({
       setActiveSessionGen(target.sessionGen);
       setResubscribeNonce(target.subNonce);
       setActiveStatusSubNonce(target.statusSubNonce);
+      setActiveOutputViewerId(target.outputViewerId);
+      setActiveStatusViewerId(target.statusViewerId);
       setStreamFromOffset(target.streamOffset);
       setStreamMode("initial");
       setActiveSessionId(target.sessionId);
@@ -1881,7 +2504,9 @@ export function GhosttyTerminalPanel({
       abortProvisionalHandover,
       closeSession,
       drainBufferedFramesToStagingCanvas,
-      resizeSession,
+      flushDesiredResize,
+      resetActiveStartupDelivery,
+      resetResizeSync,
       setTabState,
       t,
       tab,
@@ -1889,11 +2514,24 @@ export function GhosttyTerminalPanel({
     ],
   );
 
+  /**
+   * R8-H1 + R8-M2: Gates atomic handover promotion behind:
+   * 1. Local staging readiness (`rendererReady && buffer.canCommit()`),
+   * 2. Completed startup reply delivery & `ackInitialAttachRpc`, AND
+   * 3. A fresh bounded `confirmHandoverRpc` server round-trip verifying both
+   *    active `outputViewerId` and `statusViewerId` registrations (re-checking
+   *    readiness after resolution before promoting & closing the old PTY).
+   */
   const tryCommitProvisionalHandover = useCallback(
     (handoverId: number) => {
       const target = provisionalTargetRef.current;
       const buffer = provisionalBufferRef.current;
-      if (!target || !buffer || target.handoverId !== handoverId) {
+      if (
+        !target ||
+        !buffer ||
+        target.handoverId !== handoverId ||
+        target.startupFailed
+      ) {
         return;
       }
       if (buffer.isOverflowed()) {
@@ -1903,12 +2541,117 @@ export function GhosttyTerminalPanel({
         );
         return;
       }
-      if (target.rendererReady && buffer.canCommit()) {
-        commitProvisionalHandover(handoverId);
+      if (!target.rendererReady || !buffer.canCommit()) {
+        return;
       }
+
+      // Ensure any pending initial ack buffered before readiness has been started.
+      const pendingAck = buffer.consumePendingInitialAck();
+      if (pendingAck) {
+        finalizeStagingStartupAck(
+          target.handoverId,
+          target.sessionId,
+          pendingAck.streamGeneration,
+          pendingAck.appliedOffset,
+        );
+      }
+
+      if (target.initialAckRequired && !target.initialAckConfirmed) {
+        return;
+      }
+      if (target.confirmingHandover) {
+        return;
+      }
+
+      target.confirmingHandover = true;
+      void (async () => {
+        let confirmTimer: ReturnType<typeof setTimeout> | null = null;
+        const confirmPromise = confirmHandover({
+          sessionId: target.sessionId,
+          outputViewerId: target.outputViewerId,
+          statusViewerId: target.statusViewerId,
+          requireInitialAck: true,
+        });
+        void confirmPromise.catch(() => undefined);
+
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          confirmTimer = setTimeout(() => {
+            if (confirmTimer !== null) {
+              pendingRetryTimersRef.current.delete(confirmTimer);
+              confirmTimer = null;
+            }
+            reject(new Error("Timed out confirming replacement session handover"));
+          }, HANDOVER_CONFIRM_TIMEOUT_MS);
+          pendingRetryTimersRef.current.add(confirmTimer);
+        });
+
+        try {
+          const result = await Promise.race([confirmPromise, timeoutPromise]);
+          const currentTarget = provisionalTargetRef.current;
+          const currentBuffer = provisionalBufferRef.current;
+          if (
+            unmountedRef.current ||
+            !currentTarget ||
+            !currentBuffer ||
+            currentTarget.handoverId !== handoverId
+          ) {
+            return;
+          }
+          currentTarget.confirmingHandover = false;
+          if (!result.ok || !result.confirmed) {
+            abortProvisionalHandoverRef.current(
+              handoverId,
+              result.reason ?? "Replacement session handover was not confirmed",
+            );
+            return;
+          }
+          if (
+            currentTarget.startupFailed ||
+            currentBuffer.isOverflowed() ||
+            !currentTarget.rendererReady ||
+            !currentBuffer.canCommit() ||
+            (currentTarget.initialAckRequired &&
+              !currentTarget.initialAckConfirmed)
+          ) {
+            abortProvisionalHandoverRef.current(
+              handoverId,
+              "Replacement session lost readiness during handover confirmation",
+            );
+            return;
+          }
+          commitProvisionalHandover(handoverId);
+        } catch (err) {
+          const currentTarget = provisionalTargetRef.current;
+          if (
+            unmountedRef.current ||
+            !currentTarget ||
+            currentTarget.handoverId !== handoverId
+          ) {
+            return;
+          }
+          currentTarget.confirmingHandover = false;
+          const message =
+            err instanceof Error
+              ? err.message
+              : "Failed to confirm replacement session handover";
+          abortProvisionalHandoverRef.current(handoverId, message);
+        } finally {
+          if (confirmTimer !== null) {
+            clearTimeout(confirmTimer);
+            pendingRetryTimersRef.current.delete(confirmTimer);
+            confirmTimer = null;
+          }
+        }
+      })();
     },
-    [abortProvisionalHandover, commitProvisionalHandover],
+    [
+      abortProvisionalHandover,
+      commitProvisionalHandover,
+      confirmHandover,
+      finalizeStagingStartupAck,
+    ],
   );
+  tryCommitProvisionalHandoverRef.current = tryCommitProvisionalHandover;
 
   const handleProvisionalLive = useCallback(
     (handoverId: number) => {
@@ -1917,6 +2660,7 @@ export function GhosttyTerminalPanel({
       if (!target || !buffer || target.handoverId !== handoverId) {
         return;
       }
+      target.outputHasBeenLive = true;
       if (buffer.isOverflowed()) {
         abortProvisionalHandover(
           handoverId,
@@ -1938,6 +2682,7 @@ export function GhosttyTerminalPanel({
       if (!target || !buffer || target.handoverId !== handoverId) {
         return;
       }
+      target.statusHasBeenLive = true;
       if (buffer.isOverflowed()) {
         abortProvisionalHandover(
           handoverId,
@@ -1971,6 +2716,43 @@ export function GhosttyTerminalPanel({
         );
         return;
       }
+      if (res.kind === "startup_probe" && res.startupProbe) {
+        const probe = res.startupProbe;
+        if (
+          probe.isPrimaryViewer &&
+          probe.isInitial &&
+          probe.streamGeneration >= 1
+        ) {
+          const colors = themeColorsRef.current;
+          const replies = extractStartupQueryReplies(probe.bytes, {
+            cols: target.observedCols ?? target.cols,
+            rows: target.observedRows ?? target.rows,
+            fgHex: colors.foreground,
+            bgHex: colors.surface0,
+            cursorHex: colors.accent,
+          });
+          const isStagingStillValid = () =>
+            provisionalTargetRef.current?.handoverId === handoverId &&
+            provisionalTargetRef.current?.sessionId === target.sessionId;
+          for (const item of replies) {
+            target.pendingStartupReplyPromises.push(
+              writeStartupReplyWithRetry(
+                target.sessionId,
+                item.reply,
+                item.replyId,
+                isStagingStillValid,
+              ),
+            );
+          }
+          finalizeStagingStartupAck(
+            handoverId,
+            target.sessionId,
+            probe.streamGeneration,
+            probe.appliedOffset,
+          );
+        }
+        return;
+      }
       if (res.overflowed || buffer.isOverflowed()) {
         abortProvisionalHandover(
           handoverId,
@@ -1991,7 +2773,9 @@ export function GhosttyTerminalPanel({
     [
       abortProvisionalHandover,
       drainBufferedFramesToStagingCanvas,
+      finalizeStagingStartupAck,
       tryCommitProvisionalHandover,
+      writeStartupReplyWithRetry,
     ],
   );
 
@@ -2015,6 +2799,7 @@ export function GhosttyTerminalPanel({
 
   const handleProvisionalError = useCallback(
     (handoverId: number, error: Error) => {
+      provisionalBufferRef.current?.invalidateReadiness();
       abortProvisionalHandover(handoverId, error.message);
     },
     [abortProvisionalHandover],
@@ -2022,6 +2807,7 @@ export function GhosttyTerminalPanel({
 
   const handleProvisionalClosed = useCallback(
     (handoverId: number) => {
+      provisionalBufferRef.current?.invalidateReadiness();
       abortProvisionalHandover(
         handoverId,
         "Output stream closed before becoming live",
@@ -2040,7 +2826,8 @@ export function GhosttyTerminalPanel({
     bootstrapAttemptRef.current += 1;
     activeSessionGenRef.current = ++nextSessionGenRef.current;
     activeSessionIdRef.current = null;
-    lastSentSizeRef.current = null;
+    resetResizeSync(null);
+    resetActiveStartupDelivery(null, 0);
     appliedOffsetRef.current = 0;
     resyncTrackerRef.current.reset(0);
     isResyncingRef.current = false;
@@ -2067,17 +2854,87 @@ export function GhosttyTerminalPanel({
     });
     terminalRef.current?.notifyDisconnected();
     toast.show(t("status.sessionEnded"), { variant: "info" });
-  }, [setTabState, t, tab, toast]);
+  }, [
+    resetActiveStartupDelivery,
+    resetResizeSync,
+    setTabState,
+    t,
+    tab,
+    toast,
+  ]);
 
   /**
-   * R2-H2 + R3-M1 + R3-M2 + R4-M1 + R4-M3 + R5-M1 + R5-M3 + R6-M2: Decode GTF\x01
-   * framed binary chunks, guard against stale session/subscription generations,
-   * deduplicate overlapping bytes, route detected gaps through bounded
-   * triggerStreamRecovery, reset resync retry counter strictly on > 0 delivered
-   * payload bytes, track server-designated primary-viewer ownership (including
-   * 0-byte promotion frames), derive reply suppression from local reconstruction
-   * state + STREAM_FLAG_INITIAL + primary-viewer ownership, mark initial attach
-   * complete strictly when isReplayEnd is applied, and handle ordered
+   * R8-H1 + R8-M1: Waits for ALL tracked active startup replies to resolve
+   * `{ ok: true }`, then sends `ackInitialAttachRpc` with bounded retry, and
+   * marks `activeInitialAttachCompletedRef.current = true` strictly after both
+   * succeed.
+   */
+  const finalizeActiveStartupAck = useCallback(
+    (
+      sessionId: string,
+      sessionGen: number,
+      streamGeneration: number,
+      appliedOffset: number,
+    ) => {
+      const delivery = activeStartupDeliveryRef.current;
+      if (
+        delivery.sessionId !== sessionId ||
+        delivery.sessionGen !== sessionGen
+      ) {
+        resetActiveStartupDelivery(sessionId, sessionGen);
+      }
+
+      const isActiveStillValid = () =>
+        activeSessionIdRef.current === sessionId &&
+        activeSessionGenRef.current === sessionGen;
+
+      delivery.ackInFlight = true;
+      void (async () => {
+        const allRepliesOk = await waitForReplyPromises(
+          delivery.pendingReplyPromises,
+        );
+        if (!isActiveStillValid()) {
+          return;
+        }
+        if (!allRepliesOk) {
+          delivery.ackInFlight = false;
+          reportInputFailure("Failed to deliver startup terminal replies");
+          return;
+        }
+
+        const acked = await ackInitialAttachWithRetry(
+          sessionId,
+          streamGeneration,
+          appliedOffset,
+          isActiveStillValid,
+        );
+        if (!isActiveStillValid()) {
+          return;
+        }
+        delivery.ackInFlight = false;
+        if (acked) {
+          activeInitialAttachCompletedRef.current = true;
+        }
+      })();
+    },
+    [
+      ackInitialAttachWithRetry,
+      reportInputFailure,
+      resetActiveStartupDelivery,
+      waitForReplyPromises,
+    ],
+  );
+
+  /**
+   * R2-H2 + R3-M1 + R3-M2 + R4-M1 + R4-M3 + R5-M1 + R5-M3 + R6-M2 + R8-H1 +
+   * R8-M1 + R8-M4: Decode GTF\x01 framed binary chunks, guard against stale
+   * session/subscription generations, handle out-of-band STREAM_FLAG_STARTUP_PROBE
+   * promotion frames without mutating the rendered canvas or advancing
+   * appliedOffset, deduplicate overlapping bytes, route detected gaps through
+   * bounded triggerStreamRecovery, reset resync retry counter strictly on > 0
+   * delivered payload bytes, track server-designated primary-viewer ownership,
+   * flush unacknowledged desired resize dimensions upon stream recovery, gate
+   * ackInitialAttachRpc on confirmed startup reply writes, and handle ordered
    * STREAM_FLAG_SESSION_EXITED immediately on every viewer.
    */
   const handleOutputChunk = useCallback(
@@ -2114,6 +2971,62 @@ export function GhosttyTerminalPanel({
         return;
       }
 
+      // R8-M1: Out-of-band startup probe sent when promoting a secondary viewer
+      // before initial attach was acknowledged. Never feed into the live canvas
+      // or advance appliedOffset; parse queries, send canonical idempotent
+      // replies, and acknowledge initial attach once every reply is accepted.
+      if (reconciled.isStartupProbe) {
+        isPrimaryViewerRef.current = reconciled.isPrimaryViewer;
+        terminalRef.current?.setAllowAutoReplies(
+          !computeSuppressReplies(
+            isReconstructingRef.current,
+            reconciled.isPrimaryViewer,
+            reconciled.isInitial,
+          ),
+        );
+        if (
+          reconciled.isPrimaryViewer &&
+          reconciled.isInitial &&
+          frame.streamGeneration >= 1
+        ) {
+          const delivery = activeStartupDeliveryRef.current;
+          if (
+            delivery.sessionId !== sessionId ||
+            delivery.sessionGen !== sessionGen
+          ) {
+            resetActiveStartupDelivery(sessionId, sessionGen);
+          }
+          const colors = themeColorsRef.current;
+          const probeReplies = extractStartupQueryReplies(reconciled.bytes, {
+            cols: gridSizeRef.current.cols,
+            rows: gridSizeRef.current.rows,
+            fgHex: colors.foreground,
+            bgHex: colors.surface0,
+            cursorHex: colors.accent,
+          });
+          const isActiveStillValid = () =>
+            activeSessionIdRef.current === sessionId &&
+            activeSessionGenRef.current === sessionGen;
+          for (const item of probeReplies) {
+            delivery.pendingReplyPromises.push(
+              writeStartupReplyWithRetry(
+                sessionId,
+                item.reply,
+                item.replyId,
+                isActiveStillValid,
+              ),
+            );
+          }
+          finalizeActiveStartupAck(
+            sessionId,
+            sessionGen,
+            frame.streamGeneration,
+            appliedOffsetRef.current,
+          );
+        }
+        return;
+      }
+
       appliedOffsetRef.current = reconciled.nextOffset;
       isPrimaryViewerRef.current = reconciled.isPrimaryViewer;
 
@@ -2127,12 +3040,23 @@ export function GhosttyTerminalPanel({
         setResyncExhausted(false);
       }
 
+      const wasResyncing = isResyncingRef.current;
       if (
-        isResyncingRef.current &&
+        wasResyncing &&
         (reconciled.bytes.byteLength > 0 || reconciled.isReplayEnd)
       ) {
         isResyncingRef.current = false;
         setIsResyncing(false);
+      }
+
+      // R8-M4: Flush any unacknowledged resize immediately once stream recovery
+      // or replay boundary completes (or if no retry loop is already active).
+      if (
+        wasResyncing ||
+        reconciled.isReplayEnd ||
+        (reconciled.bytes.byteLength > 0 && resizeRetryCountRef.current === 0)
+      ) {
+        flushDesiredResize(wasResyncing || reconciled.isReplayEnd);
       }
 
       const suppressReplies = computeSuppressReplies(
@@ -2152,21 +3076,23 @@ export function GhosttyTerminalPanel({
 
       if (reconciled.isReplayEnd) {
         isReconstructingRef.current = false;
-        activeInitialAttachCompletedRef.current = true;
         terminalRef.current?.setAllowAutoReplies(reconciled.isPrimaryViewer);
-        // R7-M1: Acknowledge initial primary startup ONLY AFTER synchronous
-        // feedFrame(...) has finished processing the boundary and submitting
-        // any generated DA1/DSR startup replies to writeInput.
+        // R7-M1 + R8-H1: Acknowledge initial primary startup ONLY AFTER
+        // synchronous feedFrame(...) has finished processing the boundary AND
+        // every tracked startup reply writeInput has resolved `{ ok: true }`.
         if (
           reconciled.isInitial &&
           reconciled.isPrimaryViewer &&
           frame.streamGeneration >= 1
         ) {
-          void ackInitialAttach({
+          finalizeActiveStartupAck(
             sessionId,
-            streamGeneration: frame.streamGeneration,
-            appliedOffset: reconciled.nextOffset,
-          }).catch(() => undefined);
+            sessionGen,
+            frame.streamGeneration,
+            reconciled.nextOffset,
+          );
+        } else if (!reconciled.isInitial) {
+          activeInitialAttachCompletedRef.current = true;
         }
       }
 
@@ -2176,6 +3102,7 @@ export function GhosttyTerminalPanel({
         connectionStatusRef.current !== "ended"
       ) {
         isResyncingRef.current = false;
+        clearResizeRetryTimer();
         connectionStatusRef.current = "exited";
         setIsResyncing(false);
         setResyncExhausted(false);
@@ -2190,7 +3117,16 @@ export function GhosttyTerminalPanel({
         terminalRef.current?.notifyExit(exitCodeRef.current ?? 0);
       }
     },
-    [ackInitialAttach, setTabState, tab, triggerStreamRecovery],
+    [
+      clearResizeRetryTimer,
+      finalizeActiveStartupAck,
+      flushDesiredResize,
+      resetActiveStartupDelivery,
+      setTabState,
+      tab,
+      triggerStreamRecovery,
+      writeStartupReplyWithRetry,
+    ],
   );
 
   const handleStatusEvent = useCallback(
@@ -2218,6 +3154,7 @@ export function GhosttyTerminalPanel({
 
       if (event.type === "exit") {
         isResyncingRef.current = false;
+        clearResizeRetryTimer();
         connectionStatusRef.current = "exited";
         exitCodeRef.current = event.exitCode;
         setIsResyncing(false);
@@ -2252,7 +3189,7 @@ export function GhosttyTerminalPanel({
       setStatusMessage(event.message);
       terminalRef.current?.notifyError(event.message);
     },
-    [setTabState, tab, triggerStreamRecovery],
+    [clearResizeRetryTimer, setTabState, tab, triggerStreamRecovery],
   );
 
   const handleOutputSubscriptionError = useCallback(
@@ -2334,6 +3271,7 @@ export function GhosttyTerminalPanel({
           }
           if (!info.alive) {
             isResyncingRef.current = false;
+            clearResizeRetryTimer();
             connectionStatusRef.current = "exited";
             exitCodeRef.current = info.exitCode ?? 0;
             setIsResyncing(false);
@@ -2352,7 +3290,14 @@ export function GhosttyTerminalPanel({
         })
         .catch(() => undefined);
     },
-    [bumpSubNonce, getSession, markSessionTerminallyEnded, setTabState, tab],
+    [
+      bumpSubNonce,
+      clearResizeRetryTimer,
+      getSession,
+      markSessionTerminallyEnded,
+      setTabState,
+      tab,
+    ],
   );
 
   /**
@@ -2445,6 +3390,19 @@ export function GhosttyTerminalPanel({
         subNonce === activeSubNonceRef.current
       ) {
         activeOutputSubStatusRef.current = status;
+        return;
+      }
+      const target = provisionalTargetRef.current;
+      if (
+        target &&
+        target.slotId === slotId &&
+        target.sessionId === sessionId &&
+        target.sessionGen === sessionGen &&
+        target.subNonce === subNonce &&
+        status !== "live" &&
+        (target.outputHasBeenLive || status === "error" || status === "closed")
+      ) {
+        provisionalBufferRef.current?.invalidateReadiness();
       }
     },
     [],
@@ -2457,6 +3415,16 @@ export function GhosttyTerminalPanel({
       sessionGen: number,
       subNonce: number,
     ) => {
+      if (
+        slotId === activeSlotIdRef.current &&
+        sessionId === activeSessionIdRef.current &&
+        sessionGen === activeSessionGenRef.current &&
+        subNonce === activeSubNonceRef.current
+      ) {
+        // R8-M4: Flush any unacknowledged resize immediately upon live reconnect.
+        flushDesiredResize(true);
+        return;
+      }
       const target = provisionalTargetRef.current;
       if (
         target &&
@@ -2468,7 +3436,7 @@ export function GhosttyTerminalPanel({
         handleProvisionalLive(target.handoverId);
       }
     },
-    [handleProvisionalLive],
+    [flushDesiredResize, handleProvisionalLive],
   );
 
   const handleSlotSubOutput = useCallback(
@@ -2602,15 +3570,19 @@ export function GhosttyTerminalPanel({
         if (status === "live") {
           handleProvisionalStatusLive(target.handoverId);
         } else if (status === "error") {
+          provisionalBufferRef.current?.invalidateReadiness();
           abortProvisionalHandover(
             target.handoverId,
             error?.message ?? "Status subscription failed",
           );
         } else if (status === "closed") {
+          provisionalBufferRef.current?.invalidateReadiness();
           abortProvisionalHandover(
             target.handoverId,
             "Status stream closed before becoming live",
           );
+        } else if (target.statusHasBeenLive) {
+          provisionalBufferRef.current?.invalidateReadiness();
         }
       }
     },
@@ -2679,15 +3651,34 @@ export function GhosttyTerminalPanel({
   );
 
   const handleSlotSendInput = useCallback(
-    (slotId: number, data: string): boolean => {
+    (slotId: number, data: string, meta?: TerminalInputMeta): boolean => {
       if (!data) {
         return false;
       }
       if (slotId === activeSlotIdRef.current) {
-        return handleSendInput(data);
+        return handleSendInput(data, meta);
       }
       const target = provisionalTargetRef.current;
       if (target && target.slotId === slotId) {
+        if (meta?.isEmulatorReply === true && target.reconstructing) {
+          const replyId = allocateStartupReplyId(
+            target.startupReplyKindCounts,
+            data,
+          );
+          const handoverId = target.handoverId;
+          const sessionId = target.sessionId;
+          target.pendingStartupReplyPromises.push(
+            writeStartupReplyWithRetry(
+              sessionId,
+              data,
+              replyId,
+              () =>
+                provisionalTargetRef.current?.handoverId === handoverId &&
+                provisionalTargetRef.current?.sessionId === sessionId,
+            ),
+          );
+          return true;
+        }
         void writeInput({ sessionId: target.sessionId, data }).catch(
           () => undefined,
         );
@@ -2695,7 +3686,7 @@ export function GhosttyTerminalPanel({
       }
       return false;
     },
-    [handleSendInput, writeInput],
+    [handleSendInput, writeInput, writeStartupReplyWithRetry],
   );
 
   const handleSlotResize = useCallback(
@@ -2873,6 +3864,18 @@ export function GhosttyTerminalPanel({
           const stagingSessionGen = ++nextSessionGenRef.current;
           const stagingSubNonce = ++nextSubNonceRef.current;
           const stagingStatusSubNonce = ++nextStatusSubNonceRef.current;
+          const stagingOutputViewerId = createViewerId(
+            panelIdRef.current,
+            "out",
+            stagingSlotId,
+            stagingSubNonce,
+          );
+          const stagingStatusViewerId = createViewerId(
+            panelIdRef.current,
+            "sts",
+            stagingSlotId,
+            stagingStatusSubNonce,
+          );
           const nextProvisional: ProvisionalHandoverTarget = {
             slotId: stagingSlotId,
             handoverId,
@@ -2880,6 +3883,8 @@ export function GhosttyTerminalPanel({
             sessionGen: stagingSessionGen,
             subNonce: stagingSubNonce,
             statusSubNonce: stagingStatusSubNonce,
+            outputViewerId: stagingOutputViewerId,
+            statusViewerId: stagingStatusViewerId,
             shell: created.shell,
             cwd: created.cwd,
             backend: created.backend,
@@ -2890,6 +3895,15 @@ export function GhosttyTerminalPanel({
             rendererReady: false,
             canvasConnectedNotified: false,
             reconstructing: true,
+            outputHasBeenLive: false,
+            statusHasBeenLive: false,
+            initialAckRequired: false,
+            initialAckConfirmed: false,
+            startupAckInFlight: false,
+            startupFailed: false,
+            confirmingHandover: false,
+            startupReplyKindCounts: new Map<string, number>(),
+            pendingStartupReplyPromises: [],
             gpuBackend: "",
             fontWarning: false,
             observedCols: null,
@@ -2914,17 +3928,18 @@ export function GhosttyTerminalPanel({
         activeSessionGenRef.current = nextGen;
         connectionStatusRef.current = "connected";
         exitCodeRef.current = null;
-        lastSentSizeRef.current = {
+        resetResizeSync({
           sessionId: created.sessionId,
           cols,
           rows,
-        };
+        });
         appliedOffsetRef.current = created.streamOffset;
         resyncTrackerRef.current.reset(created.streamOffset);
         isResyncingRef.current = false;
         isReconstructingRef.current = true;
         activeInitialAttachRequestedRef.current = true;
         activeInitialAttachCompletedRef.current = false;
+        resetActiveStartupDelivery(created.sessionId, nextGen);
         activeStatusRetryCountRef.current = 0;
 
         setIsResyncing(false);
@@ -2979,6 +3994,8 @@ export function GhosttyTerminalPanel({
       gpuBackend,
       isSwitchingSession,
       rendererError,
+      resetActiveStartupDelivery,
+      resetResizeSync,
       setTabState,
       t,
       tab,
@@ -3036,7 +4053,8 @@ export function GhosttyTerminalPanel({
       bootstrapAttemptRef.current += 1;
       activeSessionGenRef.current = ++nextSessionGenRef.current;
       activeSessionIdRef.current = null;
-      lastSentSizeRef.current = null;
+      resetResizeSync(null);
+      resetActiveStartupDelivery(null, 0);
       appliedOffsetRef.current = 0;
       resyncTrackerRef.current.reset(0);
       isResyncingRef.current = false;
@@ -3075,6 +4093,8 @@ export function GhosttyTerminalPanel({
     endingSession,
     getSession,
     isSwitchingSession,
+    resetActiveStartupDelivery,
+    resetResizeSync,
     setTabState,
     t,
     tab,
@@ -3087,6 +4107,7 @@ export function GhosttyTerminalPanel({
    */
   const handleReloadRenderer = useCallback(() => {
     cancelActiveProvisionalHandover();
+    clearResizeRetryTimer();
     const nextSlot = ++nextSlotIdRef.current;
     activeSlotIdRef.current = nextSlot;
     terminalRef.current = null;
@@ -3107,7 +4128,7 @@ export function GhosttyTerminalPanel({
     setStreamFromOffset(0);
     setStreamMode("reconstruct");
     setActiveSlotId(nextSlot);
-  }, [cancelActiveProvisionalHandover]);
+  }, [cancelActiveProvisionalHandover, clearResizeRetryTimer]);
 
   const handleCycleTheme = useCallback(() => {
     const nextOverride = getNextThemeOverride(tabStateRef.current.themeOverride);
@@ -3320,6 +4341,8 @@ export function GhosttyTerminalPanel({
       sessionGen: activeSessionGen,
       subNonce: resubscribeNonce,
       statusSubNonce: activeStatusSubNonce,
+      outputViewerId: activeOutputViewerId,
+      statusViewerId: activeStatusViewerId,
       fromOffset: streamFromOffset,
       mode: streamMode,
     });
@@ -3332,6 +4355,8 @@ export function GhosttyTerminalPanel({
       sessionGen: provisionalTarget.sessionGen,
       subNonce: provisionalTarget.subNonce,
       statusSubNonce: provisionalTarget.statusSubNonce,
+      outputViewerId: provisionalTarget.outputViewerId,
+      statusViewerId: provisionalTarget.statusViewerId,
       fromOffset: provisionalTarget.streamOffset,
       mode: "initial",
     });
@@ -3353,6 +4378,8 @@ export function GhosttyTerminalPanel({
           sessionGen={entry.sessionGen}
           subNonce={entry.subNonce}
           statusSubNonce={entry.statusSubNonce}
+          outputViewerId={entry.outputViewerId}
+          statusViewerId={entry.statusViewerId}
           fromOffset={entry.fromOffset}
           mode={entry.mode}
           onLive={handleSlotSubLive}
@@ -3931,7 +4958,9 @@ export function GhosttyTerminalPanel({
                 onConnect={(info) => {
                   handleSlotConnect(slotId, info);
                 }}
-                onSendInput={(data) => handleSlotSendInput(slotId, data)}
+                onSendInput={(data, meta) =>
+                  handleSlotSendInput(slotId, data, meta)
+                }
                 onResize={(cols, rows) => {
                   handleSlotResize(slotId, cols, rows);
                 }}

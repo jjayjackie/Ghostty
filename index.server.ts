@@ -7,6 +7,7 @@ import {
   DEFAULT_GHOSTTY_SETTINGS,
   ackInitialAttachRpc,
   closeSessionRpc,
+  confirmHandoverRpc,
   createSessionRpc,
   getSessionRpc,
   ghosttySettings,
@@ -255,13 +256,11 @@ export function createServerPlugin(
   });
 
   server.handle(writeInputRpc, (input) => {
-    return sessionManager.write(input.sessionId, input.data);
+    return sessionManager.write(input.sessionId, input.data, input.replyId);
   });
 
   server.handle(resizeSessionRpc, (input) => {
-    return {
-      ok: sessionManager.resize(input.sessionId, input.cols, input.rows),
-    };
+    return sessionManager.resize(input.sessionId, input.cols, input.rows);
   });
 
   // Idempotent close (R3-L1): converges cleanly when retrying after a lost ack.
@@ -284,6 +283,17 @@ export function createServerPlugin(
     };
   });
 
+  // R8-M2: Server-side handover confirmation verifying live session, active output+status
+  // viewerIds, and acknowledged initial attach before the client promotes & closes old PTY.
+  server.handle(confirmHandoverRpc, (input) => {
+    return sessionManager.confirmHandover({
+      sessionId: input.sessionId,
+      outputViewerId: input.outputViewerId,
+      statusViewerId: input.statusViewerId,
+      requireInitialAck: input.requireInitialAck,
+    });
+  });
+
   // Synchronously throws on missing session or ERR_OFFSET_GAP (refusing subscription);
   // otherwise returns a pending Promise that resolves on signal abort and rejects with
   // ERR_BACKPRESSURE_OVERFLOW on isolated subscriber queue overflow.
@@ -291,6 +301,7 @@ export function createServerPlugin(
     return sessionManager.subscribeOutput(input.sessionId, {
       fromOffset: input.fromOffset,
       mode: input.mode,
+      viewerId: input.viewerId,
       push,
       signal,
     });
@@ -300,6 +311,7 @@ export function createServerPlugin(
   // cleanly on abort, final exit drain, or deadline so Paseo emits `subscription.closed`.
   server.handle(sessionStatusSub, (input, { push, signal }) => {
     return sessionManager.subscribeStatus(input.sessionId, {
+      viewerId: input.viewerId,
       push,
       signal,
     });

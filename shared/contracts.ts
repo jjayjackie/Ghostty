@@ -252,6 +252,7 @@ export const writeInputRpc = defineRpc({
   input: z.object({
     sessionId: z.string().min(1),
     data: z.string().max(262144),
+    replyId: z.string().min(1).max(128).optional(),
   }),
   output: z.object({
     ok: z.boolean(),
@@ -268,6 +269,7 @@ export const resizeSessionRpc = defineRpc({
   }),
   output: z.object({
     ok: z.boolean(),
+    error: z.string().nullable().default(null),
   }),
 });
 
@@ -293,12 +295,28 @@ export const ackInitialAttachRpc = defineRpc({
   }),
 });
 
+export const confirmHandoverRpc = defineRpc({
+  name: "ghostty.session.confirm-handover",
+  input: z.object({
+    sessionId: z.string().min(1),
+    outputViewerId: z.string().min(1).max(64),
+    statusViewerId: z.string().min(1).max(64),
+    requireInitialAck: z.boolean().default(true),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    confirmed: z.boolean(),
+    reason: z.string().nullable().default(null),
+  }),
+});
+
 export const sessionOutputSub = defineSubscription({
   name: "ghostty.session.output",
   input: z.object({
     sessionId: z.string().min(1),
     fromOffset: z.number().int().min(0).default(0),
     mode: StreamSubscribeModeSchema.default("reconstruct"),
+    viewerId: z.string().min(1).max(64).optional(),
   }),
   event: z.instanceof(Uint8Array),
 });
@@ -307,6 +325,7 @@ export const sessionStatusSub = defineSubscription({
   name: "ghostty.session.status",
   input: z.object({
     sessionId: z.string().min(1),
+    viewerId: z.string().min(1).max(64).optional(),
   }),
   event: SessionStatusEventSchema,
 });
@@ -355,6 +374,8 @@ export type CloseSessionInput = RpcInput<typeof closeSessionRpc>;
 export type CloseSessionOutput = RpcOutput<typeof closeSessionRpc>;
 export type AckInitialAttachInput = RpcInput<typeof ackInitialAttachRpc>;
 export type AckInitialAttachOutput = RpcOutput<typeof ackInitialAttachRpc>;
+export type ConfirmHandoverInput = RpcInput<typeof confirmHandoverRpc>;
+export type ConfirmHandoverOutput = RpcOutput<typeof confirmHandoverRpc>;
 export type SessionOutputInput = SubscriptionInput<typeof sessionOutputSub>;
 export type SessionOutputEvent = SubscriptionEvent<typeof sessionOutputSub>;
 export type SessionStatusInput = SubscriptionInput<typeof sessionStatusSub>;

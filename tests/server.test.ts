@@ -22,6 +22,7 @@ import {
   STREAM_ERROR_OVERFLOW_PREFIX,
   ackInitialAttachRpc,
   closeSessionRpc,
+  confirmHandoverRpc,
   createSessionRpc,
   getSessionRpc,
   ghosttySettings,
@@ -40,6 +41,7 @@ import {
 } from "../shared/contracts";
 import {
   decodeStreamFrame,
+  extractStartupQueryReplies,
   reconcileStreamFrame,
   type DecodedStreamFrame,
 } from "../shared/stream-frame";
@@ -85,6 +87,7 @@ import {
   spawnPythonPty,
   type ExecCommandLike,
   type PtyProcess,
+  type PtyResizeResult,
   type PtySpawner,
   type PtyWriteResult,
   type SpawnPtyOptions,
@@ -150,6 +153,7 @@ interface MockPtyController {
   readonly resizes: Array<{ cols: number; rows: number }>;
   readonly kills: Array<NodeJS.Signals | undefined>;
   nextWriteResult: PtyWriteResult | null;
+  nextResizeResult: PtyResizeResult | null;
   emitData(data: string | Uint8Array): void;
   emitExit(exitCode: number): void;
 }
@@ -175,6 +179,7 @@ function createMockPtyHarness(options?: {
     let exited = false;
     let finalExitCode: number | null = null;
     let queuedWriteResult: PtyWriteResult | null = null;
+    let queuedResizeResult: PtyResizeResult | null = null;
 
     const emitData = (data: string | Uint8Array): void => {
       if (exited) return;
@@ -207,8 +212,14 @@ function createMockPtyHarness(options?: {
         writes.push(data);
         return { ok: true, error: null };
       },
-      resize(cols: number, rows: number) {
+      resize(cols: number, rows: number): PtyResizeResult {
+        if (queuedResizeResult !== null) {
+          const result = queuedResizeResult;
+          queuedResizeResult = null;
+          return result;
+        }
         resizes.push({ cols, rows });
+        return { ok: true, error: null };
       },
       kill(signal?: NodeJS.Signals) {
         kills.push(signal);
@@ -250,6 +261,12 @@ function createMockPtyHarness(options?: {
       },
       set nextWriteResult(value: PtyWriteResult | null) {
         queuedWriteResult = value;
+      },
+      get nextResizeResult() {
+        return queuedResizeResult;
+      },
+      set nextResizeResult(value: PtyResizeResult | null) {
+        queuedResizeResult = value;
       },
       emitData,
       emitExit,
@@ -443,13 +460,16 @@ describe("SessionManager", () => {
       error: "Input queue full",
     });
 
-    expect(manager.resize(s1.sessionId, 140, 42)).toBe(true);
+    expect(manager.resize(s1.sessionId, 140, 42)).toEqual({ ok: true, error: null });
     expect(harness.spawned[0].resizes).toEqual([{ cols: 140, rows: 42 }]);
     expect(manager.getSession(s1.sessionId).cols).toBe(140);
     expect(manager.getSession(s1.sessionId).rows).toBe(42);
 
     expect(manager.write("missing-id", "x")).toEqual({ ok: false, error: "Session not found" });
-    expect(manager.resize("missing-id", 100, 30)).toBe(false);
+    expect(manager.resize("missing-id", 100, 30)).toEqual({
+      ok: false,
+      error: "Session not found",
+    });
 
     await manager.disposeAll();
   });
@@ -1955,6 +1975,356 @@ describe("SessionManager", () => {
 
     await manager.disposeAll();
   });
+
+  it("deduplicates accepted write replyIds without caching rejected writes and bounds acceptedReplyIds (R8-H1)", async () => {
+    const harness = createMockPtyHarness({ autoExitOnKill: true });
+    const manager = new SessionManager({
+      spawner: harness.spawner,
+      detachedSessionTtlMs: Number.POSITIVE_INFINITY,
+    });
+
+    const created = await manager.createSession({
+      workspaceId: "ws-r8-h1",
+      cwd: "/tmp",
+      shell: "/bin/sh",
+      cols: 80,
+      rows: 24,
+    });
+    const proc = harness.spawned[0];
+
+    // Rejected write MUST NOT cache replyId
+    proc.nextWriteResult = { ok: false, error: "Input queue full" };
+    expect(manager.write(created.sessionId, "\x1b[?62;22c", "startup:da1:0")).toEqual({
+      ok: false,
+      error: "Input queue full",
+    });
+    expect(proc.writes).toEqual([]);
+
+    // Retry with same replyId succeeds and writes once
+    expect(manager.write(created.sessionId, "\x1b[?62;22c", "startup:da1:0")).toEqual({
+      ok: true,
+      error: null,
+    });
+    expect(proc.writes).toEqual(["\x1b[?62;22c"]);
+
+    // Subsequent duplicate retry with same replyId returns ok without writing duplicate bytes
+    expect(manager.write(created.sessionId, "\x1b[?62;22c", "startup:da1:0")).toEqual({
+      ok: true,
+      error: null,
+    });
+    expect(proc.writes).toEqual(["\x1b[?62;22c"]);
+
+    // Writes without replyId are never deduplicated
+    expect(manager.write(created.sessionId, "a")).toEqual({ ok: true, error: null });
+    expect(manager.write(created.sessionId, "a")).toEqual({ ok: true, error: null });
+    expect(proc.writes).toEqual(["\x1b[?62;22c", "a", "a"]);
+
+    // Evicts oldest replyIds beyond 512 cap so set stays bounded
+    for (let i = 0; i < 515; i += 1) {
+      expect(manager.write(created.sessionId, `r${i}`, `reply-${i}`)).toEqual({
+        ok: true,
+        error: null,
+      });
+    }
+    const writesBeforeEvictedRetry = proc.writes.length;
+    // "startup:da1:0" was oldest and has been evicted beyond 512 entries
+    expect(manager.write(created.sessionId, "\x1b[?62;22c", "startup:da1:0")).toEqual({
+      ok: true,
+      error: null,
+    });
+    expect(proc.writes.length).toBe(writesBeforeEvictedRetry + 1);
+    // Most recent entry "reply-514" is still cached
+    expect(manager.write(created.sessionId, "r514", "reply-514")).toEqual({
+      ok: true,
+      error: null,
+    });
+    expect(proc.writes.length).toBe(writesBeforeEvictedRetry + 1);
+
+    await manager.disposeAll();
+  });
+
+  it("emits STREAM_FLAG_STARTUP_PROBE on secondary promotion before initial ack, authorizes ackInitialAttach, and deduplicates replies (R8-M1)", async () => {
+    const harness = createMockPtyHarness({ autoExitOnKill: true });
+    const manager = new SessionManager({
+      spawner: harness.spawner,
+      detachedSessionTtlMs: Number.POSITIVE_INFINITY,
+    });
+
+    const created = await manager.createSession({
+      workspaceId: "ws-r8-m1",
+      cwd: "/tmp",
+      shell: "/bin/sh",
+      cols: 80,
+      rows: 24,
+    });
+    const proc = harness.spawned[0];
+    // Startup bytes containing DA1 + DSR queries (4 + 3 + 4 = 11 bytes)
+    proc.emitData("boot\x1b[c\x1b[5n");
+
+    const primaryCtrl = new AbortController();
+    const primaryDone = manager.subscribeOutput(created.sessionId, {
+      fromOffset: 0,
+      mode: "initial",
+      signal: primaryCtrl.signal,
+      push: async () => {},
+    });
+
+    const secondaryFrames: DecodedStreamFrame[] = [];
+    const secondaryState = { appliedOffset: 0 };
+    const secondaryCtrl = new AbortController();
+    const secondaryDone = manager.subscribeOutput(created.sessionId, {
+      fromOffset: 0,
+      mode: "reconstruct",
+      signal: secondaryCtrl.signal,
+      push: async (raw) => {
+        const decoded = decodeStreamFrame(raw)!;
+        const reconciled = reconcileStreamFrame(secondaryState.appliedOffset, decoded);
+        expect(reconciled.kind).toBe("apply");
+        if (reconciled.kind === "apply") {
+          secondaryState.appliedOffset = reconciled.nextOffset;
+        }
+        secondaryFrames.push(decoded);
+      },
+    });
+    await flushMicrotasks();
+
+    expect(secondaryState.appliedOffset).toBe(11);
+    expect(secondaryFrames.some((f) => f.isPrimaryViewer)).toBe(false);
+    expect(secondaryFrames.some((f) => f.isStartupProbe)).toBe(false);
+
+    // Primary answered DA1 before disconnecting without answering DSR or sending ackInitialAttach
+    expect(manager.write(created.sessionId, "\x1b[?62;22c", "startup:da1:0")).toEqual({
+      ok: true,
+      error: null,
+    });
+    expect(proc.writes).toEqual(["\x1b[?62;22c"]);
+
+    // Primary disconnects while !initialAttachCompleted -> secondary is promoted with STREAM_FLAG_STARTUP_PROBE!
+    primaryCtrl.abort();
+    await expect(primaryDone).resolves.toBeUndefined();
+    await flushMicrotasks();
+
+    const probeFrame = secondaryFrames[secondaryFrames.length - 1];
+    expect(probeFrame.isPrimaryViewer).toBe(true);
+    expect(probeFrame.isInitial).toBe(true);
+    expect(probeFrame.isStartupProbe).toBe(true);
+    expect(probeFrame.isSessionAlive).toBe(true);
+    expect(probeFrame.offset).toBe(11);
+    // Reconciler MUST NOT advance appliedOffset on startup probe frames
+    expect(secondaryState.appliedOffset).toBe(11);
+    expect(textDecoder.decode(probeFrame.payload)).toBe("boot\x1b[c\x1b[5n");
+
+    // Extract startup queries from probe payload and send through idempotent write():
+    // DA1 is deduplicated (already accepted from original primary), DSR is delivered once!
+    const extracted = extractStartupQueryReplies(probeFrame.payload);
+    expect(extracted.map((r) => r.replyId)).toEqual(["startup:da1:0", "startup:dsr:0"]);
+    for (const item of extracted) {
+      expect(manager.write(created.sessionId, item.reply, item.replyId)).toEqual({
+        ok: true,
+        error: null,
+      });
+    }
+    expect(proc.writes).toEqual(["\x1b[?62;22c", "\x1b[0n"]);
+
+    // Promoted secondary's streamGeneration is authorized to complete initial attach!
+    expect(
+      manager.ackInitialAttach(created.sessionId, probeFrame.streamGeneration, 11),
+    ).toBe(true);
+
+    // Subsequent promotion AFTER initialAttachCompleted === true emits normal 0-byte promotion frame
+    const tertiaryFrames: DecodedStreamFrame[] = [];
+    const tertiaryCtrl = new AbortController();
+    const tertiaryDone = manager.subscribeOutput(created.sessionId, {
+      fromOffset: 11,
+      mode: "continue",
+      signal: tertiaryCtrl.signal,
+      push: async (raw) => {
+        tertiaryFrames.push(decodeStreamFrame(raw)!);
+      },
+    });
+    await flushMicrotasks();
+
+    secondaryCtrl.abort();
+    await expect(secondaryDone).resolves.toBeUndefined();
+    await flushMicrotasks();
+
+    const normalPromotion = tertiaryFrames[tertiaryFrames.length - 1];
+    expect(normalPromotion.isPrimaryViewer).toBe(true);
+    expect(normalPromotion.isStartupProbe).toBe(false);
+    expect(normalPromotion.isInitial).toBe(false);
+    expect(normalPromotion.payload.byteLength).toBe(0);
+    expect(normalPromotion.offset).toBe(11);
+
+    tertiaryCtrl.abort();
+    await expect(tertiaryDone).resolves.toBeUndefined();
+    await manager.disposeAll();
+  });
+
+  it("verifies live session, active output+status viewerIds, and initial ack in confirmHandover (R8-M2)", async () => {
+    const harness = createMockPtyHarness({ autoExitOnKill: true });
+    const manager = new SessionManager({
+      spawner: harness.spawner,
+      detachedSessionTtlMs: Number.POSITIVE_INFINITY,
+      exitedSessionTtlMs: 60_000,
+    });
+
+    expect(
+      manager.confirmHandover({
+        sessionId: "missing",
+        outputViewerId: "out-1",
+        statusViewerId: "st-1",
+      }),
+    ).toEqual({ ok: false, confirmed: false, reason: "Session not found" });
+
+    const created = await manager.createSession({
+      workspaceId: "ws-r8-m2",
+      cwd: "/tmp",
+      shell: "/bin/sh",
+      cols: 80,
+      rows: 24,
+    });
+
+    const outFrames: DecodedStreamFrame[] = [];
+    const outCtrl = new AbortController();
+    const outDone = manager.subscribeOutput(created.sessionId, {
+      fromOffset: 0,
+      mode: "initial",
+      viewerId: "out-1",
+      signal: outCtrl.signal,
+      push: async (raw) => {
+        outFrames.push(decodeStreamFrame(raw)!);
+      },
+    });
+
+    const statusCtrl = new AbortController();
+    const statusDone = manager.subscribeStatus(created.sessionId, {
+      viewerId: "st-1",
+      signal: statusCtrl.signal,
+      push: async () => {},
+    });
+    await flushMicrotasks();
+
+    // Missing/mismatched viewerIds rejected
+    expect(
+      manager.confirmHandover({
+        sessionId: created.sessionId,
+        outputViewerId: "wrong-out",
+        statusViewerId: "st-1",
+      }),
+    ).toEqual({ ok: true, confirmed: false, reason: "Output subscriber not active" });
+    expect(
+      manager.confirmHandover({
+        sessionId: created.sessionId,
+        outputViewerId: "out-1",
+        statusViewerId: "wrong-st",
+      }),
+    ).toEqual({ ok: true, confirmed: false, reason: "Status subscriber not active" });
+
+    // Unacknowledged initial attach rejected when requireInitialAck !== false, allowed when false
+    expect(
+      manager.confirmHandover({
+        sessionId: created.sessionId,
+        outputViewerId: "out-1",
+        statusViewerId: "st-1",
+        requireInitialAck: true,
+      }),
+    ).toEqual({ ok: true, confirmed: false, reason: "Initial attach not acknowledged" });
+    expect(
+      manager.confirmHandover({
+        sessionId: created.sessionId,
+        outputViewerId: "out-1",
+        statusViewerId: "st-1",
+        requireInitialAck: false,
+      }),
+    ).toEqual({ ok: true, confirmed: true, reason: null });
+
+    // Once primary initial attach is acknowledged -> confirmed: true!
+    const boundary = outFrames.find((f) => f.isReplayEnd)!;
+    expect(manager.ackInitialAttach(created.sessionId, boundary.streamGeneration, 0)).toBe(true);
+    expect(
+      manager.confirmHandover({
+        sessionId: created.sessionId,
+        outputViewerId: "out-1",
+        statusViewerId: "st-1",
+        requireInitialAck: true,
+      }),
+    ).toEqual({ ok: true, confirmed: true, reason: null });
+
+    // Detaching status subscriber immediately invalidates confirmation
+    statusCtrl.abort();
+    await expect(statusDone).resolves.toBeUndefined();
+    expect(
+      manager.confirmHandover({
+        sessionId: created.sessionId,
+        outputViewerId: "out-1",
+        statusViewerId: "st-1",
+      }),
+    ).toEqual({ ok: true, confirmed: false, reason: "Status subscriber not active" });
+
+    // Re-attach status then exit session -> confirmed: false ("Session exited")
+    const statusCtrl2 = new AbortController();
+    const statusDone2 = manager.subscribeStatus(created.sessionId, {
+      viewerId: "st-2",
+      signal: statusCtrl2.signal,
+      push: async () => {},
+    });
+    await flushMicrotasks();
+    harness.spawned[0].emitExit(0);
+    await expect(statusDone2).resolves.toBeUndefined();
+    expect(
+      manager.confirmHandover({
+        sessionId: created.sessionId,
+        outputViewerId: "out-1",
+        statusViewerId: "st-2",
+      }),
+    ).toEqual({ ok: true, confirmed: false, reason: "Session exited" });
+
+    outCtrl.abort();
+    await expect(outDone).resolves.toBeUndefined();
+    await manager.disposeAll();
+  });
+
+  it("preserves prior cols/rows when PTY resize fails and succeeds on retry (R8-M4)", async () => {
+    const harness = createMockPtyHarness({ autoExitOnKill: true });
+    const manager = new SessionManager({
+      spawner: harness.spawner,
+      detachedSessionTtlMs: Number.POSITIVE_INFINITY,
+    });
+
+    const created = await manager.createSession({
+      workspaceId: "ws-r8-m4",
+      cwd: "/tmp",
+      shell: "/bin/sh",
+      cols: 80,
+      rows: 24,
+    });
+    const proc = harness.spawned[0];
+
+    // Simulated backend resize failure MUST NOT mutate stored cols/rows
+    proc.nextResizeResult = { ok: false, error: "PTY control stream closed" };
+    expect(manager.resize(created.sessionId, 132, 43)).toEqual({
+      ok: false,
+      error: "PTY control stream closed",
+    });
+    expect(manager.getSession(created.sessionId).cols).toBe(80);
+    expect(manager.getSession(created.sessionId).rows).toBe(24);
+    expect(proc.resizes).toEqual([]);
+
+    // Retry succeeds and updates cols/rows
+    expect(manager.resize(created.sessionId, 132, 43)).toEqual({ ok: true, error: null });
+    expect(manager.getSession(created.sessionId).cols).toBe(132);
+    expect(manager.getSession(created.sessionId).rows).toBe(43);
+    expect(proc.resizes).toEqual([{ cols: 132, rows: 43 }]);
+
+    // Exited session rejects resize cleanly
+    proc.emitExit(0);
+    expect(manager.resize(created.sessionId, 100, 30)).toEqual({
+      ok: false,
+      error: "Session exited",
+    });
+
+    await manager.disposeAll();
+  });
 });
 
 describe("FontDiscoveryService", () => {
@@ -2621,22 +2991,50 @@ describe("FontDiscoveryService", () => {
   );
 
   it.skipIf(process.platform === "win32")(
-    "supervises POSIX helper process groups through SIGTERM -> SIGKILL escalation even when leader exits before a SIGTERM-ignoring grandchild (R6-L1)",
+    "reaps surviving SIGTERM-ignoring descendants on normal leader exit before releasing the helper slot (R6-L1 / R8-M5)",
     async () => {
+      const customPath = path.join(outsideDir, "R8M5NormalExit.ttf");
+      await fs.writeFile(customPath, makeFakeFontBytes("ttf", "r8-m5-normal-exit"));
+
       const pidFile = path.join(tmpRoot, "grandchild.pid");
       const launcherPath = path.join(tmpRoot, "orphan-grandchild-helper.sh");
       const escapedPidFile = pidFile.replace(/'/g, "'\\''");
+      const escapedTmpPidFile = `${pidFile}.tmp`.replace(/'/g, "'\\''");
       const launcherScript = [
         "#!/bin/sh",
-        "trap '' TERM",
-        "sleep 30 </dev/null >/dev/null 2>&1 &",
-        `printf '%s\\n' "$!" > '${escapedPidFile}'`,
-        'printf \'{"scannedEntries":0,"files":[]}\'',
+        `if [ ! -f '${escapedPidFile}' ]; then`,
+        "  trap '' TERM",
+        "  sleep 30 </dev/null >/dev/null 2>&1 &",
+        `  printf '%s\\n' "$!" > '${escapedTmpPidFile}'`,
+        `  mv '${escapedTmpPidFile}' '${escapedPidFile}'`,
+        '  printf \'{"scannedEntries":0,"files":[]}\'',
+        "  exit 0",
+        "fi",
+        'printf \'{"ok":false}\'',
         "exit 0",
         "",
       ].join("\n");
       await fs.writeFile(launcherPath, launcherScript, { mode: 0o755 });
       await fs.chmod(launcherPath, 0o755);
+
+      const waitForCondition = async (
+        predicate: () => Promise<boolean> | boolean,
+        timeoutMs = 5000,
+      ): Promise<void> => {
+        const deadline = Date.now() + timeoutMs;
+        while (!(await predicate())) {
+          if (Date.now() > deadline) {
+            throw new Error("Timed out waiting for R8-M5 normal-exit condition");
+          }
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+      };
+
+      const obs = {
+        grandchildPid: -1,
+        helper2Started: false,
+        grandchildCodeAtH2Start: null as string | null,
+      };
 
       const service = new FontDiscoveryService({
         fontDirs: [fontsDir],
@@ -2644,44 +3042,66 @@ describe("FontDiscoveryService", () => {
         scanCacheTtlMs: 0,
         usePosixDirFdHelper: true,
         pythonBinary: launcherPath,
+        maxConcurrentHelpers: 1,
+        helperCleanupGraceMs: 250,
+        helperCleanupTimeoutMs: 1500,
+        onBeforeHelperSpawn: (kind) => {
+          if (kind === "inspect") {
+            obs.helper2Started = true;
+            if (obs.grandchildPid > 0) {
+              try {
+                process.kill(obs.grandchildPid, 0);
+                obs.grandchildCodeAtH2Start = null;
+              } catch (err) {
+                obs.grandchildCodeAtH2Start = (err as NodeJS.ErrnoException).code ?? "UNKNOWN";
+              }
+            }
+          }
+        },
       });
 
-      let grandchildPid = -1;
       try {
-        // Leader prints valid JSON and exits immediately while leaving a SIGTERM-ignoring grandchild in -pgid!
-        const discovered = await service.discoverFonts();
+        // Leader prints valid JSON and exits 0 immediately while leaving a SIGTERM-ignoring grandchild!
+        const scanPromise = service.discoverFonts();
+
+        await waitForCondition(async () => {
+          try {
+            const rawPid = (await fs.readFile(pidFile, "utf8")).trim();
+            const parsed = Number.parseInt(rawPid, 10);
+            if (Number.isInteger(parsed) && parsed > 0) {
+              obs.grandchildPid = parsed;
+              return true;
+            }
+            return false;
+          } catch {
+            return false;
+          }
+        });
+
+        // Queue Helper 2 while Helper 1's slot is still held reaping the surviving grandchild!
+        const inspectPromise = service.validateCustomFontPath(customPath);
+        const [discovered, inspectRes] = await Promise.all([scanPromise, inspectPromise]);
+
         expect(discovered).toEqual([]);
-
-        const rawPid = (await fs.readFile(pidFile, "utf8")).trim();
-        grandchildPid = Number.parseInt(rawPid, 10);
-        expect(Number.isInteger(grandchildPid) && grandchildPid > 0).toBe(true);
-
-        // Leader exited, yet activeHelperGroups still tracks pgid because the grandchild survived
-        expect(service.activeHelperCount).toBe(0);
-        expect(service.activeHelperGroupCount).toBe(1);
-
-        // Verify the grandchild is alive and genuinely ignores SIGTERM
-        expect(() => process.kill(grandchildPid, 0)).not.toThrow();
-        process.kill(grandchildPid, "SIGTERM");
-        await new Promise((resolve) => setTimeout(resolve, 40));
-        expect(() => process.kill(grandchildPid, 0)).not.toThrow();
-
-        // dispose() MUST escalate SIGTERM -> SIGKILL against -pgid and confirm ESRCH
-        await service.dispose(2000);
+        expect(inspectRes).toBeNull();
+        expect(obs.helper2Started).toBe(true);
+        // R8-M5: Grandchild MUST be confirmed dead (ESRCH post-SIGKILL) BEFORE Helper 2 acquired the slot!
+        expect(obs.grandchildCodeAtH2Start).toBe("ESRCH");
         expect(service.activeHelperCount).toBe(0);
         expect(service.activeHelperGroupCount).toBe(0);
+        expect(service.activeHelperSlotCount).toBe(0);
 
         let errCode: string | undefined;
         try {
-          process.kill(grandchildPid, 0);
+          process.kill(obs.grandchildPid, 0);
         } catch (err) {
           errCode = (err as NodeJS.ErrnoException).code;
         }
         expect(errCode).toBe("ESRCH");
       } finally {
-        if (grandchildPid > 0) {
+        if (obs.grandchildPid > 0) {
           try {
-            process.kill(grandchildPid, "SIGKILL");
+            process.kill(obs.grandchildPid, "SIGKILL");
           } catch {
             // Already reaped
           }
@@ -2838,13 +3258,32 @@ describe("FontDiscoveryService", () => {
         await service.dispose(1000);
       }
 
-      // Part B: When cleanup deadline expires (terminated === false), slot stays permanently held
-      // and queued/subsequent helper work rejects once stuckHelperSlots >= maxConcurrentHelpers!
+      // Part B: When inline cleanup deadline expires (terminated === false), pgid & slot are
+      // quarantined (rejecting queued/new work while stuck), AND the bounded quarantine watcher
+      // kills & reclaims the slot automatically once ESRCH confirms the group is dead (R7-M4 / R8-M5)!
+      const stuckMarkerFile = path.join(tmpRoot, "r8-m5-stuck-ran.flag");
+      const escapedStuckMarker = stuckMarkerFile.replace(/'/g, "'\\''");
       const stuckHelperPath = path.join(tmpRoot, "r7-m4-stuck.sh");
-      await fs.writeFile(stuckHelperPath, "#!/bin/sh\nsleep 30\n", { mode: 0o755 });
+      await fs.writeFile(
+        stuckHelperPath,
+        [
+          "#!/bin/sh",
+          `if [ ! -f '${escapedStuckMarker}' ]; then`,
+          `  printf '1' > '${escapedStuckMarker}'`,
+          "  trap '' TERM",
+          "  sleep 30",
+          "  exit 0",
+          "fi",
+          'printf \'{"scannedEntries":0,"files":[]}\'',
+          "exit 0",
+          "",
+        ].join("\n"),
+        { mode: 0o755 },
+      );
       await fs.chmod(stuckHelperPath, 0o755);
 
       const stuckSpawnKinds: FontHelperOperationKind[] = [];
+      const quarantineObs = { pgid: -1 };
       const stuckService = new FontDiscoveryService({
         fontDirs: [fontsDir],
         homeDir,
@@ -2853,17 +3292,14 @@ describe("FontDiscoveryService", () => {
         pythonBinary: stuckHelperPath,
         maxConcurrentHelpers: 1,
         helperTimeoutMs: 250,
+        quarantinePollIntervalMs: 80,
         onBeforeHelperSpawn: (kind) => {
           stuckSpawnKinds.push(kind);
         },
         terminateHelperGroupOverride: async (pgid) => {
-          // Reap the real temp process so CI has zero leaked processes, while returning false
-          // to simulate a stuck process group that survived past the cleanup deadline.
-          try {
-            process.kill(-pgid, "SIGKILL");
-          } catch {
-            // Ignore
-          }
+          quarantineObs.pgid = pgid;
+          // Leave the real SIGTERM-ignoring process group alive past the inline cleanup
+          // deadline so the R8-M5 quarantine watcher genuinely SIGKILLs and reclaims it!
           await new Promise((resolve) => setTimeout(resolve, 20));
           return false;
         },
@@ -2889,12 +3325,42 @@ describe("FontDiscoveryService", () => {
         expect(out2.message).toMatch(/helper slots are exhausted/i);
         expect(stuckSpawnKinds).toEqual(["scan"]);
         expect(stuckService.stuckHelperSlotCount).toBe(1);
+        expect(stuckService.quarantinedHelperGroupCount).toBe(1);
+        expect(stuckService.hasActiveQuarantineWatcher).toBe(true);
         expect(stuckService.activeHelperSlotCount).toBe(1);
         expect(stuckService.queuedHelperSlotCount).toBe(0);
 
+        // Immediately while still quarantined, new work rejects cleanly
         await expect(stuckService.discoverFonts()).rejects.toThrow(/helper slots are exhausted/i);
         expect(stuckSpawnKinds).toEqual(["scan"]);
+
+        // R8-M5: Bounded quarantine watcher sends SIGKILL to -pgid, detects ESRCH, reclaims
+        // the slot, and stops its interval automatically!
+        await waitForCondition(
+          () =>
+            stuckService.quarantinedHelperGroupCount === 0 &&
+            stuckService.stuckHelperSlotCount === 0 &&
+            stuckService.activeHelperSlotCount === 0 &&
+            !stuckService.hasActiveQuarantineWatcher,
+          3000,
+        );
+
+        expect(quarantineObs.pgid).toBeGreaterThan(0);
+        expect(probePidCode(-quarantineObs.pgid)).toBe("ESRCH");
+
+        // Capacity is restored: subsequent helper work now runs cleanly!
+        expect(await stuckService.discoverFonts()).toEqual([]);
+        expect(stuckSpawnKinds).toEqual(["scan", "scan"]);
+        expect(stuckService.activeHelperSlotCount).toBe(0);
+        expect(stuckService.hasActiveQuarantineWatcher).toBe(false);
       } finally {
+        if (quarantineObs.pgid > 0) {
+          try {
+            process.kill(-quarantineObs.pgid, "SIGKILL");
+          } catch {
+            // Already dead
+          }
+        }
         await stuckService.dispose(1000);
       }
     },
@@ -3408,6 +3874,7 @@ describe("pty-adapter", () => {
         expect(output).toContain("ghostty-isolated-ok");
         expect(output).not.toContain("HIJACK");
         expect(proc.write("after-exit")).toEqual({ ok: false, error: "Session closed" });
+        expect(proc.resize(100, 32)).toEqual({ ok: false, error: "Session closed" });
 
         // Nonexistent cwd fails O_CLOEXEC handshake cleanly via waitReady()
         const badCwdProc = spawnPythonPty({
@@ -3654,7 +4121,7 @@ describe("index.server.ts contribute()", () => {
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
-  it("registers all 12 handlers, reads customFontPath strictly from host settings (M3), and validates tmuxAttachTarget (M8)", async () => {
+  it("registers all 13 handlers, reads customFontPath strictly from host settings (M3), and validates tmuxAttachTarget (M8)", async () => {
     const customFont = path.join(tmpDir, "HostOnlyMono.ttf");
     const fontBytes = makeFakeFontBytes("ttf", "host-only-font-data");
     await fs.writeFile(customFont, fontBytes);
@@ -3678,6 +4145,7 @@ describe("index.server.ts contribute()", () => {
           resizeSessionRpc.name,
           closeSessionRpc.name,
           ackInitialAttachRpc.name,
+          confirmHandoverRpc.name,
           listFontsRpc.name,
           readFontFileRpc.name,
           listTmuxSessionsRpc.name,
@@ -3696,6 +4164,18 @@ describe("index.server.ts contribute()", () => {
           { paseo },
         ),
       ).toEqual({ ok: false });
+      const confirmHandoverHandler = mock.rpcHandlers.get(confirmHandoverRpc.name)!;
+      expect(
+        await confirmHandoverHandler(
+          {
+            sessionId: "nonexistent",
+            outputViewerId: "out-1",
+            statusViewerId: "st-1",
+            requireInitialAck: true,
+          },
+          { paseo },
+        ),
+      ).toEqual({ ok: false, confirmed: false, reason: "Session not found" });
       const listFontsHandler = mock.rpcHandlers.get(listFontsRpc.name)!;
       const readFontHandler = mock.rpcHandlers.get(readFontFileRpc.name)!;
 
@@ -3870,7 +4350,7 @@ describe("index.server.ts contribute()", () => {
             { sessionId: sDirect.sessionId, cols: 100, rows: 30 },
             { paseo },
           ),
-        ).toEqual({ ok: true });
+        ).toEqual({ ok: true, error: null });
 
         const info = (await getHandler({ sessionId: sDirect.sessionId }, { paseo })) as {
           exists: boolean;

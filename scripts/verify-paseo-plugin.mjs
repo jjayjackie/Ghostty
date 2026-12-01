@@ -23,6 +23,7 @@ const STREAM_FLAG_SESSION_ALIVE = 16;
 const STREAM_FLAG_SESSION_EXITED = 32;
 const STREAM_FLAG_PRIMARY_VIEWER = 64;
 const STREAM_FLAG_INITIAL = 128;
+const STREAM_FLAG_STARTUP_PROBE = 256;
 
 const EXPECTED_RPC_METHODS = [
   "ghostty.session.create",
@@ -32,6 +33,7 @@ const EXPECTED_RPC_METHODS = [
   "ghostty.session.resize",
   "ghostty.session.close",
   "ghostty.session.ack-initial",
+  "ghostty.session.confirm-handover",
   "ghostty.fonts.list",
   "ghostty.fonts.read",
   "ghostty.tmux.list",
@@ -224,6 +226,7 @@ function decodeStreamFrame(bytes) {
     isSessionExited: (flags & STREAM_FLAG_SESSION_EXITED) !== 0,
     isPrimaryViewer: (flags & STREAM_FLAG_PRIMARY_VIEWER) !== 0,
     isInitial: (flags & STREAM_FLAG_INITIAL) !== 0,
+    isStartupProbe: (flags & STREAM_FLAG_STARTUP_PROBE) !== 0,
     offset,
     streamGeneration,
     payload: payloadLength > 0 ? bytes.slice(STREAM_FRAME_HEADER_BYTES) : new Uint8Array(0),
@@ -241,6 +244,21 @@ function reconcileStreamFrame(appliedOffset, frame) {
 
   if (frameStart > safeApplied) {
     return { kind: "gap", expectedOffset: safeApplied, actualOffset: frameStart };
+  }
+  if (frame.isStartupProbe) {
+    return {
+      kind: "apply",
+      bytes: frame.payload,
+      nextOffset: safeApplied,
+      isReplay: frame.isReplay,
+      isReplayEnd: frame.isReplayEnd,
+      isCatchup: frame.isCatchup,
+      isSessionAlive: frame.isSessionAlive,
+      isSessionExited: frame.isSessionExited,
+      isPrimaryViewer: frame.isPrimaryViewer,
+      isInitial: frame.isInitial,
+      isStartupProbe: true,
+    };
   }
   if (frameLength === 0) {
     const hasControlSignal =
@@ -260,6 +278,7 @@ function reconcileStreamFrame(appliedOffset, frame) {
         isSessionExited: frame.isSessionExited,
         isPrimaryViewer: frame.isPrimaryViewer,
         isInitial: frame.isInitial,
+        isStartupProbe: false,
       };
     }
     return { kind: "duplicate" };
@@ -277,6 +296,7 @@ function reconcileStreamFrame(appliedOffset, frame) {
         isSessionExited: frame.isSessionExited,
         isPrimaryViewer: frame.isPrimaryViewer,
         isInitial: frame.isInitial,
+        isStartupProbe: false,
       };
     }
     return { kind: "duplicate" };
@@ -293,6 +313,7 @@ function reconcileStreamFrame(appliedOffset, frame) {
       isSessionExited: frame.isSessionExited,
       isPrimaryViewer: frame.isPrimaryViewer,
       isInitial: frame.isInitial,
+      isStartupProbe: false,
     };
   }
   return {
@@ -306,6 +327,7 @@ function reconcileStreamFrame(appliedOffset, frame) {
     isSessionExited: frame.isSessionExited,
     isPrimaryViewer: frame.isPrimaryViewer,
     isInitial: frame.isInitial,
+    isStartupProbe: false,
   };
 }
 
@@ -777,6 +799,7 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
     const decoder1 = new TextDecoder("utf-8", { fatal: false });
     let resolveAsciiMarker;
     let resolveUtf8Marker;
+    let resolveDedupSentinel;
     let rejectSub1;
     const asciiMarkerPromise = new Promise((resolve, reject) => {
       resolveAsciiMarker = resolve;
@@ -784,6 +807,14 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
     });
     const utf8MarkerPromise = new Promise((resolve, reject) => {
       resolveUtf8Marker = resolve;
+      const prevReject = rejectSub1;
+      rejectSub1 = (err) => {
+        prevReject(err);
+        reject(err);
+      };
+    });
+    const dedupSentinelPromise = new Promise((resolve, reject) => {
+      resolveDedupSentinel = resolve;
       const prevReject = rejectSub1;
       rejectSub1 = (err) => {
         prevReject(err);
@@ -833,6 +864,7 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
                 decodedText += decoder1.decode(reconciled.bytes, { stream: true });
                 if (decodedText.includes("paseo-worker-ipc-ok")) resolveAsciiMarker();
                 if (decodedText.includes("中文🚀-utf8-ok")) resolveUtf8Marker();
+                if (decodedText.includes("reply-dedup-after")) resolveDedupSentinel();
               }
             }
           } catch (err) {
@@ -863,6 +895,50 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
     }
     await withTimeout(utf8MarkerPromise, RUNTIME_SMOKE_TIMEOUT_MS, 'worker IPC marker "中文🚀-utf8-ok"');
 
+    // 1a-r8 (R8-H1 + R8-M4): Verify duplicate replyId write dedup & structured resize result.
+    const dedupWrite1 = await invokeRpc("ghostty.session.write", {
+      sessionId: created.sessionId,
+      data: "printf '%s-%s\\n' reply-dedup once\n",
+      replyId: "startup:smoke-dedup:0",
+    });
+    const dedupWrite2 = await invokeRpc("ghostty.session.write", {
+      sessionId: created.sessionId,
+      data: "printf '%s-%s\\n' reply-dedup DUPLICATE\n",
+      replyId: "startup:smoke-dedup:0",
+    });
+    const dedupSentinelWrite = await invokeRpc("ghostty.session.write", {
+      sessionId: created.sessionId,
+      data: "printf '%s-%s\\n' reply-dedup after\n",
+    });
+    if (!dedupWrite1?.ok || !dedupWrite2?.ok || !dedupSentinelWrite?.ok) {
+      throw new Error(
+        `Worker replyId dedup writes failed: w1=${JSON.stringify(dedupWrite1)}, w2=${JSON.stringify(dedupWrite2)}, sentinel=${JSON.stringify(dedupSentinelWrite)}`,
+      );
+    }
+    await withTimeout(dedupSentinelPromise, RUNTIME_SMOKE_TIMEOUT_MS, 'worker IPC dedup sentinel "reply-dedup-after"');
+    if (!decodedText.includes("reply-dedup-once") || decodedText.includes("reply-dedup-DUPLICATE")) {
+      throw new Error(
+        `Worker replyId deduplication failed (hasOnce=${decodedText.includes("reply-dedup-once")}, hasDup=${decodedText.includes("reply-dedup-DUPLICATE")})`,
+      );
+    }
+
+    const resizeOk = await invokeRpc("ghostty.session.resize", {
+      sessionId: created.sessionId,
+      cols: 100,
+      rows: 30,
+    });
+    if (resizeOk?.ok !== true || resizeOk?.error !== null) {
+      throw new Error(`Expected ghostty.session.resize to return { ok: true, error: null }, got ${JSON.stringify(resizeOk)}`);
+    }
+    const resizeMissing = await invokeRpc("ghostty.session.resize", {
+      sessionId: "nonexistent-session-id",
+      cols: 100,
+      rows: 30,
+    });
+    if (resizeMissing?.ok !== false || typeof resizeMissing?.error !== "string" || resizeMissing.error.length === 0) {
+      throw new Error(`Expected ghostty.session.resize on missing session to return { ok: false, error: <string> }, got ${JSON.stringify(resizeMissing)}`);
+    }
+
     if (
       !sub1Boundary ||
       !sub1Boundary.isInitial ||
@@ -888,6 +964,7 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
     let sawPrimaryBeforeUnsub = false;
     let unsubscribedPrimary = false;
     let secondaryPromoted = false;
+    let secondaryPromotedWithStartupProbe = false;
     let resolveSecondaryBoundary;
     let rejectSecondaryBoundary;
     const secondaryBoundaryPromise = new Promise((resolve, reject) => {
@@ -934,6 +1011,9 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
               }
               if (unsubscribedPrimary && reconciled.isPrimaryViewer) {
                 secondaryPromoted = true;
+                if (reconciled.isStartupProbe && reconciled.isInitial) {
+                  secondaryPromotedWithStartupProbe = true;
+                }
                 resolveSecondaryPromoted();
               }
             }
@@ -970,13 +1050,16 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
     const preReconnectOffset = appliedOffset;
     sub1.unsubscribe();
     await withTimeout(secondaryPromotedPromise, RUNTIME_SMOKE_TIMEOUT_MS, "worker IPC secondary viewer primary promotion");
-    if (!secondaryPromoted) {
-      throw new Error("Worker secondary viewer did not receive STREAM_FLAG_PRIMARY_VIEWER promotion");
+    if (!secondaryPromoted || !secondaryPromotedWithStartupProbe || secondaryOffset !== secondaryStartOffset) {
+      throw new Error(
+        `Worker secondary viewer unacked promotion mismatch (promoted=${secondaryPromoted}, startupProbe=${secondaryPromotedWithStartupProbe}, offset=${secondaryOffset}/${secondaryStartOffset})`,
+      );
     }
     subSecondary.unsubscribe();
 
-    // 2a-pre (R7-M1): Before calling ghostty.session.ack-initial, a retry with mode: "initial"
-    //                 MUST still receive STREAM_FLAG_INITIAL (post-IPC-send pre-ack disconnect safety!).
+    // 2a-pre (R7-M1 + R8-M2): Before calling ghostty.session.ack-initial, a retry with mode: "initial"
+    //                         MUST still receive STREAM_FLAG_INITIAL, and confirm-handover MUST reject
+    //                         when a viewerId is missing or initial attach is still unacked.
     let preAckOffset = preReconnectOffset;
     let preAckDroppedOverlapBytes = 0;
     let sawPreAckInitialFlag = false;
@@ -991,9 +1074,19 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
       rejectPreAckDone = reject;
     });
 
+    const preAckOutViewerId = "worker-out-viewer-1";
+    const preAckStatusViewerId = "worker-status-viewer-1";
+    const subPreAckStatus = await openSubscription(
+      "ghostty.session.status",
+      { sessionId: created.sessionId, viewerId: preAckStatusViewerId },
+      {
+        onEvent() {},
+        onClosed() {},
+      },
+    );
     const subPreAck = await openSubscription(
       "ghostty.session.output",
-      { sessionId: created.sessionId, fromOffset: 0, mode: "initial" },
+      { sessionId: created.sessionId, fromOffset: 0, mode: "initial", viewerId: preAckOutViewerId },
       {
         onEvent(event) {
           try {
@@ -1050,12 +1143,47 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
       preAckBoundaryStreamGen < 1
     ) {
       subPreAck.unsubscribe();
+      subPreAckStatus.unsubscribe();
       throw new Error(
         `Worker pre-ack initial retry failed (dropped=${preAckDroppedOverlapBytes}/${preReconnectOffset}, isInitial=${sawPreAckInitialFlag}, isReplay=${sawPreAckReplayFlag}, gen=${preAckBoundaryStreamGen}, boundary=${JSON.stringify(preAckBoundary)})`,
       );
     }
 
-    // Reject bogus generation ack, then send valid client-confirmed ack-initial before unsubscribing.
+    // R8-M2: confirm-handover MUST return confirmed=false when unacked or missing viewerIds.
+    const confirmUnacked = await invokeRpc("ghostty.session.confirm-handover", {
+      sessionId: created.sessionId,
+      outputViewerId: preAckOutViewerId,
+      statusViewerId: preAckStatusViewerId,
+      requireInitialAck: true,
+    });
+    const confirmMissingOut = await invokeRpc("ghostty.session.confirm-handover", {
+      sessionId: created.sessionId,
+      outputViewerId: "missing-out-viewer",
+      statusViewerId: preAckStatusViewerId,
+      requireInitialAck: false,
+    });
+    const confirmMissingStatus = await invokeRpc("ghostty.session.confirm-handover", {
+      sessionId: created.sessionId,
+      outputViewerId: preAckOutViewerId,
+      statusViewerId: "missing-status-viewer",
+      requireInitialAck: false,
+    });
+    if (
+      confirmUnacked?.ok !== true ||
+      confirmUnacked?.confirmed !== false ||
+      confirmMissingOut?.ok !== true ||
+      confirmMissingOut?.confirmed !== false ||
+      confirmMissingStatus?.ok !== true ||
+      confirmMissingStatus?.confirmed !== false
+    ) {
+      subPreAck.unsubscribe();
+      subPreAckStatus.unsubscribe();
+      throw new Error(
+        `Worker confirm-handover pre-ack/missing-viewer checks failed (unacked=${JSON.stringify(confirmUnacked)}, missingOut=${JSON.stringify(confirmMissingOut)}, missingStatus=${JSON.stringify(confirmMissingStatus)})`,
+      );
+    }
+
+    // Reject bogus generation ack, then send valid client-confirmed ack-initial before confirming handover.
     const badAck = await invokeRpc("ghostty.session.ack-initial", {
       sessionId: created.sessionId,
       streamGeneration: preAckBoundaryStreamGen + 9999,
@@ -1063,6 +1191,7 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
     });
     if (badAck?.ok !== false) {
       subPreAck.unsubscribe();
+      subPreAckStatus.unsubscribe();
       throw new Error(`Expected ghostty.session.ack-initial with bogus streamGeneration to return ok=false, got ${JSON.stringify(badAck)}`);
     }
     const validAck = await invokeRpc("ghostty.session.ack-initial", {
@@ -1070,9 +1199,24 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
       streamGeneration: preAckBoundaryStreamGen,
       appliedOffset: preAckBoundaryOffset,
     });
-    subPreAck.unsubscribe();
     if (validAck?.ok !== true) {
+      subPreAck.unsubscribe();
+      subPreAckStatus.unsubscribe();
       throw new Error(`Expected valid ghostty.session.ack-initial to return ok=true, got ${JSON.stringify(validAck)}`);
+    }
+
+    const confirmReady = await invokeRpc("ghostty.session.confirm-handover", {
+      sessionId: created.sessionId,
+      outputViewerId: preAckOutViewerId,
+      statusViewerId: preAckStatusViewerId,
+      requireInitialAck: true,
+    });
+    subPreAck.unsubscribe();
+    subPreAckStatus.unsubscribe();
+    if (confirmReady?.ok !== true || confirmReady?.confirmed !== true || confirmReady?.reason !== null) {
+      throw new Error(
+        `Expected ghostty.session.confirm-handover after ack-initial with active output+status viewerIds to return { ok: true, confirmed: true, reason: null }, got ${JSON.stringify(confirmReady)}`,
+      );
     }
 
     // 2a-post (R7-M1): AFTER ghostty.session.ack-initial, a subsequent mode: "initial" attach
@@ -1629,7 +1773,7 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
     }
 
     pass(
-      `Real Paseo plugin-process.js worker IPC smoke passed (${created.backend}, ${ipcFrames} frames, pre-ack initial retry + ack-initial + post-ack downgrade ok, primary promotion ok, ${droppedOverlapBytes}/${postAckBaseOffset} reconnect bytes deduplicated, split UTF-8 "中文🚀-utf8-ok" STREAM_FLAG_CATCHUP ok, natural & shared-PTY explicit close STREAM_FLAG_SESSION_EXITED + status exit/auto-closed ok, idempotent close ok, exit code 0)`,
+      `Real Paseo plugin-process.js worker IPC smoke passed (${created.backend}, ${ipcFrames} frames, replyId dedup ok, resize ok/error ok, unacked startup-probe promotion ok, pre-ack initial retry + confirm-handover + ack-initial + post-ack downgrade ok, ${droppedOverlapBytes}/${postAckBaseOffset} reconnect bytes deduplicated, split UTF-8 "中文🚀-utf8-ok" STREAM_FLAG_CATCHUP ok, natural & shared-PTY explicit close STREAM_FLAG_SESSION_EXITED + status exit/auto-closed ok, idempotent close ok, exit code 0)`,
     );
   } finally {
     if (child.exitCode === null && child.signalCode === null) {

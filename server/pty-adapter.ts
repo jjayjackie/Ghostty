@@ -24,11 +24,16 @@ export interface PtyWriteResult {
   readonly error: string | null;
 }
 
+export interface PtyResizeResult {
+  readonly ok: boolean;
+  readonly error: string | null;
+}
+
 export interface PtyProcess {
   readonly backend: PtyBackend;
   readonly pid: number;
   write(data: string): PtyWriteResult;
-  resize(cols: number, rows: number): void;
+  resize(cols: number, rows: number): PtyResizeResult;
   kill(signal?: NodeJS.Signals): void;
   onData(cb: (chunk: Uint8Array) => void): () => void;
   onExit(cb: (exitCode: number) => void): () => void;
@@ -1422,14 +1427,20 @@ function spawnWithNodePty(nodePty: NodePtyModule, options: SpawnPtyOptions): Pty
         };
       }
     },
-    resize(nextCols: number, nextRows: number) {
-      if (exited) return;
+    resize(nextCols: number, nextRows: number): PtyResizeResult {
+      if (exited) {
+        return { ok: false, error: "Session closed" };
+      }
       const safeCols = clampDimension(nextCols, 10, 500, cols);
       const safeRows = clampDimension(nextRows, 4, 200, rows);
       try {
         instance.resize(safeCols, safeRows);
-      } catch {
-        // Ignore resize racing with process exit
+        return { ok: true, error: null };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : "Failed to resize PTY",
+        };
       }
     },
     kill(signal?: NodeJS.Signals) {
@@ -1507,6 +1518,8 @@ export function spawnPythonPty(options: SpawnPtyOptions): PtyProcess {
   let pendingInputBytes = 0;
   let inputBroken = false;
   let inputError: string | null = null;
+  let ctrlBroken = false;
+  let ctrlError: string | null = null;
   let closeSent = false;
   let forceCloseSent = false;
   let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1545,7 +1558,13 @@ export function spawnPythonPty(options: SpawnPtyOptions): PtyProcess {
   stdinStream?.on("drain", () => {
     pendingInputBytes = Math.min(pendingInputBytes, stdinStream.writableLength);
   });
-  ctrlStream?.on("error", () => {});
+  ctrlStream?.on("error", (err) => {
+    ctrlBroken = true;
+    ctrlError = err.message || "PTY control stream error";
+  });
+  ctrlStream?.on("close", () => {
+    ctrlBroken = true;
+  });
 
   const dataListeners = new Set<(chunk: Uint8Array) => void>();
   const exitListeners = new Set<(exitCode: number) => void>();
@@ -1612,6 +1631,8 @@ export function spawnPythonPty(options: SpawnPtyOptions): PtyProcess {
     console.error(`[ghostty-terminal][python-pty] spawn error: ${err.message}`);
     inputBroken = true;
     inputError = err.message;
+    ctrlBroken = true;
+    ctrlError = err.message;
     settleReadyError(`Failed to spawn python3 PTY bridge: ${err.message}`);
     emitExit(127);
   });
@@ -1720,16 +1741,28 @@ export function spawnPythonPty(options: SpawnPtyOptions): PtyProcess {
         return { ok: false, error: message };
       }
     },
-    resize(nextCols: number, nextRows: number) {
-      if (exited || !ctrlStream || ctrlStream.destroyed || !ctrlStream.writable) {
-        return;
+    resize(nextCols: number, nextRows: number): PtyResizeResult {
+      if (exited) {
+        return { ok: false, error: "Session closed" };
+      }
+      if (!ctrlStream || ctrlStream.destroyed || !ctrlStream.writable || ctrlBroken) {
+        return { ok: false, error: ctrlError ?? "PTY control stream closed" };
       }
       const safeCols = clampDimension(nextCols, 10, 500, cols);
       const safeRows = clampDimension(nextRows, 4, 200, rows);
       try {
-        ctrlStream.write(`R ${safeCols} ${safeRows}\n`, "ascii");
-      } catch {
-        // Ignore EPIPE racing with exit
+        ctrlStream.write(`R ${safeCols} ${safeRows}\n`, "ascii", (err) => {
+          if (err) {
+            ctrlBroken = true;
+            ctrlError = err.message || "PTY resize write failed";
+          }
+        });
+        return { ok: true, error: null };
+      } catch (err) {
+        ctrlBroken = true;
+        const message = err instanceof Error ? err.message : "PTY resize write failed";
+        ctrlError = message;
+        return { ok: false, error: message };
       }
     },
     kill(signal: NodeJS.Signals = "SIGHUP") {

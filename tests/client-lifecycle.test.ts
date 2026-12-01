@@ -18,6 +18,7 @@ import {
   STREAM_FLAG_REPLAY_END,
   STREAM_FLAG_SESSION_ALIVE,
   STREAM_FLAG_SESSION_EXITED,
+  STREAM_FLAG_STARTUP_PROBE,
 } from "../shared/stream-frame";
 
 interface DomElementLike {
@@ -37,6 +38,8 @@ interface DomDocumentLike {
 interface TestGlobalScope {
   document: DomDocumentLike;
   IS_REACT_ACT_ENVIRONMENT: boolean;
+  dispatchEvent?: (event: unknown) => boolean;
+  Event?: new (type: string) => unknown;
 }
 
 type SubscriptionStatusState =
@@ -73,6 +76,7 @@ interface MockResttyInstance {
   destroyed: boolean;
   clearedCount: number;
   simulateUserInput(text: string): boolean;
+  simulateResize(cols: number, rows: number): boolean;
 }
 
 type MockResttyInitMode = "ready" | "backend_none" | "init_reject";
@@ -224,11 +228,13 @@ const { harness } = vi.hoisted(() => {
             case "ghostty.session.write":
               return { ok: true, error: null };
             case "ghostty.session.resize":
-              return { ok: true };
+              return { ok: true, error: null };
             case "ghostty.session.close":
               return { ok: true };
             case "ghostty.session.ack-initial":
               return { ok: true };
+            case "ghostty.session.confirm-handover":
+              return { ok: true, confirmed: true, reason: null };
             case "ghostty.tmux.list":
               return { available: false, sessions: [] };
             default:
@@ -498,6 +504,10 @@ vi.mock("restty", async (importOriginal) => {
       return this.transport.sendInput(text);
     }
 
+    simulateResize(cols: number, rows: number): boolean {
+      return this.transport.resize(cols, rows);
+    }
+
     updateSize(): void {}
     clearScreen(): void {
       this.screen = "";
@@ -562,6 +572,25 @@ async function flushAsync(ticks = 14): Promise<void> {
       }
     });
   }
+}
+
+async function waitForCondition(
+  predicate: () => boolean,
+  timeoutMs = 2500,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await flushAsync(4);
+    if (predicate()) {
+      return;
+    }
+    await act(async () => {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 15);
+      });
+    });
+  }
+  await flushAsync(4);
 }
 
 function findButton(
@@ -717,6 +746,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       sessionId: "sess-1",
       fromOffset: 0,
       mode: "initial",
+      viewerId: expect.any(String),
     });
 
     await act(async () => {
@@ -875,6 +905,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       sessionId: "sess-2",
       fromOffset: 0,
       mode: "initial",
+      viewerId: expect.any(String),
     });
     expect(getActiveOutputSubs("sess-1").length).toBe(1);
     expect(harness.resttyInstances.length).toBe(2);
@@ -969,6 +1000,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       sessionId: "sess-2",
       fromOffset: 0,
       mode: "initial",
+      viewerId: expect.any(String),
     });
     expect(harness.resttyInstances.length).toBe(2);
     const inst2 = harness.resttyInstances[1];
@@ -1059,11 +1091,16 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       sessionId: "sess-2",
       fromOffset: 0,
       mode: "initial",
+      viewerId: sub2.input.viewerId,
     });
 
     const promotedStatusSub = requireActiveStatusSub("sess-2");
     expect(promotedStatusSub.id).toBe(statusSub2.id);
     expect(statusSub2.unmounted).toBe(false);
+    expect(promotedStatusSub.input).toEqual({
+      sessionId: "sess-2",
+      viewerId: statusSub2.input.viewerId,
+    });
 
     // Subsequent live output on the SAME continuous subscription renders into promoted inst2
     await act(async () => {
@@ -1151,6 +1188,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       sessionId: "sess-1",
       fromOffset: 200,
       mode: "reconstruct",
+      viewerId: expect.any(String),
     });
 
     // Historical DA1 query during nonzero-offset replay MUST suppress auto-reply
@@ -1235,7 +1273,8 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       expect(resub.input).toEqual({
         sessionId: "sess-1",
         fromOffset: nextOffset,
-        mode: "reconstruct",
+        mode: "initial",
+        viewerId: expect.any(String),
       });
     }
 
@@ -1388,6 +1427,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       sessionId: "sess-1",
       fromOffset: 0,
       mode: "initial",
+      viewerId: expect.any(String),
     });
 
     // Startup program emitted DA1 query BEFORE first subscription attached (delivered before REPLAY_END)
@@ -1414,7 +1454,11 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     ).toEqual([
       {
         method: "ghostty.session.write",
-        input: { sessionId: "sess-1", data: "\x1b[?62;1;2;6c" },
+        input: {
+          sessionId: "sess-1",
+          data: "\x1b[?62;1;2;6c",
+          replyId: "startup:da1:0",
+        },
       },
     ]);
 
@@ -1446,6 +1490,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       sessionId: "sess-1",
       fromOffset: 0,
       mode: "reconstruct",
+      viewerId: expect.any(String),
     });
 
     harness.rpcCalls.length = 0;
@@ -1479,6 +1524,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       sessionId: "sess-existing",
       fromOffset: 0,
       mode: "reconstruct",
+      viewerId: expect.any(String),
     });
 
     // Attach as a NON-PRIMARY (secondary) viewer (no STREAM_FLAG_PRIMARY_VIEWER)
@@ -1737,6 +1783,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       sessionId: "sess-2",
       fromOffset: 0,
       mode: "initial",
+      viewerId: expect.any(String),
     });
 
     // Now reject the staging output subscription with an error AFTER staging renderer is ready
@@ -1908,6 +1955,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       sessionId: "sess-1",
       fromOffset: 0,
       mode: "initial",
+      viewerId: expect.any(String),
     });
 
     // Case 1: Initial subscription errors BEFORE frame 0 (appliedOffset === 0, before REPLAY_END)
@@ -1925,6 +1973,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       sessionId: "sess-1",
       fromOffset: 0,
       mode: "initial",
+      viewerId: expect.any(String),
     });
 
     // Case 2: Partial startup output delivered (offset 0..6, NO REPLAY_END yet), then clean disconnect
@@ -1955,6 +2004,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       sessionId: "sess-1",
       fromOffset: 6,
       mode: "initial",
+      viewerId: expect.any(String),
     });
 
     // Remaining unseen startup bytes carry a DA1 query -> primary viewer answers immediately
@@ -1984,7 +2034,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
         ),
       );
     });
-    await flushAsync(4);
+    await flushAsync(8);
 
     expect(inst1.screen).toBe("boot: probe\x1b[c");
     expect(
@@ -1992,7 +2042,11 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     ).toEqual([
       {
         method: "ghostty.session.write",
-        input: { sessionId: "sess-1", data: "\x1b[?62;1;2;6c" },
+        input: {
+          sessionId: "sess-1",
+          data: "\x1b[?62;1;2;6c",
+          replyId: "startup:da1:0",
+        },
       },
     ]);
 
@@ -2008,6 +2062,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       sessionId: "sess-1",
       fromOffset: 14,
       mode: "continue",
+      viewerId: expect.any(String),
     });
   });
 
@@ -2060,6 +2115,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       sessionId: "sess-1",
       fromOffset: 2000,
       mode: "continue",
+      viewerId: expect.any(String),
     });
     expect(inst1.clearedCount).toBe(0);
     expect(inst1.screen).toBe(screenBeforeReconnect);
@@ -2108,7 +2164,11 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     ).toEqual([
       {
         method: "ghostty.session.write",
-        input: { sessionId: "sess-1", data: "\x1b[?62;1;2;6c" },
+        input: {
+          sessionId: "sess-1",
+          data: "\x1b[?62;1;2;6c",
+          replyId: "startup:da1:0",
+        },
       },
     ]);
     expect(
@@ -2133,13 +2193,14 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
         ),
       );
     });
-    await flushAsync(4);
+    await flushAsync(8);
 
     const writeIdx = harness.rpcCalls.findIndex(
       (c) =>
         c.method === "ghostty.session.write" &&
         c.input.sessionId === "sess-1" &&
-        c.input.data === "\x1b[?62;1;2;6c",
+        c.input.data === "\x1b[?62;1;2;6c" &&
+        c.input.replyId === "startup:da1:1",
     );
     const ackIdx = harness.rpcCalls.findIndex(
       (c) => c.method === "ghostty.session.ack-initial",
@@ -2383,6 +2444,827 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       {
         method: "ghostty.session.write",
         input: { sessionId: "sess-1", data: "echo healthy\n" },
+      },
+    ]);
+  });
+
+  it("R8-H1: retries transient staging startup replies with identical replyId before ack-initial/promotion, and aborts handover on permanent reply failure", async () => {
+    const panel = createPanelHarness();
+    await panel.mount();
+
+    const inst1 = harness.resttyInstances[0];
+    const sub1 = requireActiveOutputSub("sess-1");
+    const statusSub1 = requireActiveStatusSub("sess-1");
+
+    await act(async () => {
+      sub1.setState({ status: "live" });
+      statusSub1.setState({ status: "live" });
+      sub1.onEventRef.current(
+        makeFrame(
+          0,
+          "active-r8h1$ ",
+          STREAM_FLAG_REPLAY |
+            STREAM_FLAG_INITIAL |
+            STREAM_FLAG_REPLAY_END |
+            STREAM_FLAG_SESSION_ALIVE |
+            STREAM_FLAG_PRIMARY_VIEWER,
+          1,
+        ),
+      );
+    });
+    await flushAsync(8);
+
+    // Part A: sess-2 startup DA1 reply fails once with { ok: false }, then succeeds on retry with SAME replyId
+    let sess2WriteAttempts = 0;
+    harness.customRpcHandlers.set("ghostty.session.write", (input) => {
+      if (input.sessionId === "sess-2") {
+        sess2WriteAttempts += 1;
+        if (sess2WriteAttempts === 1) {
+          return { ok: false, error: "transient write backpressure" };
+        }
+      }
+      if (input.sessionId === "sess-3") {
+        return { ok: false, error: "permanent pty write failure" };
+      }
+      return { ok: true, error: null };
+    });
+
+    await act(async () => {
+      findButton(panel.container, "Restart").click();
+    });
+    await flushAsync();
+
+    const inst2 = harness.resttyInstances[1];
+    const sub2 = requireActiveOutputSub("sess-2");
+    const statusSub2 = requireActiveStatusSub("sess-2");
+
+    harness.rpcCalls.length = 0;
+    await act(async () => {
+      sub2.setState({ status: "live" });
+      statusSub2.setState({ status: "live" });
+      sub2.onEventRef.current(
+        makeFrame(
+          0,
+          "boot2\x1b[c",
+          STREAM_FLAG_REPLAY |
+            STREAM_FLAG_INITIAL |
+            STREAM_FLAG_REPLAY_END |
+            STREAM_FLAG_SESSION_ALIVE |
+            STREAM_FLAG_PRIMARY_VIEWER,
+          1,
+        ),
+      );
+    });
+    await flushAsync(4);
+
+    // After first failed write (before 50ms retry), ack-initial & confirm-handover MUST NOT have fired yet
+    expect(sess2WriteAttempts).toBe(1);
+    expect(inst1.destroyed).toBe(false);
+    expect(
+      harness.rpcCalls.filter(
+        (c) =>
+          c.method === "ghostty.session.ack-initial" ||
+          c.method === "ghostty.session.confirm-handover",
+      ),
+    ).toEqual([]);
+
+    // Wait for backoff retry -> accepted write -> ack-initial -> confirm-handover -> promotion
+    await waitForCondition(() => inst1.destroyed);
+
+    expect(inst1.destroyed).toBe(true);
+    expect(inst2.destroyed).toBe(false);
+    expect(panel.getTabState().sessionId).toBe("sess-2");
+
+    const sess2Writes = harness.rpcCalls.filter(
+      (c) =>
+        c.method === "ghostty.session.write" && c.input.sessionId === "sess-2",
+    );
+    expect(sess2Writes).toEqual([
+      {
+        method: "ghostty.session.write",
+        input: {
+          sessionId: "sess-2",
+          data: "\x1b[?62;1;2;6c",
+          replyId: "startup:da1:0",
+        },
+      },
+      {
+        method: "ghostty.session.write",
+        input: {
+          sessionId: "sess-2",
+          data: "\x1b[?62;1;2;6c",
+          replyId: "startup:da1:0",
+        },
+      },
+    ]);
+
+    const secondWriteIdx = harness.rpcCalls.lastIndexOf(sess2Writes[1]);
+    const ackIdx = harness.rpcCalls.findIndex(
+      (c) =>
+        c.method === "ghostty.session.ack-initial" &&
+        c.input.sessionId === "sess-2",
+    );
+    const confirmIdx = harness.rpcCalls.findIndex(
+      (c) =>
+        c.method === "ghostty.session.confirm-handover" &&
+        c.input.sessionId === "sess-2",
+    );
+    const closeOldIdx = harness.rpcCalls.findIndex(
+      (c) =>
+        c.method === "ghostty.session.close" && c.input.sessionId === "sess-1",
+    );
+    expect(ackIdx).toBeGreaterThan(secondWriteIdx);
+    expect(confirmIdx).toBeGreaterThan(ackIdx);
+    expect(closeOldIdx).toBeGreaterThan(confirmIdx);
+
+    // Part B: permanent startup reply failure on sess-3 exhausts retries, aborts handover,
+    // never calls ack-initial or confirm-handover, and keeps sess-2 alive
+    harness.rpcCalls.length = 0;
+    harness.toastError.mockClear();
+
+    await act(async () => {
+      findButton(panel.container, "Restart").click();
+    });
+    await flushAsync();
+
+    const inst3 = harness.resttyInstances[2];
+    const sub3 = requireActiveOutputSub("sess-3");
+    const statusSub3 = requireActiveStatusSub("sess-3");
+
+    await act(async () => {
+      sub3.setState({ status: "live" });
+      statusSub3.setState({ status: "live" });
+      sub3.onEventRef.current(
+        makeFrame(
+          0,
+          "boot3\x1b[c",
+          STREAM_FLAG_REPLAY |
+            STREAM_FLAG_INITIAL |
+            STREAM_FLAG_REPLAY_END |
+            STREAM_FLAG_SESSION_ALIVE |
+            STREAM_FLAG_PRIMARY_VIEWER,
+          1,
+        ),
+      );
+    });
+
+    await waitForCondition(() => inst3.destroyed);
+
+    const sess3Writes = harness.rpcCalls.filter(
+      (c) =>
+        c.method === "ghostty.session.write" && c.input.sessionId === "sess-3",
+    );
+    expect(sess3Writes.length).toBe(4);
+    expect(sess3Writes.every((w) => w.input.replyId === "startup:da1:0")).toBe(
+      true,
+    );
+    expect(
+      harness.rpcCalls.filter(
+        (c) =>
+          (c.method === "ghostty.session.ack-initial" ||
+            c.method === "ghostty.session.confirm-handover") &&
+          c.input.sessionId === "sess-3",
+      ),
+    ).toEqual([]);
+    expect(
+      harness.rpcCalls
+        .filter((c) => c.method === "ghostty.session.close")
+        .map((c) => c.input.sessionId),
+    ).toEqual(["sess-3"]);
+    expect(inst2.destroyed).toBe(false);
+    expect(panel.getTabState().sessionId).toBe("sess-2");
+    expect(harness.toastError).toHaveBeenCalledTimes(1);
+
+    // Original sess-2 continues accepting user input untouched
+    harness.rpcCalls.length = 0;
+    await act(async () => {
+      expect(inst2.simulateUserInput("still-sess-2\n")).toBe(true);
+    });
+    await flushAsync(4);
+    expect(
+      harness.rpcCalls.filter((c) => c.method === "ghostty.session.write"),
+    ).toEqual([
+      {
+        method: "ghostty.session.write",
+        input: { sessionId: "sess-2", data: "still-sess-2\n" },
+      },
+    ]);
+  });
+
+  it("R8-M1: handles out-of-band STREAM_FLAG_STARTUP_PROBE on promoted secondary without mutating canvas or appliedOffset, then sends ack-initial", async () => {
+    const panel = createPanelHarness("sess-shared");
+    await panel.mount();
+
+    const inst = harness.resttyInstances[0];
+    const sub = requireActiveOutputSub("sess-shared");
+
+    // Attach initially as a secondary viewer (no STREAM_FLAG_PRIMARY_VIEWER)
+    await act(async () => {
+      sub.setState({ status: "live" });
+      sub.onEventRef.current(makeFrame(0, "banner$", STREAM_FLAG_REPLAY, 2));
+      sub.onEventRef.current(
+        makeFrame(
+          7,
+          "",
+          STREAM_FLAG_REPLAY |
+            STREAM_FLAG_REPLAY_END |
+            STREAM_FLAG_SESSION_ALIVE,
+          2,
+        ),
+      );
+    });
+    await flushAsync(4);
+    expect(inst.screen).toBe("banner$");
+
+    // Server promotes this secondary viewer while initial attach is unacked by sending STREAM_FLAG_STARTUP_PROBE
+    harness.rpcCalls.length = 0;
+    await act(async () => {
+      sub.onEventRef.current(
+        makeFrame(
+          7,
+          "ignored-probe-text\x1b[c\x1b[5n",
+          STREAM_FLAG_PRIMARY_VIEWER |
+            STREAM_FLAG_INITIAL |
+            STREAM_FLAG_STARTUP_PROBE |
+            STREAM_FLAG_SESSION_ALIVE,
+          5,
+        ),
+      );
+    });
+    await flushAsync(8);
+
+    // Probe payload MUST NOT be fed to the emulator canvas
+    expect(inst.screen).toBe("banner$");
+
+    const probeWrites = harness.rpcCalls.filter(
+      (c) => c.method === "ghostty.session.write",
+    );
+    expect(probeWrites).toEqual([
+      {
+        method: "ghostty.session.write",
+        input: {
+          sessionId: "sess-shared",
+          data: "\x1b[?62;22c",
+          replyId: "startup:da1:0",
+        },
+      },
+      {
+        method: "ghostty.session.write",
+        input: {
+          sessionId: "sess-shared",
+          data: "\x1b[0n",
+          replyId: "startup:dsr:0",
+        },
+      },
+    ]);
+
+    const lastWriteIdx = harness.rpcCalls.lastIndexOf(probeWrites[1]);
+    const ackIdx = harness.rpcCalls.findIndex(
+      (c) => c.method === "ghostty.session.ack-initial",
+    );
+    expect(ackIdx).toBeGreaterThan(lastWriteIdx);
+    expect(
+      harness.rpcCalls.filter(
+        (c) => c.method === "ghostty.session.ack-initial",
+      ),
+    ).toEqual([
+      {
+        method: "ghostty.session.ack-initial",
+        input: {
+          sessionId: "sess-shared",
+          streamGeneration: 5,
+          appliedOffset: 7,
+        },
+      },
+    ]);
+
+    // Subsequent live output at offset 7 appends cleanly proving appliedOffset was NOT mutated by the probe
+    await act(async () => {
+      sub.onEventRef.current(
+        makeFrame(7, "after-probe\n", STREAM_FLAG_PRIMARY_VIEWER, 5),
+      );
+    });
+    await flushAsync(4);
+    expect(inst.screen).toBe("banner$after-probe\n");
+  });
+
+  it("R8-M2: gates handover promotion on fresh confirm-handover RPC and aborts on confirmed:false or offline readiness revocation", async () => {
+    const panel = createPanelHarness();
+    await panel.mount();
+
+    const inst1 = harness.resttyInstances[0];
+    const sub1 = requireActiveOutputSub("sess-1");
+    const statusSub1 = requireActiveStatusSub("sess-1");
+
+    await act(async () => {
+      sub1.setState({ status: "live" });
+      statusSub1.setState({ status: "live" });
+      sub1.onEventRef.current(
+        makeFrame(
+          0,
+          "active-r8m2$ ",
+          STREAM_FLAG_REPLAY |
+            STREAM_FLAG_INITIAL |
+            STREAM_FLAG_REPLAY_END |
+            STREAM_FLAG_SESSION_ALIVE |
+            STREAM_FLAG_PRIMARY_VIEWER,
+          1,
+        ),
+      );
+    });
+    await flushAsync(8);
+
+    // Part A: confirm-handover stays pending, then returns { ok: true, confirmed: false }
+    let resolveConfirmA!: (value: {
+      ok: boolean;
+      confirmed: boolean;
+      reason: string | null;
+    }) => void;
+    harness.customRpcHandlers.set(
+      "ghostty.session.confirm-handover",
+      () =>
+        new Promise((resolve) => {
+          resolveConfirmA = resolve;
+        }),
+    );
+
+    await act(async () => {
+      findButton(panel.container, "Restart").click();
+    });
+    await flushAsync();
+
+    const inst2 = harness.resttyInstances[1];
+    const sub2 = requireActiveOutputSub("sess-2");
+    const statusSub2 = requireActiveStatusSub("sess-2");
+
+    harness.rpcCalls.length = 0;
+    harness.toastError.mockClear();
+
+    await act(async () => {
+      sub2.setState({ status: "live" });
+      statusSub2.setState({ status: "live" });
+      sub2.onEventRef.current(
+        makeFrame(
+          0,
+          "staged2$ ",
+          STREAM_FLAG_REPLAY |
+            STREAM_FLAG_INITIAL |
+            STREAM_FLAG_REPLAY_END |
+            STREAM_FLAG_SESSION_ALIVE |
+            STREAM_FLAG_PRIMARY_VIEWER,
+          1,
+        ),
+      );
+    });
+    await flushAsync(12);
+
+    // While confirm-handover is in flight, original sess-1 stays active and unclosed
+    const confirmCallsA = harness.rpcCalls.filter(
+      (c) => c.method === "ghostty.session.confirm-handover",
+    );
+    expect(confirmCallsA).toEqual([
+      {
+        method: "ghostty.session.confirm-handover",
+        input: {
+          sessionId: "sess-2",
+          outputViewerId: sub2.input.viewerId,
+          statusViewerId: statusSub2.input.viewerId,
+          requireInitialAck: true,
+        },
+      },
+    ]);
+    expect(inst1.destroyed).toBe(false);
+    expect(
+      harness.rpcCalls.filter((c) => c.method === "ghostty.session.close"),
+    ).toEqual([]);
+
+    // Reject confirmation -> handover aborts, ONLY sess-2 closes, sess-1 remains live
+    await act(async () => {
+      resolveConfirmA({
+        ok: true,
+        confirmed: false,
+        reason: "Status viewer not registered",
+      });
+    });
+    await flushAsync(8);
+
+    expect(inst2.destroyed).toBe(true);
+    expect(inst1.destroyed).toBe(false);
+    expect(panel.getTabState().sessionId).toBe("sess-1");
+    expect(
+      harness.rpcCalls
+        .filter((c) => c.method === "ghostty.session.close")
+        .map((c) => c.input.sessionId),
+    ).toEqual(["sess-2"]);
+    expect(harness.toastError).toHaveBeenCalledTimes(1);
+
+    // Part B: browser "offline" event fires while confirm-handover is in flight -> revokes readiness
+    let resolveConfirmB!: (value: {
+      ok: boolean;
+      confirmed: boolean;
+      reason: string | null;
+    }) => void;
+    harness.customRpcHandlers.set(
+      "ghostty.session.confirm-handover",
+      () =>
+        new Promise((resolve) => {
+          resolveConfirmB = resolve;
+        }),
+    );
+
+    await act(async () => {
+      findButton(panel.container, "Restart").click();
+    });
+    await flushAsync();
+
+    const inst3 = harness.resttyInstances[2];
+    const sub3 = requireActiveOutputSub("sess-3");
+    const statusSub3 = requireActiveStatusSub("sess-3");
+
+    harness.rpcCalls.length = 0;
+    harness.toastError.mockClear();
+
+    await act(async () => {
+      sub3.setState({ status: "live" });
+      statusSub3.setState({ status: "live" });
+      sub3.onEventRef.current(
+        makeFrame(
+          0,
+          "staged3$ ",
+          STREAM_FLAG_REPLAY |
+            STREAM_FLAG_INITIAL |
+            STREAM_FLAG_REPLAY_END |
+            STREAM_FLAG_SESSION_ALIVE |
+            STREAM_FLAG_PRIMARY_VIEWER,
+          1,
+        ),
+      );
+    });
+    await flushAsync(12);
+
+    // Verify confirm-handover is actively in flight before dispatching "offline"
+    expect(
+      harness.rpcCalls.filter(
+        (c) => c.method === "ghostty.session.confirm-handover",
+      ).length,
+    ).toBe(1);
+
+    // Dispatch browser "offline" while confirm-handover is pending, then resolve confirmed: true
+    await act(async () => {
+      const globals = getTestGlobals();
+      expect(typeof globals.dispatchEvent).toBe("function");
+      expect(typeof globals.Event).toBe("function");
+      globals.dispatchEvent!(new globals.Event!("offline"));
+      resolveConfirmB({ ok: true, confirmed: true, reason: null });
+    });
+    await flushAsync(8);
+
+    expect(inst3.destroyed).toBe(true);
+    expect(inst1.destroyed).toBe(false);
+    expect(panel.getTabState().sessionId).toBe("sess-1");
+    expect(
+      harness.rpcCalls
+        .filter((c) => c.method === "ghostty.session.close")
+        .map((c) => c.input.sessionId),
+    ).toEqual(["sess-3"]);
+  });
+
+  it("R8-M3: preserves canvas and subscribe mode on ERR_OFFSET_GAP when appliedOffset >= ringStartOffset during partial reconstruction and pending initial attach", async () => {
+    // Part A: Partial reconstruction (mode="reconstruct", NO REPLAY_END yet)
+    const reconstructPanel = createPanelHarness("sess-reconstruct");
+    await reconstructPanel.mount();
+
+    const instRec = harness.resttyInstances[0];
+    const subRec1 = requireActiveOutputSub("sess-reconstruct");
+    expect(subRec1.input).toEqual({
+      sessionId: "sess-reconstruct",
+      fromOffset: 0,
+      mode: "reconstruct",
+      viewerId: expect.any(String),
+    });
+
+    const partial1000 = "R".repeat(1000);
+    await act(async () => {
+      subRec1.setState({ status: "live" });
+      subRec1.onEventRef.current(
+        makeFrame(
+          0,
+          partial1000,
+          STREAM_FLAG_REPLAY | STREAM_FLAG_PRIMARY_VIEWER,
+          1,
+        ),
+      );
+    });
+    await flushAsync(4);
+    expect(instRec.screen.length).toBe(1000);
+    expect(instRec.clearedCount).toBe(0);
+
+    // Ring wrapped to 500 while partial reconstruction is already at 1000 -> MUST preserve canvas & stay in "reconstruct"
+    await act(async () => {
+      subRec1.setState({
+        status: "error",
+        error: new Error("ERR_OFFSET_GAP:500"),
+      });
+    });
+    await flushAsync();
+
+    const subRec2 = requireActiveOutputSub("sess-reconstruct");
+    expect(subRec2.id).not.toBe(subRec1.id);
+    expect(subRec2.input).toEqual({
+      sessionId: "sess-reconstruct",
+      fromOffset: 1000,
+      mode: "reconstruct",
+      viewerId: expect.any(String),
+    });
+    expect(instRec.clearedCount).toBe(0);
+    expect(instRec.screen).toBe(partial1000);
+
+    // Historical DA1 query in remaining reconstruction stream MUST STILL be suppressed
+    harness.rpcCalls.length = 0;
+    await act(async () => {
+      subRec2.setState({ status: "live" });
+      subRec2.onEventRef.current(
+        makeFrame(
+          1000,
+          "hist\x1b[c",
+          STREAM_FLAG_REPLAY | STREAM_FLAG_PRIMARY_VIEWER,
+          2,
+        ),
+      );
+    });
+    await flushAsync(4);
+    expect(
+      harness.rpcCalls.filter((c) => c.method === "ghostty.session.write"),
+    ).toEqual([]);
+
+    // Part B: Pending initial attach (mode="initial", NO REPLAY_END yet)
+    const initialPanel = createPanelHarness();
+    await initialPanel.mount();
+
+    const instInit = harness.resttyInstances[1];
+    const subInit1 = requireActiveOutputSub("sess-1");
+    expect(subInit1.input).toEqual({
+      sessionId: "sess-1",
+      fromOffset: 0,
+      mode: "initial",
+      viewerId: expect.any(String),
+    });
+
+    const boot1000 = "B".repeat(1000);
+    await act(async () => {
+      subInit1.setState({ status: "live" });
+      subInit1.onEventRef.current(
+        makeFrame(
+          0,
+          boot1000,
+          STREAM_FLAG_REPLAY |
+            STREAM_FLAG_INITIAL |
+            STREAM_FLAG_PRIMARY_VIEWER,
+          1,
+        ),
+      );
+    });
+    await flushAsync(4);
+    expect(instInit.clearedCount).toBe(0);
+
+    // ERR_OFFSET_GAP:500 while appliedOffset=1000 and initial attach is pending -> preserve canvas & keep mode="initial"
+    await act(async () => {
+      subInit1.setState({
+        status: "error",
+        error: new Error("ERR_OFFSET_GAP:500"),
+      });
+    });
+    await flushAsync();
+
+    const subInit2 = requireActiveOutputSub("sess-1");
+    expect(subInit2.id).not.toBe(subInit1.id);
+    expect(subInit2.input).toEqual({
+      sessionId: "sess-1",
+      fromOffset: 1000,
+      mode: "initial",
+      viewerId: expect.any(String),
+    });
+    expect(instInit.clearedCount).toBe(0);
+    expect(instInit.screen).toBe(boot1000);
+
+    // Remaining initial startup frame carrying DA1 + REPLAY_END still answers DA1 and acknowledges initial attach
+    harness.rpcCalls.length = 0;
+    await act(async () => {
+      subInit2.setState({ status: "live" });
+      subInit2.onEventRef.current(
+        makeFrame(
+          1000,
+          "init\x1b[c",
+          STREAM_FLAG_REPLAY |
+            STREAM_FLAG_INITIAL |
+            STREAM_FLAG_REPLAY_END |
+            STREAM_FLAG_SESSION_ALIVE |
+            STREAM_FLAG_PRIMARY_VIEWER,
+          2,
+        ),
+      );
+    });
+    await flushAsync(8);
+
+    expect(
+      harness.rpcCalls.filter((c) => c.method === "ghostty.session.write"),
+    ).toEqual([
+      {
+        method: "ghostty.session.write",
+        input: {
+          sessionId: "sess-1",
+          data: "\x1b[?62;1;2;6c",
+          replyId: "startup:da1:0",
+        },
+      },
+    ]);
+    expect(
+      harness.rpcCalls.filter(
+        (c) => c.method === "ghostty.session.ack-initial",
+      ),
+    ).toEqual([
+      {
+        method: "ghostty.session.ack-initial",
+        input: {
+          sessionId: "sess-1",
+          streamGeneration: 2,
+          appliedOffset: 1007,
+        },
+      },
+    ]);
+  });
+
+  it("R8-M4: retries failed resizes without suppressing identical dimensions, flushes desired size on recovery, and coalesces newer in-flight sizes", async () => {
+    const panel = createPanelHarness();
+    await panel.mount();
+
+    const inst1 = harness.resttyInstances[0];
+    const sub1 = requireActiveOutputSub("sess-1");
+
+    await act(async () => {
+      sub1.setState({ status: "live" });
+      sub1.onEventRef.current(
+        makeFrame(
+          0,
+          "resize-ready$ ",
+          STREAM_FLAG_REPLAY |
+            STREAM_FLAG_INITIAL |
+            STREAM_FLAG_REPLAY_END |
+            STREAM_FLAG_SESSION_ALIVE |
+            STREAM_FLAG_PRIMARY_VIEWER,
+          1,
+        ),
+      );
+    });
+    await flushAsync(8);
+
+    // Fail resize RPCs initially so (100, 30) is NOT cached as acknowledged
+    let allowResizeSuccess = false;
+    harness.customRpcHandlers.set("ghostty.session.resize", () => {
+      if (!allowResizeSuccess) {
+        return { ok: false, error: "PTY control stream closed" };
+      }
+      return { ok: true, error: null };
+    });
+
+    harness.rpcCalls.length = 0;
+    await act(async () => {
+      inst1.simulateResize(100, 30);
+    });
+    await flushAsync(4);
+
+    // Re-requesting the EXACT same (100, 30) after failure MUST NOT be suppressed
+    await act(async () => {
+      inst1.simulateResize(100, 30);
+    });
+    await flushAsync(4);
+
+    const failedResizeCalls = harness.rpcCalls.filter(
+      (c) => c.method === "ghostty.session.resize",
+    );
+    expect(failedResizeCalls).toEqual([
+      {
+        method: "ghostty.session.resize",
+        input: { sessionId: "sess-1", cols: 100, rows: 30 },
+      },
+      {
+        method: "ghostty.session.resize",
+        input: { sessionId: "sess-1", cols: 100, rows: 30 },
+      },
+    ]);
+
+    // Once transport recovers (live reconnect), desired (100, 30) flushes immediately and becomes acknowledged
+    allowResizeSuccess = true;
+    harness.rpcCalls.length = 0;
+    await act(async () => {
+      sub1.setState({ status: "connecting" });
+    });
+    await flushAsync(2);
+    await act(async () => {
+      sub1.setState({ status: "live" });
+    });
+    await flushAsync(6);
+
+    expect(
+      harness.rpcCalls.filter((c) => c.method === "ghostty.session.resize"),
+    ).toEqual([
+      {
+        method: "ghostty.session.resize",
+        input: { sessionId: "sess-1", cols: 100, rows: 30 },
+      },
+    ]);
+
+    // Now that (100, 30) IS acknowledged, identical (100, 30) IS deduplicated
+    harness.rpcCalls.length = 0;
+    await act(async () => {
+      inst1.simulateResize(100, 30);
+    });
+    await flushAsync(4);
+    expect(
+      harness.rpcCalls.filter((c) => c.method === "ghostty.session.resize"),
+    ).toEqual([]);
+
+    // Automatic bounded timer retry: first attempt for (105, 31) fails, timer retries and succeeds
+    let autoRetryAttempts = 0;
+    harness.customRpcHandlers.set("ghostty.session.resize", () => {
+      autoRetryAttempts += 1;
+      if (autoRetryAttempts === 1) {
+        return { ok: false, error: "transient resize failure" };
+      }
+      return { ok: true, error: null };
+    });
+
+    harness.rpcCalls.length = 0;
+    await act(async () => {
+      inst1.simulateResize(105, 31);
+    });
+    await flushAsync(4);
+    expect(autoRetryAttempts).toBe(1);
+
+    await waitForCondition(() => autoRetryAttempts >= 2);
+    expect(
+      harness.rpcCalls.filter((c) => c.method === "ghostty.session.resize"),
+    ).toEqual([
+      {
+        method: "ghostty.session.resize",
+        input: { sessionId: "sess-1", cols: 105, rows: 31 },
+      },
+      {
+        method: "ghostty.session.resize",
+        input: { sessionId: "sess-1", cols: 105, rows: 31 },
+      },
+    ]);
+
+    // In-flight coalescing: resize(90, 28) is held in flight while resize(140, 42) arrives ->
+    // (140, 42) flushes immediately once (90, 28) resolves
+    let resolveInFlightResize!: (value: { ok: boolean; error: null }) => void;
+    let resizeCallNum = 0;
+    harness.customRpcHandlers.set("ghostty.session.resize", () => {
+      resizeCallNum += 1;
+      if (resizeCallNum === 1) {
+        return new Promise((resolve) => {
+          resolveInFlightResize = resolve;
+        });
+      }
+      return { ok: true, error: null };
+    });
+
+    harness.rpcCalls.length = 0;
+    await act(async () => {
+      inst1.simulateResize(90, 28);
+    });
+    await flushAsync(2);
+    await act(async () => {
+      inst1.simulateResize(140, 42);
+    });
+    await flushAsync(2);
+
+    // Only (90, 28) sent while in flight
+    expect(
+      harness.rpcCalls.filter((c) => c.method === "ghostty.session.resize"),
+    ).toEqual([
+      {
+        method: "ghostty.session.resize",
+        input: { sessionId: "sess-1", cols: 90, rows: 28 },
+      },
+    ]);
+
+    // Resolving (90, 28) immediately flushes latest desired (140, 42)
+    await act(async () => {
+      resolveInFlightResize({ ok: true, error: null });
+    });
+    await flushAsync(8);
+
+    expect(
+      harness.rpcCalls.filter((c) => c.method === "ghostty.session.resize"),
+    ).toEqual([
+      {
+        method: "ghostty.session.resize",
+        input: { sessionId: "sess-1", cols: 90, rows: 28 },
+      },
+      {
+        method: "ghostty.session.resize",
+        input: { sessionId: "sess-1", cols: 140, rows: 42 },
       },
     ]);
   });

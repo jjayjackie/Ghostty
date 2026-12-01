@@ -14,7 +14,7 @@ const PASEO_VERSION = "0.18.2";
 const EXPECTED_PLUGIN_ID = "ghostty-terminal";
 const STEP_TIMEOUT_MS = 25_000;
 const WORKER_TIMEOUT_MS = 15_000;
-const MAX_HTTP_BODY_BYTES = 512 * 1024;
+const MAX_WS_INBOUND_BYTES = 512 * 1024;
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 const ALLOWED_RPC_METHODS = new Set([
@@ -25,6 +25,7 @@ const ALLOWED_RPC_METHODS = new Set([
   "ghostty.session.resize",
   "ghostty.session.close",
   "ghostty.session.ack-initial",
+  "ghostty.session.confirm-handover",
   "ghostty.fonts.list",
   "ghostty.fonts.read",
   "ghostty.tmux.list",
@@ -96,43 +97,6 @@ function findChromeBinary() {
   throw new Error(
     `Could not find an executable Chrome/Chromium binary (checked: ${candidates.join(", ")})`,
   );
-}
-
-class PayloadTooLargeError extends Error {
-  constructor(limitBytes) {
-    super(`HTTP request body exceeds maximum ${limitBytes} bytes`);
-    this.code = "PAYLOAD_TOO_LARGE";
-  }
-}
-
-function readRequestBody(req, maxBytes = MAX_HTTP_BODY_BYTES) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    let totalBytes = 0;
-    let settled = false;
-
-    const fail = (err) => {
-      if (settled) return;
-      settled = true;
-      reject(err);
-    };
-
-    req.on("data", (chunk) => {
-      if (settled) return;
-      totalBytes += chunk.length;
-      if (totalBytes > maxBytes) {
-        fail(new PayloadTooLargeError(maxBytes));
-        return;
-      }
-      chunks.push(chunk);
-    });
-    req.on("end", () => {
-      if (settled) return;
-      settled = true;
-      resolve(Buffer.concat(chunks).toString("utf8"));
-    });
-    req.on("error", fail);
-  });
 }
 
 function paethPredictor(a, b, c) {
@@ -221,11 +185,19 @@ function countDistinctPngRgbColors(pngBuf) {
   return { width, height, distinctColors: distinctColors.size };
 }
 
+/**
+ * Browser harness mounting the compiled production `clientBundle` inside Paseo 0.18.2's
+ * REAL production client providers:
+ * - `@getpaseo/client/internal/daemon-client` (`DaemonClient` + `OwnedSubscriptions` + binary WS)
+ * - `@getpaseo/plugin/client/host` (`PluginRpcProvider`, `PluginTranslationProvider`, `PluginClientStateProvider`)
+ * - `@getpaseo/plugin/client` (`useRpc`, `useSubscription`, `useTabState`, `useWorkspace`, `defineTranslations`, `useTranslation`)
+ */
 function buildBrowserBootstrapScript(workspaceDir) {
   return `
 (async () => {
   const activeSubEntries = new Set();
   let nextSubEntryId = 1;
+  let activeDaemonClient = null;
 
   function findVisibleTerminalSurface() {
     const surfaces = Array.from(document.querySelectorAll('[data-testid="terminal-surface"]'));
@@ -249,6 +221,7 @@ function buildBrowserBootstrapScript(workspaceDir) {
     tabState: { sessionId: null, title: null, themeOverride: null },
     toasts: [],
     activeSubStates: Object.create(null),
+    connectionStatuses: [],
     captureOriginalCanvas() {
       const surface = findVisibleTerminalSurface();
       const canvas = surface ? surface.querySelector("canvas") : null;
@@ -268,35 +241,30 @@ function buildBrowserBootstrapScript(workspaceDir) {
     },
     getActiveOutputSubInfo() {
       const sessionId = E2E.tabState?.sessionId || null;
+      const matches = [];
       for (const entry of activeSubEntries) {
-        if (entry.method === "ghostty.session.output" && (!sessionId || entry.originalInput.sessionId === sessionId)) {
-          return {
-            entryId: entry.id,
-            workerSubId: entry.workerSubId,
-            sessionId: entry.originalInput.sessionId || null,
-            fromOffset: entry.originalInput.fromOffset ?? null,
-            mode: entry.originalInput.mode ?? null,
-            status: entry.status,
-            reconnectCount: entry.reconnectCount,
-          };
+        if (entry.method === "ghostty.session.output" && (!sessionId || entry.input?.sessionId === sessionId)) {
+          matches.push(entry);
         }
       }
-      return null;
+      const chosen = matches[matches.length - 1] || null;
+      if (!chosen) return null;
+      return {
+        entryId: chosen.id,
+        workerSubId: chosen.workerSubId,
+        sessionId: chosen.input?.sessionId || null,
+        fromOffset: chosen.input?.fromOffset ?? null,
+        mode: chosen.input?.mode ?? null,
+        viewerId: chosen.input?.viewerId ?? null,
+        status: chosen.status,
+      };
     },
-    simulatePaseoReconnect() {
-      const sessionId = E2E.tabState?.sessionId || null;
-      for (const entry of activeSubEntries) {
-        if (entry.method === "ghostty.session.output" && (!sessionId || entry.originalInput.sessionId === sessionId)) {
-          entry.simulateReconnect();
-          return {
-            ok: true,
-            entryId: entry.id,
-            originalInput: entry.originalInput,
-            reconnectCount: entry.reconnectCount,
-          };
-        }
+    closeDaemonClient() {
+      try {
+        activeDaemonClient?.close();
+      } catch {
+        // ignore
       }
-      return { ok: false, error: "No active ghostty.session.output subscription found" };
     },
   };
   window.__paseoE2E = E2E;
@@ -308,8 +276,18 @@ function buildBrowserBootstrapScript(workspaceDir) {
     }
 
     const deps = window.__PASEO_HOST_DEPS__;
-    if (!deps || !deps.React || !deps.ReactDOMClient || !deps.ReactJsxRuntime || !deps.zod || !deps.pluginShared) {
-      throw new Error("Missing window.__PASEO_HOST_DEPS__");
+    if (
+      !deps ||
+      !deps.React ||
+      !deps.ReactDOMClient ||
+      !deps.ReactJsxRuntime ||
+      !deps.zod ||
+      !deps.pluginShared ||
+      !deps.pluginClient ||
+      !deps.pluginClientHost ||
+      !deps.DaemonClient
+    ) {
+      throw new Error("Missing window.__PASEO_HOST_DEPS__ Paseo 0.18.2 runtime modules");
     }
 
     const React = { ...(deps.React.default ?? {}), ...deps.React };
@@ -317,15 +295,9 @@ function buildBrowserBootstrapScript(workspaceDir) {
     const ReactJsxRuntime = { ...(deps.ReactJsxRuntime.default ?? {}), ...deps.ReactJsxRuntime };
     const zod = { ...(deps.zod.default ?? {}), ...deps.zod };
     const pluginShared = { ...deps.pluginShared };
-
-    function base64ToUint8Array(b64) {
-      const bin = atob(b64);
-      const out = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i += 1) {
-        out[i] = bin.charCodeAt(i);
-      }
-      return out;
-    }
+    const pluginClient = { ...deps.pluginClient };
+    const pluginClientHost = { ...deps.pluginClientHost };
+    const DaemonClient = deps.DaemonClient;
 
     function flattenRnStyle(input, base) {
       const merged = base ? { ...base } : {};
@@ -417,25 +389,6 @@ function buildBrowserBootstrapScript(workspaceDir) {
       );
     });
 
-    function resolveEnglishTemplate(root, key, vars) {
-      let cursor = root;
-      for (const part of String(key).split(".")) {
-        if (cursor && typeof cursor === "object" && part in cursor) {
-          cursor = cursor[part];
-        } else {
-          return String(key);
-        }
-      }
-      if (typeof cursor !== "string") return String(key);
-      if (!vars) return cursor;
-      return cursor.replace(/\\{\\{\\s*([^}\\s]+)\\s*\\}\\}/g, (_m, name) => String(vars[name] ?? ""));
-    }
-
-    const translationApiCache = new WeakMap();
-    const rpcFnCache = new Map();
-    // Faithfully mirrors Paseo's single FIFO WebSocket ordering for PTY input writes
-    // so rapid character-by-character CDP keystrokes cannot race across HTTP/1.1 sockets.
-    let writeRpcQueue = Promise.resolve();
     const workspaceSnapshot = Object.freeze({
       id: "ws-browser-e2e",
       name: "browser-e2e",
@@ -443,7 +396,44 @@ function buildBrowserBootstrapScript(workspaceDir) {
       directory: ${JSON.stringify(workspaceDir)},
       projectRootPath: ${JSON.stringify(workspaceDir)},
     });
+
+    const clientStateSource = {
+      subscribe: () => () => {},
+      getWorkspace: (ref) => {
+        const id = typeof ref === "string" ? ref : ref?.id;
+        return id === "ws-browser-e2e" ? workspaceSnapshot : null;
+      },
+      getAgent: () => null,
+      getProject: () => null,
+      getTerminal: () => null,
+      getSnapshot: () => ({
+        workspaces: [workspaceSnapshot],
+        agents: [],
+        projects: [],
+        terminals: [],
+      }),
+    };
+
     const settingsStateCache = new WeakMap();
+    function useSettings(def) {
+      let cached = settingsStateCache.get(def);
+      if (!cached) {
+        const defaults = def?.schema ? def.schema.parse({}) : {};
+        cached = {
+          status: "ready",
+          values: defaults,
+          revision: "e2e-rev-1",
+          saving: false,
+          saveError: null,
+          save: async () => true,
+          reset: async () => true,
+          reload: async () => undefined,
+        };
+        settingsStateCache.set(def, cached);
+      }
+      return cached;
+    }
+
     const toastApi = Object.freeze({
       show(message, options) {
         E2E.toasts.push({ kind: "show", message: String(message), options: options ?? null });
@@ -453,242 +443,108 @@ function buildBrowserBootstrapScript(workspaceDir) {
       },
     });
 
-    const paseoClientSdk = {
-      defineTranslations(definition) {
-        const en = definition?.resources?.en;
-        if (!en || typeof en !== "object" || Array.isArray(en)) {
-          throw new Error("defineTranslations requires an English resource object");
-        }
-        return {
-          resources: definition.resources,
-          message(key) {
-            return Object.freeze({ __paseoMessageKey: key });
-          },
-        };
-      },
-      useTranslation(messages) {
-        let cached = translationApiCache.get(messages);
-        if (!cached) {
-          const enRoot = messages?.resources?.en ?? {};
-          cached = Object.freeze({
-            locale: "en",
-            t(key, vars) {
-              return resolveEnglishTemplate(enRoot, key, vars);
-            },
-          });
-          translationApiCache.set(messages, cached);
-        }
-        return cached;
-      },
-      useWorkspace() {
-        return workspaceSnapshot;
-      },
-      useSettings(def) {
-        let cached = settingsStateCache.get(def);
-        if (!cached) {
-          const defaults = def?.schema ? def.schema.parse({}) : {};
-          cached = {
-            status: "ready",
-            values: defaults,
-            revision: "e2e-rev-1",
-            saving: false,
-            saveError: null,
-            save: async () => true,
-            reset: async () => true,
-            reload: async () => undefined,
-          };
-          settingsStateCache.set(def, cached);
-        }
-        return cached;
-      },
-      useRpc(contract) {
-        const method = contract.name;
-        let fn = rpcFnCache.get(method);
-        if (!fn) {
-          const runRpc = async (input) => {
-            const res = await fetch("/rpc", {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-                "X-Bridge-Token": token,
-              },
-              body: JSON.stringify({ method, input }),
-            });
-            const data = await res.json();
-            if (!res.ok || !data.ok) {
-              throw new Error(data.error || ("RPC failed: " + method + " (" + res.status + ")"));
-            }
-            return typeof data.binaryBase64 === "string"
-              ? base64ToUint8Array(data.binaryBase64)
-              : data.output;
-          };
-          fn =
-            method === "ghostty.session.write"
-              ? (input) => {
-                  const next = writeRpcQueue.then(() => runRpc(input));
-                  writeRpcQueue = next.catch(() => {});
-                  return next;
-                }
-              : runRpc;
-          rpcFnCache.set(method, fn);
-        }
-        return fn;
-      },
-      useTabState(tab, schema, defaultState) {
-        const [localState, setLocalState] = React.useState(() => {
-          const parsed = schema.safeParse(tab.state);
-          return parsed.success ? parsed.data : defaultState;
-        });
-        const setState = React.useCallback(
-          (next) => {
-            tab.setState(next);
-            setLocalState(next);
-          },
-          [tab],
-        );
-        return [localState, setState];
-      },
-      useSubscription(contract, input, onEvent) {
-        const [subState, setSubState] = React.useState({ status: "connecting" });
-        const onEventRef = React.useRef(onEvent);
-        onEventRef.current = onEvent;
-        const serializedInput = JSON.stringify(input);
-        const latestInputRef = React.useRef(input);
-        latestInputRef.current = input;
+    // Connect real Paseo 0.18.2 DaemonClient over /ws using native localCredential auth.
+    const wsProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const wsUrl = wsProtocol + "//" + window.location.host + "/ws";
+    const daemonClient = new DaemonClient({
+      url: wsUrl,
+      clientId: "browser-e2e",
+      clientType: "browser",
+      localCredential: () => token,
+      livenessHeartbeat: false,
+      reconnect: { enabled: true, baseDelayMs: 50, maxDelayMs: 250 },
+    });
+    activeDaemonClient = daemonClient;
+    daemonClient.subscribeConnectionStatus((st) => {
+      E2E.connectionStatuses.push(st?.status || String(st));
+      if (E2E.connectionStatuses.length > 40) E2E.connectionStatuses.shift();
+    });
+    await daemonClient.connect();
 
-        React.useEffect(() => {
-          let unmounted = false;
-          let streamGen = 0;
-          let currentAbort = null;
-          const capturedInput = { ...latestInputRef.current };
-          const subKey = contract.name + ":" + (capturedInput.sessionId || "");
+    // Production Paseo 0.18.2 web-ui createPluginSubscribe adapter + passive telemetry.
+    const pluginRpcInvoke = (method, input) =>
+      daemonClient.invokePluginRpc(${JSON.stringify(EXPECTED_PLUGIN_ID)}, method, input);
 
-          const entry = {
-            id: nextSubEntryId++,
-            method: contract.name,
-            originalInput: capturedInput,
-            workerSubId: null,
-            status: "connecting",
-            reconnectCount: 0,
-            simulateReconnect() {
-              if (unmounted) return;
-              entry.reconnectCount += 1;
-              if (currentAbort) {
-                currentAbort.abort();
-                currentAbort = null;
-              }
-              // Faithfully mirrors Paseo 0.18.2 OwnedSubscription reconnect:
-              // transparently resubscribes using the ORIGINAL mounted input.
-              startStream(entry.originalInput);
-            },
-          };
-          activeSubEntries.add(entry);
+    const pluginRpcSubscribe = (method, input, observer) => {
+      const ac = new AbortController();
+      const owned = daemonClient.observePluginRpc(${JSON.stringify(EXPECTED_PLUGIN_ID)}, method, input, {
+        signal: ac.signal,
+      });
+      const subKey = method + ":" + (input?.sessionId || "");
+      const entry = {
+        id: nextSubEntryId++,
+        method,
+        input: input && typeof input === "object" ? { ...input } : input,
+        get workerSubId() {
+          return owned.subscriptionId;
+        },
+        status: "connecting",
+      };
+      activeSubEntries.add(entry);
+      E2E.activeSubStates[subKey] = "connecting";
 
-          function updateState(next) {
-            entry.status = next.status === "error" ? "error:" + next.error.message : next.status;
+      owned.subscribe({
+        snapshot: () => {
+          entry.status = "live";
+          E2E.activeSubStates[subKey] = "live";
+        },
+        update: (msg) => {
+          if (msg.type === "plugin.rpc.event") {
+            observer.event(msg.payload.event);
+          } else if (msg.type === "plugin.rpc.closed") {
+            const err =
+              msg.payload.error === undefined ? undefined : new Error(msg.payload.error);
+            entry.status = err ? "error:" + err.message : "closed";
             E2E.activeSubStates[subKey] = entry.status;
-            setSubState(next);
+            ac.abort();
+            observer.closed(err);
           }
+        },
+        binary: (bytes) => {
+          // Deliver binary Uint8Array directly to real subscribePluginRpc without payload spying.
+          observer.event(bytes);
+        },
+        error: (err) => {
+          const errObj = err instanceof Error ? err : new Error(String(err));
+          entry.status = "error:" + errObj.message;
+          E2E.activeSubStates[subKey] = entry.status;
+          ac.abort();
+          observer.closed(errObj);
+        },
+      });
 
-          function startStream(subInput) {
-            const myGen = ++streamGen;
-            const abortController = new AbortController();
-            currentAbort = abortController;
-            updateState({ status: "connecting" });
+      const release = () => {
+        activeSubEntries.delete(entry);
+        ac.abort();
+        return owned.release();
+      };
 
-            (async () => {
-              try {
-                const response = await fetch("/subscribe", {
-                  method: "POST",
-                  headers: {
-                    "Content-Type": "application/json",
-                    "X-Bridge-Token": token,
-                  },
-                  body: JSON.stringify({ method: contract.name, input: subInput }),
-                  signal: abortController.signal,
-                });
-                if (!response.ok || !response.body) {
-                  throw new Error("Subscribe HTTP error " + response.status);
-                }
-                const reader = response.body.getReader();
-                const decoder = new TextDecoder("utf-8");
-                let buffer = "";
-
-                while (!unmounted && myGen === streamGen) {
-                  const { done, value } = await reader.read();
-                  if (done) break;
-                  buffer += decoder.decode(value, { stream: true });
-
-                  let sepIndex;
-                  while ((sepIndex = buffer.indexOf("\\n\\n")) !== -1) {
-                    const block = buffer.slice(0, sepIndex);
-                    buffer = buffer.slice(sepIndex + 2);
-                    if (!block.trim()) continue;
-
-                    let eventName = "message";
-                    const dataLines = [];
-                    for (const line of block.split("\\n")) {
-                      if (line.startsWith("event:")) {
-                        eventName = line.slice(6).trim();
-                      } else if (line.startsWith("data:")) {
-                        dataLines.push(line.slice(5).trimStart());
-                      }
-                    }
-                    const dataStr = dataLines.join("\\n");
-                    if (unmounted || myGen !== streamGen) break;
-
-                    if (eventName === "live") {
-                      const liveInfo = dataStr ? JSON.parse(dataStr) : {};
-                      entry.workerSubId = liveInfo.subscriptionId || null;
-                      updateState({ status: "live" });
-                    } else if (eventName === "bin") {
-                      // Deliver bytes directly to the compiled clientBundle without pre-callback spying!
-                      const bytes = base64ToUint8Array(dataStr);
-                      onEventRef.current(bytes);
-                    } else if (eventName === "json") {
-                      onEventRef.current(JSON.parse(dataStr));
-                    } else if (eventName === "closed") {
-                      const info = dataStr ? JSON.parse(dataStr) : {};
-                      if (info.error) {
-                        updateState({ status: "error", error: new Error(info.error) });
-                      } else {
-                        updateState({ status: "closed" });
-                      }
-                      return;
-                    }
-                  }
-                }
-                if (!unmounted && myGen === streamGen) {
-                  updateState({ status: "closed" });
-                }
-              } catch (err) {
-                if (unmounted || myGen !== streamGen || abortController.signal.aborted) return;
-                const errorObj = err instanceof Error ? err : new Error(String(err));
-                updateState({ status: "error", error: errorObj });
-              }
-            })();
-          }
-
-          startStream(entry.originalInput);
-
-          return () => {
-            unmounted = true;
-            streamGen += 1;
-            activeSubEntries.delete(entry);
-            if (currentAbort) {
-              currentAbort.abort();
-              currentAbort = null;
+      return Object.assign(
+        () => {
+          release().catch(() => {});
+        },
+        {
+          ready: owned.ready.then(() => {
+            if (entry.status === "connecting") {
+              entry.status = "live";
+              E2E.activeSubStates[subKey] = "live";
             }
-          };
-        }, [contract.name, serializedInput]);
-
-        return subState;
-      },
+          }),
+          release,
+        },
+      );
     };
+
+    const translationRuntime = new pluginClientHost.PluginTranslationRuntime({
+      getLocale: () => "en",
+      subscribe: () => () => {},
+    });
 
     const clientModules = new Map([
       ["@getpaseo/plugin", pluginShared],
-      ["@getpaseo/plugin/client", paseoClientSdk],
+      // Real @getpaseo/plugin/client (useRpc, useSubscription, useTabState, useWorkspace, defineTranslations, useTranslation)
+      // plus the host-supplied useSettings hook.
+      ["@getpaseo/plugin/client", { ...pluginClient, useSettings }],
       [
         "@getpaseo/plugin/client/ui",
         {
@@ -762,16 +618,6 @@ function buildBrowserBootstrapScript(workspaceDir) {
       throw new Error('Compiled clientBundle did not register workspace panel "terminal"');
     }
 
-    const tab = {
-      setModified() {},
-      get state() {
-        return E2E.tabState;
-      },
-      setState(next) {
-        E2E.tabState = next;
-      },
-    };
-
     const darkTheme = {
       colors: {
         surface0: "#111318",
@@ -788,20 +634,54 @@ function buildBrowserBootstrapScript(workspaceDir) {
       },
     };
 
-    const panelProps = {
-      context: "workspace",
-      workspaceId: "ws-browser-e2e",
-      params: {},
-      revision: 1,
-      tab,
-      theme: darkTheme,
-      host: { id: "host-browser-e2e", label: "CI Daemon" },
-      layout: { compact: false, platform: "web" },
-    };
+    // Thin React host shell owning tabState for real @getpaseo/plugin/client useTabState().
+    function E2EPanelHost({ PanelComponent }) {
+      const [tabState, setTabStateInner] = React.useState(() => ({ ...E2E.tabState }));
+      const setState = React.useCallback((next) => {
+        E2E.tabState = next;
+        setTabStateInner(next);
+      }, []);
+      const tab = React.useMemo(
+        () => ({
+          setModified() {},
+          state: tabState,
+          setState,
+        }),
+        [tabState, setState],
+      );
+      const panelProps = React.useMemo(
+        () => ({
+          context: "workspace",
+          workspaceId: "ws-browser-e2e",
+          params: {},
+          revision: 1,
+          tab,
+          theme: darkTheme,
+          host: { id: "host-browser-e2e", label: "CI Daemon" },
+          layout: { compact: false, platform: "web" },
+        }),
+        [tab],
+      );
+      return React.createElement(PanelComponent, panelProps);
+    }
 
     const rootEl = document.getElementById("root");
     const root = ReactDOMClient.createRoot(rootEl);
-    root.render(React.createElement(registeredPanel.Component, panelProps));
+    root.render(
+      React.createElement(
+        pluginClientHost.PluginTranslationProvider,
+        { runtime: translationRuntime },
+        React.createElement(
+          pluginClientHost.PluginClientStateProvider,
+          { source: clientStateSource },
+          React.createElement(
+            pluginClientHost.PluginRpcProvider,
+            { invoke: pluginRpcInvoke, subscribe: pluginRpcSubscribe },
+            React.createElement(E2EPanelHost, { PanelComponent: registeredPanel.Component }),
+          ),
+        ),
+      ),
+    );
     E2E.mounted = true;
   } catch (err) {
     E2E.mountError = err instanceof Error ? (err.stack || err.message) : String(err);
@@ -1250,11 +1130,9 @@ async function assertMarkersInResttyWasmFind(cdp, markers, getDiagnostics) {
         async () => {
           const state = await cdp.evaluate(findVisibleSearchExpr);
           if (!state || !state.open) return null;
-          // Exact 1/1 match confirmed by restty's WASM search status formatter.
           if (state.statusComplete === "1" && state.statusText === "1/1") {
             return state;
           }
-          // restty's defaultStatusFormatter shows "${total}" ("1") until a match is selected via Enter.
           if (state.statusComplete === "1" && state.statusText === "1" && !enterPressedForSelection) {
             enterPressedForSelection = true;
             await cdp.evaluate(`(() => {
@@ -1274,7 +1152,6 @@ async function assertMarkersInResttyWasmFind(cdp, markers, getDiagnostics) {
             await dispatchSearchKey("Enter", "Enter", 13);
             return null;
           }
-          // If PTY output is still draining and search completed with "0", periodically rescan.
           if (state.statusComplete === "1" && state.statusText === "0" && Date.now() - lastRescanAt >= 250) {
             lastRescanAt = Date.now();
             enterPressedForSelection = false;
@@ -1293,6 +1170,187 @@ async function assertMarkersInResttyWasmFind(cdp, markers, getDiagnostics) {
   }
 }
 
+/**
+ * Node-side WebSocket security self-test helper (R7-M3 + R8-L1).
+ */
+async function runWsSecuritySelfTests(NodeWebSocket, wsUrl, bridgeToken) {
+  const openRawWs = () =>
+    withTimeout(
+      new Promise((resolve, reject) => {
+        const ws = new NodeWebSocket(wsUrl);
+        ws.once("open", () => resolve(ws));
+        ws.once("error", reject);
+      }),
+      5_000,
+      "WS security test connect",
+    );
+
+  const expectRejectedHello = async (helloPayload, expectedReason) => {
+    const ws = await openRawWs();
+    try {
+      const result = await withTimeout(
+        new Promise((resolve, reject) => {
+          let rejectedMsg = null;
+          ws.on("message", (data, isBinary) => {
+            if (!isBinary) {
+              try {
+                const parsed = JSON.parse(data.toString("utf8"));
+                if (parsed.type === "hello.rejected") rejectedMsg = parsed;
+              } catch {
+                // ignore
+              }
+            }
+          });
+          ws.once("close", (code) => resolve({ code, rejectedMsg }));
+          ws.once("error", reject);
+          ws.send(JSON.stringify(helloPayload));
+        }),
+        5_000,
+        `WS hello.rejected (${expectedReason})`,
+      );
+      if (
+        result.code !== 4001 ||
+        result.rejectedMsg?.type !== "hello.rejected" ||
+        result.rejectedMsg?.reason !== expectedReason ||
+        !Array.isArray(result.rejectedMsg?.accepts) ||
+        !result.rejectedMsg.accepts.includes("password")
+      ) {
+        throw new Error(
+          `Expected WS hello.rejected (${expectedReason}) + close 4001, got ${JSON.stringify(result)}`,
+        );
+      }
+    } finally {
+      try {
+        ws.close();
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  // (a) Unauthenticated hello -> hello.rejected (password_required) + close 4001
+  await expectRejectedHello(
+    { type: "hello", clientId: "sec-unauth", clientType: "browser", protocolVersion: 1 },
+    "password_required",
+  );
+
+  // (b) Wrong token hello -> hello.rejected (incorrect_password) + close 4001
+  await expectRejectedHello(
+    {
+      type: "hello",
+      clientId: "sec-wrong",
+      clientType: "browser",
+      protocolVersion: 1,
+      auth: { kind: "localCredential", token: "0".repeat(bridgeToken.length) },
+    },
+    "incorrect_password",
+  );
+
+  // (c) Authenticated disallowed RPC method -> rpc_error (access_denied)
+  // (d) Authenticated >512 KiB inbound WS frame -> close 1009 (Message Too Big)
+  const ws = await openRawWs();
+  try {
+    const serverInfoPromise = withTimeout(
+      new Promise((resolve, reject) => {
+        const onMsg = (data, isBinary) => {
+          if (isBinary) return;
+          const parsed = JSON.parse(data.toString("utf8"));
+          if (parsed.type === "session" && parsed.message?.payload?.status === "server_info") {
+            ws.off("message", onMsg);
+            resolve(parsed);
+          }
+        };
+        ws.on("message", onMsg);
+        ws.once("error", reject);
+      }),
+      5_000,
+      "WS security test server_info",
+    );
+    ws.send(
+      JSON.stringify({
+        type: "hello",
+        clientId: "sec-auth",
+        clientType: "browser",
+        protocolVersion: 1,
+        auth: { kind: "localCredential", token: bridgeToken },
+      }),
+    );
+    await serverInfoPromise;
+
+    const disallowedReqId = randomUUID();
+    const disallowedErrPromise = withTimeout(
+      new Promise((resolve, reject) => {
+        const onMsg = (data, isBinary) => {
+          if (isBinary) return;
+          const parsed = JSON.parse(data.toString("utf8"));
+          if (
+            parsed.type === "session" &&
+            parsed.message?.type === "rpc_error" &&
+            parsed.message?.payload?.requestId === disallowedReqId
+          ) {
+            ws.off("message", onMsg);
+            resolve(parsed.message.payload);
+          }
+        };
+        ws.on("message", onMsg);
+        ws.once("error", reject);
+      }),
+      5_000,
+      "WS security test access_denied rpc_error",
+    );
+    ws.send(
+      JSON.stringify({
+        type: "session",
+        message: {
+          type: "plugin.rpc.invoke.request",
+          requestId: disallowedReqId,
+          pluginId: EXPECTED_PLUGIN_ID,
+          method: "paseo.settings.write",
+          input: {},
+        },
+      }),
+    );
+    const disallowedPayload = await disallowedErrPromise;
+    if (disallowedPayload.code !== "access_denied") {
+      throw new Error(
+        `Expected disallowed RPC method to return rpc_error code="access_denied", got ${JSON.stringify(disallowedPayload)}`,
+      );
+    }
+
+    const oversizedCloseCode = await withTimeout(
+      new Promise((resolve) => {
+        ws.once("close", (code) => resolve(code));
+        ws.once("error", () => {});
+        ws.send(
+          JSON.stringify({
+            type: "session",
+            message: {
+              type: "plugin.rpc.invoke.request",
+              requestId: randomUUID(),
+              pluginId: EXPECTED_PLUGIN_ID,
+              method: "ghostty.session.write",
+              input: { sessionId: "x", data: "A".repeat(MAX_WS_INBOUND_BYTES + 1024) },
+            },
+          }),
+        );
+      }),
+      5_000,
+      "WS security test oversized frame close 1009",
+    );
+    if (oversizedCloseCode !== 1009) {
+      throw new Error(
+        `Expected >512 KiB inbound WS frame to close with 1009, got ${oversizedCloseCode}`,
+      );
+    }
+  } finally {
+    try {
+      ws.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
 async function main() {
   console.log(`=== Paseo Ghostty Terminal Real Headless Browser E2E (target=${TARGET_DIR}) ===`);
 
@@ -1305,6 +1363,7 @@ async function main() {
   const req = createRequire(import.meta.url);
   const serverEntry = req.resolve("@getpaseo/server");
   const pluginsDir = path.join(path.dirname(serverEntry), "plugins");
+  const { WebSocketServer, WebSocket: NodeWebSocket } = req("ws");
 
   const { compileDirectoryPlugin } = await import(
     pathToFileURL(path.join(pluginsDir, "compiler-build.js")).href
@@ -1312,6 +1371,12 @@ async function main() {
   const { loadEsbuild } = await import(
     pathToFileURL(path.join(pluginsDir, "compiler-esbuild.js")).href
   );
+  const {
+    PluginFrameOpcode,
+    encodePluginEventFrame,
+    encodePluginOutputFrame,
+    decodePluginFrame,
+  } = await import(pathToFileURL(req.resolve("@getpaseo/protocol/binary-frames/plugin")).href);
 
   // 1. Compile REAL production clientBundle & serverBundle for target directory.
   const compiled = await compileDirectoryPlugin(TARGET_DIR, PASEO_VERSION);
@@ -1320,7 +1385,8 @@ async function main() {
     throw new Error(`compileDirectoryPlugin produced unexpected output for ${TARGET_DIR}`);
   }
 
-  // 2. Bundle React 19 + ReactDOM + zod + @getpaseo/plugin host runtime in memory using esbuild.
+  // 2. Bundle React 19 + ReactDOM + zod + REAL Paseo 0.18.2 client SDK, host providers, and DaemonClient
+  //    in a SINGLE esbuild invocation so React and PluginRpcContext are singletons.
   const esbuild = loadEsbuild();
   const hostRuntimeBuild = await esbuild.build({
     stdin: {
@@ -1330,7 +1396,10 @@ async function main() {
         'import * as ReactJsxRuntime from "react/jsx-runtime";',
         'import * as zod from "zod";',
         'import * as pluginShared from "@getpaseo/plugin";',
-        'window.__PASEO_HOST_DEPS__ = { React, ReactDOMClient, ReactJsxRuntime, zod, pluginShared };',
+        'import * as pluginClient from "@getpaseo/plugin/client";',
+        'import * as pluginClientHost from "@getpaseo/plugin/client/host";',
+        'import { DaemonClient } from "@getpaseo/client/internal/daemon-client";',
+        'window.__PASEO_HOST_DEPS__ = { React, ReactDOMClient, ReactJsxRuntime, zod, pluginShared, pluginClient, pluginClientHost, DaemonClient };',
       ].join("\n"),
       resolveDir: REPO_ROOT,
       loader: "js",
@@ -1399,7 +1468,7 @@ async function main() {
             status: "server_info",
             serverId: "browser-e2e",
             version: PASEO_VERSION,
-            features: { ownedSubscriptions: true },
+            features: { ownedSubscriptions: true, pluginSubscriptions: true },
           },
         });
       } else if (frame.type === "session" && frame.message?.type === "fetch_workspaces_request") {
@@ -1518,25 +1587,30 @@ async function main() {
   }
 
   let httpServer = null;
+  let wss = null;
   let chromeProc = null;
   let cdp = null;
 
-  // R7-M3: Per-run random 256-bit capability token injected privately via CDP (never in HTML/URLs).
+  // Per-run random 256-bit capability token injected privately via CDP (never in HTML/URLs).
   const bridgeToken = randomBytes(32).toString("hex");
   const expectedTokenBuf = Buffer.from(bridgeToken, "utf8");
 
-  function isAuthorizedRequest(req) {
-    const providedHeader = req.headers["x-bridge-token"];
-    if (typeof providedHeader !== "string") return false;
-    const providedBuf = Buffer.from(providedHeader, "utf8");
+  function isAuthorizedToken(providedToken) {
+    if (typeof providedToken !== "string") return false;
+    const providedBuf = Buffer.from(providedToken, "utf8");
     if (providedBuf.length !== expectedTokenBuf.length) return false;
     return timingSafeEqual(providedBuf, expectedTokenBuf);
   }
 
+  let wsConnectionCount = 0;
+  let activeBrowserWs = null;
+  let binaryOutputFrameCount = 0;
+  let binaryEventFrameCount = 0;
   const createdSessionIds = [];
   const closedSessionIds = [];
   const writeSessionIds = [];
   const ackInitialCalls = [];
+  const confirmHandoverCalls = [];
   const loadedFonts = [];
   const offsetGapEvents = [];
   const continueSubEvents = [];
@@ -1545,6 +1619,23 @@ async function main() {
     excludeSessionId: null,
     triggeredCount: 0,
   };
+
+  function sendWsJson(ws, payload) {
+    if (ws.readyState === NodeWebSocket.OPEN) {
+      ws.send(JSON.stringify(payload));
+    }
+  }
+
+  function sendWsSessionMsg(ws, message) {
+    sendWsJson(ws, { type: "session", message });
+  }
+
+  function sendWsRpcError(ws, requestId, requestType, error, code = "handler_error") {
+    sendWsSessionMsg(ws, {
+      type: "rpc_error",
+      payload: { requestId, requestType, error, code },
+    });
+  }
 
   try {
     child.send({
@@ -1557,7 +1648,7 @@ async function main() {
     });
     await withTimeout(workerReadyPromise, WORKER_TIMEOUT_MS, "plugin-process ready");
 
-    // 4. Start authenticated local HTTP + SSE bridge wired to the real plugin-process.js worker.
+    // 4. Start minimal static HTTP server + REAL Paseo 0.18.2 JSON+binary WebSocket bridge on /ws.
     const bootstrapJs = buildBrowserBootstrapScript(tmpWorkspaceDir);
     const indexHtml = `<!DOCTYPE html>
 <html lang="en">
@@ -1588,237 +1679,359 @@ async function main() {
 </body>
 </html>`;
 
-    httpServer = http.createServer(async (req, res) => {
+    httpServer = http.createServer((req, res) => {
+      const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
+      if (req.method === "GET" && reqUrl.pathname === "/") {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(indexHtml);
+        return;
+      }
+      if (req.method === "GET" && reqUrl.pathname === "/host-runtime.js") {
+        res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
+        res.end(hostRuntimeJs);
+        return;
+      }
+      if (req.method === "GET" && reqUrl.pathname === "/bootstrap.js") {
+        res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
+        res.end(bootstrapJs);
+        return;
+      }
+      if (req.method === "GET" && reqUrl.pathname === "/client-bundle.js") {
+        res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end(clientBundle);
+        return;
+      }
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Not found");
+    });
+
+    wss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_INBOUND_BYTES });
+
+    httpServer.on("upgrade", (req, socket, head) => {
+      const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
+      if (reqUrl.pathname !== "/ws") {
+        socket.destroy();
+        return;
+      }
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        wss.emit("connection", ws, req);
+      });
+    });
+
+    const handlePluginInvoke = async (ws, requestId, pluginId, method, input) => {
+      if (pluginId !== EXPECTED_PLUGIN_ID || typeof method !== "string" || !ALLOWED_RPC_METHODS.has(method)) {
+        sendWsRpcError(
+          ws,
+          requestId,
+          "plugin.rpc.invoke.request",
+          `Disallowed RPC method: ${String(pluginId)}.${String(method)}`,
+          "access_denied",
+        );
+        return;
+      }
       try {
-        const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
-
-        if (req.method === "GET" && reqUrl.pathname === "/") {
-          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-          res.end(indexHtml);
-          return;
-        }
-        if (req.method === "GET" && reqUrl.pathname === "/host-runtime.js") {
-          res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
-          res.end(hostRuntimeJs);
-          return;
-        }
-        if (req.method === "GET" && reqUrl.pathname === "/bootstrap.js") {
-          res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
-          res.end(bootstrapJs);
-          return;
-        }
-        if (req.method === "GET" && reqUrl.pathname === "/client-bundle.js") {
-          res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
-          res.end(clientBundle);
-          return;
-        }
-
-        // All mutating / daemon-bridging endpoints require the per-run X-Bridge-Token (timingSafeEqual).
-        if (
-          req.method === "POST" &&
-          (reqUrl.pathname === "/rpc" ||
-            reqUrl.pathname === "/subscribe" ||
-            reqUrl.pathname.startsWith("/fault/"))
-        ) {
-          if (!isAuthorizedRequest(req)) {
-            res.writeHead(403, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: "Forbidden: missing or invalid X-Bridge-Token" }));
-            return;
-          }
-        }
-
-        if (req.method === "POST" && reqUrl.pathname === "/rpc") {
-          let bodyText;
-          try {
-            bodyText = await readRequestBody(req, MAX_HTTP_BODY_BYTES);
-          } catch (err) {
-            if (err?.code === "PAYLOAD_TOO_LARGE") {
-              res.writeHead(413, { "Content-Type": "application/json" });
-              res.end(JSON.stringify({ ok: false, error: err.message }));
-              return;
-            }
-            throw err;
-          }
-          const { method, input } = JSON.parse(bodyText);
-          if (typeof method !== "string" || !ALLOWED_RPC_METHODS.has(method)) {
-            res.writeHead(403, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: `Disallowed RPC method: ${String(method)}` }));
-            return;
-          }
-          try {
-            const output = await invokeWorkerRpc(method, input);
-            if (method === "ghostty.session.create" && output?.sessionId) {
-              createdSessionIds.push(output.sessionId);
-            } else if (method === "ghostty.session.close" && input?.sessionId) {
-              closedSessionIds.push(input.sessionId);
-            } else if (method === "ghostty.session.write" && input?.sessionId) {
-              writeSessionIds.push({ sessionId: input.sessionId, data: input.data });
-            } else if (method === "ghostty.session.ack-initial" && input?.sessionId) {
-              ackInitialCalls.push({
-                sessionId: input.sessionId,
-                streamGeneration: input.streamGeneration,
-                appliedOffset: input.appliedOffset,
-                ok: Boolean(output?.ok),
-              });
-            } else if (method === "ghostty.fonts.read" && output instanceof Uint8Array) {
-              loadedFonts.push({ id: input?.id, bytes: output.byteLength });
-            }
-            res.writeHead(200, { "Content-Type": "application/json" });
-            if (output instanceof Uint8Array) {
-              res.end(
-                JSON.stringify({ ok: true, binaryBase64: Buffer.from(output).toString("base64") }),
-              );
-            } else {
-              res.end(JSON.stringify({ ok: true, output }));
-            }
-          } catch (err) {
-            const message = err instanceof Error ? err.message : String(err);
-            res.writeHead(200, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: message }));
-          }
-          return;
-        }
-
-        if (req.method === "POST" && reqUrl.pathname === "/subscribe") {
-          let bodyText;
-          try {
-            bodyText = await readRequestBody(req, MAX_HTTP_BODY_BYTES);
-          } catch (err) {
-            if (err?.code === "PAYLOAD_TOO_LARGE") {
-              res.writeHead(413, { "Content-Type": "application/json" });
-              res.end(JSON.stringify({ ok: false, error: err.message }));
-              return;
-            }
-            throw err;
-          }
-          const { method, input } = JSON.parse(bodyText);
-          if (typeof method !== "string" || !ALLOWED_SUB_METHODS.has(method)) {
-            res.writeHead(403, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: `Disallowed subscription method: ${String(method)}` }));
-            return;
-          }
-
-          req.socket?.setNoDelay?.(true);
-          res.writeHead(200, {
-            "Content-Type": "text/event-stream; charset=utf-8",
-            "Cache-Control": "no-cache",
-            Connection: "keep-alive",
+        const output = await invokeWorkerRpc(method, input);
+        if (method === "ghostty.session.create" && output?.sessionId) {
+          createdSessionIds.push(output.sessionId);
+        } else if (method === "ghostty.session.close" && input?.sessionId) {
+          closedSessionIds.push(input.sessionId);
+        } else if (method === "ghostty.session.write" && input?.sessionId) {
+          writeSessionIds.push({ sessionId: input.sessionId, data: input.data, replyId: input.replyId ?? null });
+        } else if (method === "ghostty.session.ack-initial" && input?.sessionId) {
+          ackInitialCalls.push({
+            sessionId: input.sessionId,
+            streamGeneration: input.streamGeneration,
+            appliedOffset: input.appliedOffset,
+            ok: Boolean(output?.ok),
           });
-          res.flushHeaders?.();
+        } else if (method === "ghostty.session.confirm-handover" && input?.sessionId) {
+          confirmHandoverCalls.push({
+            sessionId: input.sessionId,
+            ok: Boolean(output?.ok),
+            confirmed: Boolean(output?.confirmed),
+            reason: output?.reason ?? null,
+          });
+        } else if (method === "ghostty.fonts.read" && output instanceof Uint8Array) {
+          loadedFonts.push({ id: input?.id, bytes: output.byteLength });
+        }
 
-          // Fault injection for Step B (handover rollback on staging output subscription rejection).
-          if (
-            faultState.rejectNextOutputSub &&
-            method === "ghostty.session.output" &&
-            input?.sessionId !== faultState.excludeSessionId
-          ) {
-            faultState.rejectNextOutputSub = false;
-            faultState.triggeredCount += 1;
-            res.write(
-              `event: closed\ndata: ${JSON.stringify({ error: "Injected E2E staging output subscription failure" })}\n\n`,
-            );
-            res.end();
+        if (ws.readyState !== NodeWebSocket.OPEN) return;
+        if (output instanceof Uint8Array) {
+          binaryOutputFrameCount += 1;
+          ws.send(encodePluginOutputFrame(requestId, output));
+        } else {
+          sendWsSessionMsg(ws, {
+            type: "plugin.rpc.invoke.response",
+            payload: { requestId, output },
+          });
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        sendWsRpcError(ws, requestId, "plugin.rpc.invoke.request", `Request failed: ${message}`, "handler_error");
+      }
+    };
+
+    wss.on("connection", (ws) => {
+      let authenticated = false;
+      let isBrowserClient = false;
+      const connSubs = new Map();
+
+      // Prevent unhandled socket/maxPayload RangeError crashes during security tests.
+      ws.on("error", () => {});
+
+      const cleanupConnSubs = () => {
+        for (const subEntry of connSubs.values()) {
+          subEntry.cleanup();
+        }
+        connSubs.clear();
+        if (activeBrowserWs === ws) {
+          activeBrowserWs = null;
+        }
+      };
+      ws.on("close", cleanupConnSubs);
+
+      ws.on("message", async (rawData, isBinary) => {
+        try {
+          if (isBinary) {
+            if (!authenticated) {
+              sendWsJson(ws, {
+                type: "hello.rejected",
+                reason: "password_required",
+                accepts: ["password"],
+              });
+              ws.close(4001, "Password required");
+              return;
+            }
+            const bytes =
+              rawData instanceof Uint8Array
+                ? rawData
+                : Array.isArray(rawData)
+                  ? Buffer.concat(rawData)
+                  : new Uint8Array(rawData);
+            const frame = decodePluginFrame(bytes);
+            if (frame?.opcode === PluginFrameOpcode.Input) {
+              await handlePluginInvoke(ws, frame.requestId, frame.pluginId, frame.method, frame.payload);
+            }
             return;
           }
 
-          let cleaned = false;
-          let liveSent = false;
-          let workerSub = null;
-          const bufferedEvents = [];
+          const envelope = JSON.parse(rawData.toString("utf8"));
+          if (envelope.type === "ping") {
+            sendWsJson(ws, { type: "pong" });
+            return;
+          }
 
-          const sendSseEvent = (event) => {
-            if (cleaned || res.destroyed || res.writableEnded) return;
-            if (event instanceof Uint8Array) {
-              res.write(`event: bin\ndata: ${Buffer.from(event).toString("base64")}\n\n`);
-            } else {
-              res.write(`event: json\ndata: ${JSON.stringify(event)}\n\n`);
+          if (envelope.type === "hello") {
+            const tokenOk =
+              envelope.auth?.kind === "localCredential" &&
+              isAuthorizedToken(envelope.auth.token);
+            if (!tokenOk) {
+              const hasAuth = Boolean(envelope.auth);
+              sendWsJson(ws, {
+                type: "hello.rejected",
+                reason: hasAuth ? "incorrect_password" : "password_required",
+                accepts: ["password"],
+              });
+              ws.close(4001, hasAuth ? "Incorrect password" : "Password required");
+              return;
             }
-          };
-
-          const cleanupSub = () => {
-            if (cleaned) return;
-            cleaned = true;
-            if (workerSub) {
-              workerSub.unsubscribe();
-              workerSub = null;
+            authenticated = true;
+            if (envelope.clientId === "browser-e2e") {
+              isBrowserClient = true;
+              wsConnectionCount += 1;
+              activeBrowserWs = ws;
             }
-          };
-          // Use res.on("close") only (in Node 16+, req emits "close" as soon as POST body finishes).
-          res.on("close", cleanupSub);
-
-          try {
-            workerSub = await openWorkerSubscription(method, input, {
-              onEvent(event) {
-                if (cleaned) return;
-                if (!liveSent) {
-                  bufferedEvents.push(event);
-                  return;
-                }
-                sendSseEvent(event);
-              },
-              onClosed(error) {
-                if (cleaned || res.destroyed || res.writableEnded) return;
-                if (!liveSent) {
-                  liveSent = true;
-                  for (const pendingEvt of bufferedEvents) sendSseEvent(pendingEvt);
-                  bufferedEvents.length = 0;
-                }
-                res.write(`event: closed\ndata: ${JSON.stringify(error ? { error } : {})}\n\n`);
-                res.end();
-                cleaned = true;
-                workerSub = null;
+            sendWsSessionMsg(ws, {
+              type: "status",
+              payload: {
+                status: "server_info",
+                protocolVersion: 1,
+                serverId: "browser-e2e",
+                version: PASEO_VERSION,
+                features: { ownedSubscriptions: true, pluginSubscriptions: true },
               },
             });
+            return;
+          }
 
-            if (cleaned || res.destroyed || res.writableEnded) {
-              workerSub.unsubscribe();
-              workerSub = null;
+          if (!authenticated) {
+            sendWsJson(ws, {
+              type: "hello.rejected",
+              reason: "password_required",
+              accepts: ["password"],
+            });
+            ws.close(4001, "Password required");
+            return;
+          }
+
+          if (envelope.type !== "session" || !envelope.message || typeof envelope.message !== "object") {
+            return;
+          }
+
+          const msg = envelope.message;
+          if (msg.type === "plugin.rpc.invoke.request") {
+            await handlePluginInvoke(ws, msg.requestId, msg.pluginId, msg.method, msg.input);
+            return;
+          }
+
+          if (msg.type === "plugin.rpc.subscribe.request") {
+            const { requestId, pluginId, method, input } = msg;
+            if (
+              pluginId !== EXPECTED_PLUGIN_ID ||
+              typeof method !== "string" ||
+              !ALLOWED_SUB_METHODS.has(method)
+            ) {
+              sendWsRpcError(
+                ws,
+                requestId,
+                msg.type,
+                `Disallowed subscription method: ${String(pluginId)}.${String(method)}`,
+                "access_denied",
+              );
               return;
             }
 
-            if (method === "ghostty.session.output" && input?.mode === "continue") {
-              continueSubEvents.push({
-                sessionId: input.sessionId,
-                fromOffset: input.fromOffset,
-                subscriptionId: workerSub.subscriptionId,
-              });
+            // Fault injection for Step B (handover rollback on staging output subscription failure).
+            if (
+              faultState.rejectNextOutputSub &&
+              method === "ghostty.session.output" &&
+              input?.sessionId !== faultState.excludeSessionId
+            ) {
+              faultState.rejectNextOutputSub = false;
+              faultState.triggeredCount += 1;
+              sendWsRpcError(
+                ws,
+                requestId,
+                msg.type,
+                "Request failed: Injected E2E staging output subscription failure",
+                "handler_error",
+              );
+              return;
             }
 
-            liveSent = true;
-            res.write(`event: live\ndata: ${JSON.stringify({ subscriptionId: workerSub.subscriptionId })}\n\n`);
-            for (const pendingEvt of bufferedEvents) {
-              sendSseEvent(pendingEvt);
-            }
-            bufferedEvents.length = 0;
-          } catch (err) {
-            const message = err instanceof Error ? err.message : String(err);
-            if (method === "ghostty.session.output" && message.includes("ERR_OFFSET_GAP:")) {
-              offsetGapEvents.push({
-                sessionId: input?.sessionId,
-                fromOffset: input?.fromOffset,
-                mode: input?.mode,
-                error: message,
+            let cleaned = false;
+            let liveSent = false;
+            let workerSub = null;
+            let wireSubId = null;
+            const bufferedEvents = [];
+
+            const emitSubEvent = (event) => {
+              if (cleaned || !wireSubId || ws.readyState !== NodeWebSocket.OPEN) return;
+              if (event instanceof Uint8Array) {
+                binaryEventFrameCount += 1;
+                ws.send(encodePluginEventFrame(wireSubId, event));
+              } else {
+                sendWsSessionMsg(ws, {
+                  type: "plugin.rpc.event",
+                  payload: { subscriptionId: wireSubId, event },
+                });
+              }
+            };
+
+            const cleanup = () => {
+              if (cleaned) return;
+              cleaned = true;
+              if (wireSubId) connSubs.delete(wireSubId);
+              if (workerSub) {
+                workerSub.unsubscribe();
+                workerSub = null;
+              }
+            };
+
+            try {
+              workerSub = await openWorkerSubscription(method, input, {
+                onEvent(event) {
+                  if (cleaned) return;
+                  if (!liveSent) {
+                    bufferedEvents.push(event);
+                    return;
+                  }
+                  emitSubEvent(event);
+                },
+                onClosed(error) {
+                  if (cleaned) return;
+                  if (!liveSent && wireSubId) {
+                    liveSent = true;
+                    for (const pendingEvt of bufferedEvents) emitSubEvent(pendingEvt);
+                    bufferedEvents.length = 0;
+                  }
+                  if (wireSubId && ws.readyState === NodeWebSocket.OPEN) {
+                    sendWsSessionMsg(ws, {
+                      type: "plugin.rpc.closed",
+                      payload: {
+                        subscriptionId: wireSubId,
+                        ...(error !== undefined ? { error } : {}),
+                      },
+                    });
+                  }
+                  cleaned = true;
+                  if (wireSubId) connSubs.delete(wireSubId);
+                  workerSub = null;
+                },
               });
+
+              if (cleaned || ws.readyState !== NodeWebSocket.OPEN) {
+                workerSub.unsubscribe();
+                workerSub = null;
+                return;
+              }
+
+              wireSubId = workerSub.subscriptionId;
+              connSubs.set(wireSubId, { cleanup });
+
+              if (method === "ghostty.session.output" && input?.mode === "continue") {
+                continueSubEvents.push({
+                  sessionId: input.sessionId,
+                  fromOffset: input.fromOffset,
+                  subscriptionId: wireSubId,
+                  wsConnectionCount,
+                });
+              }
+
+              // Send plugin.rpc.subscribe.response BEFORE flushing any buffered events
+              // (matches Paseo server/session.js:1993-2027).
+              sendWsSessionMsg(ws, {
+                type: "plugin.rpc.subscribe.response",
+                payload: { requestId, subscriptionId: wireSubId },
+              });
+              liveSent = true;
+              for (const pendingEvt of bufferedEvents) {
+                emitSubEvent(pendingEvt);
+              }
+              bufferedEvents.length = 0;
+            } catch (err) {
+              const message = err instanceof Error ? err.message : String(err);
+              if (method === "ghostty.session.output" && message.includes("ERR_OFFSET_GAP:")) {
+                offsetGapEvents.push({
+                  sessionId: input?.sessionId,
+                  fromOffset: input?.fromOffset,
+                  mode: input?.mode,
+                  error: message,
+                  wsConnectionCount,
+                  isBrowserClient,
+                });
+              }
+              sendWsRpcError(ws, requestId, msg.type, `Request failed: ${message}`, "handler_error");
+              cleanup();
             }
-            if (!res.destroyed && !res.writableEnded) {
-              res.write(`event: closed\ndata: ${JSON.stringify({ error: message })}\n\n`);
-              res.end();
-            }
-            cleanupSub();
+            return;
           }
-          return;
-        }
 
-        res.writeHead(404);
-        res.end("Not found");
-      } catch (err) {
-        if (!res.headersSent) {
-          res.writeHead(500, { "Content-Type": "text/plain" });
+          if (msg.type === "subscription.release.request") {
+            const subEntry = connSubs.get(msg.subscriptionId);
+            if (subEntry) {
+              subEntry.cleanup();
+            }
+            sendWsSessionMsg(ws, {
+              type: "subscription.release.response",
+              payload: { requestId: msg.requestId, subscriptionId: msg.subscriptionId },
+            });
+          }
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          console.error(`[WS bridge error] ${message}`);
         }
-        if (!res.writableEnded) {
-          res.end(err instanceof Error ? err.message : String(err));
-        }
-      }
+      });
     });
 
     await new Promise((resolve, reject) => {
@@ -1827,52 +2040,10 @@ async function main() {
     });
     const addr = httpServer.address();
     const baseUrl = `http://127.0.0.1:${addr.port}`;
+    const wsUrl = `ws://127.0.0.1:${addr.port}/ws`;
 
-    // === Security Self-Test (R7-M3): verify unauthenticated / wrong-token / disallowed-method / >512 KiB gates ===
-    const unauthRes = await fetch(`${baseUrl}/rpc`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ method: "ghostty.session.list", input: {} }),
-    });
-    if (unauthRes.status !== 403) {
-      throw new Error(`Expected unauthenticated POST /rpc to return 403, got ${unauthRes.status}`);
-    }
-    const wrongTokRes = await fetch(`${baseUrl}/rpc`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Bridge-Token": "0".repeat(bridgeToken.length),
-      },
-      body: JSON.stringify({ method: "ghostty.session.list", input: {} }),
-    });
-    if (wrongTokRes.status !== 403) {
-      throw new Error(`Expected wrong-token POST /rpc to return 403, got ${wrongTokRes.status}`);
-    }
-    const disallowedRes = await fetch(`${baseUrl}/rpc`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Bridge-Token": bridgeToken,
-      },
-      body: JSON.stringify({ method: "paseo.settings.write", input: {} }),
-    });
-    if (disallowedRes.status !== 403) {
-      throw new Error(`Expected disallowed RPC method to return 403, got ${disallowedRes.status}`);
-    }
-    const oversizedRes = await fetch(`${baseUrl}/rpc`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Bridge-Token": bridgeToken,
-      },
-      body: JSON.stringify({
-        method: "ghostty.session.write",
-        input: { sessionId: "x", data: "A".repeat(MAX_HTTP_BODY_BYTES + 1024) },
-      }),
-    });
-    if (oversizedRes.status !== 413) {
-      throw new Error(`Expected oversized >512 KiB POST /rpc to return 413, got ${oversizedRes.status}`);
-    }
+    // === Security Self-Tests (R7-M3 + R8-L1): WS hello.rejected (4001), access_denied, >512 KiB (1009) ===
+    await runWsSecuritySelfTests(NodeWebSocket, wsUrl, bridgeToken);
 
     // 5. Launch Headless Chrome strictly over private anonymous --remote-debugging-pipe (fds 3 & 4, ZERO TCP port!).
     const chromeArgs = [
@@ -1933,7 +2104,7 @@ async function main() {
     });
 
     pass(
-      "Browser E2E security gates verified (private --remote-debugging-pipe fds 3/4, 256-bit capability token via Page.addScriptToEvaluateOnNewDocument, unauth/wrong-token/disallowed-method -> 403, >512 KiB -> 413)",
+      "Browser E2E security gates verified (private --remote-debugging-pipe fds 3/4, 256-bit localCredential token via Page.addScriptToEvaluateOnNewDocument, WS hello.rejected -> 4001, disallowed RPC -> access_denied, >512 KiB WS -> 1009)",
     );
 
     const getDiagnostics = async () => {
@@ -1943,6 +2114,7 @@ async function main() {
           mountError: window.__paseoE2E?.mountError,
           tabState: window.__paseoE2E?.tabState,
           toasts: window.__paseoE2E?.toasts,
+          connectionStatuses: window.__paseoE2E?.connectionStatuses,
           activeSubStates: window.__paseoE2E?.activeSubStates,
           activeOutputSub: window.__paseoE2E?.getActiveOutputSubInfo?.(),
           sameCanvas: window.__paseoE2E?.isSameCanvasAsOriginal?.(),
@@ -1961,9 +2133,13 @@ async function main() {
       return JSON.stringify({
         pageState,
         serverSessionInfo,
+        wsConnectionCount,
+        binaryOutputFrameCount,
+        binaryEventFrameCount,
         createdSessionIds,
         closedSessionIds,
         ackInitialCalls,
+        confirmHandoverCalls,
         offsetGapEvents,
         continueSubEvents,
         loadedFontsCount: loadedFonts.length,
@@ -1977,9 +2153,9 @@ async function main() {
 
     await cdp.sendPage("Page.navigate", { url: `${baseUrl}/` });
 
-    // === Step A: Compiled clientBundle + REAL restty@0.3.0 (WebGL2 SwiftShader) + real host fonts + ack-initial + WASM Find + pixel check ===
+    // === Step A: Real Paseo 0.18.2 DaemonClient + PluginRpcProvider + binary WS (0x20/0x21) + real restty WASM ===
     const stepAReady = await waitFor(
-      "Step A: mounted GhosttyTerminalPanel with WebGL2/WebGPU canvas, loaded host font, live PTY, and ack-initial",
+      "Step A: mounted GhosttyTerminalPanel via real Paseo PluginRpcProvider + DaemonClient with WebGL2 canvas, binary WS fonts, live PTY, and ack-initial",
       STEP_TIMEOUT_MS,
       async () => {
         const snap = await cdp.evaluate(`(() => {
@@ -2020,6 +2196,8 @@ async function main() {
           snap.canvasWidth > 0 &&
           snap.canvasHeight > 0 &&
           loadedFonts.length >= 1 &&
+          binaryOutputFrameCount >= 1 &&
+          binaryEventFrameCount >= 1 &&
           ackOk
         ) {
           return snap;
@@ -2069,10 +2247,10 @@ async function main() {
     }
 
     pass(
-      `Browser E2E Step A passed (backend=${stepAReady.backend}, canvas=${stepAReady.canvasWidth}x${stepAReady.canvasHeight}, ${pixelStats.distinctColors}+ distinct composited RGB colors, ${loadedFonts.length} daemon font(s) / ${totalFontBytes} B, ack-initial ok, real restty WASM Find verified "browser-e2e-ok" 1/1, zero CDN)`,
+      `Browser E2E Step A passed (real Paseo 0.18.2 DaemonClient + PluginRpcProvider, backend=${stepAReady.backend}, canvas=${stepAReady.canvasWidth}x${stepAReady.canvasHeight}, ${pixelStats.distinctColors}+ distinct composited RGB colors, ${loadedFonts.length} daemon font(s) / ${totalFontBytes} B over ${binaryOutputFrameCount} binary 0x21 WS frame(s), ${binaryEventFrameCount} binary 0x20 PTY frames, ack-initial ok, real restty WASM Find verified "browser-e2e-ok" 1/1, zero CDN)`,
     );
 
-    // === Step B: Atomic handover rollback on staging output subscription failure + canvas/subscription identity survival ===
+    // === Step B: Atomic handover rollback on staging output subscription rpc_error + canvas/sub identity survival ===
     faultState.excludeSessionId = initialSessionId;
     faultState.rejectNextOutputSub = true;
     const writesBeforeRestart = writeSessionIds.length;
@@ -2093,7 +2271,7 @@ async function main() {
     }
 
     const rollbackState = await waitFor(
-      "Step B: provisional session rejected, closed, and original canvas + subscription kept intact",
+      "Step B: provisional session rejected via WS rpc_error, closed, and original canvas + subscription kept intact",
       STEP_TIMEOUT_MS,
       async () => {
         if (faultState.triggeredCount < 1) return null;
@@ -2172,8 +2350,8 @@ async function main() {
       `Browser E2E Step B passed (handover rollback closed provisional ${rollbackState.provisionalId}, preserved exact original <canvas> DOM identity & output sub ${origSubInfo.workerSubId}, real restty WASM Find verified "still-alive" 1/1)`,
     );
 
-    // === Step C (R7-L1 + R7-H1): Wrapped-ring (>2 MiB configured replay cap) transparent Paseo reconnect continuity ===
-    // Emit paced ~240 KiB batches via simple `seq` commands until the server replay ring wraps
+    // === Step C (R8-L1 + R7-H1): Real Paseo 0.18.2 server-side WS disconnect + OwnedSubscriptions.restore() after 2 MiB ring wrap ===
+    // Emit paced ~240 KiB batches over the single ordered WS until the server replay ring wraps
     // cleanly (replayStartOffset > 0) without bursting >512 subscriber queue chunks before the browser drains.
     let wrappedInfo = null;
     for (let batch = 0; batch < 14; batch += 1) {
@@ -2213,25 +2391,30 @@ async function main() {
       preReconnectSub.fromOffset >= wrappedInfo.replayStartOffset
     ) {
       throw new Error(
-        `Expected active subscription original fromOffset to be stale (< replayStartOffset=${wrappedInfo.replayStartOffset}) before simulating Paseo reconnect, got ${JSON.stringify(preReconnectSub)}`,
+        `Expected active subscription original fromOffset to be stale (< replayStartOffset=${wrappedInfo.replayStartOffset}) before server-side WS close, got ${JSON.stringify(preReconnectSub)}`,
       );
     }
 
+    if (!activeBrowserWs || activeBrowserWs.readyState !== NodeWebSocket.OPEN) {
+      throw new Error("Expected an open browser DaemonClient WebSocket before triggering real Paseo reconnect");
+    }
+
+    const wsCountBefore = wsConnectionCount;
     const gapCountBefore = offsetGapEvents.length;
     const continueCountBefore = continueSubEvents.length;
 
-    const reconnTrigger = await cdp.evaluate("window.__paseoE2E.simulatePaseoReconnect()");
-    if (!reconnTrigger?.ok) {
-      throw new Error(`simulatePaseoReconnect failed: ${JSON.stringify(reconnTrigger)}`);
-    }
+    // Forcibly close the real server-side WebSocket — real DaemonClient reconnects and
+    // real OwnedSubscriptions.restore() replays the original fromOffset:0, mode:"initial" subscribe request!
+    activeBrowserWs.close(1012, "Simulated Paseo reconnect");
 
     const resumedState = await waitFor(
-      "Step C: wrapped-ring ERR_OFFSET_GAP rejected stale fromOffset:0 and panel resumed seamlessly with mode='continue'",
+      "Step C: real DaemonClient WS reconnect + OwnedSubscriptions.restore() -> ERR_OFFSET_GAP -> seamless mode='continue' recovery",
       STEP_TIMEOUT_MS,
       async () => {
+        if (wsConnectionCount < wsCountBefore + 1) return null;
         const newGap = offsetGapEvents
           .slice(gapCountBefore)
-          .find((g) => g.sessionId === initialSessionId);
+          .find((g) => g.sessionId === initialSessionId && g.fromOffset === 0);
         const newContinue = continueSubEvents
           .slice(continueCountBefore)
           .find(
@@ -2261,7 +2444,7 @@ async function main() {
     );
 
     if (!resumedState.sameCanvas) {
-      throw new Error("Expected exact same <canvas> DOM element to survive wrapped-ring reconnect without reset");
+      throw new Error("Expected exact same <canvas> DOM element to survive wrapped-ring Paseo WS reconnect without reset");
     }
     if (resumedState.hasHistoryGapBanner) {
       throw new Error("Unexpected historyGap banner appeared during gap-free R7-H1 wrapped-ring resume");
@@ -2276,10 +2459,11 @@ async function main() {
     }
 
     pass(
-      `Browser E2E Step C passed (wrapped ring replayStartOffset=${wrappedInfo.replayStartOffset}, stale fromOffset=0 triggered "${resumedState.newGap.error}", resumed seamlessly at mode="continue" fromOffset=${resumedState.newContinue.fromOffset} with same <canvas> & zero historyGap banner, real restty WASM Find verified BOTH "after-wrap-ok" 1/1 AND pre-reconnect "pre-wrap-marker" 1/1, 0 uncaught page exceptions)`,
+      `Browser E2E Step C passed (REAL Paseo DaemonClient WS reconnect #${wsConnectionCount} + OwnedSubscriptions.restore(), wrapped ring replayStartOffset=${wrappedInfo.replayStartOffset}, stale fromOffset=0 triggered "${resumedState.newGap.error}", resumed seamlessly at mode="continue" fromOffset=${resumedState.newContinue.fromOffset} with same <canvas> & zero historyGap banner, real restty WASM Find verified BOTH "after-wrap-ok" 1/1 AND pre-reconnect "pre-wrap-marker" 1/1, 0 uncaught page exceptions)`,
     );
 
-    // === Step D: Clean Chrome close + graceful plugin-process.js shutdown (exit code 0) ===
+    // === Step D: Clean DaemonClient + Chrome pipe close + graceful plugin-process.js shutdown (exit code 0) ===
+    await cdp.evaluate("window.__paseoE2E?.closeDaemonClient?.()").catch(() => {});
     try {
       await cdp.sendBrowser("Browser.close");
     } catch {
@@ -2297,7 +2481,7 @@ async function main() {
       );
     }
 
-    pass("Browser E2E Step D passed (Chrome closed via pipe, Paseo plugin-process.js shut down cleanly with exit code 0)");
+    pass("Browser E2E Step D passed (DaemonClient + Chrome closed cleanly via pipe, Paseo plugin-process.js shut down with exit code 0)");
     console.log("\nAll real headless browser E2E checks passed.");
   } finally {
     if (cdp) {
@@ -2316,6 +2500,16 @@ async function main() {
         chromeProc.kill("SIGKILL");
         await Promise.race([chromeExitPromise, sleep(1000)]);
       }
+    }
+    if (wss) {
+      for (const client of wss.clients) {
+        try {
+          client.terminate();
+        } catch {
+          // ignore
+        }
+      }
+      wss.close();
     }
     if (httpServer) {
       httpServer.closeAllConnections?.();

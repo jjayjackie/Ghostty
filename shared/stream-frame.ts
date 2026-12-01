@@ -8,6 +8,7 @@ export const STREAM_FLAG_SESSION_ALIVE = 16;
 export const STREAM_FLAG_SESSION_EXITED = 32;
 export const STREAM_FLAG_PRIMARY_VIEWER = 64;
 export const STREAM_FLAG_INITIAL = 128;
+export const STREAM_FLAG_STARTUP_PROBE = 256;
 
 const MAGIC_0 = 0x47; // 'G'
 const MAGIC_1 = 0x54; // 'T'
@@ -33,6 +34,7 @@ export interface DecodedStreamFrame {
   readonly isSessionExited: boolean;
   readonly isPrimaryViewer: boolean;
   readonly isInitial: boolean;
+  readonly isStartupProbe: boolean;
   readonly offset: number;
   readonly streamGeneration: number;
   readonly payload: Uint8Array;
@@ -51,6 +53,7 @@ export type ReconciledStreamFrame =
       readonly isSessionExited: boolean;
       readonly isPrimaryViewer: boolean;
       readonly isInitial: boolean;
+      readonly isStartupProbe: boolean;
     }
   | {
       readonly kind: "gap";
@@ -160,6 +163,7 @@ export function decodeStreamFrame(
     isSessionExited: (flags & STREAM_FLAG_SESSION_EXITED) !== 0,
     isPrimaryViewer: (flags & STREAM_FLAG_PRIMARY_VIEWER) !== 0,
     isInitial: (flags & STREAM_FLAG_INITIAL) !== 0,
+    isStartupProbe: (flags & STREAM_FLAG_STARTUP_PROBE) !== 0,
     offset,
     streamGeneration,
     payload,
@@ -190,6 +194,22 @@ export function reconcileStreamFrame(
     };
   }
 
+  if (frame.isStartupProbe) {
+    return {
+      kind: "apply",
+      bytes: frame.payload,
+      nextOffset: safeApplied,
+      isReplay: frame.isReplay,
+      isReplayEnd: frame.isReplayEnd,
+      isCatchup: frame.isCatchup,
+      isSessionAlive: frame.isSessionAlive,
+      isSessionExited: frame.isSessionExited,
+      isPrimaryViewer: frame.isPrimaryViewer,
+      isInitial: frame.isInitial,
+      isStartupProbe: true,
+    };
+  }
+
   if (frameLength === 0) {
     const hasControlSignal =
       frame.isReplayEnd ||
@@ -208,6 +228,7 @@ export function reconcileStreamFrame(
         isSessionExited: frame.isSessionExited,
         isPrimaryViewer: frame.isPrimaryViewer,
         isInitial: frame.isInitial,
+        isStartupProbe: false,
       };
     }
     return { kind: "duplicate" };
@@ -229,6 +250,7 @@ export function reconcileStreamFrame(
         isSessionExited: frame.isSessionExited,
         isPrimaryViewer: frame.isPrimaryViewer,
         isInitial: frame.isInitial,
+        isStartupProbe: false,
       };
     }
     return { kind: "duplicate" };
@@ -247,6 +269,7 @@ export function reconcileStreamFrame(
       isSessionExited: frame.isSessionExited,
       isPrimaryViewer: frame.isPrimaryViewer,
       isInitial: frame.isInitial,
+      isStartupProbe: false,
     };
   }
 
@@ -261,5 +284,269 @@ export function reconcileStreamFrame(
     isSessionExited: frame.isSessionExited,
     isPrimaryViewer: frame.isPrimaryViewer,
     isInitial: frame.isInitial,
+    isStartupProbe: false,
   };
+}
+
+export interface StartupQueryReplyOptions {
+  readonly cols?: number;
+  readonly rows?: number;
+  readonly fgHex?: string;
+  readonly bgHex?: string;
+  readonly cursorHex?: string;
+}
+
+export interface StartupQueryReply {
+  readonly reply: string;
+  readonly replyId: string;
+}
+
+const DEFAULT_STARTUP_FG_HEX = "#e6edf3";
+const DEFAULT_STARTUP_BG_HEX = "#111318";
+const MAX_CSI_SCAN_BYTES = 64;
+const MAX_OSC_SCAN_BYTES = 256;
+
+function fnv1a32Hex(input: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
+}
+
+function classifyStartupReplyKind(reply: string): string {
+  if (/^\x1b\[\?[0-9;]*c$/.test(reply)) {
+    return "da1";
+  }
+  if (/^\x1b\[>[0-9;]*c$/.test(reply)) {
+    return "da2";
+  }
+  if (/^\x1b\[[03]n$/.test(reply)) {
+    return "dsr";
+  }
+  if (/^\x1b\[\??\d+;\d+R$/.test(reply)) {
+    return "cpr";
+  }
+  const oscMatch = /^\x1b\](1[012]);rgb:/i.exec(reply);
+  if (oscMatch) {
+    return `osc${oscMatch[1]}`;
+  }
+  if (reply.startsWith("\x1bP>|")) {
+    return "xtversion";
+  }
+  if (/^\x1b\[\?\d+u$/.test(reply)) {
+    return "kitty-kbd";
+  }
+  return `raw-${fnv1a32Hex(reply)}`;
+}
+
+/**
+ * R8-H1 + R8-M1: Normalizes standard terminal emulator query replies into
+ * deterministic canonical `replyId` keys (`startup:<kind>:<occurrenceIndex>`)
+ * so retries and promoted-secondary startup probe replies deduplicate cleanly
+ * against replies already accepted from a prior primary viewer.
+ */
+export function computeStartupReplyKey(
+  reply: string,
+  occurrenceIndex: number,
+): string {
+  const safeIndex =
+    Number.isSafeInteger(occurrenceIndex) && occurrenceIndex >= 0
+      ? occurrenceIndex
+      : 0;
+  return `startup:${classifyStartupReplyKind(reply)}:${safeIndex}`;
+}
+
+function formatHexToOscRgb(
+  hex: string | undefined,
+  fallbackHex: string,
+): string {
+  const parse = (raw: string | undefined): string | null => {
+    if (!raw) {
+      return null;
+    }
+    const trimmed = raw.trim();
+    const match = /^#?([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.exec(trimmed);
+    if (!match) {
+      return null;
+    }
+    const digits = match[1].toLowerCase();
+    if (digits.length === 3) {
+      return `rgb:${digits[0].repeat(4)}/${digits[1].repeat(4)}/${digits[2].repeat(4)}`;
+    }
+    const r = digits.slice(0, 2).repeat(2);
+    const g = digits.slice(2, 4).repeat(2);
+    const b = digits.slice(4, 6).repeat(2);
+    return `rgb:${r}/${g}/${b}`;
+  };
+  return parse(hex) ?? parse(fallbackHex) ?? "rgb:e6e6/eded/f3f3";
+}
+
+/**
+ * R8-H1 + R8-M1: Pure zero-DOM VT startup query parser for out-of-band
+ * startup probe payloads (`STREAM_FLAG_STARTUP_PROBE`). Extracts standard
+ * terminal queries (DA1, DA2, DSR, CPR, XTVERSION, Kitty keyboard, OSC 10/11/12)
+ * and tags each synthesized reply with its canonical `computeStartupReplyKey`.
+ */
+export function extractStartupQueryReplies(
+  bytes: Uint8Array,
+  options?: StartupQueryReplyOptions,
+): ReadonlyArray<StartupQueryReply> {
+  if (bytes.byteLength === 0) {
+    return [];
+  }
+
+  const replies: StartupQueryReply[] = [];
+  const kindCounts = new Map<string, number>();
+
+  const pushReply = (reply: string): void => {
+    const kind = classifyStartupReplyKind(reply);
+    const count = kindCounts.get(kind) ?? 0;
+    kindCounts.set(kind, count + 1);
+    replies.push({
+      reply,
+      replyId: computeStartupReplyKey(reply, count),
+    });
+  };
+
+  const len = bytes.byteLength;
+  let i = 0;
+
+  while (i < len) {
+    if (bytes[i] !== 0x1b || i + 1 >= len) {
+      i += 1;
+      continue;
+    }
+
+    const intro = bytes[i + 1];
+
+    // CSI sequence: ESC [ <params 0x30..0x3F>* <intermediates 0x20..0x2F>* <final 0x40..0x7E>
+    if (intro === 0x5b) {
+      let j = i + 2;
+      const limit = Math.min(len, i + 2 + MAX_CSI_SCAN_BYTES);
+      let params = "";
+      let intermediates = "";
+      let finalChar = "";
+      let interruptedByEsc = false;
+
+      while (j < limit) {
+        const b = bytes[j];
+        if (b >= 0x30 && b <= 0x3f) {
+          if (intermediates.length > 0) {
+            break;
+          }
+          params += String.fromCharCode(b);
+          j += 1;
+          continue;
+        }
+        if (b >= 0x20 && b <= 0x2f) {
+          intermediates += String.fromCharCode(b);
+          j += 1;
+          continue;
+        }
+        if (b >= 0x40 && b <= 0x7e) {
+          finalChar = String.fromCharCode(b);
+          j += 1;
+          break;
+        }
+        if (b === 0x1b) {
+          interruptedByEsc = true;
+        }
+        break;
+      }
+
+      if (finalChar && intermediates.length === 0) {
+        if (finalChar === "c") {
+          if (params === "" || /^0+$/.test(params)) {
+            pushReply("\x1b[?62;22c");
+          } else if (params === ">" || /^>0+$/.test(params)) {
+            pushReply("\x1b[>0;10;1c");
+          }
+        } else if (finalChar === "n") {
+          if (params === "5") {
+            pushReply("\x1b[0n");
+          } else if (params === "6") {
+            pushReply("\x1b[1;1R");
+          }
+        } else if (finalChar === "q") {
+          if (params === ">" || /^>0+$/.test(params)) {
+            pushReply("\x1bP>|ghostty-terminal\x1b\\");
+          }
+        } else if (finalChar === "u") {
+          if (params === "?") {
+            pushReply("\x1b[?0u");
+          }
+        }
+      }
+
+      i = interruptedByEsc ? j : Math.max(i + 2, j);
+      continue;
+    }
+
+    // OSC sequence: ESC ] <body> (BEL 0x07 | ST 0x1B 0x5C)
+    if (intro === 0x5d) {
+      let j = i + 2;
+      const limit = Math.min(len, i + 2 + MAX_OSC_SCAN_BYTES);
+      let body = "";
+      let terminated = false;
+      let nextIndex = i + 2;
+      let interruptedByEsc = false;
+
+      while (j < limit) {
+        const b = bytes[j];
+        if (b === 0x07) {
+          terminated = true;
+          nextIndex = j + 1;
+          break;
+        }
+        if (b === 0x1b) {
+          if (j + 1 < len && bytes[j + 1] === 0x5c) {
+            terminated = true;
+            nextIndex = j + 2;
+          } else {
+            interruptedByEsc = true;
+            nextIndex = j;
+          }
+          break;
+        }
+        body += String.fromCharCode(b);
+        j += 1;
+      }
+
+      if (terminated) {
+        const oscMatch = /^(1[012]);\?$/.exec(body);
+        if (oscMatch) {
+          const code = oscMatch[1];
+          if (code === "10") {
+            const rgb = formatHexToOscRgb(
+              options?.fgHex,
+              DEFAULT_STARTUP_FG_HEX,
+            );
+            pushReply(`\x1b]10;${rgb}\x1b\\`);
+          } else if (code === "11") {
+            const rgb = formatHexToOscRgb(
+              options?.bgHex,
+              DEFAULT_STARTUP_BG_HEX,
+            );
+            pushReply(`\x1b]11;${rgb}\x1b\\`);
+          } else if (code === "12") {
+            const rgb = formatHexToOscRgb(
+              options?.cursorHex ?? options?.fgHex,
+              DEFAULT_STARTUP_FG_HEX,
+            );
+            pushReply(`\x1b]12;${rgb}\x1b\\`);
+          }
+        }
+        i = nextIndex;
+      } else {
+        i = interruptedByEsc ? nextIndex : Math.max(i + 2, j);
+      }
+      continue;
+    }
+
+    i += 1;
+  }
+
+  return replies;
 }

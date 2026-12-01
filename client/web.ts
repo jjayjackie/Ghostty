@@ -93,6 +93,8 @@ interface WebGlobalScope {
   readonly TextDecoder?: WebTextDecoderConstructorLike;
   readonly requestAnimationFrame?: (callback: () => void) => number;
   readonly cancelAnimationFrame?: (handle: number) => void;
+  readonly addEventListener?: (type: string, listener: () => void) => void;
+  readonly removeEventListener?: (type: string, listener: () => void) => void;
 }
 
 interface Utf8StreamDecoder {
@@ -113,6 +115,10 @@ export interface LocalFontBuffer {
 export interface TerminalConnectInfo {
   readonly cols: number;
   readonly rows: number;
+}
+
+export interface TerminalInputMeta {
+  readonly isEmulatorReply: boolean;
 }
 
 export interface FeedFrameOptions {
@@ -150,7 +156,7 @@ export interface GhosttyWebTerminalCanvasProps {
   readonly fontReloadKey: string;
   readonly loadFonts: () => Promise<LocalFontBuffer[]>;
   readonly onConnect: (info: TerminalConnectInfo) => void;
-  readonly onSendInput: (data: string) => boolean;
+  readonly onSendInput: (data: string, meta?: TerminalInputMeta) => boolean;
   readonly onResize: (cols: number, rows: number) => void;
   readonly onDisconnect?: () => void;
   readonly onBackendChange?: (backend: string) => void;
@@ -214,6 +220,30 @@ export function isWebHost(): boolean {
     return false;
   }
   return typeof getWebGlobals().document !== "undefined";
+}
+
+/**
+ * R8-M2: Subscribes to the host browser's `offline` connectivity event strictly
+ * within `client/web.ts` (preserving zero DOM global access outside `web.ts`).
+ */
+export function subscribeWebOfflineEvent(onOffline: () => void): () => void {
+  if (!isWebHost()) {
+    return () => {};
+  }
+  const globals = getWebGlobals();
+  if (
+    typeof globals.addEventListener !== "function" ||
+    typeof globals.removeEventListener !== "function"
+  ) {
+    return () => {};
+  }
+  const listener = () => {
+    onOffline();
+  };
+  globals.addEventListener("offline", listener);
+  return () => {
+    globals.removeEventListener?.("offline", listener);
+  };
 }
 
 function isMacWebHost(): boolean {
@@ -997,7 +1027,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       if (!sequence) {
         return;
       }
-      const sent = onSendInputRef.current(sequence);
+      const sent = onSendInputRef.current(sequence, { isEmulatorReply: false });
       if (sent) {
         event.preventDefault();
         event.stopPropagation();
@@ -1074,10 +1104,13 @@ export const GhosttyWebTerminalCanvas = forwardRef<
           if (!data) {
             return false;
           }
-          // R5-M2: Scope reply suppression strictly to emulator writes produced
-          // while processing PTY output (processingOutputDepthRef > 0). User
-          // keyboard/paste input (depth === 0) is NEVER dropped by prefix checks.
-          if (processingOutputDepthRef.current > 0) {
+          // R5-M2 + R8-H1: Scope reply suppression strictly to emulator writes
+          // produced while processing PTY output (processingOutputDepthRef > 0),
+          // and pass `{ isEmulatorReply }` metadata to the panel so startup
+          // query replies use idempotent retry delivery while user input passes
+          // through directly.
+          const isEmulatorReply = processingOutputDepthRef.current > 0;
+          if (isEmulatorReply) {
             if (
               suppressRepliesForCurrentChunkRef.current ||
               !allowAutoRepliesRef.current
@@ -1085,7 +1118,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
               return false;
             }
           }
-          return onSendInputRef.current(data);
+          return onSendInputRef.current(data, { isEmulatorReply });
         },
         resize(cols: number, rows: number, _meta?: PtyResizeMeta): boolean {
           if (

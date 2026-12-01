@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   ackInitialAttachRpc,
   closeSessionRpc,
+  confirmHandoverRpc,
   createSessionRpc,
   DEFAULT_GHOSTTY_SETTINGS,
   DEFAULT_GHOSTTY_TAB_STATE,
@@ -24,8 +25,10 @@ import {
 } from "../shared/contracts";
 import { TRANSLATION_RESOURCES } from "../shared/i18n";
 import {
+  computeStartupReplyKey,
   decodeStreamFrame,
   encodeStreamFrame,
+  extractStartupQueryReplies,
   reconcileStreamFrame,
   STREAM_FLAG_CATCHUP,
   STREAM_FLAG_GAP_RESET,
@@ -35,6 +38,7 @@ import {
   STREAM_FLAG_REPLAY_END,
   STREAM_FLAG_SESSION_ALIVE,
   STREAM_FLAG_SESSION_EXITED,
+  STREAM_FLAG_STARTUP_PROBE,
   STREAM_FRAME_HEADER_BYTES,
 } from "../shared/stream-frame";
 import {
@@ -183,6 +187,7 @@ describe("shared/contracts", () => {
       resizeSessionRpc,
       closeSessionRpc,
       ackInitialAttachRpc,
+      confirmHandoverRpc,
       sessionOutputSub,
       sessionStatusSub,
       listFontsRpc,
@@ -328,6 +333,31 @@ describe("shared/contracts", () => {
       writeInputRpc.input.safeParse({ sessionId: "s-1", data: "ls\n" }).success,
     ).toBe(true);
     expect(
+      writeInputRpc.input.parse({
+        sessionId: "s-1",
+        data: "\x1b[?62;22c",
+        replyId: "startup:da1:0",
+      }),
+    ).toEqual({
+      sessionId: "s-1",
+      data: "\x1b[?62;22c",
+      replyId: "startup:da1:0",
+    });
+    expect(
+      writeInputRpc.input.safeParse({
+        sessionId: "s-1",
+        data: "x",
+        replyId: "",
+      }).success,
+    ).toBe(false);
+    expect(
+      writeInputRpc.input.safeParse({
+        sessionId: "s-1",
+        data: "x",
+        replyId: "r".repeat(129),
+      }).success,
+    ).toBe(false);
+    expect(
       writeInputRpc.input.safeParse({
         sessionId: "s-1",
         data: "a".repeat(262145),
@@ -358,6 +388,16 @@ describe("shared/contracts", () => {
         rows: 24,
       }).success,
     ).toBe(false);
+    expect(resizeSessionRpc.output.parse({ ok: true })).toEqual({
+      ok: true,
+      error: null,
+    });
+    expect(
+      resizeSessionRpc.output.parse({ ok: false, error: "PTY resize failed" }),
+    ).toEqual({
+      ok: false,
+      error: "PTY resize failed",
+    });
 
     expect(
       closeSessionRpc.input.safeParse({ sessionId: "s-1" }).success,
@@ -430,6 +470,65 @@ describe("shared/contracts", () => {
     expect(ackInitialAttachRpc.output.safeParse({ ok: "yes" }).success).toBe(
       false,
     );
+
+    expect(confirmHandoverRpc.name).toBe("ghostty.session.confirm-handover");
+    expect(
+      confirmHandoverRpc.input.parse({
+        sessionId: "s-2",
+        outputViewerId: "out-v1",
+        statusViewerId: "stat-v1",
+      }),
+    ).toEqual({
+      sessionId: "s-2",
+      outputViewerId: "out-v1",
+      statusViewerId: "stat-v1",
+      requireInitialAck: true,
+    });
+    expect(
+      confirmHandoverRpc.input.parse({
+        sessionId: "s-2",
+        outputViewerId: "out-v1",
+        statusViewerId: "stat-v1",
+        requireInitialAck: false,
+      }),
+    ).toEqual({
+      sessionId: "s-2",
+      outputViewerId: "out-v1",
+      statusViewerId: "stat-v1",
+      requireInitialAck: false,
+    });
+    expect(
+      confirmHandoverRpc.input.safeParse({
+        sessionId: "s-2",
+        outputViewerId: "",
+        statusViewerId: "stat-v1",
+      }).success,
+    ).toBe(false);
+    expect(
+      confirmHandoverRpc.input.safeParse({
+        sessionId: "s-2",
+        outputViewerId: "out-v1",
+        statusViewerId: "s".repeat(65),
+      }).success,
+    ).toBe(false);
+    expect(
+      confirmHandoverRpc.output.parse({ ok: true, confirmed: true }),
+    ).toEqual({
+      ok: true,
+      confirmed: true,
+      reason: null,
+    });
+    expect(
+      confirmHandoverRpc.output.parse({
+        ok: true,
+        confirmed: false,
+        reason: "status subscriber disconnected",
+      }),
+    ).toEqual({
+      ok: true,
+      confirmed: false,
+      reason: "status subscriber disconnected",
+    });
     expect(
       listTmuxSessionsRpc.output.safeParse({
         available: true,
@@ -468,12 +567,43 @@ describe("shared/contracts", () => {
         sessionId: "s-1",
         fromOffset: 2048,
         mode: "continue",
+        viewerId: "viewer-out-1",
       }),
     ).toEqual({
       sessionId: "s-1",
       fromOffset: 2048,
       mode: "continue",
+      viewerId: "viewer-out-1",
     });
+    expect(
+      sessionOutputSub.input.safeParse({ sessionId: "s-1", viewerId: "" })
+        .success,
+    ).toBe(false);
+    expect(
+      sessionOutputSub.input.safeParse({
+        sessionId: "s-1",
+        viewerId: "v".repeat(65),
+      }).success,
+    ).toBe(false);
+    expect(
+      sessionStatusSub.input.parse({
+        sessionId: "s-1",
+        viewerId: "viewer-status-1",
+      }),
+    ).toEqual({
+      sessionId: "s-1",
+      viewerId: "viewer-status-1",
+    });
+    expect(
+      sessionStatusSub.input.safeParse({ sessionId: "s-1", viewerId: "" })
+        .success,
+    ).toBe(false);
+    expect(
+      sessionStatusSub.input.safeParse({
+        sessionId: "s-1",
+        viewerId: "v".repeat(65),
+      }).success,
+    ).toBe(false);
     expect(
       sessionOutputSub.input.safeParse({ sessionId: "s-1", mode: "unknown" })
         .success,
@@ -595,6 +725,7 @@ describe("shared/stream-frame", () => {
   it("encodes and decodes binary stream frames with exact 24-byte headers and subarray safety", () => {
     const payload = new Uint8Array([0x1b, 0x5b, 0x33, 0x32, 0x6d, 0x4f, 0x4b]);
     const largeOffset = Number.MAX_SAFE_INTEGER - 1024;
+    expect(STREAM_FLAG_STARTUP_PROBE).toBe(256);
     const flags =
       STREAM_FLAG_REPLAY |
       STREAM_FLAG_REPLAY_END |
@@ -603,7 +734,8 @@ describe("shared/stream-frame", () => {
       STREAM_FLAG_SESSION_ALIVE |
       STREAM_FLAG_SESSION_EXITED |
       STREAM_FLAG_PRIMARY_VIEWER |
-      STREAM_FLAG_INITIAL;
+      STREAM_FLAG_INITIAL |
+      STREAM_FLAG_STARTUP_PROBE;
 
     const encoded = encodeStreamFrame({
       flags,
@@ -634,6 +766,7 @@ describe("shared/stream-frame", () => {
     expect(decoded?.isSessionExited).toBe(true);
     expect(decoded?.isPrimaryViewer).toBe(true);
     expect(decoded?.isInitial).toBe(true);
+    expect(decoded?.isStartupProbe).toBe(true);
     expect(decoded?.offset).toBe(largeOffset);
     expect(decoded?.streamGeneration).toBe(42);
     expect(Array.from(decoded?.payload ?? [])).toEqual(Array.from(payload));
@@ -898,6 +1031,190 @@ describe("shared/stream-frame", () => {
       expectedOffset: 13,
       actualOffset: 20,
     });
+  });
+
+  it("reconciles STREAM_FLAG_STARTUP_PROBE without advancing nextOffset while preserving gap detection (R8-H1/R8-M1)", () => {
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+
+    const makeProbe = (offset: number, text: string, extraFlags = 0) => {
+      const decoded = decodeStreamFrame(
+        encodeStreamFrame({
+          offset,
+          flags:
+            STREAM_FLAG_STARTUP_PROBE |
+            STREAM_FLAG_INITIAL |
+            STREAM_FLAG_PRIMARY_VIEWER |
+            extraFlags,
+          streamGeneration: 5,
+          payload: encoder.encode(text),
+        }),
+      );
+      if (!decoded) {
+        throw new Error("Expected valid startup probe frame");
+      }
+      return decoded;
+    };
+
+    // Historical startup probe (offset 0..11) on promoted secondary already at appliedOffset=50:
+    // MUST apply full payload out-of-band (not dropped as duplicate) AND leave nextOffset unchanged at 50
+    const rProbePast = reconcileStreamFrame(50, makeProbe(0, "boot\x1b[c\x1b[6n"));
+    expect(rProbePast.kind).toBe("apply");
+    if (rProbePast.kind === "apply") {
+      expect(decoder.decode(rProbePast.bytes)).toBe("boot\x1b[c\x1b[6n");
+      expect(rProbePast.nextOffset).toBe(50);
+      expect(rProbePast.isStartupProbe).toBe(true);
+      expect(rProbePast.isInitial).toBe(true);
+      expect(rProbePast.isPrimaryViewer).toBe(true);
+    }
+
+    // Startup probe whose payload extends past appliedOffset (offset 45..60, appliedOffset=50):
+    // MUST still leave nextOffset untouched at 50
+    const rProbeCross = reconcileStreamFrame(
+      50,
+      makeProbe(45, "0123456789abcde", STREAM_FLAG_REPLAY_END),
+    );
+    expect(rProbeCross.kind).toBe("apply");
+    if (rProbeCross.kind === "apply") {
+      expect(decoder.decode(rProbeCross.bytes)).toBe("0123456789abcde");
+      expect(rProbeCross.nextOffset).toBe(50);
+      expect(rProbeCross.isStartupProbe).toBe(true);
+      expect(rProbeCross.isReplayEnd).toBe(true);
+    }
+
+    // Startup probe starting AFTER appliedOffset (offset 60 > 50) still detects gap
+    const rProbeGap = reconcileStreamFrame(50, makeProbe(60, "\x1b[c"));
+    expect(rProbeGap).toEqual({
+      kind: "gap",
+      expectedOffset: 50,
+      actualOffset: 60,
+    });
+  });
+
+  it("normalizes startup query replies into canonical deduplication keys via computeStartupReplyKey (R8-H1/R8-M1)", () => {
+    // Different emulator DA1 variants map to identical canonical keys
+    expect(computeStartupReplyKey("\x1b[?62;22c", 0)).toBe("startup:da1:0");
+    expect(computeStartupReplyKey("\x1b[?62;1;2;6c", 0)).toBe("startup:da1:0");
+    expect(computeStartupReplyKey("\x1b[?64;1;2;6;9;15;18;21;22c", 2)).toBe(
+      "startup:da1:2",
+    );
+
+    // DA2 variants
+    expect(computeStartupReplyKey("\x1b[>0;10;1c", 0)).toBe("startup:da2:0");
+    expect(computeStartupReplyKey("\x1b[>1;10;0c", 1)).toBe("startup:da2:1");
+
+    // DSR & CPR
+    expect(computeStartupReplyKey("\x1b[0n", 0)).toBe("startup:dsr:0");
+    expect(computeStartupReplyKey("\x1b[1;1R", 0)).toBe("startup:cpr:0");
+    expect(computeStartupReplyKey("\x1b[12;34R", 0)).toBe("startup:cpr:0");
+
+    // OSC 10/11/12 regardless of RGB value or BEL vs ST terminator
+    expect(
+      computeStartupReplyKey("\x1b]10;rgb:e6e6/eded/f3f3\x1b\\", 0),
+    ).toBe("startup:osc10:0");
+    expect(computeStartupReplyKey("\x1b]10;rgb:ffff/ffff/ffff\x07", 0)).toBe(
+      "startup:osc10:0",
+    );
+    expect(
+      computeStartupReplyKey("\x1b]11;rgb:1111/1313/1818\x1b\\", 0),
+    ).toBe("startup:osc11:0");
+    expect(computeStartupReplyKey("\x1b]12;rgb:7a7a/a2a2/f7f7\x07", 1)).toBe(
+      "startup:osc12:1",
+    );
+
+    // XTVERSION & Kitty keyboard
+    expect(computeStartupReplyKey("\x1bP>|ghostty-terminal\x1b\\", 0)).toBe(
+      "startup:xtversion:0",
+    );
+    expect(computeStartupReplyKey("\x1bP>|ghostty 1.1.0\x1b\\", 0)).toBe(
+      "startup:xtversion:0",
+    );
+    expect(computeStartupReplyKey("\x1b[?0u", 0)).toBe("startup:kitty-kbd:0");
+    expect(computeStartupReplyKey("\x1b[?1u", 1)).toBe("startup:kitty-kbd:1");
+
+    // Fallback FNV-1a hex is deterministic and clamps invalid occurrenceIndex to 0
+    const fallbackA = computeStartupReplyKey("\x1b[?2004;2$y", 0);
+    const fallbackB = computeStartupReplyKey("\x1b[?2004;2$y", -3);
+    expect(fallbackA).toMatch(/^startup:raw-[0-9a-f]{8}:0$/);
+    expect(fallbackB).toBe(fallbackA);
+    expect(computeStartupReplyKey("\x1b[?2004;2$y", 2)).toMatch(
+      /^startup:raw-[0-9a-f]{8}:2$/,
+    );
+  });
+
+  it("extracts standard VT startup queries and canonical replyIds via extractStartupQueryReplies (R8-H1/R8-M1)", () => {
+    const encoder = new TextEncoder();
+
+    expect(extractStartupQueryReplies(new Uint8Array(0))).toEqual([]);
+    expect(
+      extractStartupQueryReplies(
+        encoder.encode("hello \x1b[32mgreen 中文🚀\x1b[0m\r\n"),
+      ),
+    ).toEqual([]);
+
+    // Mixed text, UTF-8, ANSI SGR, duplicate DA1, DA2, DSR, CPR, XTVERSION, Kitty, and OSC 10/11/12 (BEL + ST)
+    const startupPayload = [
+      "nvim-boot \x1b[38;5;214m中文🚀\x1b[0m",
+      "\x1b[c", // DA1 #0
+      "\x1b[>0c", // DA2 #0
+      "\x1b[5n", // DSR #0
+      "\x1b[6n", // CPR #0
+      "\x1b[>q", // XTVERSION #0
+      "\x1b[?u", // Kitty #0
+      "\x1b]10;?\x07", // OSC 10 (BEL)
+      "\x1b]11;?\x1b\\", // OSC 11 (ST)
+      "\x1b]12;?\x07", // OSC 12 (BEL)
+      "\x1b]0;Window Title\x07", // non-query OSC title -> ignored
+      "\x1b]10;?", // unclosed OSC immediately interrupted by DA1 #1 -> ignored, DA1 parsed!
+      "\x1b[0c", // DA1 #1
+      "\x1b[>c", // DA2 #1
+      "\x1b[>0q", // XTVERSION #1
+    ].join("");
+
+    const extracted = extractStartupQueryReplies(
+      encoder.encode(startupPayload),
+      {
+        cols: 120,
+        rows: 36,
+        fgHex: "#abc",
+        bgHex: "#123456",
+        cursorHex: "#ff00aa",
+      },
+    );
+
+    expect(extracted).toEqual([
+      { reply: "\x1b[?62;22c", replyId: "startup:da1:0" },
+      { reply: "\x1b[>0;10;1c", replyId: "startup:da2:0" },
+      { reply: "\x1b[0n", replyId: "startup:dsr:0" },
+      { reply: "\x1b[1;1R", replyId: "startup:cpr:0" },
+      { reply: "\x1bP>|ghostty-terminal\x1b\\", replyId: "startup:xtversion:0" },
+      { reply: "\x1b[?0u", replyId: "startup:kitty-kbd:0" },
+      { reply: "\x1b]10;rgb:aaaa/bbbb/cccc\x1b\\", replyId: "startup:osc10:0" },
+      { reply: "\x1b]11;rgb:1212/3434/5656\x1b\\", replyId: "startup:osc11:0" },
+      { reply: "\x1b]12;rgb:ffff/0000/aaaa\x1b\\", replyId: "startup:osc12:0" },
+      { reply: "\x1b[?62;22c", replyId: "startup:da1:1" },
+      { reply: "\x1b[>0;10;1c", replyId: "startup:da2:1" },
+      { reply: "\x1bP>|ghostty-terminal\x1b\\", replyId: "startup:xtversion:1" },
+    ]);
+
+    // Verify canonical replyId equivalence against live emulator replies
+    expect(extracted[0].replyId).toBe(
+      computeStartupReplyKey("\x1b[?62;1;2;6c", 0),
+    );
+    expect(extracted[6].replyId).toBe(
+      computeStartupReplyKey("\x1b]10;rgb:ffff/ffff/ffff\x07", 0),
+    );
+
+    // Defaults when options are omitted or invalid hex is passed
+    const defaultOsc = extractStartupQueryReplies(
+      encoder.encode("\x1b]10;?\x07\x1b]11;?\x1b\\\x1b]12;?\x07"),
+      { fgHex: "not-a-hex", bgHex: "" },
+    );
+    expect(defaultOsc).toEqual([
+      { reply: "\x1b]10;rgb:e6e6/eded/f3f3\x1b\\", replyId: "startup:osc10:0" },
+      { reply: "\x1b]11;rgb:1111/1313/1818\x1b\\", replyId: "startup:osc11:0" },
+      { reply: "\x1b]12;rgb:e6e6/eded/f3f3\x1b\\", replyId: "startup:osc12:0" },
+    ]);
   });
 });
 

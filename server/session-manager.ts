@@ -1,9 +1,11 @@
 import crypto from "node:crypto";
 import {
   formatStreamRecoveryError,
+  type ConfirmHandoverOutput,
   type CreateSessionOutput,
   type GetSessionOutput,
   type PtyBackend,
+  type ResizeSessionOutput,
   type SessionStatusEvent,
   type SessionSummary,
   type StreamSubscribeMode,
@@ -17,6 +19,7 @@ import {
   STREAM_FLAG_REPLAY_END,
   STREAM_FLAG_SESSION_ALIVE,
   STREAM_FLAG_SESSION_EXITED,
+  STREAM_FLAG_STARTUP_PROBE,
   encodeStreamFrame,
 } from "../shared/stream-frame";
 import {
@@ -45,6 +48,8 @@ const CLOSE_SUBSCRIBER_FLUSH_TIMEOUT_MS = 1000;
 const REPLAY_COALESCE_THRESHOLD = 64;
 const REPLAY_COALESCE_CHUNK_BYTES = 32 * 1024;
 const MAX_PENDING_INITIAL_ACKS = 16;
+const MAX_ACCEPTED_REPLY_IDS = 512;
+const MAX_STARTUP_PROBE_BYTES = 65536;
 const earlyExitTextDecoder = new TextDecoder("utf-8", { fatal: false });
 
 export interface DisposeAllResult {
@@ -90,11 +95,13 @@ export interface CreateSessionReadyOptions {
 export interface SubscribeOutputOptions {
   fromOffset: number;
   mode?: StreamSubscribeMode;
+  viewerId?: string;
   push: (chunk: Uint8Array) => Promise<void>;
   signal: AbortSignal;
 }
 
 export interface SubscribeStatusOptions {
+  viewerId?: string;
   push: (event: SessionStatusEvent) => Promise<void>;
   signal: AbortSignal;
 }
@@ -120,6 +127,7 @@ interface QueuedStreamFrame {
 interface OutputSubscriber {
   readonly id: number;
   readonly streamGeneration: number;
+  readonly viewerId: string | null;
   queue: QueuedStreamFrame[];
   queuedBytes: number;
   lastDeliveredOffset: number;
@@ -138,6 +146,7 @@ interface OutputSubscriber {
 }
 
 interface StatusSubscriber {
+  readonly viewerId: string | null;
   queue: SessionStatusEvent[];
   closingAfterDrain: boolean;
   closeDrainTimer: ReturnType<typeof setTimeout> | null;
@@ -175,6 +184,7 @@ interface ManagedSession {
   primarySubscriberId: number | null;
   initialAttachCompleted: boolean;
   readonly pendingInitialAcks: Map<number, number>;
+  readonly acceptedReplyIds: Set<string>;
   cols: number;
   rows: number;
   alive: boolean;
@@ -639,6 +649,7 @@ export class SessionManager {
       primarySubscriberId: null,
       initialAttachCompleted: false,
       pendingInitialAcks: new Map(),
+      acceptedReplyIds: new Set(),
       cols,
       rows,
       alive: true,
@@ -781,7 +792,7 @@ export class SessionManager {
     return summaries;
   }
 
-  write(sessionId: string, data: string): WriteInputOutput {
+  write(sessionId: string, data: string, replyId?: string): WriteInputOutput {
     const session = this.sessions.get(sessionId);
     if (!session) {
       return { ok: false, error: "Session not found" };
@@ -789,8 +800,22 @@ export class SessionManager {
     if (!session.alive) {
       return { ok: false, error: "Session exited" };
     }
+    const dedupReplyId =
+      typeof replyId === "string" && replyId.length > 0 ? replyId : undefined;
+    if (dedupReplyId !== undefined && session.acceptedReplyIds.has(dedupReplyId)) {
+      return { ok: true, error: null };
+    }
     try {
       const result = session.pty.write(data);
+      if (result.ok && dedupReplyId !== undefined) {
+        if (session.acceptedReplyIds.size >= MAX_ACCEPTED_REPLY_IDS) {
+          const oldest = session.acceptedReplyIds.keys().next().value;
+          if (oldest !== undefined) {
+            session.acceptedReplyIds.delete(oldest);
+          }
+        }
+        session.acceptedReplyIds.add(dedupReplyId);
+      }
       return { ok: result.ok, error: result.error };
     } catch (err) {
       return {
@@ -800,18 +825,28 @@ export class SessionManager {
     }
   }
 
-  resize(sessionId: string, cols: number, rows: number): boolean {
+  resize(sessionId: string, cols: number, rows: number): ResizeSessionOutput {
     const session = this.sessions.get(sessionId);
-    if (!session || !session.alive) return false;
+    if (!session) {
+      return { ok: false, error: "Session not found" };
+    }
+    if (!session.alive) {
+      return { ok: false, error: "Session exited" };
+    }
     const safeCols = Math.min(500, Math.max(10, Math.floor(cols)));
     const safeRows = Math.min(200, Math.max(4, Math.floor(rows)));
     try {
-      session.cols = safeCols;
-      session.rows = safeRows;
-      session.pty.resize(safeCols, safeRows);
-      return true;
-    } catch {
-      return false;
+      const result = session.pty.resize(safeCols, safeRows);
+      if (result.ok) {
+        session.cols = safeCols;
+        session.rows = safeRows;
+      }
+      return { ok: result.ok, error: result.error };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : "Failed to resize session",
+      };
     }
   }
 
@@ -951,6 +986,7 @@ export class SessionManager {
     const subscriber: OutputSubscriber = {
       id: subscriberId,
       streamGeneration,
+      viewerId: options.viewerId ?? null,
       queue: [],
       queuedBytes: 0,
       lastDeliveredOffset: options.fromOffset,
@@ -1024,13 +1060,7 @@ export class SessionManager {
         payload: new Uint8Array(0),
       });
       if (isInitialHandshake) {
-        if (session.pendingInitialAcks.size >= MAX_PENDING_INITIAL_ACKS) {
-          const oldestGeneration = session.pendingInitialAcks.keys().next().value;
-          if (oldestGeneration !== undefined) {
-            session.pendingInitialAcks.delete(oldestGeneration);
-          }
-        }
-        session.pendingInitialAcks.set(streamGeneration, cursor);
+        this.recordPendingInitialAck(session, streamGeneration, cursor);
       }
       subscriber.initializing = false;
       this.enqueueOutputFrame(session, subscriber, {
@@ -1082,6 +1112,55 @@ export class SessionManager {
   }
 
   /**
+   * R8-M2: Verifies end-to-end handover readiness on the server before the client
+   * promotes a staging slot and closes the previous PTY: session alive, exact
+   * staging output + status viewerIds actively subscribed, and initial attach
+   * acknowledged (when `requireInitialAck !== false`).
+   */
+  confirmHandover(input: {
+    sessionId: string;
+    outputViewerId: string;
+    statusViewerId: string;
+    requireInitialAck?: boolean;
+  }): ConfirmHandoverOutput {
+    const session = this.sessions.get(input.sessionId);
+    if (!session) {
+      return { ok: false, confirmed: false, reason: "Session not found" };
+    }
+    if (!session.alive) {
+      return { ok: true, confirmed: false, reason: "Session exited" };
+    }
+
+    let hasOutputViewer = false;
+    for (const sub of session.outputSubscribers) {
+      if (!sub.closed && !sub.signal.aborted && sub.viewerId === input.outputViewerId) {
+        hasOutputViewer = true;
+        break;
+      }
+    }
+    if (!hasOutputViewer) {
+      return { ok: true, confirmed: false, reason: "Output subscriber not active" };
+    }
+
+    let hasStatusViewer = false;
+    for (const sub of session.statusSubscribers) {
+      if (!sub.closed && !sub.signal.aborted && sub.viewerId === input.statusViewerId) {
+        hasStatusViewer = true;
+        break;
+      }
+    }
+    if (!hasStatusViewer) {
+      return { ok: true, confirmed: false, reason: "Status subscriber not active" };
+    }
+
+    if (input.requireInitialAck !== false && !session.initialAttachCompleted) {
+      return { ok: true, confirmed: false, reason: "Initial attach not acknowledged" };
+    }
+
+    return { ok: true, confirmed: true, reason: null };
+  }
+
+  /**
    * R6-M3: Subscribes to session status events and returns a lifecycle Promise
    * that stays pending while the session is alive and `!signal.aborted`, settling
    * cleanly on signal abort, after draining the final `{ type: "exit" }` event on
@@ -1104,6 +1183,7 @@ export class SessionManager {
 
     const alreadyExited = !session.alive;
     const subscriber: StatusSubscriber = {
+      viewerId: options.viewerId ?? null,
       queue: [],
       closingAfterDrain: alreadyExited,
       closeDrainTimer: null,
@@ -1722,6 +1802,42 @@ export class SessionManager {
     }
   }
 
+  private recordPendingInitialAck(
+    session: ManagedSession,
+    streamGeneration: number,
+    requiredOffset: number,
+  ): void {
+    if (session.pendingInitialAcks.size >= MAX_PENDING_INITIAL_ACKS) {
+      const oldestGeneration = session.pendingInitialAcks.keys().next().value;
+      if (oldestGeneration !== undefined) {
+        session.pendingInitialAcks.delete(oldestGeneration);
+      }
+    }
+    session.pendingInitialAcks.set(streamGeneration, requiredOffset);
+  }
+
+  private readStartupProbeBytes(session: ManagedSession, maxEndOffset: number): Uint8Array {
+    const probeStart = session.replayBuffer.startOffset;
+    const probeEnd = Math.min(maxEndOffset, probeStart + MAX_STARTUP_PROBE_BYTES);
+    if (probeEnd <= probeStart) {
+      return new Uint8Array(0);
+    }
+    const read = session.replayBuffer.readFromOffset(probeStart);
+    if (!read.ok || read.chunks.length === 0) {
+      return new Uint8Array(0);
+    }
+    const targetLen = probeEnd - probeStart;
+    const merged = new Uint8Array(targetLen);
+    let written = 0;
+    for (const chunk of read.chunks) {
+      if (written >= targetLen) break;
+      const take = Math.min(chunk.byteLength, targetLen - written);
+      merged.set(chunk.subarray(0, take), written);
+      written += take;
+    }
+    return written === targetLen ? merged : merged.subarray(0, written);
+  }
+
   private promoteNextPrimarySubscriber(session: ManagedSession): void {
     const nextPrimary = session.outputSubscribers.values().next().value;
     if (!nextPrimary) {
@@ -1733,9 +1849,35 @@ export class SessionManager {
       return;
     }
     // Use `nextPrimary.enqueuedEndOffset` (NOT `session.replayBuffer.endOffset`) so
-    // overflow-triggered promotion mid-broadcast emits the 0-byte promotion frame at
+    // overflow-triggered promotion mid-broadcast emits the promotion frame at
     // the exact monotonic offset preceding the still-unencoded current broadcast chunk!
     const offset = nextPrimary.enqueuedEndOffset;
+
+    // R8-M1: If a secondary viewer is promoted before initial startup was acknowledged
+    // while the session is still alive, deliver an out-of-band STREAM_FLAG_STARTUP_PROBE
+    // carrying unconfirmed startup bytes (without advancing enqueuedEndOffset) and
+    // authorize its streamGeneration to acknowledge initial attach.
+    if (!session.initialAttachCompleted && session.alive) {
+      const startupBytes = this.readStartupProbeBytes(session, offset);
+      this.recordPendingInitialAck(session, nextPrimary.streamGeneration, offset);
+      const promotionFrame = encodeStreamFrame({
+        flags:
+          STREAM_FLAG_PRIMARY_VIEWER |
+          STREAM_FLAG_INITIAL |
+          STREAM_FLAG_STARTUP_PROBE |
+          STREAM_FLAG_SESSION_ALIVE,
+        offset,
+        streamGeneration: nextPrimary.streamGeneration,
+        payload: startupBytes,
+      });
+      this.enqueueOutputFrame(session, nextPrimary, {
+        frame: promotionFrame,
+        payloadBytes: startupBytes.byteLength,
+        endOffset: offset,
+      });
+      return;
+    }
+
     const promotionFrame = encodeStreamFrame({
       flags: STREAM_FLAG_PRIMARY_VIEWER,
       offset,
