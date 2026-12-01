@@ -41,6 +41,7 @@ import {
   extractSingleFaceFromTtcHandle,
   extractSingleFaceFromTtcHandleToFileHandle,
   extractSingleFaceFromTtcToFileHandle,
+  inspectFontBatched,
   inspectFontHandle,
   selectBestCjkBoldFace,
   selectBestCjkRegularFace,
@@ -218,17 +219,10 @@ export interface FontDiscoveryOptions {
   persistentReaderIdleMs?: number;
   artifactBaseTmpDir?: string;
   /**
-   * Controls whether `posix-python-dirfd` reads try verified native `fs.promises.open`
-   * first (falling back to the persistent streaming Python reader only on `EACCES`/`EPERM`).
-   * Defaults to `true` when `usePosixDirFdHelper !== true`, and `false` when tests force
-   * `usePosixDirFdHelper: true`.
+   * Optional test hook replacing `fs.unlink` for extracted TTC disk artifacts
+   * (e.g. to deterministically test `R6-M9` byte retention on non-`ENOENT` unlink failure).
    */
-  allowNativeFastPathForPosix?: boolean;
-  /**
-   * Optional test hook replacing native `fs.promises.open` on the macOS/POSIX fast path
-   * (e.g. to deterministically test `EACCES`/`EPERM` fallback to the persistent Python reader).
-   */
-  nativeFontOpenOverride?: (filePath: string, flags: number) => Promise<FileHandle>;
+  unlinkArtifact?: (filePath: string) => Promise<void>;
   maxInFlightReadBytes?: number;
   maxConcurrentHelpers?: number;
   maxScanDepth?: number;
@@ -395,6 +389,7 @@ interface ExtractedDiskArtifactCacheEntry {
   readonly sizeBytes: number;
   readonly sha256: string;
   readonly expiresAt: number;
+  evicting: boolean;
 }
 
 type ExtractedFaceCacheEntry =
@@ -1491,16 +1486,26 @@ interface PendingReaderFrame {
 }
 
 class PersistentPythonFontReader {
-  private rxChunks: Buffer[] = [];
-  private rxTotalBytes = 0;
+  // R6-M11: Two-stage O(N) frame parser — parses the 5-byte header ONCE into
+  // `{ rxFrameStatus, rxExpectedBodyBytes }` and accumulates body slices in
+  // `rxBodyChunks` for a SINGLE `Buffer.concat` upon completion.
+  private readonly rxHeaderBuf = Buffer.alloc(5);
+  private rxHeaderBytes = 0;
+  private rxFrameStatus = 0;
+  private rxExpectedBodyBytes = -1;
+  private rxBodyChunks: Buffer[] = [];
+  private rxBodyBytes = 0;
   private stderrBuf = "";
   private closed = false;
   private exited = false;
+  private childClosed = false;
   private activeRequests = 0;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private forceKillTimer: ReturnType<typeof setTimeout> | null = null;
   private requestChain: Promise<void> = Promise.resolve();
   private pendingFrame: PendingReaderFrame | null = null;
+  private resolveExit!: () => void;
+  readonly exitPromise: Promise<void>;
 
   constructor(
     private readonly child: ChildProcess,
@@ -1508,27 +1513,21 @@ class PersistentPythonFontReader {
     private readonly idleTimeoutMs: number,
     private readonly onClosed: (reader: PersistentPythonFontReader) => void,
     private readonly onUntrackChild: () => void,
+    private readonly onProcessClosed: (reader: PersistentPythonFontReader) => void,
+    private readonly onBecameIdle: () => void,
     private readonly onRequestGroupCleanup: (pgid: number) => void,
   ) {
+    this.exitPromise = new Promise<void>((resolve) => {
+      this.resolveExit = resolve;
+    });
+
     child.stdin?.on("error", () => {});
     child.stdout?.on("error", () => {});
     child.stderr?.on("error", () => {});
 
     child.stdout?.on("data", (chunk: Buffer) => {
       if (this.closed) return;
-      const pending = this.pendingFrame;
-      if (!pending) {
-        this.terminateWithError(new Error("Unexpected output from persistent font reader"));
-        return;
-      }
-      this.rxChunks.push(chunk);
-      this.rxTotalBytes += chunk.byteLength;
-      const maxBuffered = 5 + Math.max(pending.maxPayloadBytes, 4096);
-      if (this.rxTotalBytes > maxBuffered) {
-        this.terminateWithError(new Error("Font discovery helper output exceeded maximum size cap"));
-        return;
-      }
-      this.consumeBufferedFrame();
+      this.ingestStdoutChunk(chunk);
     });
 
     child.stderr?.on("data", (chunk: Buffer | string) => {
@@ -1539,6 +1538,7 @@ class PersistentPythonFontReader {
     child.on("error", (err) => {
       this.markExited();
       this.finishClose(err instanceof Error ? err : new Error("Persistent font reader failed"));
+      this.markChildClosed();
     });
 
     child.on("exit", () => {
@@ -1554,6 +1554,7 @@ class PersistentPythonFontReader {
           : "Registered font file is no longer accessible",
       );
       this.finishClose(new Error(message));
+      this.markChildClosed();
     });
   }
 
@@ -1575,6 +1576,13 @@ class PersistentPythonFontReader {
     this.onUntrackChild();
   }
 
+  private markChildClosed(): void {
+    if (this.childClosed) return;
+    this.childClosed = true;
+    this.resolveExit();
+    this.onProcessClosed(this);
+  }
+
   private clearIdleTimer(): void {
     if (this.idleTimer !== null) {
       clearTimeout(this.idleTimer);
@@ -1594,62 +1602,82 @@ class PersistentPythonFontReader {
     this.idleTimer.unref?.();
   }
 
-  private peekRxBytes(count: number): Buffer {
-    if (this.rxChunks.length === 1 && this.rxChunks[0].byteLength >= count) {
-      return this.rxChunks[0].subarray(0, count);
-    }
-    const merged = Buffer.concat(this.rxChunks, this.rxTotalBytes);
-    this.rxChunks = merged.byteLength > 0 ? [merged] : [];
-    return merged.subarray(0, count);
+  private resetRxFrameState(): void {
+    this.rxHeaderBytes = 0;
+    this.rxFrameStatus = 0;
+    this.rxExpectedBodyBytes = -1;
+    this.rxBodyChunks = [];
+    this.rxBodyBytes = 0;
   }
 
-  private shiftRxBytes(count: number): Buffer {
-    if (this.rxChunks.length === 1) {
-      const only = this.rxChunks[0];
-      if (only.byteLength === count) {
-        this.rxChunks = [];
-        this.rxTotalBytes = 0;
-        return only;
+  private ingestStdoutChunk(chunk: Buffer): void {
+    let offset = 0;
+    while (offset < chunk.byteLength && !this.closed) {
+      const pending = this.pendingFrame;
+      if (!pending) {
+        this.terminateWithError(new Error("Unexpected output from persistent font reader"));
+        return;
       }
-      const head = only.subarray(0, count);
-      const rest = only.subarray(count);
-      this.rxChunks = [rest];
-      this.rxTotalBytes = rest.byteLength;
-      return head;
-    }
-    const merged = Buffer.concat(this.rxChunks, this.rxTotalBytes);
-    const head = merged.subarray(0, count);
-    const rest = merged.subarray(count);
-    this.rxChunks = rest.byteLength > 0 ? [rest] : [];
-    this.rxTotalBytes = rest.byteLength;
-    return head;
-  }
 
-  private consumeBufferedFrame(): void {
-    const pending = this.pendingFrame;
-    if (!pending || this.rxTotalBytes < 5) {
-      return;
+      // Stage 1: parse the 5-byte frame header ONCE
+      if (this.rxExpectedBodyBytes < 0) {
+        const needHeader = 5 - this.rxHeaderBytes;
+        const takeHeader = Math.min(needHeader, chunk.byteLength - offset);
+        chunk.copy(this.rxHeaderBuf, this.rxHeaderBytes, offset, offset + takeHeader);
+        this.rxHeaderBytes += takeHeader;
+        offset += takeHeader;
+        if (this.rxHeaderBytes < 5) {
+          return;
+        }
+        const status = this.rxHeaderBuf[0] ?? 1;
+        const expectedBodyBytes = this.rxHeaderBuf.readUInt32BE(1);
+        const maxAllowed = status === 0 ? pending.maxPayloadBytes : 4096;
+        if (expectedBodyBytes > maxAllowed) {
+          this.terminateWithError(
+            new Error("Font discovery helper output exceeded maximum size cap"),
+          );
+          return;
+        }
+        this.rxFrameStatus = status;
+        this.rxExpectedBodyBytes = expectedBodyBytes;
+        this.rxBodyChunks = [];
+        this.rxBodyBytes = 0;
+      }
+
+      // Stage 2: accumulate body slices without intermediate Buffer.concat
+      const remainingBody = this.rxExpectedBodyBytes - this.rxBodyBytes;
+      if (remainingBody > 0 && offset < chunk.byteLength) {
+        const takeBody = Math.min(remainingBody, chunk.byteLength - offset);
+        const slice =
+          offset === 0 && takeBody === chunk.byteLength
+            ? chunk
+            : chunk.subarray(offset, offset + takeBody);
+        this.rxBodyChunks.push(slice);
+        this.rxBodyBytes += takeBody;
+        offset += takeBody;
+      }
+
+      // Stage 3: assemble complete body in ONE single allocation/concat
+      if (this.rxBodyBytes === this.rxExpectedBodyBytes) {
+        const status = this.rxFrameStatus;
+        const expectedLen = this.rxExpectedBodyBytes;
+        let payload: Uint8Array;
+        if (expectedLen === 0) {
+          payload = new Uint8Array(0);
+        } else if (this.rxBodyChunks.length === 1) {
+          payload = new Uint8Array(expectedLen);
+          payload.set(this.rxBodyChunks[0], 0);
+        } else {
+          const merged = Buffer.concat(this.rxBodyChunks, expectedLen);
+          payload = new Uint8Array(merged.buffer, merged.byteOffset, merged.byteLength);
+        }
+
+        this.resetRxFrameState();
+        clearTimeout(pending.timer);
+        this.pendingFrame = null;
+        pending.resolve({ status, payload });
+      }
     }
-    const header = this.peekRxBytes(5);
-    const status = header[0] ?? 1;
-    const payloadLen = header.readUInt32BE(1);
-    const maxAllowed = status === 0 ? pending.maxPayloadBytes : 4096;
-    if (payloadLen > maxAllowed) {
-      this.terminateWithError(new Error("Font discovery helper output exceeded maximum size cap"));
-      return;
-    }
-    const frameTotal = 5 + payloadLen;
-    if (this.rxTotalBytes < frameTotal) {
-      return;
-    }
-    const frameBuf = this.shiftRxBytes(frameTotal);
-    const payload = new Uint8Array(payloadLen);
-    if (payloadLen > 0) {
-      payload.set(frameBuf.subarray(5, frameTotal), 0);
-    }
-    clearTimeout(pending.timer);
-    this.pendingFrame = null;
-    pending.resolve({ status, payload });
   }
 
   private waitForNextFrame(
@@ -1665,7 +1693,6 @@ class PersistentPythonFontReader {
       }, timeoutMs);
       timer.unref?.();
       this.pendingFrame = { maxPayloadBytes, resolve, reject, timer };
-      this.consumeBufferedFrame();
     });
   }
 
@@ -1692,6 +1719,7 @@ class PersistentPythonFontReader {
       this.activeRequests = Math.max(0, this.activeRequests - 1);
       if (!this.closed && this.activeRequests === 0) {
         this.armIdleTimer();
+        this.onBecameIdle();
       }
     }
   }
@@ -1730,6 +1758,7 @@ class PersistentPythonFontReader {
         this.activeRequests = Math.max(0, this.activeRequests - 1);
         if (!this.closed && this.activeRequests === 0) {
           this.armIdleTimer();
+          this.onBecameIdle();
         }
       }
     };
@@ -1746,8 +1775,7 @@ class PersistentPythonFontReader {
     const wasClosed = this.closed;
     this.closed = true;
     this.clearIdleTimer();
-    this.rxChunks = [];
-    this.rxTotalBytes = 0;
+    this.resetRxFrameState();
     const pending = this.pendingFrame;
     this.pendingFrame = null;
     if (pending) {
@@ -1800,6 +1828,11 @@ class PersistentPythonFontReader {
       this.forceKillTimer.unref?.();
     }
   }
+
+  async closeAndWait(reason?: Error): Promise<void> {
+    this.close(reason);
+    await this.exitPromise;
+  }
 }
 
 export class FontDiscoveryService {
@@ -1812,10 +1845,7 @@ export class FontDiscoveryService {
   private readonly artifactTransferLeaseTtlMs: number;
   private readonly persistentReaderIdleMs: number;
   private readonly artifactBaseTmpDir: string;
-  private readonly allowNativeFastPathForPosixOption: boolean | undefined;
-  private readonly nativeFontOpenOverride:
-    | ((filePath: string, flags: number) => Promise<FileHandle>)
-    | undefined;
+  private readonly unlinkArtifact: (filePath: string) => Promise<void>;
   private readonly maxInFlightReadBytes: number;
   private readonly maxConcurrentHelpers: number;
   private readonly maxScanDepth: number;
@@ -1859,11 +1889,20 @@ export class FontDiscoveryService {
   private readonly metadataInspectionCache = new Map<string, FontFileInspection | null>();
   private readonly inFlightCustomInspections = new Map<string, Promise<ValidatedFontFile | null>>();
   private readonly activeArtifactReads = new Map<string, number>();
-  private readonly pendingArtifactDeletions = new Set<string>();
+  private readonly orphanedArtifacts = new Map<string, number>();
   private readonly pendingArtifactDirRemovals = new Set<Promise<void>>();
-  private readonly pinnedArtifacts = new Map<string, { count: number; expiresAt: number }>();
+  private readonly transferLeases = new Map<
+    string,
+    { readonly cacheKey: string; expiresAt: number }
+  >();
   private readonly persistentReaders = new Map<string, PersistentPythonFontReader>();
+  private readonly closingPersistentReaders = new Set<PersistentPythonFontReader>();
+  private readonly persistentReaderCleanupPromises = new Map<
+    PersistentPythonFontReader,
+    Promise<void>
+  >();
   private readonly inFlightReaderStarts = new Map<string, Promise<PersistentPythonFontReader>>();
+  private diskQuotaChain: Promise<void> = Promise.resolve();
   private readonly readBudgetQueue: ReadBudgetWaiter[] = [];
   private readonly helperSlotQueue: HelperSlotWaiter[] = [];
   private readonly activeHelpers = new Set<ChildProcess>();
@@ -1928,8 +1967,7 @@ export class FontDiscoveryService {
       Math.floor(options?.persistentReaderIdleMs ?? DEFAULT_PERSISTENT_FONT_READER_IDLE_MS),
     );
     this.artifactBaseTmpDir = options?.artifactBaseTmpDir ?? os.tmpdir();
-    this.allowNativeFastPathForPosixOption = options?.allowNativeFastPathForPosix;
-    this.nativeFontOpenOverride = options?.nativeFontOpenOverride;
+    this.unlinkArtifact = options?.unlinkArtifact ?? ((filePath) => fs.unlink(filePath));
     this.maxInFlightReadBytes = Math.max(
       1,
       Math.floor(options?.maxInFlightReadBytes ?? MAX_INFLIGHT_FONT_BYTES),
@@ -2069,16 +2107,45 @@ export class FontDiscoveryService {
   }
 
   get pinnedArtifactCount(): number {
-    this.pruneExpiredArtifactPins();
-    return this.pinnedArtifacts.size;
+    this.pruneExpiredTransferLeases();
+    const keys = new Set<string>();
+    for (const lease of this.transferLeases.values()) {
+      keys.add(lease.cacheKey);
+    }
+    return keys.size;
+  }
+
+  get activeTransferLeaseCount(): number {
+    this.pruneExpiredTransferLeases();
+    return this.transferLeases.size;
+  }
+
+  get orphanedArtifactCount(): number {
+    return this.orphanedArtifacts.size;
   }
 
   isArtifactPinned(id: string, revision: string): boolean {
     return this.isArtifactCacheKeyPinned(`${id}\0${revision}`);
   }
 
+  /**
+   * R6-M9: Explicitly releases ONLY the caller's exact per-transfer `transferToken`
+   * lease without affecting any other concurrent transfer of the same artifact.
+   */
+  releaseFontTransfer(transferToken: string): boolean {
+    if (typeof transferToken !== "string" || transferToken.length === 0) {
+      return false;
+    }
+    this.pruneExpiredTransferLeases();
+    return this.releaseArtifactTransferLease(transferToken);
+  }
+
   get activePersistentReaderCount(): number {
     return this.persistentReaders.size;
+  }
+
+  get closingPersistentReaderCount(): number {
+    return this.closingPersistentReaders.size;
   }
 
   get extractedArtifactDirectory(): string | null {
@@ -2112,12 +2179,10 @@ export class FontDiscoveryService {
     this.rawFontShaCache.clear();
     this.extractedFaceCache.clear();
     this.extractedCacheBytes = 0;
-    this.pinnedArtifacts.clear();
+    this.transferLeases.clear();
     this.closeAllPersistentReaders();
-    for (const artifact of this.extractedArtifactCache.values()) {
-      this.scheduleArtifactRemoval(artifact.artifactPath);
-    }
     this.extractedArtifactCache.clear();
+    this.orphanedArtifacts.clear();
     this.extractedArtifactBytes = 0;
     const artifactDir = this.extractedArtifactDir;
     this.extractedArtifactDir = null;
@@ -2232,11 +2297,9 @@ export class FontDiscoveryService {
     this.rawFontShaCache.clear();
     this.extractedFaceCache.clear();
     this.extractedCacheBytes = 0;
-    this.pinnedArtifacts.clear();
-    for (const artifact of this.extractedArtifactCache.values()) {
-      this.scheduleArtifactRemoval(artifact.artifactPath);
-    }
+    this.transferLeases.clear();
     this.extractedArtifactCache.clear();
+    this.orphanedArtifacts.clear();
     this.extractedArtifactBytes = 0;
     this.stopQuarantineWatcher();
     const disposeErr = new Error("Font discovery service is disposed");
@@ -2322,7 +2385,11 @@ export class FontDiscoveryService {
       hardTimer = setTimeout(finish, boundedMs);
       hardTimer.unref?.();
 
-      void Promise.all<unknown>([...groupPromises, ...exitPromises]).then(finish, finish);
+      void Promise.all<unknown>([
+        ...groupPromises,
+        ...exitPromises,
+        ...this.persistentReaderCleanupPromises.values(),
+      ]).then(finish, finish);
     });
   }
 
@@ -2374,7 +2441,36 @@ export class FontDiscoveryService {
     }
     return new Promise<void>((resolve, reject) => {
       this.helperSlotQueue.push({ resolve, reject });
+      // R6-M11: Reclaim idle persistent readers BEFORE spawning a new helper; the waiter
+      // remains queued until the evicted reader's child exit & ESRCH release its slot.
+      this.tryEvictIdlePersistentReadersForQueue();
     });
+  }
+
+  private tryEvictIdlePersistentReadersForQueue(): void {
+    if (this.disposed || this.helperSlotQueue.length === 0) {
+      return;
+    }
+    let needed = Math.max(0, this.helperSlotQueue.length - this.closingPersistentReaders.size);
+    while (needed > 0) {
+      let victimKey: string | undefined;
+      for (const [key, reader] of this.persistentReaders) {
+        if (!reader.hasActiveRequest) {
+          victimKey = key;
+          break;
+        }
+      }
+      if (victimKey === undefined) {
+        break;
+      }
+      const victim = this.persistentReaders.get(victimKey);
+      this.persistentReaders.delete(victimKey);
+      if (victim) {
+        this.closingPersistentReaders.add(victim);
+        victim.close(new Error("Evicted idle persistent font reader for helper capacity"));
+      }
+      needed--;
+    }
   }
 
   private releaseHelperSlot(): void {
@@ -2904,6 +3000,35 @@ export class FontDiscoveryService {
     return pending;
   }
 
+  private buildMetadataRegisteredView(file: ValidatedFontFile): RegisteredFont {
+    return {
+      id: file.id,
+      path: file.path,
+      name: file.name,
+      kind: "primary",
+      bytes: file.bytes,
+      fileBytes: file.bytes,
+      faceIndex: 0,
+      faceName: null,
+      weight: null,
+      sourceFormat: file.extension === ".ttc" ? "ttc-raw" : "sfnt",
+      dev: file.dev,
+      ino: file.ino,
+      devStr: file.devStr,
+      inoStr: file.inoStr,
+      mtimeMs: file.mtimeMs,
+      mtimeNs: file.mtimeNs,
+      revision: file.revision,
+      backend: file.backend,
+      rootPath: file.rootPath,
+      rootDev: file.rootDev,
+      rootIno: file.rootIno,
+      rootDevStr: file.rootDevStr,
+      rootInoStr: file.rootInoStr,
+      relativeSegments: file.relativeSegments,
+    };
+  }
+
   private async performMetadataInspection(
     file: ValidatedFontFile,
     cacheKey: string,
@@ -2920,37 +3045,36 @@ export class FontDiscoveryService {
     }
 
     let inspection: FontFileInspection | null = null;
-    let handle: FileHandle | null = null;
+    const metaEntry = this.buildMetadataRegisteredView(file);
     try {
-      handle = await fs.open(file.path, OPEN_NOFOLLOW_FLAGS);
-      const stat = await handle.stat({ bigint: true });
-      if (
-        !stat.isFile() ||
-        stat.dev.toString() !== file.devStr ||
-        stat.ino.toString() !== file.inoStr ||
-        Number(stat.size) !== file.bytes ||
-        stat.mtimeNs.toString() !== file.mtimeNs
-      ) {
-        return null;
+      // R6-M10: Strictly route POSIX metadata reads through descriptor-relative
+      // `dir_fd` traversal (Linux `/proc/self/fd` or `PersistentPythonFontReader`)
+      // rather than racy path-based `fs.promises.open`.
+      if (file.backend === "posix-python-dirfd") {
+        const pythonBinary = this.tryResolvePythonBinary();
+        if (pythonBinary) {
+          inspection = await inspectFontBatched(
+            (ranges) =>
+              this.readRangesViaPersistentPythonReader(pythonBinary, file.id, metaEntry, ranges, {
+                evictAllowlistOnError: false,
+              }),
+            file.bytes,
+          );
+        }
+      } else if (file.backend === "linux-proc-dirfd") {
+        if (await this.isLinuxProcFdAvailable()) {
+          const handle = await this.openVerifiedFileHandleViaLinuxProcFd(file.id, metaEntry);
+          try {
+            const parsed = await inspectFontHandle(handle, file.bytes);
+            await this.assertFileHandleUnchanged(file.id, metaEntry, handle);
+            inspection = parsed;
+          } finally {
+            await handle.close().catch(() => {});
+          }
+        }
       }
-      const parsed = await inspectFontHandle(handle, file.bytes);
-      const postStat = await handle.stat({ bigint: true });
-      if (
-        !postStat.isFile() ||
-        postStat.dev.toString() !== file.devStr ||
-        postStat.ino.toString() !== file.inoStr ||
-        Number(postStat.size) !== file.bytes ||
-        postStat.mtimeNs.toString() !== file.mtimeNs
-      ) {
-        return null;
-      }
-      inspection = parsed;
     } catch {
       inspection = null;
-    } finally {
-      if (handle !== null) {
-        await handle.close().catch(() => {});
-      }
     }
 
     this.completedMetadataInspections++;
@@ -2975,17 +3099,71 @@ export class FontDiscoveryService {
     });
   }
 
-  private scheduleArtifactRemoval(artifactPath: string): void {
-    if ((this.activeArtifactReads.get(artifactPath) ?? 0) > 0) {
-      this.pendingArtifactDeletions.add(artifactPath);
-      return;
+  private runSerializedDiskQuota<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.diskQuotaChain.then(fn, fn);
+    this.diskQuotaChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  /**
+   * R6-M9: Confirms physical unlink completion (`true` ONLY on success or `ENOENT`).
+   * Any non-`ENOENT` error returns `false` so bytes remain charged until deletion succeeds.
+   */
+  private async tryUnlinkArtifactConfirmed(artifactPath: string): Promise<boolean> {
+    try {
+      await this.unlinkArtifact(artifactPath);
+      return true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      return code === "ENOENT";
     }
-    this.pendingArtifactDeletions.delete(artifactPath);
-    const removal = fs.rm(artifactPath, { force: true }).catch(() => {});
-    this.pendingArtifactDirRemovals.add(removal);
-    void removal.finally(() => {
-      this.pendingArtifactDirRemovals.delete(removal);
-    });
+  }
+
+  private async retryOrphanedArtifactDeletions(): Promise<void> {
+    for (const [artifactPath, sizeBytes] of [...this.orphanedArtifacts]) {
+      if ((this.activeArtifactReads.get(artifactPath) ?? 0) > 0) {
+        continue;
+      }
+      const unlinked = await this.tryUnlinkArtifactConfirmed(artifactPath);
+      if (unlinked && this.orphanedArtifacts.delete(artifactPath)) {
+        this.extractedArtifactBytes = Math.max(0, this.extractedArtifactBytes - sizeBytes);
+      }
+    }
+  }
+
+  private async confirmedDeleteCachedArtifact(
+    cacheKey: string,
+    entry: ExtractedDiskArtifactCacheEntry,
+  ): Promise<boolean> {
+    entry.evicting = true;
+    if ((this.activeArtifactReads.get(entry.artifactPath) ?? 0) > 0) {
+      if (this.extractedArtifactCache.get(cacheKey) === entry) {
+        this.extractedArtifactCache.delete(cacheKey);
+        // Keep physical bytes charged in `extractedArtifactBytes` until unlink succeeds!
+        this.orphanedArtifacts.set(entry.artifactPath, entry.sizeBytes);
+      }
+      return false;
+    }
+
+    const unlinked = await this.tryUnlinkArtifactConfirmed(entry.artifactPath);
+    const wasInCache = this.extractedArtifactCache.get(cacheKey) === entry;
+    if (wasInCache) {
+      this.extractedArtifactCache.delete(cacheKey);
+    }
+    if (unlinked) {
+      if (wasInCache) {
+        this.extractedArtifactBytes = Math.max(0, this.extractedArtifactBytes - entry.sizeBytes);
+      }
+      return true;
+    }
+    if (wasInCache) {
+      // Non-ENOENT unlink failure: retain byte charge in `extractedArtifactBytes` & retry later
+      this.orphanedArtifacts.set(entry.artifactPath, entry.sizeBytes);
+    }
+    return false;
   }
 
   private async ensureExtractedArtifactDir(): Promise<string> {
@@ -3040,94 +3218,101 @@ export class FontDiscoveryService {
     throw new Error("Unable to initialize TTC artifact directory");
   }
 
-  private pruneExpiredArtifactPins(): void {
+  private pruneExpiredTransferLeases(): void {
     const now = this.now();
-    for (const [key, pin] of this.pinnedArtifacts) {
-      if (pin.count <= 0 || now >= pin.expiresAt) {
-        this.pinnedArtifacts.delete(key);
+    for (const [token, lease] of this.transferLeases) {
+      if (now >= lease.expiresAt) {
+        this.transferLeases.delete(token);
       }
     }
   }
 
   private isArtifactCacheKeyPinned(cacheKey: string): boolean {
-    const pin = this.pinnedArtifacts.get(cacheKey);
-    if (!pin) return false;
-    if (pin.count <= 0 || this.now() >= pin.expiresAt) {
-      this.pinnedArtifacts.delete(cacheKey);
+    this.pruneExpiredTransferLeases();
+    for (const lease of this.transferLeases.values()) {
+      if (lease.cacheKey === cacheKey) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private acquireArtifactTransferLease(cacheKey: string): string {
+    const token = crypto.randomBytes(16).toString("hex");
+    if (!this.disposed) {
+      this.pruneExpiredTransferLeases();
+      this.transferLeases.set(token, {
+        cacheKey,
+        expiresAt: this.now() + this.artifactTransferLeaseTtlMs,
+      });
+    }
+    return token;
+  }
+
+  private refreshArtifactTransferLease(transferToken: string, expectedCacheKey: string): void {
+    if (this.disposed) return;
+    const lease = this.transferLeases.get(transferToken);
+    if (!lease || lease.cacheKey !== expectedCacheKey) return;
+    const now = this.now();
+    if (now >= lease.expiresAt) {
+      this.transferLeases.delete(transferToken);
+      return;
+    }
+    lease.expiresAt = now + this.artifactTransferLeaseTtlMs;
+  }
+
+  private releaseArtifactTransferLease(
+    transferToken: string,
+    expectedCacheKey?: string,
+  ): boolean {
+    const lease = this.transferLeases.get(transferToken);
+    if (!lease) return false;
+    if (expectedCacheKey !== undefined && lease.cacheKey !== expectedCacheKey) {
       return false;
     }
+    this.transferLeases.delete(transferToken);
     return true;
   }
 
-  private acquireArtifactTransferLease(cacheKey: string): void {
-    if (this.disposed) return;
-    const now = this.now();
-    const expiresAt = now + this.artifactTransferLeaseTtlMs;
-    const existing = this.pinnedArtifacts.get(cacheKey);
-    if (existing && existing.count > 0 && now < existing.expiresAt) {
-      existing.count++;
-      existing.expiresAt = Math.max(existing.expiresAt, expiresAt);
-    } else {
-      this.pinnedArtifacts.set(cacheKey, { count: 1, expiresAt });
-    }
-  }
-
-  private refreshArtifactTransferLease(cacheKey: string): void {
-    if (this.disposed) return;
-    const now = this.now();
-    const existing = this.pinnedArtifacts.get(cacheKey);
-    if (existing && existing.count > 0 && now < existing.expiresAt) {
-      existing.expiresAt = now + this.artifactTransferLeaseTtlMs;
-    }
-  }
-
-  private releaseArtifactTransferLease(cacheKey: string): void {
-    const now = this.now();
-    const existing = this.pinnedArtifacts.get(cacheKey);
-    if (!existing) return;
-    if (now >= existing.expiresAt || existing.count <= 1) {
-      this.pinnedArtifacts.delete(cacheKey);
-    } else {
-      existing.count--;
-    }
-  }
-
-  private evictUnpinnedDiskArtifactsFor(neededBytes: number, excludeCacheKey?: string): boolean {
-    this.pruneExpiredArtifactPins();
+  private async evictUnpinnedDiskArtifactsFor(
+    neededBytes: number,
+    excludeCacheKey?: string,
+  ): Promise<boolean> {
+    await this.retryOrphanedArtifactDeletions();
+    this.pruneExpiredTransferLeases();
     const now = this.now();
 
-    // First drop any expired, unpinned disk artifacts
+    // First confirm-unlink any expired, unpinned disk artifacts
     for (const [key, artifact] of [...this.extractedArtifactCache]) {
-      if (key === excludeCacheKey) continue;
+      if (key === excludeCacheKey || artifact.evicting) continue;
       if (now >= artifact.expiresAt && !this.isArtifactCacheKeyPinned(key)) {
-        this.extractedArtifactCache.delete(key);
-        this.extractedArtifactBytes = Math.max(0, this.extractedArtifactBytes - artifact.sizeBytes);
-        this.scheduleArtifactRemoval(artifact.artifactPath);
+        await this.confirmedDeleteCachedArtifact(key, artifact);
       }
     }
 
-    // Evict oldest unpinned artifacts in LRU order until quota accommodates `neededBytes`
+    // Evict oldest unpinned artifacts in LRU order, awaiting confirmed unlink before
+    // subtracting bytes so physical disk usage can never exceed quota (R6-M9)
     while (
       this.extractedArtifactBytes + this.reservedDiskBytes + neededBytes >
       this.maxExtractedArtifactDiskBytes
     ) {
       let victimKey: string | undefined;
-      for (const key of this.extractedArtifactCache.keys()) {
-        if (key === excludeCacheKey) continue;
-        if (!this.isArtifactCacheKeyPinned(key)) {
+      let victimEntry: ExtractedDiskArtifactCacheEntry | undefined;
+      for (const [key, entry] of this.extractedArtifactCache) {
+        if (key === excludeCacheKey || entry.evicting) continue;
+        if (
+          !this.isArtifactCacheKeyPinned(key) &&
+          (this.activeArtifactReads.get(entry.artifactPath) ?? 0) === 0
+        ) {
           victimKey = key;
+          victimEntry = entry;
           break;
         }
       }
-      if (victimKey === undefined) {
-        return false;
+      if (victimKey === undefined || victimEntry === undefined) {
+        break;
       }
-      const victim = this.extractedArtifactCache.get(victimKey);
-      this.extractedArtifactCache.delete(victimKey);
-      if (victim) {
-        this.extractedArtifactBytes = Math.max(0, this.extractedArtifactBytes - victim.sizeBytes);
-        this.scheduleArtifactRemoval(victim.artifactPath);
-      }
+      await this.confirmedDeleteCachedArtifact(victimKey, victimEntry);
     }
 
     return (
@@ -3137,29 +3322,39 @@ export class FontDiscoveryService {
   }
 
   /**
-   * R5-M8: Synchronously reserves staging disk bytes BEFORE creating `.part` so
-   * `extractedArtifactBytes + reservedDiskBytes <= maxExtractedArtifactDiskBytes`
-   * holds across concurrent extractions and never evicts actively leased artifacts.
+   * R5-M8 & R6-M9: Serialized staging disk reservation BEFORE `.part` creation:
+   * awaits confirmed unlinks of any evicted artifacts before admitting `reserveBytes`
+   * so physical `extractedArtifactBytes + reservedDiskBytes <= maxExtractedArtifactDiskBytes`
+   * strictly holds across concurrent extractions and failed unlinks.
    */
-  private reserveDiskArtifactBytes(estimatedBytes: number, cacheKey: string): number {
+  private reserveDiskArtifactBytes(estimatedBytes: number, cacheKey: string): Promise<number> {
     const reserveBytes = Math.max(
       MIN_FONT_FILE_BYTES,
       Math.min(this.maxFontBytes, Math.floor(estimatedBytes)),
     );
     if (reserveBytes > this.maxExtractedArtifactDiskBytes) {
-      throw new Error(
-        `Extracted TTC face (${reserveBytes} bytes) exceeds disk artifact cache limit (${this.maxExtractedArtifactDiskBytes} bytes)`,
+      return Promise.reject(
+        new Error(
+          `Extracted TTC face (${reserveBytes} bytes) exceeds disk artifact cache limit (${this.maxExtractedArtifactDiskBytes} bytes)`,
+        ),
       );
     }
-    const existing = this.extractedArtifactCache.get(cacheKey);
-    const replaceableBytes =
-      existing && !this.isArtifactCacheKeyPinned(cacheKey) ? existing.sizeBytes : 0;
-    const netNeeded = Math.max(0, reserveBytes - replaceableBytes);
-    if (!this.evictUnpinnedDiskArtifactsFor(netNeeded, cacheKey)) {
-      throw new Error("TTC extracted artifact disk cache is full with active transfers");
-    }
-    this.reservedDiskBytes += reserveBytes;
-    return reserveBytes;
+    return this.runSerializedDiskQuota(async () => {
+      if (this.disposed) {
+        throw new Error("Font discovery service is disposed");
+      }
+      if (!(await this.evictUnpinnedDiskArtifactsFor(reserveBytes, cacheKey))) {
+        throw new Error("TTC extracted artifact disk cache is full with active transfers");
+      }
+      if (
+        this.extractedArtifactBytes + this.reservedDiskBytes + reserveBytes >
+        this.maxExtractedArtifactDiskBytes
+      ) {
+        throw new Error("TTC extracted artifact disk cache is full with active transfers");
+      }
+      this.reservedDiskBytes += reserveBytes;
+      return reserveBytes;
+    });
   }
 
   private getCachedExtractedFace(cacheKey: string): ExtractedFaceCacheEntry | null {
@@ -3177,14 +3372,13 @@ export class FontDiscoveryService {
     }
 
     const diskCached = this.extractedArtifactCache.get(cacheKey);
-    if (diskCached) {
+    if (diskCached && !diskCached.evicting) {
       if (this.now() >= diskCached.expiresAt && !this.isArtifactCacheKeyPinned(cacheKey)) {
-        this.extractedArtifactCache.delete(cacheKey);
-        this.extractedArtifactBytes = Math.max(
-          0,
-          this.extractedArtifactBytes - diskCached.sizeBytes,
+        // R6-M9: Keep physical bytes charged until confirmed unlink finishes
+        diskCached.evicting = true;
+        void this.runSerializedDiskQuota(() =>
+          this.confirmedDeleteCachedArtifact(cacheKey, diskCached),
         );
-        this.scheduleArtifactRemoval(diskCached.artifactPath);
       } else {
         // Refresh LRU order
         this.extractedArtifactCache.delete(cacheKey);
@@ -3242,50 +3436,74 @@ export class FontDiscoveryService {
     return entry;
   }
 
-  private putCachedExtractedArtifact(
+  private async commitExtractedArtifact(
     cacheKey: string,
-    artifactPath: string,
+    partPath: string,
+    finalPath: string,
     sizeBytes: number,
     sha256: string,
     epoch: number,
     reservedHeld: number,
     onReservationConsumed: () => void,
-  ): ExtractedDiskArtifactCacheEntry {
-    const entry: ExtractedDiskArtifactCacheEntry = {
-      storage: "disk",
-      artifactPath,
-      sizeBytes,
-      sha256,
-      expiresAt: this.now() + EXTRACTED_CACHE_TTL_MS,
-    };
-    if (this.disposed || this.cacheEpoch !== epoch) {
-      this.scheduleArtifactRemoval(artifactPath);
-      return entry;
-    }
-
-    // Atomically transfer the staging reservation into committed disk cache accounting
-    if (reservedHeld > 0) {
-      this.reservedDiskBytes = Math.max(0, this.reservedDiskBytes - reservedHeld);
-      onReservationConsumed();
-    }
-
-    const existing = this.extractedArtifactCache.get(cacheKey);
-    if (existing) {
-      this.extractedArtifactCache.delete(cacheKey);
-      this.extractedArtifactBytes = Math.max(0, this.extractedArtifactBytes - existing.sizeBytes);
-      if (existing.artifactPath !== artifactPath) {
-        this.scheduleArtifactRemoval(existing.artifactPath);
+    onRenamed: () => void,
+  ): Promise<ExtractedDiskArtifactCacheEntry> {
+    return this.runSerializedDiskQuota(async () => {
+      if (this.disposed) {
+        throw new Error("Font discovery service is disposed");
       }
-    }
+      if (this.cacheEpoch !== epoch) {
+        throw new Error("Font cache was invalidated during extraction");
+      }
+      if (sizeBytes > this.maxExtractedArtifactDiskBytes) {
+        throw new Error(
+          `Extracted TTC face (${sizeBytes} bytes) exceeds disk artifact cache limit (${this.maxExtractedArtifactDiskBytes} bytes)`,
+        );
+      }
 
-    if (!this.evictUnpinnedDiskArtifactsFor(sizeBytes, cacheKey)) {
-      this.scheduleArtifactRemoval(artifactPath);
-      throw new Error("TTC extracted artifact disk cache is full with active transfers");
-    }
+      const existing = this.extractedArtifactCache.get(cacheKey);
+      if (existing && existing.artifactPath !== finalPath && !existing.evicting) {
+        await this.confirmedDeleteCachedArtifact(cacheKey, existing);
+      }
 
-    this.extractedArtifactCache.set(cacheKey, entry);
-    this.extractedArtifactBytes += sizeBytes;
-    return entry;
+      const extraNeeded = Math.max(0, sizeBytes - reservedHeld);
+      if (
+        this.extractedArtifactBytes + Math.max(0, this.reservedDiskBytes - reservedHeld) + sizeBytes >
+        this.maxExtractedArtifactDiskBytes
+      ) {
+        await this.evictUnpinnedDiskArtifactsFor(extraNeeded, cacheKey);
+      }
+
+      if (
+        this.extractedArtifactBytes + Math.max(0, this.reservedDiskBytes - reservedHeld) + sizeBytes >
+        this.maxExtractedArtifactDiskBytes
+      ) {
+        throw new Error("TTC extracted artifact disk cache is full with active transfers");
+      }
+
+      await fs.rename(partPath, finalPath);
+      onRenamed();
+      if (process.platform !== "win32") {
+        await fs.chmod(finalPath, 0o600).catch(() => {});
+      }
+
+      // Atomically transfer the staging reservation into committed disk cache accounting
+      if (reservedHeld > 0) {
+        this.reservedDiskBytes = Math.max(0, this.reservedDiskBytes - reservedHeld);
+        onReservationConsumed();
+      }
+
+      const entry: ExtractedDiskArtifactCacheEntry = {
+        storage: "disk",
+        artifactPath: finalPath,
+        sizeBytes,
+        sha256,
+        expiresAt: this.now() + EXTRACTED_CACHE_TTL_MS,
+        evicting: false,
+      };
+      this.extractedArtifactCache.set(cacheKey, entry);
+      this.extractedArtifactBytes += sizeBytes;
+      return entry;
+    });
   }
 
   private putCachedRawFontSha(
@@ -3345,8 +3563,8 @@ export class FontDiscoveryService {
       const remaining = (this.activeArtifactReads.get(artifactPath) ?? 1) - 1;
       if (remaining <= 0) {
         this.activeArtifactReads.delete(artifactPath);
-        if (this.pendingArtifactDeletions.delete(artifactPath)) {
-          await fs.rm(artifactPath, { force: true }).catch(() => {});
+        if (this.orphanedArtifacts.has(artifactPath)) {
+          void this.runSerializedDiskQuota(() => this.retryOrphanedArtifactDeletions());
         }
       } else {
         this.activeArtifactReads.set(artifactPath, remaining);
@@ -4052,6 +4270,7 @@ export class FontDiscoveryService {
     expectedRevision: string | undefined,
     offset: number,
     length: number,
+    transferToken?: string,
   ): Promise<Uint8Array> {
     const entry = this.validateAllowlistLookup(id, expectedRevision);
 
@@ -4070,9 +4289,11 @@ export class FontDiscoveryService {
       throw new Error(`Invalid font chunk length (expected 1..${MAX_FONT_CHUNK_BYTES})`);
     }
 
+    const cacheKey = `${entry.id}\0${entry.revision}`;
+
     if (offset >= entry.bytes) {
-      if (entry.sourceFormat === "ttc-extracted") {
-        this.releaseArtifactTransferLease(`${entry.id}\0${entry.revision}`);
+      if (entry.sourceFormat === "ttc-extracted" && transferToken) {
+        this.releaseArtifactTransferLease(transferToken, cacheKey);
       }
       return new Uint8Array(0);
     }
@@ -4085,11 +4306,10 @@ export class FontDiscoveryService {
     }
 
     if (entry.sourceFormat === "ttc-extracted") {
-      const cacheKey = `${entry.id}\0${entry.revision}`;
       const extracted = await this.getOrExtractTtcFace(entry.id, entry);
       if (offset >= extracted.sizeBytes) {
-        if (extracted.storage === "disk") {
-          this.releaseArtifactTransferLease(cacheKey);
+        if (extracted.storage === "disk" && transferToken) {
+          this.releaseArtifactTransferLease(transferToken, cacheKey);
         }
         return new Uint8Array(0);
       }
@@ -4097,7 +4317,9 @@ export class FontDiscoveryService {
       if (extracted.storage === "memory") {
         return extracted.bytes.slice(offset, offset + sliceLen);
       }
-      this.refreshArtifactTransferLease(cacheKey);
+      if (transferToken) {
+        this.refreshArtifactTransferLease(transferToken, cacheKey);
+      }
       const chunk = await this.readExtractedArtifactChunk(
         entry.id,
         entry,
@@ -4105,8 +4327,8 @@ export class FontDiscoveryService {
         offset,
         sliceLen,
       );
-      if (offset + chunk.byteLength >= extracted.sizeBytes) {
-        this.releaseArtifactTransferLease(cacheKey);
+      if (transferToken && offset + chunk.byteLength >= extracted.sizeBytes) {
+        this.releaseArtifactTransferLease(transferToken, cacheKey);
       }
       return chunk;
     }
@@ -4115,14 +4337,14 @@ export class FontDiscoveryService {
   }
 
   /**
-   * R4-M13 & R5-M8: Returns authoritative `{ id, revision, sizeBytes, sha256, sourceFormat }`
+   * R4-M13, R5-M8 & R6-M9: Returns authoritative `{ id, revision, sizeBytes, sha256, sourceFormat, transferToken? }`
    * BEFORE chunked transfer begins:
    * - bundled fonts: exact bundled `sizeBytes` + `sha256`
    * - `ttc-extracted` faces: ensures single extraction (memory LRU or streaming temp
-   *   artifact), pins disk artifacts with an active transfer lease before returning,
-   *   and returns exact extracted `sizeBytes` + `sha256`
-   * - raw disk fonts: streams in bounded 2 MiB chunks via verified native `fs.open`
-   *   (or Linux `/proc/self/fd` / persistent streaming Python reader on macOS EACCES)
+   *   artifact), issues a unique CSPRNG `transferToken` for BOTH cold and warm disk
+   *   artifacts so concurrent transfers have isolated leases, and returns exact `sizeBytes` + `sha256`
+   * - raw disk fonts: streams in bounded 2 MiB chunks strictly via descriptor-relative
+   *   `dir_fd` traversal (Linux `/proc/self/fd` or `PersistentPythonFontReader` on POSIX)
    *   with ZERO full-file RAM buffer and caches `(id, revision) -> sha256`.
    */
   async statFontTransfer(
@@ -4157,21 +4379,28 @@ export class FontDiscoveryService {
     }
 
     if (entry.sourceFormat === "ttc-extracted") {
-      // R5-M8: Pin BEFORE awaiting extraction so no concurrent extraction can evict
-      // the artifact during the microtask window before statFontTransfer returns.
-      this.acquireArtifactTransferLease(cacheKey);
+      // R5-M8 & R6-M9: Issue a unique CSPRNG transferToken BEFORE awaiting extraction
+      // so BOTH cold and warm disk artifacts receive an isolated per-transfer lease.
+      const transferToken = this.acquireArtifactTransferLease(cacheKey);
       let extracted: ExtractedFaceCacheEntry;
       try {
         extracted = await this.getOrExtractTtcFace(entry.id, entry);
       } catch (err) {
-        this.releaseArtifactTransferLease(cacheKey);
+        this.releaseArtifactTransferLease(transferToken, cacheKey);
         throw err;
       }
       if (extracted.storage === "disk") {
-        this.refreshArtifactTransferLease(cacheKey);
-      } else {
-        this.releaseArtifactTransferLease(cacheKey);
+        this.refreshArtifactTransferLease(transferToken, cacheKey);
+        return {
+          id: entry.id,
+          revision: entry.revision,
+          sizeBytes: extracted.sizeBytes,
+          sha256: extracted.sha256,
+          sourceFormat: entry.sourceFormat,
+          transferToken,
+        };
       }
+      this.releaseArtifactTransferLease(transferToken, cacheKey);
       return {
         id: entry.id,
         revision: entry.revision,
@@ -4234,8 +4463,9 @@ export class FontDiscoveryService {
         if (code !== "ENOENT" || this.disposed) {
           throw err;
         }
-        // Artifact was concurrently evicted between cache lookup and open -> remove stale entry & retry once
+        // Artifact was concurrently evicted or unlinked externally (confirmed ENOENT) -> remove stale entry & retry once
         if (this.extractedArtifactCache.get(cacheKey) === initialArtifact) {
+          initialArtifact.evicting = true;
           this.extractedArtifactCache.delete(cacheKey);
           this.extractedArtifactBytes = Math.max(
             0,
@@ -4334,25 +4564,14 @@ export class FontDiscoveryService {
       let sha256: string;
 
       if (entry.backend === "posix-python-dirfd") {
-        // R5-M9: Try fast verified native `fs.promises.open` first (ZERO subprocesses!).
-        // Only fall back to the persistent streaming Python helper on EACCES/EPERM (or forced helper tests).
-        const nativeHandle = this.shouldTryNativeFastPathForPosix()
-          ? await this.tryOpenVerifiedNativeFontHandle(id, entry)
-          : null;
-        if (nativeHandle !== null) {
-          try {
-            sha256 = await this.hashVerifiedFileHandle(id, entry, nativeHandle, totalBytes);
-          } finally {
-            await nativeHandle.close().catch(() => {});
-          }
-        } else {
-          const pythonBinary = this.tryResolvePythonBinary();
-          if (!pythonBinary) {
-            this.deleteAllowlistEntryIfSame(id, entry);
-            throw new Error("Descriptor-relative font reader is unavailable");
-          }
-          sha256 = await this.computeSha256ViaPersistentPythonReader(pythonBinary, id, entry);
+        // R6-M10: Strictly route POSIX reads through component-by-component
+        // `O_DIRECTORY | O_NOFOLLOW` `openat(dir_fd)` inside PersistentPythonFontReader.
+        const pythonBinary = this.tryResolvePythonBinary();
+        if (!pythonBinary) {
+          this.deleteAllowlistEntryIfSame(id, entry);
+          throw new Error("Descriptor-relative font reader is unavailable");
         }
+        sha256 = await this.computeSha256ViaPersistentPythonReader(pythonBinary, id, entry);
       } else {
         if (!(await this.isLinuxProcFdAvailable())) {
           this.deleteAllowlistEntryIfSame(id, entry);
@@ -4428,8 +4647,9 @@ export class FontDiscoveryService {
         throw new Error("Invalid registered font path segments");
       }
       if (useDiskArtifact) {
-        // R5-M8: Synchronously reserve disk bytes BEFORE any await or `.part` creation
-        reservedDiskHeld = this.reserveDiskArtifactBytes(entry.bytes, cacheKey);
+        // R5-M8 & R6-M9: Reserve staging disk bytes BEFORE any `.part` creation,
+        // awaiting confirmed unlinks of any evicted artifacts before admitting bytes.
+        reservedDiskHeld = await this.reserveDiskArtifactBytes(entry.bytes, cacheKey);
       }
       if (this.onBeforeFileRead) {
         await this.onBeforeFileRead(id);
@@ -4453,34 +4673,18 @@ export class FontDiscoveryService {
 
       let extractedBytes: Uint8Array;
       if (entry.backend === "posix-python-dirfd") {
-        const nativeHandle = this.shouldTryNativeFastPathForPosix()
-          ? await this.tryOpenVerifiedNativeFontHandle(id, entry)
-          : null;
-        if (nativeHandle !== null) {
-          try {
-            extractedBytes = await extractSingleFaceFromTtcHandle(
-              nativeHandle,
-              entry.fileBytes,
-              entry.faceIndex,
-              this.maxFontBytes,
-            );
-            await this.assertFileHandleUnchanged(id, entry, nativeHandle);
-          } finally {
-            await nativeHandle.close().catch(() => {});
-          }
-        } else {
-          const pythonBinary = this.tryResolvePythonBinary();
-          if (!pythonBinary) {
-            this.deleteAllowlistEntryIfSame(id, entry);
-            throw new Error("Descriptor-relative font reader is unavailable");
-          }
-          extractedBytes = await extractSingleFaceFromTtcBatched(
-            (ranges) => this.readRangesViaPersistentPythonReader(pythonBinary, id, entry, ranges),
-            entry.fileBytes,
-            entry.faceIndex,
-            this.maxFontBytes,
-          );
+        // R6-M10: Strictly use descriptor-relative PersistentPythonFontReader on POSIX.
+        const pythonBinary = this.tryResolvePythonBinary();
+        if (!pythonBinary) {
+          this.deleteAllowlistEntryIfSame(id, entry);
+          throw new Error("Descriptor-relative font reader is unavailable");
         }
+        extractedBytes = await extractSingleFaceFromTtcBatched(
+          (ranges) => this.readRangesViaPersistentPythonReader(pythonBinary, id, entry, ranges),
+          entry.fileBytes,
+          entry.faceIndex,
+          this.maxFontBytes,
+        );
       } else {
         if (!(await this.isLinuxProcFdAvailable())) {
           this.deleteAllowlistEntryIfSame(id, entry);
@@ -4544,36 +4748,19 @@ export class FontDiscoveryService {
 
       let streamed: { readonly sizeBytes: number; readonly sha256: string };
       if (entry.backend === "posix-python-dirfd") {
-        const nativeHandle = this.shouldTryNativeFastPathForPosix()
-          ? await this.tryOpenVerifiedNativeFontHandle(id, entry)
-          : null;
-        if (nativeHandle !== null) {
-          try {
-            streamed = await extractSingleFaceFromTtcHandleToFileHandle(
-              nativeHandle,
-              entry.fileBytes,
-              entry.faceIndex,
-              outHandle,
-              this.maxFontBytes,
-            );
-            await this.assertFileHandleUnchanged(id, entry, nativeHandle);
-          } finally {
-            await nativeHandle.close().catch(() => {});
-          }
-        } else {
-          const pythonBinary = this.tryResolvePythonBinary();
-          if (!pythonBinary) {
-            this.deleteAllowlistEntryIfSame(id, entry);
-            throw new Error("Descriptor-relative font reader is unavailable");
-          }
-          streamed = await extractSingleFaceFromTtcToFileHandle(
-            (ranges) => this.readRangesViaPersistentPythonReader(pythonBinary, id, entry, ranges),
-            entry.fileBytes,
-            entry.faceIndex,
-            outHandle,
-            this.maxFontBytes,
-          );
+        // R6-M10: Strictly use descriptor-relative PersistentPythonFontReader on POSIX.
+        const pythonBinary = this.tryResolvePythonBinary();
+        if (!pythonBinary) {
+          this.deleteAllowlistEntryIfSame(id, entry);
+          throw new Error("Descriptor-relative font reader is unavailable");
         }
+        streamed = await extractSingleFaceFromTtcToFileHandle(
+          (ranges) => this.readRangesViaPersistentPythonReader(pythonBinary, id, entry, ranges),
+          entry.fileBytes,
+          entry.faceIndex,
+          outHandle,
+          this.maxFontBytes,
+        );
       } else {
         if (!(await this.isLinuxProcFdAvailable())) {
           this.deleteAllowlistEntryIfSame(id, entry);
@@ -4606,55 +4793,47 @@ export class FontDiscoveryService {
       outHandle = null;
       await handleToClose.close();
 
-      if (this.disposed) {
-        await fs.rm(partPath, { force: true }).catch(() => {});
-        throw new Error("Font discovery service is disposed");
-      }
-      if (this.cacheEpoch !== epoch) {
-        await fs.rm(partPath, { force: true }).catch(() => {});
-        throw new Error("Font cache was invalidated during extraction");
-      }
-      if (streamed.sizeBytes > this.maxExtractedArtifactDiskBytes) {
-        await fs.rm(partPath, { force: true }).catch(() => {});
-        throw new Error(
-          `Extracted TTC face (${streamed.sizeBytes} bytes) exceeds disk artifact cache limit (${this.maxExtractedArtifactDiskBytes} bytes)`,
-        );
-      }
-      if (
-        streamed.sizeBytes > reservedHeld &&
-        !this.evictUnpinnedDiskArtifactsFor(streamed.sizeBytes - reservedHeld, cacheKey)
-      ) {
-        await fs.rm(partPath, { force: true }).catch(() => {});
-        throw new Error("TTC extracted artifact disk cache is full with active transfers");
-      }
-
       const finalPath = path.join(
         dir,
         `face-${id}-${entry.revision}-${crypto.randomBytes(4).toString("hex")}.sfnt`,
       );
-      await fs.rename(partPath, finalPath);
-      renamed = true;
-      if (process.platform !== "win32") {
-        await fs.chmod(finalPath, 0o600).catch(() => {});
-      }
-
-      this.completedReads++;
-      this.completedTtcExtractions++;
-      return this.putCachedExtractedArtifact(
+      const committed = await this.commitExtractedArtifact(
         cacheKey,
+        partPath,
         finalPath,
         streamed.sizeBytes,
         streamed.sha256,
         epoch,
         reservedHeld,
         onReservationConsumed,
+        () => {
+          renamed = true;
+        },
       );
+      this.completedReads++;
+      this.completedTtcExtractions++;
+      return committed;
     } finally {
       if (outHandle !== null) {
         await outHandle.close().catch(() => {});
       }
       if (!renamed) {
-        await fs.rm(partPath, { force: true }).catch(() => {});
+        const unlinked = await this.tryUnlinkArtifactConfirmed(partPath);
+        if (!unlinked && !this.disposed && this.cacheEpoch === epoch) {
+          let orphanSize = reservedHeld;
+          try {
+            const st = await fs.lstat(partPath);
+            if (st.size > 0) {
+              orphanSize = Math.max(orphanSize, st.size);
+            }
+          } catch {
+            // Fall back to reservedHeld
+          }
+          if (orphanSize > 0 && !this.orphanedArtifacts.has(partPath)) {
+            this.orphanedArtifacts.set(partPath, orphanSize);
+            this.extractedArtifactBytes += orphanSize;
+          }
+        }
       }
     }
   }
@@ -4683,26 +4862,16 @@ export class FontDiscoveryService {
 
       let chunk: Uint8Array;
       if (entry.backend === "posix-python-dirfd") {
-        const nativeHandle = this.shouldTryNativeFastPathForPosix()
-          ? await this.tryOpenVerifiedNativeFontHandle(id, entry)
-          : null;
-        if (nativeHandle !== null) {
-          try {
-            chunk = await this.readVerifiedFileHandleRange(id, entry, nativeHandle, offset, length);
-          } finally {
-            await nativeHandle.close().catch(() => {});
-          }
-        } else {
-          const pythonBinary = this.tryResolvePythonBinary();
-          if (!pythonBinary) {
-            this.deleteAllowlistEntryIfSame(id, entry);
-            throw new Error("Descriptor-relative font reader is unavailable");
-          }
-          const [slice] = await this.readRangesViaPersistentPythonReader(pythonBinary, id, entry, [
-            [offset, length],
-          ]);
-          chunk = slice ?? new Uint8Array(0);
+        // R6-M10: Strictly use descriptor-relative PersistentPythonFontReader on POSIX.
+        const pythonBinary = this.tryResolvePythonBinary();
+        if (!pythonBinary) {
+          this.deleteAllowlistEntryIfSame(id, entry);
+          throw new Error("Descriptor-relative font reader is unavailable");
         }
+        const [slice] = await this.readRangesViaPersistentPythonReader(pythonBinary, id, entry, [
+          [offset, length],
+        ]);
+        chunk = slice ?? new Uint8Array(0);
       } else {
         if (!(await this.isLinuxProcFdAvailable())) {
           this.deleteAllowlistEntryIfSame(id, entry);
@@ -4756,29 +4925,13 @@ export class FontDiscoveryService {
 
       let bytes: Uint8Array;
       if (entry.backend === "posix-python-dirfd") {
-        const nativeHandle = this.shouldTryNativeFastPathForPosix()
-          ? await this.tryOpenVerifiedNativeFontHandle(id, entry)
-          : null;
-        if (nativeHandle !== null) {
-          try {
-            bytes = await this.readVerifiedFileHandleRange(
-              id,
-              entry,
-              nativeHandle,
-              0,
-              entry.fileBytes,
-            );
-          } finally {
-            await nativeHandle.close().catch(() => {});
-          }
-        } else {
-          const pythonBinary = this.tryResolvePythonBinary();
-          if (!pythonBinary) {
-            this.deleteAllowlistEntryIfSame(id, entry);
-            throw new Error("Descriptor-relative font reader is unavailable");
-          }
-          bytes = await this.readFontByIdViaPythonDirFd(pythonBinary, id, entry);
+        // R6-M10: Strictly use descriptor-relative `openat(dir_fd)` Python reader on POSIX.
+        const pythonBinary = this.tryResolvePythonBinary();
+        if (!pythonBinary) {
+          this.deleteAllowlistEntryIfSame(id, entry);
+          throw new Error("Descriptor-relative font reader is unavailable");
         }
+        bytes = await this.readFontByIdViaPythonDirFd(pythonBinary, id, entry);
       } else {
         if (!(await this.isLinuxProcFdAvailable())) {
           this.deleteAllowlistEntryIfSame(id, entry);
@@ -5159,136 +5312,17 @@ export class FontDiscoveryService {
     return result.stdout;
   }
 
-  private shouldTryNativeFastPathForPosix(): boolean {
-    if (this.allowNativeFastPathForPosixOption !== undefined) {
-      return this.allowNativeFastPathForPosixOption;
-    }
-    return this.usePosixDirFdHelperOption !== true;
-  }
-
-  /**
-   * R5-M9: Fast native `fs.promises.open` path for macOS/POSIX font reads (ZERO subprocesses!).
-   * Verifies pinned root (when present), pre/post canonical `realpath` equality (blocking
-   * intermediate directory symlink swaps), `O_NOFOLLOW | O_NONBLOCK`, and `(dev, ino, size, mtimeNs)`.
-   * Returns `null` ONLY on `EACCES`/`EPERM` so callers fall back to `PersistentPythonFontReader`.
-   */
-  private async tryOpenVerifiedNativeFontHandle(
-    id: string,
-    entry: RegisteredFont,
-  ): Promise<FileHandle | null> {
-    if (
-      entry.relativeSegments.length === 0 ||
-      !entry.relativeSegments.every((seg) => isSafePathSegment(seg))
-    ) {
-      this.deleteAllowlistEntryIfSame(id, entry);
-      throw new Error("Invalid registered font path segments");
-    }
-
-    const opener =
-      this.nativeFontOpenOverride ?? ((filePath: string, flags: number) => fs.open(filePath, flags));
-
-    if (entry.rootPath !== null) {
-      try {
-        const [rootLstat, rootReal] = await Promise.all([
-          fs.lstat(entry.rootPath, { bigint: true }),
-          fs.realpath(entry.rootPath),
-        ]);
-        if (
-          !rootLstat.isDirectory() ||
-          rootReal !== entry.rootPath ||
-          rootLstat.dev.toString() !== entry.rootDevStr ||
-          rootLstat.ino.toString() !== entry.rootInoStr
-        ) {
-          this.deleteAllowlistEntryIfSame(id, entry);
-          throw new Error("Registered font root changed after discovery");
-        }
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException | null)?.code;
-        if (code === "EACCES" || code === "EPERM") {
-          return null;
-        }
-        if (err instanceof Error && /changed after discovery/i.test(err.message)) {
-          throw err;
-        }
-        this.deleteAllowlistEntryIfSame(id, entry);
-        throw new Error("Registered font root is no longer accessible");
-      }
-    }
-
-    let preRealPath: string;
-    try {
-      preRealPath = await fs.realpath(entry.path);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException | null)?.code;
-      if (code === "EACCES" || code === "EPERM") {
-        return null;
-      }
-      this.deleteAllowlistEntryIfSame(id, entry);
-      throw new Error("Registered font file is no longer accessible");
-    }
-    if (preRealPath !== entry.path) {
-      this.deleteAllowlistEntryIfSame(id, entry);
-      throw new Error("Registered font parent directory rejected or replaced by symlink");
-    }
-
-    let handle: FileHandle;
-    try {
-      handle = await opener(entry.path, OPEN_NOFOLLOW_FLAGS);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException | null)?.code;
-      if (code === "EACCES" || code === "EPERM") {
-        return null;
-      }
-      this.deleteAllowlistEntryIfSame(id, entry);
-      if (code === "ELOOP") {
-        throw new Error("Registered font parent directory rejected or replaced by symlink");
-      }
-      throw new Error("Registered font file is no longer accessible");
-    }
-
-    try {
-      await this.assertFileHandleUnchanged(id, entry, handle);
-      const postRealPath = await fs.realpath(entry.path).catch(() => null);
-      if (postRealPath !== entry.path) {
-        this.deleteAllowlistEntryIfSame(id, entry);
-        throw new Error("Registered font parent directory rejected or replaced by symlink");
-      }
-      return handle;
-    } catch (err) {
-      await handle.close().catch(() => {});
-      throw err;
-    }
-  }
-
   private closeAllPersistentReaders(reason?: Error): void {
     const readers = [...this.persistentReaders.values()];
     this.persistentReaders.clear();
     for (const reader of readers) {
+      this.closingPersistentReaders.add(reader);
       reader.close(reason);
     }
   }
 
   private buildPersistentReaderKey(entry: RegisteredFont): string {
     return `${entry.rootPath ?? ""}\0${entry.path}\0${entry.devStr}:${entry.inoStr}:${entry.fileBytes}:${entry.mtimeNs}`;
-  }
-
-  private evictIdlePersistentReaderIfAtCap(): void {
-    const maxReaders = Math.max(1, this.maxConcurrentHelpers);
-    while (this.persistentReaders.size >= maxReaders) {
-      let victimKey: string | undefined;
-      for (const [key, reader] of this.persistentReaders) {
-        if (!reader.hasActiveRequest) {
-          victimKey = key;
-          break;
-        }
-      }
-      if (victimKey === undefined) {
-        break;
-      }
-      const victim = this.persistentReaders.get(victimKey);
-      this.persistentReaders.delete(victimKey);
-      victim?.close();
-    }
   }
 
   private async spawnPersistentPythonReader(
@@ -5301,10 +5335,11 @@ export class FontDiscoveryService {
       throw new Error("Font discovery service is disposed");
     }
 
+    // R6-M11: Acquire a shared helper slot BEFORE spawning (evicting & awaiting exit of
+    // any idle persistent reader at cap so total live + closing helpers never exceed limit).
     await this.acquireHelperSlot();
-    let slotQuarantined = false;
+    let slotOwnedByReader = false;
     let spawnedReader: PersistentPythonFontReader | null = null;
-    let spawnedPgid: number | null = null;
 
     try {
       if (this.disposed) {
@@ -5350,12 +5385,12 @@ export class FontDiscoveryService {
           stdio: ["pipe", "pipe", "pipe"],
         },
       );
+      slotOwnedByReader = true;
 
       const pgid =
         process.platform !== "win32" && typeof child.pid === "number" && child.pid > 0
           ? child.pid
           : null;
-      spawnedPgid = pgid;
       if (pgid !== null) {
         this.activeHelperGroups.add(pgid);
       }
@@ -5367,6 +5402,42 @@ export class FontDiscoveryService {
       this.activeHelpers.add(child);
       this.helperExitPromises.set(child, exitPromise);
 
+      let resolveCleanup!: () => void;
+      const cleanupPromise = new Promise<void>((res) => {
+        resolveCleanup = res;
+      });
+      let slotFinalized = false;
+
+      const finalizeSlot = async (readerRef: PersistentPythonFontReader): Promise<void> => {
+        if (slotFinalized) return;
+        slotFinalized = true;
+        try {
+          if (!this.disposed && pgid !== null) {
+            if (this.quarantinedHelperGroups.has(pgid)) {
+              return;
+            }
+            if (isProcessGroupAlive(pgid)) {
+              const terminated = await this.terminateHelperGroup(
+                pgid,
+                this.helperCleanupGraceMs,
+                this.helperCleanupTimeoutMs,
+              );
+              if (!terminated) {
+                this.quarantineHelperGroup(pgid);
+                return;
+              }
+            } else {
+              this.activeHelperGroups.delete(pgid);
+            }
+          }
+          this.releaseHelperSlot();
+        } finally {
+          this.closingPersistentReaders.delete(readerRef);
+          this.persistentReaderCleanupPromises.delete(readerRef);
+          resolveCleanup();
+        }
+      };
+
       const reader = new PersistentPythonFontReader(
         child,
         pgid,
@@ -5374,6 +5445,9 @@ export class FontDiscoveryService {
         (closedReader) => {
           if (this.persistentReaders.get(readerKey) === closedReader) {
             this.persistentReaders.delete(readerKey);
+          }
+          if (!slotFinalized) {
+            this.closingPersistentReaders.add(closedReader);
           }
         },
         () => {
@@ -5389,57 +5463,51 @@ export class FontDiscoveryService {
           }
           resolveExit();
         },
+        (exitedReader) => {
+          void finalizeSlot(exitedReader);
+        },
+        () => {
+          this.tryEvictIdlePersistentReadersForQueue();
+        },
         (groupId) => {
           if (!this.disposed) {
             void this.terminateHelperGroup(
               groupId,
               this.helperCleanupGraceMs,
               this.helperCleanupTimeoutMs,
-            ).then((terminated) => {
-              if (!terminated && !this.disposed) {
-                this.quarantineHelperGroup(groupId);
-              }
-            });
+            );
           }
         },
       );
       spawnedReader = reader;
+      this.persistentReaderCleanupPromises.set(reader, cleanupPromise);
 
       await reader.waitReady(effectiveTimeoutMs);
 
       if (this.disposed) {
-        reader.close(new Error("Font discovery service is disposed"));
         throw new Error("Font discovery service is disposed");
       }
       if (this.cacheEpoch !== epoch) {
-        reader.close(new Error("Font cache invalidated"));
         throw new Error("Font cache invalidated");
       }
+      if (reader.isClosed) {
+        throw new Error("Persistent font reader closed during startup");
+      }
 
-      this.evictIdlePersistentReaderIfAtCap();
       this.persistentReaders.set(readerKey, reader);
       return reader;
     } catch (err) {
-      if (spawnedReader !== null && !spawnedReader.isClosed) {
-        spawnedReader.close(err instanceof Error ? err : undefined);
-      }
-      if (!this.disposed && spawnedPgid !== null) {
-        if (isProcessGroupAlive(spawnedPgid)) {
-          const terminated = await this.terminateHelperGroup(
-            spawnedPgid,
-            this.helperCleanupGraceMs,
-            this.helperCleanupTimeoutMs,
-          );
-          if (!terminated) {
-            slotQuarantined = this.quarantineHelperGroup(spawnedPgid);
-          }
-        } else {
-          this.activeHelperGroups.delete(spawnedPgid);
+      if (spawnedReader !== null) {
+        this.closingPersistentReaders.add(spawnedReader);
+        await spawnedReader.closeAndWait(err instanceof Error ? err : undefined);
+        const cleanup = this.persistentReaderCleanupPromises.get(spawnedReader);
+        if (cleanup) {
+          await cleanup;
         }
       }
       throw err;
     } finally {
-      if (!slotQuarantined) {
+      if (!slotOwnedByReader) {
         this.releaseHelperSlot();
       }
     }
@@ -5483,7 +5551,9 @@ export class FontDiscoveryService {
     entry: RegisteredFont,
     commandJson: string,
     maxPayloadBytes: number,
+    options?: { readonly evictAllowlistOnError?: boolean },
   ): Promise<Uint8Array> {
+    const evictAllowlistOnError = options?.evictAllowlistOnError ?? true;
     const effectiveTimeoutMs =
       this.helperTimeoutMsOverride !== undefined
         ? this.helperTimeoutMsOverride
@@ -5494,7 +5564,7 @@ export class FontDiscoveryService {
       try {
         reader = await this.getOrCreatePersistentPythonReader(pythonBinary, entry);
       } catch (err) {
-        if (!this.disposed) {
+        if (!this.disposed && evictAllowlistOnError) {
           this.deleteAllowlistEntryIfSame(id, entry);
         }
         throw err instanceof Error
@@ -5502,21 +5572,19 @@ export class FontDiscoveryService {
           : new Error("Registered font file is no longer accessible");
       }
 
-      await this.acquireHelperSlot();
       try {
+        // R6-M11: The persistent reader already holds its helper slot until child exit.
         return await reader.sendCommand(commandJson, maxPayloadBytes, effectiveTimeoutMs);
       } catch (err) {
         if (err instanceof ReaderClosedBeforeRequestError && attempt === 0 && !this.disposed) {
           continue;
         }
-        if (!this.disposed) {
+        if (!this.disposed && evictAllowlistOnError) {
           this.deleteAllowlistEntryIfSame(id, entry);
         }
         throw err instanceof Error
           ? err
           : new Error("Registered font file is no longer accessible");
-      } finally {
-        this.releaseHelperSlot();
       }
     }
 
@@ -5548,7 +5616,9 @@ export class FontDiscoveryService {
     id: string,
     entry: RegisteredFont,
     ranges: ReadonlyArray<readonly [offset: number, length: number]>,
+    options?: { readonly evictAllowlistOnError?: boolean },
   ): Promise<Uint8Array[]> {
+    const evictAllowlistOnError = options?.evictAllowlistOnError ?? true;
     if (ranges.length === 0) {
       return [];
     }
@@ -5571,10 +5641,13 @@ export class FontDiscoveryService {
       entry,
       JSON.stringify({ op: "ranges", ranges: serializedRanges }),
       Math.max(1, totalExpectedBytes),
+      { evictAllowlistOnError },
     );
 
     if (combined.byteLength !== totalExpectedBytes) {
-      this.deleteAllowlistEntryIfSame(id, entry);
+      if (evictAllowlistOnError) {
+        this.deleteAllowlistEntryIfSame(id, entry);
+      }
       throw new Error("Registered font file was truncated during range read");
     }
 

@@ -210,7 +210,11 @@ export interface WebInputEventLike {
   readonly target?: WebEventTargetLike | null;
   readonly isComposing?: boolean;
   readonly inputType?: string;
+  readonly data?: string | null;
+  readonly dataTransfer?: WebDataTransferLike | null;
+  preventDefault?(): void;
   stopPropagation?(): void;
+  stopImmediatePropagation?(): void;
 }
 
 export interface WebFileSliceLike {
@@ -466,12 +470,30 @@ export interface LocalFontBuffer {
   readonly metrics?: FontMetricsLike;
 }
 
+export interface AppliedFontRef {
+  readonly id?: string;
+  readonly revision?: string;
+  readonly name: string;
+  readonly kind?: FontKind;
+}
+
+export interface RejectedFontRef extends AppliedFontRef {
+  readonly reason: string;
+}
+
 export interface AppliedFontsReport {
   readonly fontReloadKey: string;
   readonly fonts: readonly LocalFontBuffer[];
+  readonly accepted: readonly AppliedFontRef[];
+  readonly rejected: readonly RejectedFontRef[];
   readonly ok: boolean;
   readonly error?: string | null;
 }
+
+export type LoadFontsResult =
+  | readonly LocalFontBuffer[]
+  | { readonly status: "loaded"; readonly buffers: readonly LocalFontBuffer[] }
+  | { readonly status: "cancelled" };
 
 export interface TerminalConnectInfo {
   readonly cols: number;
@@ -558,7 +580,7 @@ export interface GhosttyWebTerminalCanvasProps {
   readonly themeOverride?: string | null;
   readonly fontReloadKey: string;
   readonly contextMenuLabels?: TerminalContextMenuLabels;
-  readonly loadFonts: () => Promise<LocalFontBuffer[]>;
+  readonly loadFonts: () => Promise<LoadFontsResult>;
   readonly onConnect: (info: TerminalConnectInfo) => void;
   readonly onSendInput: (data: string, meta?: TerminalInputMeta) => boolean;
   readonly onResize: (cols: number, rows: number) => void;
@@ -571,6 +593,7 @@ export interface GhosttyWebTerminalCanvasProps {
   readonly onFontWarning?: (missing: boolean) => void;
   readonly onFontsLoadingChange?: (loading: boolean) => void;
   readonly onFontsApplied?: (report: AppliedFontsReport) => void;
+  readonly onFontsDisposed?: (fonts: readonly LocalFontBuffer[]) => void;
   readonly onFontScaleOverridesChange?: (effectiveCjkScale: number) => void;
   readonly onImportFiles?: (payload: TerminalImportPayload) => void;
   readonly onDragActiveChange?: (active: boolean) => void;
@@ -582,8 +605,10 @@ export interface PasteFallbackToken {
 
 export interface PasteGestureRecord {
   committed: boolean;
+  cancelledBySwitch?: boolean;
   committedKind?: "files" | "text" | null;
   committedText?: string | null;
+  committedFileFingerprints?: readonly string[] | null;
   timerId: ReturnType<typeof setTimeout> | null;
   expiresAt: number;
   readonly originSessionEpoch: string;
@@ -1230,6 +1255,24 @@ const GL_RGBA_FALLBACK = 0x1908;
 const GL_LUMINANCE_FALLBACK = 0x1909;
 const GL_TEXTURE_2D_FALLBACK = 0x0de1;
 
+/**
+ * R6-M15: Exact renderer-originated tag attached by `patch-restty-types.mjs`
+ * exclusively to monochrome glyph-atlas RGBA `Uint8Array` buffers (`!colorGlyphs`),
+ * guaranteeing 0% false positives on 512x512+ white translucent Kitty graphics!
+ */
+export const MONO_GLYPH_ATLAS_BYTES_SYMBOL = Symbol.for(
+  "ghostty.monoGlyphAtlasBytes",
+);
+
+export function isTaggedMonoGlyphAtlasBytes(data: unknown): boolean {
+  return (
+    data instanceof Uint8Array &&
+    (data as unknown as Readonly<Record<symbol, unknown>>)[
+      MONO_GLYPH_ATLAS_BYTES_SYMBOL
+    ] === true
+  );
+}
+
 function isPowerOfTwoInt(n: number): boolean {
   return Number.isInteger(n) && n > 0 && (n & (n - 1)) === 0;
 }
@@ -1255,12 +1298,11 @@ export function isGlyphAtlasTextureDimensions(
 }
 
 /**
- * Instruments a WebGL2/WebGL context's `bindTexture`, `texImage2D`, and
+ * R6-M15: Instruments a WebGL2/WebGL context's `bindTexture`, `texImage2D`, and
  * `texSubImage2D` once (idempotent via `WeakMap`) to apply perceptual
- * stem-darkening contrast ONLY to monochrome glyph mask atlases matching atlas
- * dimensions (`width >= 512 && height >= 512`, power-of-two), permanently
- * excluding any texture that ever receives non-atlas dimensions or non-mono RGB
- * pixels so color emoji and 256x256 white-translucent Kitty graphics stay 100% untouched!
+ * stem-darkening contrast EXCLUSIVELY to renderer-tagged monochrome glyph atlas
+ * buffers (`Symbol.for("ghostty.monoGlyphAtlasBytes") === true`) — guaranteeing
+ * 0% false positives on color emoji and 512x512+ white translucent Kitty graphics!
  */
 export function instrumentWebGl2GlyphContrast(
   gl: WebGlCanvasContextLike | null | undefined,
@@ -1276,9 +1318,6 @@ export function instrumentWebGl2GlyphContrast(
   }
 
   let boundTexture2D: object | null = null;
-  const atlasTextures = new WeakSet<object>();
-  const nonAtlasTextures = new WeakSet<object>();
-
   const origBindTexture = gl.bindTexture;
   if (typeof origBindTexture === "function") {
     try {
@@ -1324,78 +1363,49 @@ export function instrumentWebGl2GlyphContrast(
             typeof width === "number" &&
             typeof height === "number" &&
             width > 0 &&
-            height > 0
+            height > 0 &&
+            type === unsignedByte &&
+            pixels instanceof Uint8Array &&
+            isTaggedMonoGlyphAtlasBytes(pixels)
           ) {
-            const matchesAtlasSize = isGlyphAtlasTextureDimensions(
-              width,
-              height,
-            );
-            if (!isSub && boundTexture2D !== null) {
-              if (matchesAtlasSize && !nonAtlasTextures.has(boundTexture2D)) {
-                atlasTextures.add(boundTexture2D);
-              } else {
-                atlasTextures.delete(boundTexture2D);
-                nonAtlasTextures.add(boundTexture2D);
-              }
-            }
-            const isExcluded =
-              boundTexture2D !== null && nonAtlasTextures.has(boundTexture2D);
-            const isTrackedAtlas =
-              !isExcluded &&
-              (matchesAtlasSize ||
-                (isSub &&
-                  boundTexture2D !== null &&
-                  atlasTextures.has(boundTexture2D)));
+            void boundTexture2D;
+            const isDark =
+              contrastWrappedWebGlContexts.get(gl)?.() ?? true;
+            const lut = isDark
+              ? WEBGL2_DARK_GLYPH_LUT
+              : WEBGL2_LIGHT_GLYPH_LUT;
+            const rgbaFmt = gl.RGBA ?? GL_RGBA_FALLBACK;
+            const redFmt = gl.RED ?? GL_RED_FALLBACK;
+            const lumFmt = gl.LUMINANCE ?? GL_LUMINANCE_FALLBACK;
+            const alphaFmt = gl.ALPHA ?? GL_ALPHA_FALLBACK;
 
-            if (
-              isTrackedAtlas &&
-              type === unsignedByte &&
-              pixels instanceof Uint8Array
-            ) {
-              const isDark =
-                contrastWrappedWebGlContexts.get(gl)?.() ?? true;
-              const lut = isDark
-                ? WEBGL2_DARK_GLYPH_LUT
-                : WEBGL2_LIGHT_GLYPH_LUT;
-              const rgbaFmt = gl.RGBA ?? GL_RGBA_FALLBACK;
-              const redFmt = gl.RED ?? GL_RED_FALLBACK;
-              const lumFmt = gl.LUMINANCE ?? GL_LUMINANCE_FALLBACK;
-              const alphaFmt = gl.ALPHA ?? GL_ALPHA_FALLBACK;
-
-              if (format === rgbaFmt) {
-                const byteOffset =
-                  typeof args[9] === "number" && Number.isFinite(args[9])
-                    ? Math.max(0, Math.floor(args[9]))
-                    : 0;
-                const transformed = applyGlyphContrastLutToRgbaMask(
-                  pixels,
-                  lut,
-                  width,
-                  height,
-                  width * 4,
-                  byteOffset,
-                );
-                if (transformed) {
-                  const nextArgs = [...args];
-                  nextArgs[8] = transformed;
-                  return origFn.apply(this, nextArgs);
-                }
-                // R5-M14: Any texture that receives non-mono RGB pixels is
-                // permanently marked non-atlas (e.g. Kitty color/mixed image).
-                if (boundTexture2D !== null) {
-                  atlasTextures.delete(boundTexture2D);
-                  nonAtlasTextures.add(boundTexture2D);
-                }
-              } else if (
-                format === redFmt ||
-                format === lumFmt ||
-                format === alphaFmt
-              ) {
-                const transformed = applyGlyphContrastLut(pixels, lut);
+            if (format === rgbaFmt) {
+              const byteOffset =
+                typeof args[9] === "number" && Number.isFinite(args[9])
+                  ? Math.max(0, Math.floor(args[9]))
+                  : 0;
+              const transformed = applyGlyphContrastLutToRgbaMask(
+                pixels,
+                lut,
+                width,
+                height,
+                width * 4,
+                byteOffset,
+              );
+              if (transformed) {
                 const nextArgs = [...args];
                 nextArgs[8] = transformed;
                 return origFn.apply(this, nextArgs);
               }
+            } else if (
+              format === redFmt ||
+              format === lumFmt ||
+              format === alphaFmt
+            ) {
+              const transformed = applyGlyphContrastLut(pixels, lut);
+              const nextArgs = [...args];
+              nextArgs[8] = transformed;
+              return origFn.apply(this, nextArgs);
             }
           }
         }
@@ -1445,16 +1455,16 @@ function toUint8View(data: unknown): Uint8Array | null {
 
 interface WebGpuTextureGlyphMeta {
   readonly format: string;
-  readonly isAtlas: boolean;
   readonly getIsDarkTheme: () => boolean;
 }
 
 /**
- * R4-M17: Instruments a WebGPU `GPUDevice` (`createTexture` + `queue.writeTexture`)
- * once (idempotent via `WeakMap`) so:
- * - Only textures matching glyph-atlas dimensions (`width >= 256 && height >= 256`,
- *   power-of-two) are eligible for the monochrome alpha LUT, leaving small/non-atlas
- *   Kitty graphics and color emoji 100% untouched.
+ * R4-M17 / R6-M15: Instruments a WebGPU `GPUDevice` (`createTexture` +
+ * `queue.writeTexture`) once (idempotent via `WeakMap`) so:
+ * - Stem-darkening contrast applies EXCLUSIVELY to renderer-tagged monochrome
+ *   glyph atlas buffers (`Symbol.for("ghostty.monoGlyphAtlasBytes") === true`),
+ *   guaranteeing 0% false positives on color emoji and 512x512+ white
+ *   translucent Kitty graphics.
  * - Each created texture binds the active pane's LUT policy at `createTexture` time
  *   so another pane mounting later on the shared `GPUDevice` never clobbers
  *   already-created textures.
@@ -1473,7 +1483,6 @@ export function instrumentWebGpuDeviceGlyphContrast(
   }
 
   const textureMeta = new WeakMap<object, WebGpuTextureGlyphMeta>();
-  const nonAtlasGpuTextures = new WeakSet<object>();
 
   const origCreateTexture = device.createTexture;
   if (typeof origCreateTexture === "function") {
@@ -1488,20 +1497,12 @@ export function instrumentWebGpuDeviceGlyphContrast(
             typeof descriptor?.format === "string"
               ? descriptor.format.trim().toLowerCase()
               : "";
-          const descExtent = readWriteTextureExtent(descriptor?.size);
-          const isAtlas =
-            descExtent !== null &&
-            isGlyphAtlasTextureDimensions(descExtent.width, descExtent.height);
           const boundPolicy =
             contrastWrappedWebGpuDevices.get(device) ?? (() => true);
           textureMeta.set(tex, {
             format: fmt,
-            isAtlas,
             getIsDarkTheme: boundPolicy,
           });
-          if (!isAtlas) {
-            nonAtlasGpuTextures.add(tex);
-          }
         }
         return tex;
       };
@@ -1534,22 +1535,8 @@ export function instrumentWebGpuDeviceGlyphContrast(
         destination?.texture && typeof destination.texture === "object"
           ? destination.texture
           : null;
-      if (srcBytes && extent) {
-        if (texObj && nonAtlasGpuTextures.has(texObj)) {
-          origWriteTexture.call(this, destination, data, dataLayout, size);
-          return;
-        }
+      if (srcBytes && extent && isTaggedMonoGlyphAtlasBytes(data)) {
         const meta = texObj ? textureMeta.get(texObj) : undefined;
-        const isEligibleAtlas = meta
-          ? meta.isAtlas
-          : isGlyphAtlasTextureDimensions(extent.width, extent.height);
-        if (!isEligibleAtlas) {
-          if (texObj) {
-            nonAtlasGpuTextures.add(texObj);
-          }
-          origWriteTexture.call(this, destination, data, dataLayout, size);
-          return;
-        }
         const isDark = meta
           ? meta.getIsDarkTheme()
           : (contrastWrappedWebGpuDevices.get(device)?.() ?? true);
@@ -1610,9 +1597,6 @@ export function instrumentWebGpuDeviceGlyphContrast(
               size,
             );
             return;
-          }
-          if (texObj) {
-            nonAtlasGpuTextures.add(texObj);
           }
         }
       }
@@ -2087,6 +2071,61 @@ export function filterValidLocalFonts(
   return fonts.filter((font) => hasValidFontMagicBytes(font.data));
 }
 
+export function partitionValidLocalFonts(
+  fonts: readonly LocalFontBuffer[],
+): {
+  readonly valid: LocalFontBuffer[];
+  readonly rejected: RejectedFontRef[];
+  readonly rejectedBuffers: LocalFontBuffer[];
+} {
+  const valid: LocalFontBuffer[] = [];
+  const rejected: RejectedFontRef[] = [];
+  const rejectedBuffers: LocalFontBuffer[] = [];
+  for (const font of fonts) {
+    if (hasValidFontMagicBytes(font.data)) {
+      valid.push(font);
+    } else {
+      rejectedBuffers.push(font);
+      rejected.push({
+        id: font.id,
+        revision: font.revision,
+        name: font.name,
+        kind: font.kind,
+        reason: "Invalid font file header (unsupported magic bytes)",
+      });
+    }
+  }
+  return { valid, rejected, rejectedBuffers };
+}
+
+export function unwrapLoadFontsResult(
+  result: LoadFontsResult,
+):
+  | { readonly cancelled: true; readonly buffers: readonly LocalFontBuffer[] }
+  | { readonly cancelled: false; readonly buffers: readonly LocalFontBuffer[] } {
+  if (Array.isArray(result)) {
+    return { cancelled: false, buffers: result };
+  }
+  const structured = result as
+    | { readonly status: "loaded"; readonly buffers: readonly LocalFontBuffer[] }
+    | { readonly status: "cancelled" };
+  if (structured.status === "cancelled") {
+    return { cancelled: true, buffers: [] };
+  }
+  return { cancelled: false, buffers: structured.buffers };
+}
+
+function toAppliedFontRefs(
+  fonts: readonly LocalFontBuffer[],
+): AppliedFontRef[] {
+  return fonts.map((f) => ({
+    id: f.id,
+    revision: f.revision,
+    name: f.name,
+    kind: f.kind,
+  }));
+}
+
 export interface LatestOnlySerializer<T> {
   enqueue(value: T): Promise<void>;
   cancel(): void;
@@ -2164,6 +2203,7 @@ export interface FontReconciler<T> {
  */
 export function createFontReconciler<T>(
   apply: (key: string, value: T) => Promise<void>,
+  onDiscard?: (value: T) => void,
 ): FontReconciler<T> {
   let desiredKey: string | null = null;
   let desiredLoader: (() => Promise<T>) | null = null;
@@ -2172,6 +2212,12 @@ export function createFontReconciler<T>(
   let cancelled = false;
   let active = false;
   let drainPromise: Promise<void> | null = null;
+
+  const isDiscriminatedCancelled = (value: T): boolean =>
+    value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    (value as { readonly status?: unknown }).status === "cancelled";
 
   const drain = async (): Promise<void> => {
     active = true;
@@ -2199,12 +2245,34 @@ export function createFontReconciler<T>(
 
         if (cancelled) {
           inFlightKey = null;
+          if (!isDiscriminatedCancelled(loaded)) {
+            try {
+              onDiscard?.(loaded);
+            } catch {
+              // Isolate discard hook errors.
+            }
+          }
           return;
+        }
+
+        // R6-M12: A cancelled discriminated font load MUST NOT be treated as an
+        // applied empty font list (do not invoke apply or advance appliedKey!).
+        if (isDiscriminatedCancelled(loaded)) {
+          inFlightKey = null;
+          if (desiredKey === targetKey) {
+            break;
+          }
+          continue;
         }
 
         // Skip applying stale value if desiredKey already moved on during load.
         if (desiredKey !== targetKey) {
           inFlightKey = null;
+          try {
+            onDiscard?.(loaded);
+          } catch {
+            // Isolate discard hook errors.
+          }
           continue;
         }
 
@@ -2347,20 +2415,19 @@ export async function computeSha256Hex(
 }
 
 /**
- * R5-M5: Generates a cryptographically unpredictable 128-bit random token via
- * Web Crypto `crypto.getRandomValues` (strictly inside `client/web.ts`, zero
- * `node:*` imports) for attachment `uploadId`, `ownerToken`, and `batchId`.
+ * R5-M5 / R6 CSPRNG: Generates a cryptographically unpredictable 128-bit random
+ * token strictly via Web Crypto `crypto.getRandomValues` (zero `Math.random()`
+ * fallback; fails closed if CSPRNG is unavailable!).
  */
 export function generateRandomUploadId(prefix: string = "up"): string {
   const bytes = new Uint8Array(16);
   const webCrypto = getWebGlobals().crypto;
-  if (webCrypto && typeof webCrypto.getRandomValues === "function") {
-    webCrypto.getRandomValues(bytes);
-  } else {
-    for (let i = 0; i < bytes.length; i += 1) {
-      bytes[i] = Math.floor(Math.random() * 256) & 0xff;
-    }
+  if (!webCrypto || typeof webCrypto.getRandomValues !== "function") {
+    throw new Error(
+      "Cryptographically secure random generator (crypto.getRandomValues) is unavailable",
+    );
   }
+  webCrypto.getRandomValues(bytes);
   let hex = "";
   for (let i = 0; i < bytes.length; i += 1) {
     hex += bytes[i]!.toString(16).padStart(2, "0");
@@ -2368,6 +2435,13 @@ export function generateRandomUploadId(prefix: string = "up"): string {
   const cleanPrefix =
     prefix.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 16) || "up";
   return `${cleanPrefix}-${hex}`;
+}
+
+/**
+ * R6-H1: Generates a durable per-tab ownership ID (`tab-<32 hex>`) via CSPRNG.
+ */
+export function generateDurableTabId(): string {
+  return generateRandomUploadId("tab");
 }
 
 export function computeEffectiveFontSize(
@@ -3199,13 +3273,15 @@ export async function convertImageBlobToPngIfNeeded(
   ) {
     return { blob, mimeType: normalizedMime };
   }
-  // R5-M15: Reject oversized BMP/TIFF dimensions from binary header BEFORE createImageBitmap!
+  // R5-M15 / R6-M14: Strictly require parsed BMP/TIFF header dimensions within
+  // caps BEFORE createImageBitmap() — fail closed whenever header dimensions
+  // are unreadable (`null`) or exceed caps!
   const headerDims = await inspectConvertibleRasterHeaderDimensions(
     blob,
     normalizedMime,
   );
   if (
-    headerDims !== null &&
+    headerDims === null ||
     !isDecodedRasterWithinCaps(headerDims.width, headerDims.height)
   ) {
     return { blob, mimeType: normalizedMime };
@@ -3360,11 +3436,94 @@ export async function convertImportedFilesToPngIfNeeded(
   return results;
 }
 
+export const MAX_CLIPBOARD_TEXT_BYTES = 1024 * 1024;
+const FILE_FINGERPRINT_SAMPLE_BYTES = 64;
+
+function bytesToHex(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.byteLength; i += 1) {
+    out += bytes[i]!.toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
 /**
- * Issue 5: Reads `image/*` items from `navigator.clipboard.read()` (used by
- * Windows `Ctrl+V` / `Ctrl+Shift+V`, macOS `Ctrl+V`, empty-`clipboardData`
- * `Cmd+V` clipboard-manager fallbacks, and right-click Paste). Skips images
- * only when the same `ClipboardItem` also holds multi-line prose `text/plain`.
+ * R6-M5: Computes a lightweight concrete payload fingerprint (`size + mimeType
+ * + head/tail 64-byte sample`, falling back to `name + size + mimeType` only if
+ * bytes cannot be read) for imported clipboard image files so:
+ * - Two different screenshots pasted back-to-back within 300ms (even with
+ *   identical `image.png` name/size/MIME) are NEVER falsely swallowed, AND
+ * - A delayed native `paste` of the exact same screenshot (`image.png`) IS
+ *   deduped against an async `navigator.clipboard.read()` commit whose
+ *   synthetic filename (`clipboard-image-1.png`) differs!
+ */
+export async function computeImportedFileFingerprint(
+  file: ImportedTerminalFile,
+): Promise<string> {
+  const safeSize =
+    typeof file.size === "number" && Number.isFinite(file.size) && file.size > 0
+      ? Math.floor(file.size)
+      : 0;
+  const normalizedMime = file.mimeType.trim().toLowerCase();
+  let headHex = "";
+  let tailHex = "";
+  try {
+    const headEnd =
+      safeSize > 0
+        ? Math.min(safeSize, FILE_FINGERPRINT_SAMPLE_BYTES)
+        : FILE_FINGERPRINT_SAMPLE_BYTES;
+    const head = await file.readSlice(0, headEnd);
+    headHex = bytesToHex(head.subarray(0, FILE_FINGERPRINT_SAMPLE_BYTES));
+    if (safeSize > FILE_FINGERPRINT_SAMPLE_BYTES) {
+      const tailStart = Math.max(0, safeSize - FILE_FINGERPRINT_SAMPLE_BYTES);
+      const tailLength = Math.min(
+        FILE_FINGERPRINT_SAMPLE_BYTES,
+        safeSize - tailStart,
+      );
+      const tail = await file.readSlice(tailStart, tailLength);
+      tailHex = bytesToHex(tail.subarray(0, FILE_FINGERPRINT_SAMPLE_BYTES));
+    } else {
+      tailHex = headHex;
+    }
+  } catch {
+    // Keep metadata-only fingerprint if slice read fails.
+  }
+  if (headHex.length > 0) {
+    return `bytes\0${safeSize}\0${normalizedMime}\0${headHex}\0${tailHex}`;
+  }
+  return `meta\0${file.name}\0${safeSize}\0${normalizedMime}`;
+}
+
+export async function computeImportedFilesFingerprints(
+  files: readonly ImportedTerminalFile[],
+): Promise<string[]> {
+  const out: string[] = [];
+  for (let i = 0; i < files.length && i < MAX_IMPORT_BATCH_FILES; i += 1) {
+    out.push(await computeImportedFileFingerprint(files[i]!));
+  }
+  return out;
+}
+
+function fileFingerprintsMatch(
+  a: readonly string[] | null | undefined,
+  b: readonly string[] | null | undefined,
+): boolean {
+  if (!a || !b || a.length === 0 || a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Issue 5 / R6-M14: Reads `image/*` items from `navigator.clipboard.read()`.
+ * Inspects image MIME types and enforces batch file/byte caps BEFORE reading
+ * `text/plain`, and slices any `text/plain` blob read to `MAX_CLIPBOARD_TEXT_BYTES`
+ * (1 MiB) so oversized clipboard prose never causes unbounded allocations.
  */
 export async function readClipboardImagesFromNavigator(
   clipboard: WebClipboardLike | null | undefined = getWebGlobals().navigator
@@ -3386,8 +3545,7 @@ export async function readClipboardImagesFromNavigator(
   const imported: ImportedTerminalFile[] = [];
   let totalBatchBytes = 0;
   for (let i = 0; i < items.length; i += 1) {
-    // R5-M15: Enforce file-count & total-byte caps INSIDE the clipboard loop
-    // BEFORE reading or converting further items.
+    // R5-M15 / R6-M14: Enforce file-count & total-byte caps BEFORE reading further items.
     if (
       imported.length >= MAX_IMPORT_BATCH_FILES ||
       totalBatchBytes >= MAX_IMPORT_BATCH_BYTES
@@ -3427,23 +3585,8 @@ export async function readClipboardImagesFromNavigator(
       continue;
     }
 
-    // If the same clipboard item ALSO carries multi-line plain-text prose
-    // (e.g. rich document copy), defer to text paste rather than importing a thumbnail.
-    const plainType = lowerMap.get("text/plain");
-    if (plainType) {
-      try {
-        const textBlob = await item.getType(plainType);
-        const textAb = await textBlob.arrayBuffer();
-        const plainText = createUtf8StreamDecoder().decode(new Uint8Array(textAb));
-        if (isMultiLineProse(plainText)) {
-          continue;
-        }
-      } catch {
-        // Proceed with image extraction when text/plain cannot be read.
-      }
-    }
-
     try {
+      // R6-M14: Inspect image blob & enforce batch byte caps BEFORE reading text/plain!
       const rawBlob = await item.getType(chosenType);
       const rawSize =
         typeof rawBlob.size === "number" &&
@@ -3457,6 +3600,43 @@ export async function readClipboardImagesFromNavigator(
       ) {
         break;
       }
+
+      // If the same clipboard item ALSO carries multi-line plain-text prose
+      // (e.g. rich document copy), defer to text paste rather than importing a thumbnail.
+      // Slice text/plain reads strictly to MAX_CLIPBOARD_TEXT_BYTES (1 MiB)!
+      const plainType = lowerMap.get("text/plain");
+      if (plainType) {
+        try {
+          const textBlob = await item.getType(plainType);
+          const textSize =
+            typeof textBlob.size === "number" &&
+            Number.isFinite(textBlob.size) &&
+            textBlob.size >= 0
+              ? Math.floor(textBlob.size)
+              : 0;
+          if (
+            typeof textBlob.slice !== "function" &&
+            textSize > MAX_CLIPBOARD_TEXT_BYTES
+          ) {
+            // Unsliceable > 1 MiB text/plain blob: avoid reading unbounded memory; skip thumbnail.
+            continue;
+          }
+          const boundedTextBlob =
+            typeof textBlob.slice === "function"
+              ? textBlob.slice(0, MAX_CLIPBOARD_TEXT_BYTES)
+              : textBlob;
+          const textAb = await boundedTextBlob.arrayBuffer();
+          const plainText = createUtf8StreamDecoder().decode(
+            new Uint8Array(textAb),
+          );
+          if (isMultiLineProse(plainText)) {
+            continue;
+          }
+        } catch {
+          // Proceed with image extraction when text/plain cannot be read.
+        }
+      }
+
       const converted = await convertImageBlobToPngIfNeeded(
         rawBlob,
         chosenType,
@@ -4207,6 +4387,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
     onFontWarning,
     onFontsLoadingChange,
     onFontsApplied,
+    onFontsDisposed,
     onFontScaleOverridesChange,
     onImportFiles,
     onDragActiveChange,
@@ -4240,7 +4421,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
   const pendingChunksRef = useRef<PendingOutputEntry[]>([]);
   const pendingBytesRef = useRef<number>(0);
   const pendingShellRef = useRef<string | null>(null);
-  const fontReconcilerRef = useRef<FontReconciler<LocalFontBuffer[]> | null>(
+  const fontReconcilerRef = useRef<FontReconciler<LoadFontsResult> | null>(
     null,
   );
   const lastReportedBackendRef = useRef<string>("");
@@ -4255,7 +4436,12 @@ export const GhosttyWebTerminalCanvas = forwardRef<
   const internalSessionEpochRef = useRef<number>(0);
 
   const sessionEpochPropRef = useRef<string>(sessionEpoch ?? "");
-  sessionEpochPropRef.current = sessionEpoch ?? "";
+  if (sessionEpochPropRef.current !== (sessionEpoch ?? "")) {
+    sessionEpochPropRef.current = sessionEpoch ?? "";
+    // R6-H4: Immediately mark any in-flight/armed paste gesture as cancelled by
+    // session switch so delayed native paste / beforeinput never lands in PTY B!
+    clearActivePasteGestureRef.current();
+  }
 
   const getCurrentSessionEpoch = (): string =>
     `${sessionEpochPropRef.current}#${internalSessionEpochRef.current}`;
@@ -4319,6 +4505,9 @@ export const GhosttyWebTerminalCanvas = forwardRef<
 
   const onFontsAppliedRef = useRef(onFontsApplied);
   onFontsAppliedRef.current = onFontsApplied;
+
+  const onFontsDisposedRef = useRef(onFontsDisposed);
+  onFontsDisposedRef.current = onFontsDisposed;
 
   const onFontScaleOverridesChangeRef = useRef(onFontScaleOverridesChange);
   onFontScaleOverridesChangeRef.current = onFontScaleOverridesChange;
@@ -5657,33 +5846,52 @@ export const GhosttyWebTerminalCanvas = forwardRef<
     let detachContextMenuDismissListeners: (() => void) | null = null;
     let activePasteGesture: PasteGestureRecord | null = null;
     const PASTE_GESTURE_DEDUP_WINDOW_MS = 300;
+    const CANCELLED_PASTE_GESTURE_WINDOW_MS = 500;
     const handledPasteEvents = new WeakSet<object>();
     const pressedKittyCodes = new Set<string>();
     let imeComposing = false;
+    let compositionStartEpoch: string | null = null;
+    let compositionProcessKeyAt = 0;
+    let suppressedCrossEpochCompositionUntil = 0;
     const imeSuppressedKeyIds = new Set<string>();
     clearPressedKittyCodesRef.current = () => {
       pressedKittyCodes.clear();
-      imeComposing = false;
+      // R6-H5: Keep compositionStartEpoch intact if an IME composition is
+      // active across a session switch so compositionend / insertFromComposition
+      // sees the epoch mismatch and suppresses PTY A's stale commit!
       imeSuppressedKeyIds.clear();
     };
 
     const handleWindowBlur = () => {
       pressedKittyCodes.clear();
       imeComposing = false;
+      compositionStartEpoch = null;
       imeSuppressedKeyIds.clear();
     };
 
-    const clearPendingPasteFallback = () => {
+    const clearPendingPasteFallback = (
+      mode: "switch" | "replace" | "dispose" = "replace",
+    ) => {
       if (activePasteGesture !== null) {
         if (activePasteGesture.timerId !== null) {
           clearTimeout(activePasteGesture.timerId);
           activePasteGesture.timerId = null;
         }
         activePasteGesture.committed = true;
-        activePasteGesture = null;
+        if (mode === "switch") {
+          // R6-H4: Retain cancelled-gesture record for ~500ms so any delayed
+          // native `paste` / `beforeinput(insertFromPaste)` from the pre-switch
+          // Ctrl+V is dropped instead of capturing replacement PTY B!
+          activePasteGesture.cancelledBySwitch = true;
+          activePasteGesture.expiresAt =
+            Date.now() + CANCELLED_PASTE_GESTURE_WINDOW_MS;
+        } else {
+          activePasteGesture = null;
+        }
       }
     };
-    clearActivePasteGestureRef.current = clearPendingPasteFallback;
+    clearActivePasteGestureRef.current = () =>
+      clearPendingPasteFallback("switch");
 
     const closeContextMenu = () => {
       if (detachContextMenuDismissListeners) {
@@ -5708,6 +5916,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       gestureRecord?: PasteGestureRecord,
       committedKind?: "files" | "text",
       committedText?: string,
+      committedFileFingerprints?: readonly string[],
     ): boolean => {
       if (!gestureRecord) {
         return true;
@@ -5718,6 +5927,8 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       gestureRecord.committed = true;
       gestureRecord.committedKind = committedKind ?? null;
       gestureRecord.committedText = committedText ?? null;
+      gestureRecord.committedFileFingerprints =
+        committedFileFingerprints ?? null;
       if (gestureRecord.timerId !== null) {
         clearTimeout(gestureRecord.timerId);
         gestureRecord.timerId = null;
@@ -5739,6 +5950,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       const isGestureValid = (): boolean =>
         !disposed &&
         !gestureRecord?.committed &&
+        !gestureRecord?.cancelledBySwitch &&
         getCurrentSessionEpoch() === originEpoch;
 
       if (!isGestureValid()) {
@@ -5755,7 +5967,22 @@ export const GhosttyWebTerminalCanvas = forwardRef<
           return false;
         }
         if (imageFiles.length > 0 && onImportFilesRef.current) {
-          if (!tryClaimPasteGesture(gestureRecord, "files")) {
+          // R6-M5: Compute concrete image payload fingerprint so two DIFFERENT
+          // screenshots pasted back-to-back are never swallowed by dedup!
+          const fingerprints = gestureRecord
+            ? await computeImportedFilesFingerprints(imageFiles)
+            : undefined;
+          if (!isGestureValid()) {
+            return false;
+          }
+          if (
+            !tryClaimPasteGesture(
+              gestureRecord,
+              "files",
+              undefined,
+              fingerprints,
+            )
+          ) {
             return false;
           }
           onImportFilesRef.current({
@@ -5814,12 +6041,11 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         getCurrentSessionEpoch(),
       );
 
-    // R4-M10 / R5-M4 / R5-H5: Single shared PasteGestureRecord provides
-    // bidirectional dedup (whether native `paste` beats the 60ms timer OR the
-    // 60ms fallback commits before a delayed native `paste`) AND locks delivery
+    // R4-M10 / R5-M4 / R5-H5 / R6-H4: Single shared PasteGestureRecord provides
+    // bidirectional dedup + cancelled-by-switch retention AND locks delivery
     // strictly to the synchronous `originSessionEpoch` captured at keypress!
     const armPasteFallbackTimer = () => {
-      clearPendingPasteFallback();
+      clearPendingPasteFallback("replace");
       const record: PasteGestureRecord = {
         committed: false,
         timerId: null,
@@ -6211,6 +6437,13 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         macOptionIsMeta: settingsRef.current.macOptionIsMeta,
       });
       if (inTerminalTarget && (imeComposing || imeEvent)) {
+        // R6-H5: Capture destination session epoch on initial Process/229
+        // keydown before compositionstart so switching PTYs mid-composition
+        // suppresses the stale commit cleanly!
+        if (imeEvent && compositionStartEpoch === null) {
+          compositionStartEpoch = getCurrentSessionEpoch();
+          compositionProcessKeyAt = Date.now();
+        }
         // #420 Chinese IME fix: Stop propagation (WITHOUT preventDefault!) so
         // restty@0.3.0's bubble-phase window `onKeyDown` never sees `key: "Process"` /
         // `keyCode: 229` and never leaks `\x1b[116u` ('t') under Kitty keyboard
@@ -6227,6 +6460,10 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       }
       if (imeEvent) {
         return;
+      }
+      if (!imeComposing && compositionStartEpoch !== null) {
+        compositionStartEpoch = null;
+        compositionProcessKeyAt = 0;
       }
       if (isMacPaseoHostShortcut(event, macHost)) {
         return;
@@ -6480,6 +6717,19 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       }
     };
 
+    const clearImeTargetValue = (target?: WebEventTargetLike | null) => {
+      const targetVal = target as { value?: string } | null | undefined;
+      if (targetVal && typeof targetVal.value === "string") {
+        targetVal.value = "";
+      }
+      const imeEl = resolvePaneImeTarget(activePaneRef, container) as
+        | { value?: string }
+        | null;
+      if (imeEl && typeof imeEl.value === "string") {
+        imeEl.value = "";
+      }
+    };
+
     const handleCompositionStart = (rawEvent: unknown) => {
       const event = rawEvent as { readonly target?: WebEventTargetLike | null } | null | undefined;
       if (!event || disposed) {
@@ -6494,12 +6744,31 @@ export const GhosttyWebTerminalCanvas = forwardRef<
           activePaneRef?.container,
         )
       ) {
+        const wasComposing = imeComposing;
         imeComposing = true;
+        if (
+          compositionStartEpoch === null ||
+          (!wasComposing &&
+            (compositionProcessKeyAt === 0 ||
+              Date.now() - compositionProcessKeyAt > 500))
+        ) {
+          compositionStartEpoch = getCurrentSessionEpoch();
+          suppressedCrossEpochCompositionUntil = 0;
+        }
+        compositionProcessKeyAt = 0;
       }
     };
 
     const handleCompositionEnd = (rawEvent: unknown) => {
-      const event = rawEvent as { readonly target?: WebEventTargetLike | null } | null | undefined;
+      const event = rawEvent as
+        | {
+            readonly target?: WebEventTargetLike | null;
+            preventDefault?: () => void;
+            stopPropagation?: () => void;
+            stopImmediatePropagation?: () => void;
+          }
+        | null
+        | undefined;
       if (!event || disposed) {
         return;
       }
@@ -6512,7 +6781,115 @@ export const GhosttyWebTerminalCanvas = forwardRef<
           activePaneRef?.container,
         )
       ) {
+        const startedEpoch = compositionStartEpoch;
         imeComposing = false;
+        compositionStartEpoch = null;
+        // R6-H5: If session switched mid-composition, clear imeInput and block
+        // restty's compositionend listener so PTY A's commit NEVER lands in PTY B!
+        if (
+          startedEpoch !== null &&
+          getCurrentSessionEpoch() !== startedEpoch
+        ) {
+          suppressedCrossEpochCompositionUntil = Date.now() + 250;
+          clearImeTargetValue(event.target);
+          event.preventDefault?.();
+          event.stopImmediatePropagation?.();
+          event.stopPropagation?.();
+        }
+      }
+    };
+
+    const handleBeforeInputCapture = (rawEvent: unknown) => {
+      const event = rawEvent as WebInputEventLike | null | undefined;
+      if (!event || disposed) {
+        return;
+      }
+      const isPasteBeforeInput = event.inputType === "insertFromPaste";
+      const isCompositionBeforeInput =
+        event.inputType === "insertFromComposition";
+      if (!isPasteBeforeInput && !isCompositionBeforeInput) {
+        return;
+      }
+      const knownImeTarget = resolvePaneImeTarget(activePaneRef, container);
+      if (
+        !isTerminalKeyTarget(
+          event.target,
+          container,
+          knownImeTarget,
+          activePaneRef?.container,
+        )
+      ) {
+        return;
+      }
+      if (isCompositionBeforeInput) {
+        const crossEpochActive =
+          (compositionStartEpoch !== null &&
+            getCurrentSessionEpoch() !== compositionStartEpoch) ||
+          Date.now() <= suppressedCrossEpochCompositionUntil;
+        if (crossEpochActive) {
+          compositionStartEpoch = null;
+          compositionProcessKeyAt = 0;
+          imeComposing = false;
+          clearImeTargetValue(event.target);
+          event.preventDefault?.();
+          event.stopImmediatePropagation?.();
+          event.stopPropagation?.();
+        }
+        return;
+      }
+      // R6-H3 (CRITICAL SECURITY): Intercept beforeinput(insertFromPaste) in
+      // capture phase so restty@0.3.0's bind-ime-events.ts onBeforeInput can
+      // NEVER bypass Ghostty's bracketed-paste ESC sanitization or dedup!
+      event.preventDefault?.();
+      event.stopImmediatePropagation?.();
+      event.stopPropagation?.();
+
+      const originEpoch = getCurrentSessionEpoch();
+      const dt = event.dataTransfer;
+      const pasteText =
+        (dt && typeof dt.getData === "function"
+          ? dt.getData("text/plain")
+          : "") ||
+        (typeof event.data === "string" ? event.data : "");
+
+      if (activePasteGesture !== null) {
+        const currentGesture = activePasteGesture;
+        if (currentGesture.timerId !== null) {
+          clearTimeout(currentGesture.timerId);
+          currentGesture.timerId = null;
+        }
+        if (Date.now() <= currentGesture.expiresAt) {
+          if (currentGesture.cancelledBySwitch) {
+            activePasteGesture = null;
+            return;
+          }
+          if (
+            currentGesture.committed &&
+            (currentGesture.committedKind === "files" ||
+              (currentGesture.committedKind === "text" &&
+                (currentGesture.committedText == null ||
+                  pasteText === currentGesture.committedText)))
+          ) {
+            activePasteGesture = null;
+            return;
+          }
+        }
+        currentGesture.committed = true;
+        currentGesture.committedKind = "text";
+        currentGesture.committedText = pasteText;
+        currentGesture.expiresAt = Date.now() + PASTE_GESTURE_DEDUP_WINDOW_MS;
+      }
+
+      if (
+        pasteText.length > 0 &&
+        ptyConnectedRef.current &&
+        getCurrentSessionEpoch() === originEpoch
+      ) {
+        const encoded = encodePasteTextForTerminal(
+          pasteText,
+          terminalModeStateRef.current.bracketedPaste,
+        );
+        onSendInputRef.current(encoded, { isEmulatorReply: false });
       }
     };
 
@@ -6521,6 +6898,31 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       if (!event || disposed) {
         return;
       }
+      const knownImeTarget = resolvePaneImeTarget(activePaneRef, container);
+      const inTerminal = isTerminalKeyTarget(
+        event.target,
+        container,
+        knownImeTarget,
+        activePaneRef?.container,
+      );
+      if (!inTerminal) {
+        return;
+      }
+      // R6-H5: Suppress insertFromComposition arriving after a cross-session switch!
+      if (event.inputType === "insertFromComposition") {
+        const crossEpochActive =
+          (compositionStartEpoch !== null &&
+            getCurrentSessionEpoch() !== compositionStartEpoch) ||
+          Date.now() <= suppressedCrossEpochCompositionUntil;
+        if (crossEpochActive) {
+          compositionStartEpoch = null;
+          imeComposing = false;
+          clearImeTargetValue(event.target);
+          event.stopImmediatePropagation?.();
+          event.stopPropagation?.();
+          return;
+        }
+      }
       const isPreeditInput =
         event.isComposing === true ||
         event.inputType === "insertCompositionText" ||
@@ -6528,21 +6930,11 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       if (!isPreeditInput) {
         return;
       }
-      const knownImeTarget = resolvePaneImeTarget(activePaneRef, container);
-      if (
-        isTerminalKeyTarget(
-          event.target,
-          container,
-          knownImeTarget,
-          activePaneRef?.container,
-        )
-      ) {
-        // #420 Secondary IME guard: Stop preedit `insertCompositionText` /
-        // `deleteCompositionText` propagation BEFORE restty's `bind-ime-events.ts`
-        // `onInput` runs (which ignores `event.isComposing` / `event.inputType`),
-        // while never blocking `insertFromComposition` / `insertText` / `compositionend`!
-        event.stopPropagation?.();
-      }
+      // #420 Secondary IME guard: Stop preedit `insertCompositionText` /
+      // `deleteCompositionText` propagation BEFORE restty's `bind-ime-events.ts`
+      // `onInput` runs (which ignores `event.isComposing` / `event.inputType`),
+      // while never blocking `insertFromComposition` / `insertText` / `compositionend`!
+      event.stopPropagation?.();
     };
 
     const handleDocumentKeyDown = (rawEvent: unknown) => {
@@ -6700,37 +7092,62 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         : { files: [], uriPaths: [] };
       const plainText = event.clipboardData?.getData?.("text/plain") ?? "";
 
-      // R5-M4: Bidirectional dedup! If our 60ms fallback ALREADY committed this
-      // same paste gesture within the dedup window, consume and drop the delayed
-      // native `paste` event so it NEVER double-pastes (and never reaches restty!),
-      // while allowing a genuinely distinct follow-up paste (e.g., Win+V image
-      // paste arriving immediately after a Ctrl+V plain-text fallback).
+      // R5-M4 / R6-H4 / R6-M5: Bidirectional dedup + cancelled-by-switch guard +
+      // concrete image payload fingerprinting!
+      let pendingCommittedImageFingerprints: readonly string[] | null = null;
       if (activePasteGesture !== null) {
         const currentGesture = activePasteGesture;
         if (currentGesture.timerId !== null) {
           clearTimeout(currentGesture.timerId);
           currentGesture.timerId = null;
         }
-        if (currentGesture.committed && Date.now() <= currentGesture.expiresAt) {
-          const isDuplicateOfCommittedFallback =
-            currentGesture.committedKind === "files"
-              ? extracted.files.length > 0 ||
-                extracted.uriPaths.length > 0 ||
-                plainText.length === 0 ||
-                isSingleLineImageFilenameOrUrl(plainText)
-              : currentGesture.committedKind === "text"
-                ? extracted.files.length === 0 &&
-                  extracted.uriPaths.length === 0 &&
-                  (currentGesture.committedText == null ||
-                    plainText === currentGesture.committedText)
-                : true;
-          activePasteGesture = null;
-          if (isDuplicateOfCommittedFallback) {
+        if (Date.now() <= currentGesture.expiresAt) {
+          if (currentGesture.cancelledBySwitch) {
+            // R6-H4: Pre-switch Ctrl+V's delayed native paste MUST be dropped!
+            activePasteGesture = null;
             handledPasteEvents.add(event);
             event.preventDefault();
             event.stopImmediatePropagation?.();
             event.stopPropagation();
             return;
+          }
+          if (currentGesture.committed) {
+            if (
+              currentGesture.committedKind === "files" &&
+              extracted.files.length > 0 &&
+              currentGesture.committedFileFingerprints &&
+              currentGesture.committedFileFingerprints.length > 0
+            ) {
+              // R6-M5: Compare exact image payload fingerprints asynchronously so
+              // a DIFFERENT screenshot pasted within 300ms is NEVER swallowed!
+              pendingCommittedImageFingerprints =
+                currentGesture.committedFileFingerprints;
+              activePasteGesture = null;
+            } else {
+              const isDuplicateOfCommittedFallback =
+                currentGesture.committedKind === "files"
+                  ? extracted.files.length > 0 ||
+                    extracted.uriPaths.length > 0 ||
+                    plainText.length === 0 ||
+                    isSingleLineImageFilenameOrUrl(plainText)
+                  : currentGesture.committedKind === "text"
+                    ? extracted.files.length === 0 &&
+                      extracted.uriPaths.length === 0 &&
+                      (currentGesture.committedText == null ||
+                        plainText === currentGesture.committedText)
+                    : true;
+              activePasteGesture = null;
+              if (isDuplicateOfCommittedFallback) {
+                handledPasteEvents.add(event);
+                event.preventDefault();
+                event.stopImmediatePropagation?.();
+                event.stopPropagation();
+                return;
+              }
+            }
+          } else {
+            currentGesture.committed = true;
+            activePasteGesture = null;
           }
         } else {
           currentGesture.committed = true;
@@ -6746,36 +7163,57 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         event.preventDefault();
         event.stopImmediatePropagation?.();
         event.stopPropagation();
-        const needsRasterConversion = extracted.files.some((f) =>
-          isConvertibleRasterImageFile(f),
-        );
-        if (!needsRasterConversion) {
-          onImportFilesRef.current({
-            files: extracted.files,
-            uriPaths: [],
-            bracketedPaste: terminalModeStateRef.current.bracketedPaste,
-            sessionEpoch: originEpoch,
-          });
-        } else {
-          // R4-M6 / R5-H5: Apply shared BMP/TIFF-to-PNG conversion and abort if
-          // destination session switched while raster conversion was awaiting!
-          void convertImportedFilesToPngIfNeeded(extracted.files).then(
-            (normalizedFiles) => {
-              if (
-                !disposed &&
-                getCurrentSessionEpoch() === originEpoch &&
-                onImportFilesRef.current &&
-                normalizedFiles.length > 0
-              ) {
-                onImportFilesRef.current({
-                  files: normalizedFiles,
-                  uriPaths: [],
-                  bracketedPaste: terminalModeStateRef.current.bracketedPaste,
-                  sessionEpoch: originEpoch,
-                });
+        const deliverFiles = (filesToDeliver: readonly ImportedTerminalFile[]) => {
+          if (
+            disposed ||
+            getCurrentSessionEpoch() !== originEpoch ||
+            !onImportFilesRef.current ||
+            filesToDeliver.length === 0
+          ) {
+            return;
+          }
+          const needsRasterConversion = filesToDeliver.some((f) =>
+            isConvertibleRasterImageFile(f),
+          );
+          if (!needsRasterConversion) {
+            onImportFilesRef.current({
+              files: filesToDeliver,
+              uriPaths: [],
+              bracketedPaste: terminalModeStateRef.current.bracketedPaste,
+              sessionEpoch: originEpoch,
+            });
+          } else {
+            void convertImportedFilesToPngIfNeeded(filesToDeliver).then(
+              (normalizedFiles) => {
+                if (
+                  !disposed &&
+                  getCurrentSessionEpoch() === originEpoch &&
+                  onImportFilesRef.current &&
+                  normalizedFiles.length > 0
+                ) {
+                  onImportFilesRef.current({
+                    files: normalizedFiles,
+                    uriPaths: [],
+                    bracketedPaste: terminalModeStateRef.current.bracketedPaste,
+                    sessionEpoch: originEpoch,
+                  });
+                }
+              },
+            );
+          }
+        };
+        if (pendingCommittedImageFingerprints) {
+          const priorFingerprints = pendingCommittedImageFingerprints;
+          void computeImportedFilesFingerprints(extracted.files).then(
+            (incomingFingerprints) => {
+              if (fileFingerprintsMatch(priorFingerprints, incomingFingerprints)) {
+                return;
               }
+              deliverFiles(extracted.files);
             },
           );
+        } else {
+          deliverFiles(extracted.files);
         }
         return;
       }
@@ -6899,6 +7337,9 @@ export const GhosttyWebTerminalCanvas = forwardRef<
     container.addEventListener?.("compositionend", handleCompositionEnd, {
       capture: true,
     });
+    container.addEventListener?.("beforeinput", handleBeforeInputCapture, {
+      capture: true,
+    });
     container.addEventListener?.("input", handleInputCapture, {
       capture: true,
     });
@@ -6923,9 +7364,13 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       const initialFontKey = fontReloadKeyRef.current;
 
       onFontsLoadingChangeRef.current?.(true);
-      let loadedFonts: LocalFontBuffer[] = [];
+      let loadedFonts: readonly LocalFontBuffer[] = [];
+      let initialLoadWasCancelled = false;
       try {
-        loadedFonts = await loadFontsRef.current();
+        const rawLoaded = await loadFontsRef.current();
+        const unwrapped = unwrapLoadFontsResult(rawLoaded);
+        initialLoadWasCancelled = unwrapped.cancelled;
+        loadedFonts = unwrapped.buffers;
       } catch {
         loadedFonts = [];
       } finally {
@@ -6935,10 +7380,18 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       }
 
       if (disposed || containerRef.current !== container) {
+        if (loadedFonts.length > 0) {
+          onFontsDisposedRef.current?.(loadedFonts);
+        }
         return;
       }
 
-      const validFonts = filterValidLocalFonts(loadedFonts);
+      const initialPartition = partitionValidLocalFonts(loadedFonts);
+      const validFonts = initialPartition.valid;
+      const initialRejectedFonts = initialPartition.rejected;
+      if (initialPartition.rejectedBuffers.length > 0) {
+        onFontsDisposedRef.current?.(initialPartition.rejectedBuffers);
+      }
       lastValidFontsRef.current = validFonts;
       onFontWarningRef.current?.(!hasPrimaryLocalFont(validFonts));
 
@@ -7245,12 +7698,25 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       };
       resnapFontsForScaleRef.current = resnapFontsForScale;
 
-      const reconciler = createFontReconciler<LocalFontBuffer[]>(
-        async (_key, nextLoadedFonts) => {
-          if (disposed || resttyRef.current !== restty) {
+      const reconciler = createFontReconciler<LoadFontsResult>(
+        async (_key, nextLoadedResult) => {
+          const unwrapped = unwrapLoadFontsResult(nextLoadedResult);
+          if (unwrapped.cancelled) {
             return;
           }
-          const nextValid = filterValidLocalFonts(nextLoadedFonts);
+          if (disposed || resttyRef.current !== restty) {
+            if (unwrapped.buffers.length > 0) {
+              onFontsDisposedRef.current?.(unwrapped.buffers);
+            }
+            return;
+          }
+          const partition = partitionValidLocalFonts(unwrapped.buffers);
+          const nextValid = partition.valid;
+          const nextRejected = partition.rejected;
+          if (partition.rejectedBuffers.length > 0) {
+            onFontsDisposedRef.current?.(partition.rejectedBuffers);
+          }
+          const prevValidFonts = lastValidFontsRef.current;
           lastValidFontsRef.current = nextValid;
           onFontWarningRef.current?.(!hasPrimaryLocalFont(nextValid));
           const nextSettings = settingsRef.current;
@@ -7272,21 +7738,37 @@ export const GhosttyWebTerminalCanvas = forwardRef<
               ensureLocalOnlyFonts(nextCalibrated, nextSettings.fontFamily),
             );
           } catch (err) {
+            if (prevValidFonts.length > 0) {
+              onFontsDisposedRef.current?.(prevValidFonts);
+            }
             if (!disposed && resttyRef.current === restty) {
               const message = err instanceof Error ? err.message : String(err);
               onFontsAppliedRef.current?.({
                 fontReloadKey: _key,
                 fonts: nextValid,
+                accepted: [],
+                rejected: [
+                  ...nextRejected,
+                  ...toAppliedFontRefs(nextValid).map((ref) => ({
+                    ...ref,
+                    reason: message,
+                  })),
+                ],
                 ok: false,
                 error: message,
               });
             }
             throw err;
           }
+          if (prevValidFonts.length > 0) {
+            onFontsDisposedRef.current?.(prevValidFonts);
+          }
           if (!disposed && resttyRef.current === restty) {
             onFontsAppliedRef.current?.({
               fontReloadKey: _key,
               fonts: nextValid,
+              accepted: toAppliedFontRefs(nextValid),
+              rejected: nextRejected,
               ok: true,
               error: null,
             });
@@ -7317,8 +7799,16 @@ export const GhosttyWebTerminalCanvas = forwardRef<
             }
           }
         },
+        (discardedResult) => {
+          const discarded = unwrapLoadFontsResult(discardedResult);
+          if (!discarded.cancelled && discarded.buffers.length > 0) {
+            onFontsDisposedRef.current?.(discarded.buffers);
+          }
+        },
       );
-      reconciler.markInitialApplied(initialFontKey);
+      if (!initialLoadWasCancelled) {
+        reconciler.markInitialApplied(initialFontKey);
+      }
       fontReconcilerRef.current = reconciler;
 
       const activePane = restty.getActivePane();
@@ -7458,6 +7948,14 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         onFontsAppliedRef.current?.({
           fontReloadKey: initialFontKey,
           fonts: validFonts,
+          accepted: [],
+          rejected: [
+            ...initialRejectedFonts,
+            ...toAppliedFontRefs(validFonts).map((ref) => ({
+              ...ref,
+              reason: message,
+            })),
+          ],
           ok: false,
           error: message,
         });
@@ -7477,15 +7975,6 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         return;
       }
 
-      // R5-M11: Publish "loaded" to Font Diagnostics ONLY after restty's
-      // initial lifecycle.init() succeeds with the resolved font list!
-      onFontsAppliedRef.current?.({
-        fontReloadKey: initialFontKey,
-        fonts: validFonts,
-        ok: true,
-        error: null,
-      });
-
       const lifecycleState = activePane.runtime.lifecycle.state();
       const resolvedBackend = (restty.getBackend() ?? "").trim();
       if (lifecycleState !== "ready" || !isReadyGpuBackend(resolvedBackend)) {
@@ -7493,7 +7982,39 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         lastReportedBackendRef.current = reported;
         onBackendChangeRef.current?.(reported);
         onRendererErrorRef.current?.(reported);
+        onFontsAppliedRef.current?.({
+          fontReloadKey: initialFontKey,
+          fonts: validFonts,
+          accepted: [],
+          rejected: [
+            ...initialRejectedFonts,
+            ...toAppliedFontRefs(validFonts).map((ref) => ({
+              ...ref,
+              reason: `GPU renderer not ready (${reported})`,
+            })),
+          ],
+          ok: false,
+          error: `GPU renderer not ready (${reported})`,
+        });
+        if (lastValidFontsRef.current.length > 0) {
+          const failedFonts = lastValidFontsRef.current;
+          lastValidFontsRef.current = [];
+          onFontsDisposedRef.current?.(failedFonts);
+        }
         return;
+      }
+
+      // R5-M11 / R6-M13: Publish accepted/rejected Font Diagnostics ONLY AFTER
+      // GPU lifecycle.init() succeeds AND GPU backend is ready!
+      if (!initialLoadWasCancelled) {
+        onFontsAppliedRef.current?.({
+          fontReloadKey: initialFontKey,
+          fonts: validFonts,
+          accepted: toAppliedFontRefs(validFonts),
+          rejected: initialRejectedFonts,
+          ok: true,
+          error: null,
+        });
       }
 
       // BR1-H2: Re-verify measurable visibility AFTER async lifecycle.init()
@@ -7629,7 +8150,10 @@ export const GhosttyWebTerminalCanvas = forwardRef<
 
       onRendererReadyRef.current?.(resolvedBackend);
 
-      if (fontReloadKeyRef.current !== initialFontKey) {
+      if (
+        initialLoadWasCancelled ||
+        fontReloadKeyRef.current !== initialFontKey
+      ) {
         const nextFontKey = fontReloadKeyRef.current;
         onFontsLoadingChangeRef.current?.(true);
         void reconciler
@@ -7652,6 +8176,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       terminalModeStateRef.current = INITIAL_TERMINAL_MODE_STATE;
       pressedKittyCodes.clear();
       imeComposing = false;
+      compositionStartEpoch = null;
       imeSuppressedKeyIds.clear();
       clearPressedKittyCodesRef.current = () => undefined;
       clearActivePasteGestureRef.current = () => undefined;
@@ -7660,7 +8185,12 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       if (activeVisiblePaneId === paneInstanceId) {
         activeVisiblePaneId = resolveActiveVisiblePane();
       }
-      clearPendingPasteFallback();
+      clearPendingPasteFallback("dispose");
+      if (lastValidFontsRef.current.length > 0) {
+        const disposedFonts = lastValidFontsRef.current;
+        lastValidFontsRef.current = [];
+        onFontsDisposedRef.current?.(disposedFonts);
+      }
       dragDepth = 0;
       closeContextMenu();
       setDropHighlight(false);
@@ -7729,6 +8259,9 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         { capture: true },
       );
       container.removeEventListener?.("compositionend", handleCompositionEnd, {
+        capture: true,
+      });
+      container.removeEventListener?.("beforeinput", handleBeforeInputCapture, {
         capture: true,
       });
       container.removeEventListener?.("input", handleInputCapture, {

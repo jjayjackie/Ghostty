@@ -36,17 +36,26 @@ const EXPECTED_RPC_METHODS = [
   "ghostty.session.confirm-handover",
   "ghostty.fonts.list",
   "ghostty.fonts.read",
+  "ghostty.fonts.read-chunk",
+  "ghostty.fonts.stat",
+  "ghostty.fonts.release-transfer",
+  "ghostty.attachment.upload-chunk",
+  "ghostty.attachment.abort-upload",
+  "ghostty.attachment.verify-local",
   "ghostty.tmux.list",
   "ghostty.profiles.list",
   "ghostty.launch.claim",
   "ghostty.launch.ack",
   "ghostty.launcher.patch-settings",
   "ghostty.sessions.cleanup-detached",
+  "ghostty.sessions.renew-ownership",
+  "ghostty.sessions.release-ownership",
 ];
 
 const EXPECTED_SUBSCRIPTIONS = [
   "ghostty.session.output",
   "ghostty.session.status",
+  "ghostty.session.watch",
   "ghostty.launch.events",
   "ghostty.sessions.watch",
 ];
@@ -3497,6 +3506,13 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
             { id: "123", name: "Numeric Profile", command: "/bin/sh", args: [], icon: null },
           ],
           ...mockLauncherState,
+          daemonNamespace: "sandbox-daemon-1",
+        };
+      }
+      if (contract?.name === "ghostty.session.list") {
+        return {
+          sessions: [],
+          daemonNamespace: "sandbox-daemon-1",
         };
       }
       if (contract?.name === "ghostty.session.create") {
@@ -3600,7 +3616,10 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
       Array.isArray(launchSubInput?.workspaceIds) &&
       launchSubInput.workspaceIds.includes("ws-sandbox-1") &&
       launchSubInput.workspaceIds.includes("ws-sandbox-2");
-    if (allButtonsVisible && allProfileCmdsPresent && hasWorkspaceScopedSub) break;
+    const legacyReconciled = !sandboxStorageMap.has(
+      "paseo.ghostty.overflowPanels.v2:sandbox-daemon-1",
+    );
+    if (allButtonsVisible && allProfileCmdsPresent && hasWorkspaceScopedSub && legacyReconciled) break;
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
   if (headerButtons.size !== 2) {

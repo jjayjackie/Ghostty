@@ -148,6 +148,7 @@ export const ghosttySettings = defineSettings({
  * so `GhosttyTabState` satisfies Paseo's strict `T extends JsonValue` constraint.
  */
 export const GhosttyTabStateSchema = z.object({
+  tabId: z.string().min(1).max(128).nullable().default(null),
   sessionId: z.string().nullable().default(null),
   sessionIds: z.array(z.string()).max(8).default([]),
   title: z.string().nullable().default(null),
@@ -158,6 +159,7 @@ export const GhosttyTabStateSchema = z.object({
 export type GhosttyTabState = z.output<typeof GhosttyTabStateSchema>;
 
 export const DEFAULT_GHOSTTY_TAB_STATE: GhosttyTabState = {
+  tabId: null,
   sessionId: null,
   sessionIds: [],
   title: null,
@@ -350,6 +352,7 @@ export const listSessionsRpc = defineRpc({
   }),
   output: z.object({
     sessions: z.array(SessionSummarySchema),
+    daemonNamespace: z.string().min(1).max(128).optional(),
   }),
 });
 
@@ -473,6 +476,7 @@ export const readFontChunkRpc = defineRpc({
     revision: z.string().min(1).optional(),
     offset: z.number().int().min(0).max(256 * 1024 * 1024),
     length: z.number().int().min(1).max(4 * 1024 * 1024),
+    transferToken: z.string().min(1).max(128).optional(),
   }),
   output: z.instanceof(Uint8Array),
 });
@@ -489,6 +493,17 @@ export const statFontTransferRpc = defineRpc({
     sizeBytes: z.number().int().min(0),
     sha256: z.string().regex(/^[a-f0-9]{64}$/),
     sourceFormat: FontSourceFormatSchema,
+    transferToken: z.string().min(1).max(128).optional(),
+  }),
+});
+
+export const releaseFontTransferRpc = defineRpc({
+  name: "ghostty.fonts.release-transfer",
+  input: z.object({
+    transferToken: z.string().min(1).max(128),
+  }),
+  output: z.object({
+    ok: z.boolean(),
   }),
 });
 
@@ -577,6 +592,7 @@ export const listTerminalProfilesRpc = defineRpc({
     useGhosttyForPaseoTerminal: z.boolean(),
     showHeaderLauncher: z.boolean().default(true),
     minimalMode: z.boolean().default(true),
+    daemonNamespace: z.string().min(1).max(128).optional(),
   }),
 });
 
@@ -659,6 +675,32 @@ export const cleanupDetachedSessionsRpc = defineRpc({
   }),
 });
 
+export const renewTabOwnershipRpc = defineRpc({
+  name: "ghostty.sessions.renew-ownership",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    tabId: z.string().min(1).max(128),
+    sessionIds: z.array(z.string().min(1)).max(16),
+    ttlMs: z.number().int().min(10_000).max(3_600_000).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    leasedSessionIds: z.array(z.string()),
+  }),
+});
+
+export const releaseTabOwnershipRpc = defineRpc({
+  name: "ghostty.sessions.release-ownership",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    tabId: z.string().min(1).max(128),
+    sessionIds: z.array(z.string().min(1)).max(16).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+  }),
+});
+
 export type CreateSessionInput = RpcInput<typeof createSessionRpc>;
 export type CreateSessionOutput = RpcOutput<typeof createSessionRpc>;
 export type GetSessionInput = RpcInput<typeof getSessionRpc>;
@@ -687,6 +729,8 @@ export type ReadFontChunkInput = RpcInput<typeof readFontChunkRpc>;
 export type ReadFontChunkOutput = RpcOutput<typeof readFontChunkRpc>;
 export type StatFontTransferInput = RpcInput<typeof statFontTransferRpc>;
 export type StatFontTransferOutput = RpcOutput<typeof statFontTransferRpc>;
+export type ReleaseFontTransferInput = RpcInput<typeof releaseFontTransferRpc>;
+export type ReleaseFontTransferOutput = RpcOutput<typeof releaseFontTransferRpc>;
 export type UploadAttachmentChunkInput = RpcInput<typeof uploadAttachmentChunkRpc>;
 export type UploadAttachmentChunkOutput = RpcOutput<typeof uploadAttachmentChunkRpc>;
 export type AbortAttachmentUploadInput = RpcInput<typeof abortAttachmentUploadRpc>;
@@ -724,4 +768,10 @@ export type CleanupDetachedSessionsInput = RpcInput<
 >;
 export type CleanupDetachedSessionsOutput = RpcOutput<
   typeof cleanupDetachedSessionsRpc
+>;
+export type RenewTabOwnershipInput = RpcInput<typeof renewTabOwnershipRpc>;
+export type RenewTabOwnershipOutput = RpcOutput<typeof renewTabOwnershipRpc>;
+export type ReleaseTabOwnershipInput = RpcInput<typeof releaseTabOwnershipRpc>;
+export type ReleaseTabOwnershipOutput = RpcOutput<
+  typeof releaseTabOwnershipRpc
 >;

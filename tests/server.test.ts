@@ -31,6 +31,7 @@ import contribute, {
   TakeoverCommitServer,
   buildAuthoritativeTakeoverEnv,
   buildTakeoverWrapArgv,
+  computeDaemonNamespace,
   createServerPlugin,
   isEligibleInteractiveTakeoverRequest,
   matchesProfileArgsTemplate,
@@ -59,6 +60,9 @@ import {
   patchLauncherSettingsRpc,
   readFontChunkRpc,
   readFontFileRpc,
+  releaseFontTransferRpc,
+  releaseTabOwnershipRpc,
+  renewTabOwnershipRpc,
   resizeSessionRpc,
   sessionOutputSub,
   sessionStatusSub,
@@ -153,6 +157,7 @@ import {
 import {
   DEFAULT_MAX_REPLAY_BYTES,
   DEFAULT_SESSION_RESERVATION_MS,
+  DEFAULT_TAB_OWNERSHIP_LEASE_TTL_MS,
   DEFAULT_UNWATCHED_DETACHED_SESSION_TTL_MS,
   MAX_CONFIGURED_REPLAY_BYTES,
   ReplayRingBuffer,
@@ -3144,54 +3149,58 @@ describe("FontDiscoveryService", () => {
           usePosixDirFdHelper,
         });
 
-        // 1. Discover legitimate nested font while rejecting symlinks & FIFOs
-        const listed = await service.listFonts({ preferredFamily: "SwapMono" });
-        if (usePosixDirFdHelper === true || process.platform === "darwin") {
-          expect(service.lastTraversalMode).toBe("posix-python-dirfd");
-        } else if (process.platform === "linux") {
-          expect(service.lastTraversalMode).toBe("linux-proc-dirfd");
+        try {
+          // 1. Discover legitimate nested font while rejecting symlinks & FIFOs
+          const listed = await service.listFonts({ preferredFamily: "SwapMono" });
+          if (usePosixDirFdHelper === true || process.platform === "darwin") {
+            expect(service.lastTraversalMode).toBe("posix-python-dirfd");
+          } else if (process.platform === "linux") {
+            expect(service.lastTraversalMode).toBe("linux-proc-dirfd");
+          }
+          expect(listed.filter((f) => !BUNDLED_FONT_IDS.has(f.id))).toHaveLength(1);
+          expect(listed[0].name).toBe("SwapMono");
+          expect(await service.validateCustomFontPath(fifoPath)).toBeNull();
+
+          // 2. Read succeeds before swap
+          const beforeBytes = await service.readFontById(listed[0].id, listed[0].revision);
+          expect(Array.from(beforeBytes)).toEqual(Array.from(swapPayload));
+
+          // 3. Intermediate directory symlink swap preserving the EXACT SAME (dev, ino, size, mtimeNs)!
+          const movedSub = path.join(caseOutside, "moved-sub");
+          await fs.rename(nestedSub, movedSub);
+          await fs.symlink(movedSub, nestedSub);
+
+          // readFontById MUST fail with parent-directory symlink rejection (O_DIRECTORY | O_NOFOLLOW)
+          // EVEN THOUGH the moved file retains identical (dev, ino, size, mtimeNs)!
+          await expect(service.readFontById(listed[0].id, listed[0].revision)).rejects.toThrow(
+            /symlink|rejected|accessible/i,
+          );
+          expect(service.hasFontId(listed[0].id)).toBe(false);
+
+          // Subsequent scan MUST also refuse to traverse the symlinked intermediate directory
+          service.invalidateCache();
+          const afterSwapList = await service.listFonts({ preferredFamily: "SwapMono" });
+          expect(afterSwapList.some((f) => f.name === "SwapMono")).toBe(false);
+
+          // 4. Custom font path also enforces component-by-component O_NOFOLLOW on readFontById
+          const customList = await service.listFonts({ customFontPath });
+          expect(customList[0]?.name).toBe("CustomSwapMono");
+          const customBytes = await service.readFontById(
+            customList[0].id,
+            customList[0].revision,
+          );
+          expect(Array.from(customBytes)).toEqual(Array.from(customPayload));
+
+          const movedCustomParent = path.join(caseOutside, "moved-custom-dir");
+          await fs.rename(customParent, movedCustomParent);
+          await fs.symlink(movedCustomParent, customParent);
+          await expect(
+            service.readFontById(customList[0].id, customList[0].revision),
+          ).rejects.toThrow(/symlink|rejected|accessible/i);
+          expect(service.hasFontId(customList[0].id)).toBe(false);
+        } finally {
+          await service.dispose();
         }
-        expect(listed.filter((f) => !BUNDLED_FONT_IDS.has(f.id))).toHaveLength(1);
-        expect(listed[0].name).toBe("SwapMono");
-        expect(await service.validateCustomFontPath(fifoPath)).toBeNull();
-
-        // 2. Read succeeds before swap
-        const beforeBytes = await service.readFontById(listed[0].id, listed[0].revision);
-        expect(Array.from(beforeBytes)).toEqual(Array.from(swapPayload));
-
-        // 3. Intermediate directory symlink swap preserving the EXACT SAME (dev, ino, size, mtimeNs)!
-        const movedSub = path.join(caseOutside, "moved-sub");
-        await fs.rename(nestedSub, movedSub);
-        await fs.symlink(movedSub, nestedSub);
-
-        // readFontById MUST fail with parent-directory symlink rejection (O_DIRECTORY | O_NOFOLLOW)
-        // EVEN THOUGH the moved file retains identical (dev, ino, size, mtimeNs)!
-        await expect(service.readFontById(listed[0].id, listed[0].revision)).rejects.toThrow(
-          /symlink|rejected|accessible/i,
-        );
-        expect(service.hasFontId(listed[0].id)).toBe(false);
-
-        // Subsequent scan MUST also refuse to traverse the symlinked intermediate directory
-        service.invalidateCache();
-        const afterSwapList = await service.listFonts({ preferredFamily: "SwapMono" });
-        expect(afterSwapList.some((f) => f.name === "SwapMono")).toBe(false);
-
-        // 4. Custom font path also enforces component-by-component O_NOFOLLOW on readFontById
-        const customList = await service.listFonts({ customFontPath });
-        expect(customList[0]?.name).toBe("CustomSwapMono");
-        const customBytes = await service.readFontById(
-          customList[0].id,
-          customList[0].revision,
-        );
-        expect(Array.from(customBytes)).toEqual(Array.from(customPayload));
-
-        const movedCustomParent = path.join(caseOutside, "moved-custom-dir");
-        await fs.rename(customParent, movedCustomParent);
-        await fs.symlink(movedCustomParent, customParent);
-        await expect(
-          service.readFontById(customList[0].id, customList[0].revision),
-        ).rejects.toThrow(/symlink|rejected|accessible/i);
-        expect(service.hasFontId(customList[0].id)).toBe(false);
 
         // 5. Verify maxScannedEntries cap under the dirfd engine
         for (let i = 0; i < 4; i++) {
@@ -3207,8 +3216,12 @@ describe("FontDiscoveryService", () => {
           scanCacheTtlMs: 0,
           usePosixDirFdHelper,
         });
-        await capped.listFonts();
-        expect(capped.lastScannedEntryCount).toBe(2);
+        try {
+          await capped.listFonts();
+          expect(capped.lastScannedEntryCount).toBe(2);
+        } finally {
+          await capped.dispose();
+        }
       };
 
       // Exercise the default platform engine (Linux /proc/self/fd on Ubuntu, Python openat on macOS)
@@ -3503,7 +3516,7 @@ describe("FontDiscoveryService", () => {
 
       // Occupy both helper slots with a "read" and a custom-font "inspect"
       const opReadA = helperLimitService.readFontById(fontA.id, fontA.revision);
-      const opInspect = helperLimitService.listFonts({ customFontPath: customPath });
+      const opInspect = helperLimitService.validateCustomFontPath(customPath);
       await waitForCondition(() => pendingReleases.length === 2);
 
       expect(startedKinds).toEqual(["read", "inspect"]);
@@ -3537,7 +3550,7 @@ describe("FontDiscoveryService", () => {
       pendingReleases[2]();
       pendingReleases[3]();
 
-      const [bytesA, inspectedList, scannedFiles, bytesB] = await Promise.all([
+      const [bytesA, inspectedFile, scannedFiles, bytesB] = await Promise.all([
         opReadA,
         opInspect,
         opScan,
@@ -3551,7 +3564,7 @@ describe("FontDiscoveryService", () => {
       expect(helperLimitService.queuedHelperSlotCount).toBe(0);
       expect(Array.from(bytesA)).toEqual(Array.from(fontAPayload));
       expect(Array.from(bytesB)).toEqual(Array.from(fontBPayload));
-      expect(inspectedList.find((f) => f.kind === "primary")?.name).toBe("MyCustomMono");
+      expect(inspectedFile?.name).toBe("MyCustomMono");
       expect(scannedFiles.length).toBe(2);
 
       await helperLimitService.dispose();
@@ -5074,12 +5087,15 @@ describe("index.server.ts contribute()", () => {
           resizeSessionRpc.name,
           closeSessionRpc.name,
           cleanupDetachedSessionsRpc.name,
+          renewTabOwnershipRpc.name,
+          releaseTabOwnershipRpc.name,
           ackInitialAttachRpc.name,
           confirmHandoverRpc.name,
           listFontsRpc.name,
           readFontFileRpc.name,
           readFontChunkRpc.name,
           statFontTransferRpc.name,
+          releaseFontTransferRpc.name,
           uploadAttachmentChunkRpc.name,
           abortAttachmentUploadRpc.name,
           verifyLocalFileRpc.name,
@@ -6119,12 +6135,13 @@ describe("index.server.ts contribute()", () => {
     const capturedState = { socketPath: null as string | null };
 
     try {
-      // 3. M6: ghostty.profiles.list returns daemon profiles & all 3 launcher settings flags
+      // 3. M6 & R6-M16: ghostty.profiles.list returns daemon profiles, launcher flags, and deterministic daemonNamespace
       expect(await profilesHandler({}, { paseo: paseoWithProfiles })).toEqual({
         profiles: customProfiles,
         useGhosttyForPaseoTerminal: false,
         showHeaderLauncher: true,
         minimalMode: true,
+        daemonNamespace: expect.stringMatching(/^[a-f0-9]{16}$/),
       });
       const fallbackResult = (await profilesHandler({}, { paseo: paseoDefaultProfiles })) as {
         profiles: TerminalProfileInfo[];
@@ -8767,5 +8784,454 @@ describe("index.server.ts contribute()", () => {
       }
     },
     15_000,
+  );
+
+  it("protects detached sessions across detach-TTL, 30s admission eviction, and workspace cleanup via durable per-tab ownership leases (R6-H1)", async () => {
+    expect(DEFAULT_TAB_OWNERSHIP_LEASE_TTL_MS).toBe(15 * 60 * 1000);
+    const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "ghostty-r6-h1-"));
+    const harness = createMockPtyHarness({ autoExitOnKill: true });
+    const sessionManager = new SessionManager({
+      spawner: harness.spawner,
+      maxSessions: 2,
+      detachedSessionTtlMs: 300,
+      minDetachedEvictionAgeMs: 0,
+      sessionReservationMs: 0,
+    });
+    const mock = createMockServerHarness({
+      ...DEFAULT_GHOSTTY_SETTINGS,
+      defaultShell: "/bin/sh",
+    });
+    const cleanup = createServerPlugin(mock.server, {
+      sessionManager,
+      env: { PATH: "/usr/bin:/bin", HOME: workDir },
+    });
+    const paseo = createMockPaseo({
+      "ws-lease-1": { workspaceDirectory: workDir, projectRootPath: workDir },
+      "ws-lease-2": { workspaceDirectory: workDir, projectRootPath: workDir },
+    });
+
+    try {
+      const createHandler = mock.rpcHandlers.get(createSessionRpc.name)!;
+      const renewHandler = mock.rpcHandlers.get(renewTabOwnershipRpc.name)!;
+      const releaseHandler = mock.rpcHandlers.get(releaseTabOwnershipRpc.name)!;
+      const cleanupDetachedHandler = mock.rpcHandlers.get(cleanupDetachedSessionsRpc.name)!;
+
+      // 1. Create 2 sessions in ws-lease-1 (at maxSessions=2) and lease BOTH via renewTabOwnershipRpc
+      const s1 = (await createHandler(
+        { workspaceId: "ws-lease-1", cols: 80, rows: 24 },
+        { paseo },
+      )) as { sessionId: string };
+      const s2 = (await createHandler(
+        { workspaceId: "ws-lease-1", cols: 80, rows: 24 },
+        { paseo },
+      )) as { sessionId: string };
+
+      const renewed = (await renewHandler(
+        {
+          workspaceId: "ws-lease-1",
+          tabId: "tab-main-1",
+          sessionIds: [s1.sessionId, s2.sessionId, "nonexistent-session"],
+          ttlMs: 60_000,
+        },
+        { paseo },
+      )) as { ok: boolean; leasedSessionIds: string[] };
+      expect(renewed).toEqual({ ok: true, leasedSessionIds: [s1.sessionId, s2.sessionId] });
+      expect(sessionManager.hasActiveTabLease(s1.sessionId)).toBe(true);
+      expect(sessionManager.hasActiveTabLease(s2.sessionId)).toBe(true);
+      expect(sessionManager.getActiveTabLeaseCount()).toBe(1);
+
+      // Workspace isolation: ws-lease-2 CANNOT lease sessions belonging to ws-lease-1!
+      const crossWs = (await renewHandler(
+        {
+          workspaceId: "ws-lease-2",
+          tabId: "tab-evil",
+          sessionIds: [s1.sessionId],
+          ttlMs: 60_000,
+        },
+        { paseo },
+      )) as { ok: boolean; leasedSessionIds: string[] };
+      expect(crossWs).toEqual({ ok: true, leasedSessionIds: [] });
+
+      // 2. Wait PAST detachedSessionTtlMs (300ms) with ZERO subscribers and ZERO watchers ->
+      //    BOTH leased sessions MUST remain alive!
+      await new Promise((resolve) => setTimeout(resolve, 450));
+      expect(sessionManager.getSession(s1.sessionId).exists).toBe(true);
+      expect(sessionManager.getSession(s2.sessionId).exists).toBe(true);
+
+      // 3. cleanupDetachedSessionsRpc MUST NOT close leased sessions
+      expect(
+        await cleanupDetachedHandler({ workspaceId: "ws-lease-1" }, { paseo }),
+      ).toEqual({ ok: true, closedCount: 0 });
+      expect(sessionManager.getSession(s1.sessionId).exists).toBe(true);
+      expect(sessionManager.getSession(s2.sessionId).exists).toBe(true);
+
+      // 4. Admission eviction (at maxSessions=2, minDetachedEvictionAgeMs=0) MUST refuse to evict leased sessions!
+      await expect(
+        createHandler({ workspaceId: "ws-lease-2", cols: 80, rows: 24 }, { paseo }),
+      ).rejects.toThrow(/maximum concurrent terminal sessions/i);
+
+      // 5. Dropping s2 from renewTabOwnershipRpc re-arms s2's detachTimer while s1 stays protected!
+      const narrowed = (await renewHandler(
+        {
+          workspaceId: "ws-lease-1",
+          tabId: "tab-main-1",
+          sessionIds: [s1.sessionId],
+          ttlMs: 60_000,
+        },
+        { paseo },
+      )) as { ok: boolean; leasedSessionIds: string[] };
+      expect(narrowed).toEqual({ ok: true, leasedSessionIds: [s1.sessionId] });
+      expect(sessionManager.hasActiveTabLease(s1.sessionId)).toBe(true);
+      expect(sessionManager.hasActiveTabLease(s2.sessionId)).toBe(false);
+
+      await new Promise((resolve) => setTimeout(resolve, 450));
+      expect(sessionManager.getSession(s1.sessionId).exists).toBe(true);
+      expect(sessionManager.getSession(s2.sessionId).exists).toBe(false);
+
+      // 6. Explicit releaseTabOwnershipRpc releases s1 and re-arms its detachTimer -> reaped!
+      expect(
+        await releaseHandler(
+          { workspaceId: "ws-lease-1", tabId: "tab-main-1" },
+          { paseo },
+        ),
+      ).toEqual({ ok: true });
+      expect(sessionManager.hasActiveTabLease(s1.sessionId)).toBe(false);
+      expect(sessionManager.getActiveTabLeaseCount()).toBe(0);
+
+      await new Promise((resolve) => setTimeout(resolve, 450));
+      expect(sessionManager.getSession(s1.sessionId).exists).toBe(false);
+
+      // 7. Automatic TTL expiry of a tab lease re-arms detachTimer and reaps the session!
+      const s3 = (await createHandler(
+        { workspaceId: "ws-lease-1", cols: 80, rows: 24 },
+        { paseo },
+      )) as { sessionId: string };
+      expect(
+        sessionManager.renewTabOwnership("ws-lease-1", "tab-short-ttl", [s3.sessionId], 150),
+      ).toEqual({ ok: true, leasedSessionIds: [s3.sessionId] });
+      expect(sessionManager.hasActiveTabLease(s3.sessionId)).toBe(true);
+
+      // Wait past lease TTL (150ms) + detach TTL (300ms) -> reaped automatically!
+      await new Promise((resolve) => setTimeout(resolve, 650));
+      expect(sessionManager.hasActiveTabLease(s3.sessionId)).toBe(false);
+      expect(sessionManager.getSession(s3.sessionId).exists).toBe(false);
+    } finally {
+      await cleanup();
+      await fs.rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("computes deterministic daemonNamespace across listSessionsRpc & listTerminalProfilesRpc and wires releaseFontTransferRpc & transferToken (R6-M16 & R6-M9)", async () => {
+    // 1. computeDaemonNamespace determinism & sensitivity to host/home/PASEO_CONFIG_DIR
+    const nsA1 = computeDaemonNamespace({
+      hostname: "dev-mac-1",
+      homeDir: "/Users/alice",
+      env: {},
+    });
+    const nsA2 = computeDaemonNamespace({
+      hostname: "dev-mac-1",
+      homeDir: "/Users/alice",
+      env: {},
+    });
+    const nsDiffHost = computeDaemonNamespace({
+      hostname: "dev-mac-2",
+      homeDir: "/Users/alice",
+      env: {},
+    });
+    const nsDiffConfig = computeDaemonNamespace({
+      hostname: "dev-mac-1",
+      homeDir: "/Users/alice",
+      env: { PASEO_CONFIG_DIR: "/Users/alice/.paseo-staging" },
+    });
+    expect(nsA1).toMatch(/^[a-f0-9]{16}$/);
+    expect(nsA1).toBe(nsA2);
+    expect(nsDiffHost).not.toBe(nsA1);
+    expect(nsDiffConfig).not.toBe(nsA1);
+
+    // 2. Wire createServerPlugin with explicit daemonNamespace + stub fontDiscovery exposing transferToken
+    const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "ghostty-r6-m16-"));
+    const harness = createMockPtyHarness({ autoExitOnKill: true });
+    const sessionManager = new SessionManager({ spawner: harness.spawner });
+    const mock = createMockServerHarness({
+      ...DEFAULT_GHOSTTY_SETTINGS,
+      defaultShell: "/bin/sh",
+    });
+
+    const issuedTokens = new Set<string>();
+    const observedChunkTokens: Array<string | undefined> = [];
+    const fakeFontDiscovery = {
+      listFontsWithDiagnostics: async () => ({ fonts: [], diagnostics: [] }),
+      readFontById: async () => new Uint8Array([0, 1, 0, 0]),
+      statFontTransfer: async (id: string, rev?: string) => {
+        const tok = "0123456789abcdef0123456789abcdef";
+        issuedTokens.add(tok);
+        return {
+          id,
+          revision: rev ?? "1111222233334444",
+          sizeBytes: 64,
+          sha256: "a".repeat(64),
+          sourceFormat: "ttc-extracted" as const,
+          transferToken: tok,
+        };
+      },
+      readFontChunk: async (
+        _id: string,
+        _rev: string | undefined,
+        _off: number,
+        len: number,
+        transferToken?: string,
+      ) => {
+        observedChunkTokens.push(transferToken);
+        return new Uint8Array(Math.min(len, 16));
+      },
+      releaseFontTransfer: (token: string) => issuedTokens.delete(token),
+      dispose: async () => {},
+    } as unknown as FontDiscoveryService;
+
+    const cleanup = createServerPlugin(mock.server, {
+      sessionManager,
+      fontDiscovery: fakeFontDiscovery,
+      daemonNamespace: "feedfacecafebeef",
+      env: { PATH: "/usr/bin:/bin", HOME: workDir },
+    });
+    const paseo = createMockPaseo({
+      "ws-ns": { workspaceDirectory: workDir, projectRootPath: workDir },
+    });
+
+    try {
+      const listSessionsHandler = mock.rpcHandlers.get(listSessionsRpc.name)!;
+      const listProfilesHandler = mock.rpcHandlers.get(listTerminalProfilesRpc.name)!;
+      const statFontHandler = mock.rpcHandlers.get(statFontTransferRpc.name)!;
+      const readChunkHandler = mock.rpcHandlers.get(readFontChunkRpc.name)!;
+      const releaseFontHandler = mock.rpcHandlers.get(releaseFontTransferRpc.name)!;
+
+      const sessionsOut = (await listSessionsHandler({}, { paseo })) as {
+        sessions: unknown[];
+        daemonNamespace?: string;
+      };
+      const profilesOut = (await listProfilesHandler({}, { paseo })) as {
+        profiles: unknown[];
+        daemonNamespace?: string;
+      };
+      expect(sessionsOut.daemonNamespace).toBe("feedfacecafebeef");
+      expect(profilesOut.daemonNamespace).toBe("feedfacecafebeef");
+
+      // R6-M9 RPC wiring: stat -> readChunk(transferToken) -> releaseFontTransferRpc
+      const statOut = (await statFontHandler(
+        { id: "a".repeat(24), revision: "1111222233334444" },
+        { paseo },
+      )) as { transferToken?: string };
+      expect(statOut.transferToken).toBe("0123456789abcdef0123456789abcdef");
+
+      await readChunkHandler(
+        {
+          id: "a".repeat(24),
+          revision: "1111222233334444",
+          offset: 0,
+          length: 16,
+          transferToken: statOut.transferToken,
+        },
+        { paseo },
+      );
+      expect(observedChunkTokens).toEqual(["0123456789abcdef0123456789abcdef"]);
+
+      expect(
+        await releaseFontHandler({ transferToken: statOut.transferToken! }, { paseo }),
+      ).toEqual({ ok: true });
+      expect(
+        await releaseFontHandler({ transferToken: statOut.transferToken! }, { paseo }),
+      ).toEqual({ ok: false });
+    } finally {
+      await cleanup();
+      await fs.rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "executes real terminal.create.before wrapper child process end-to-end with a live Ghostty PTY, streams real shell output, and settles via 2-phase confirm -> attached (R6-L7)",
+    async () => {
+      const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "ghostty-r6-l7-live-"));
+      // Real SessionManager using real Python PTY bridge (NO mocked PTY!)
+      const sessionManager = new SessionManager({ spawner: spawnPythonPty });
+      const launchCoord = new LaunchCoordinator();
+      const mock = createMockServerHarness({
+        ...DEFAULT_GHOSTTY_SETTINGS,
+        useGhosttyForPaseoTerminal: true,
+        defaultShell: "/bin/sh",
+      });
+      const cleanup = createServerPlugin(mock.server, {
+        sessionManager,
+        launchCoordinator: launchCoord,
+        env: { PATH: "/usr/bin:/bin", HOME: workDir },
+      });
+      const paseo = createMockPaseo({
+        "ws-r6-l7": { workspaceDirectory: workDir, projectRootPath: workDir },
+      });
+
+      const receivedLaunches: GhosttyLaunchEvent[] = [];
+      const launchCtrl = new AbortController();
+      const outputCtrl = new AbortController();
+      let launchSubPromise: Promise<unknown> | void = undefined;
+      let outputSubPromise: Promise<unknown> | void = undefined;
+
+      try {
+        const launchSub = mock.subHandlers.get(launchEventsSub.name)!;
+        const outputSub = mock.subHandlers.get(sessionOutputSub.name)!;
+        const writeHandler = mock.rpcHandlers.get(writeInputRpc.name)!;
+        const listHandler = mock.rpcHandlers.get(listSessionsRpc.name)!;
+        const claimHandler = mock.rpcHandlers.get(claimLaunchRequestRpc.name)!;
+        const ackHandler = mock.rpcHandlers.get(ackLaunchRequestRpc.name)!;
+        const beforeHook = mock.hookHandlers.get("terminal.create.before")!;
+
+        launchSubPromise = launchSub(
+          {
+            workspaceId: "ws-r6-l7",
+            clientPlatform: "web",
+            desktopRenderer: true,
+            gpuSupported: true,
+            canOpenPanel: true,
+          },
+          {
+            paseo,
+            push: async (ev) => {
+              receivedLaunches.push(ev as GhosttyLaunchEvent);
+            },
+            signal: launchCtrl.signal,
+          },
+        );
+
+        // 1. Drive Paseo's terminal.create.before hook -> returns real native wrapper argv + private IPC env
+        const wrapped = (await beforeHook(
+          {
+            request: {
+              workspaceId: "ws-r6-l7",
+              cwd: workDir,
+              name: "Live Shell",
+              command: null,
+              args: [],
+              env: { R6_L7_ENV_TOKEN: "LIVE_9421" },
+              source: "client",
+            },
+          },
+          { paseo },
+        )) as { wrap?: string[]; env?: Record<string, string> } | undefined;
+
+        expect(wrapped?.wrap).toBeDefined();
+        expect(receivedLaunches).toHaveLength(0);
+
+        // 2. Spawn the REAL wrapper child process exactly as Paseo daemon executes `request.wrap`
+        const [wrapExec, ...wrapArgs] = wrapped!.wrap!;
+        const childEnv: NodeJS.ProcessEnv = { ...process.env, ...(wrapped!.env ?? {}) };
+        delete childEnv.ELECTRON_RUN_AS_NODE;
+        const wrapperChild = spawn(wrapExec, [...wrapArgs, "/bin/sh"], {
+          env: childEnv,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        const stderrChunks: Buffer[] = [];
+        wrapperChild.stderr?.on("data", (buf: Buffer) => stderrChunks.push(buf));
+        const wrapperExitCode = await new Promise<number>((resolve, reject) => {
+          wrapperChild.once("error", reject);
+          wrapperChild.once("close", (code) => resolve(code ?? -1));
+        });
+        expect(wrapperExitCode).toBe(0);
+        expect(Buffer.concat(stderrChunks).toString("utf8")).toBe("");
+
+        // 3. Verify launch event was published and real live PTY session was spawned!
+        const launchDeadline = Date.now() + 5_000;
+        while (receivedLaunches.length === 0 && Date.now() < launchDeadline) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        expect(receivedLaunches).toHaveLength(1);
+        const launch = receivedLaunches[0]!;
+        expect(launch.workspaceId).toBe("ws-r6-l7");
+        expect(sessionManager.getSession(launch.sessionId).alive).toBe(true);
+
+        // 4. Subscribe to live PTY output, run a real shell command echoing R6_L7_ENV_TOKEN, and verify real output!
+        let liveOutput = "";
+        outputSubPromise = outputSub(
+          {
+            sessionId: launch.sessionId,
+            fromOffset: 0,
+            mode: "initial",
+            viewerId: "viewer-r6-l7",
+          },
+          {
+            paseo,
+            push: async (frameBytes) => {
+              const decoded = decodeStreamFrame(frameBytes as Uint8Array);
+              if (decoded.payload.byteLength > 0) {
+                liveOutput += textDecoder.decode(decoded.payload);
+              }
+            },
+            signal: outputCtrl.signal,
+          },
+        );
+
+        await writeHandler(
+          {
+            sessionId: launch.sessionId,
+            data: "printf 'R6_L7_LIVE_PTY_%s\\n' \"$R6_L7_ENV_TOKEN\"\n",
+          },
+          { paseo },
+        );
+
+        const outDeadline = Date.now() + 5_000;
+        while (!liveOutput.includes("R6_L7_LIVE_PTY_LIVE_9421") && Date.now() < outDeadline) {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        expect(liveOutput).toContain("R6_L7_LIVE_PTY_LIVE_9421");
+
+        // 5. Complete full 2-phase settlement: claim -> confirm -> attached -> verify listSessionsRpc!
+        const claimed = (await claimHandler(
+          { workspaceId: "ws-r6-l7", requestId: launch.requestId },
+          { paseo },
+        )) as { launch: GhosttyLaunchEvent | null; claimId: string | null };
+        expect(claimed.launch?.sessionId).toBe(launch.sessionId);
+        expect(claimed.claimId).toBeTruthy();
+
+        expect(
+          await ackHandler(
+            {
+              workspaceId: "ws-r6-l7",
+              requestId: launch.requestId,
+              claimId: claimed.claimId!,
+              outcome: "confirm",
+            },
+            { paseo },
+          ),
+        ).toEqual({ ok: true });
+        expect(
+          await ackHandler(
+            {
+              workspaceId: "ws-r6-l7",
+              requestId: launch.requestId,
+              claimId: claimed.claimId!,
+              outcome: "attached",
+              ownerPanelId: "panel-r6-l7",
+            },
+            { paseo },
+          ),
+        ).toEqual({ ok: true });
+
+        const listed = (await listHandler({ workspaceId: "ws-r6-l7" }, { paseo })) as {
+          sessions: Array<{ sessionId: string; alive: boolean; ownerPanelId?: string | null }>;
+          daemonNamespace?: string;
+        };
+        expect(listed.daemonNamespace).toMatch(/^[a-f0-9]{16}$/);
+        const liveSummary = listed.sessions.find((s) => s.sessionId === launch.sessionId);
+        expect(liveSummary?.alive).toBe(true);
+        expect(liveSummary?.ownerPanelId).toBe("panel-r6-l7");
+      } finally {
+        outputCtrl.abort();
+        launchCtrl.abort();
+        await Promise.allSettled([
+          Promise.resolve(outputSubPromise),
+          Promise.resolve(launchSubPromise),
+        ]);
+        await cleanup();
+        await fs.rm(workDir, { recursive: true, force: true });
+      }
+    },
+    20_000,
   );
 });

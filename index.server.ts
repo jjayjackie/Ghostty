@@ -27,6 +27,9 @@ import {
   patchLauncherSettingsRpc,
   readFontChunkRpc,
   readFontFileRpc,
+  releaseFontTransferRpc,
+  releaseTabOwnershipRpc,
+  renewTabOwnershipRpc,
   resizeSessionRpc,
   sessionOutputSub,
   sessionStatusSub,
@@ -1536,6 +1539,7 @@ export interface ServerPluginDeps {
   readonly takeoverCommitDeadlineMs?: number;
   readonly now?: () => number;
   readonly env?: NodeJS.ProcessEnv;
+  readonly daemonNamespace?: string;
   readonly resolveTmuxBinary?: typeof resolveTmuxBinary;
   readonly resolveCommandExecutable?: typeof resolveCommandExecutable;
   readonly listTmuxSessions?: typeof listTmuxSessions;
@@ -1544,6 +1548,49 @@ export interface ServerPluginDeps {
 }
 
 const MACOS_LOGIN_CAPABLE_SHELLS = new Set(["zsh", "bash", "fish", "ksh", "tcsh", "csh"]);
+
+/**
+ * R6-M16: Computes a deterministic 16-hex daemon namespace derived from host identity,
+ * user, and Paseo config/home directory so clients can safely isolate persisted storage
+ * per daemon even when Paseo `0.18.2` omits `client.host` / `client.daemonId`.
+ */
+export function computeDaemonNamespace(options?: {
+  readonly env?: NodeJS.ProcessEnv;
+  readonly hostname?: string;
+  readonly homeDir?: string;
+}): string {
+  const source = options?.env ?? process.env;
+  const host =
+    typeof options?.hostname === "string" && options.hostname.trim().length > 0
+      ? options.hostname.trim()
+      : os.hostname() || "unknown-host";
+  const home =
+    (typeof options?.homeDir === "string" && options.homeDir.trim().length > 0
+      ? options.homeDir.trim()
+      : null) ??
+    (typeof source.HOME === "string" && source.HOME.trim().length > 0 ? source.HOME.trim() : null) ??
+    (typeof source.USERPROFILE === "string" && source.USERPROFILE.trim().length > 0
+      ? source.USERPROFILE.trim()
+      : null) ??
+    os.homedir();
+  const paseoDir =
+    (typeof source.PASEO_CONFIG_DIR === "string" && source.PASEO_CONFIG_DIR.trim().length > 0
+      ? source.PASEO_CONFIG_DIR.trim()
+      : null) ??
+    (typeof source.PASEO_HOME === "string" && source.PASEO_HOME.trim().length > 0
+      ? source.PASEO_HOME.trim()
+      : null) ??
+    (typeof source.XDG_CONFIG_HOME === "string" && source.XDG_CONFIG_HOME.trim().length > 0
+      ? path.join(source.XDG_CONFIG_HOME.trim(), "paseo")
+      : path.join(home, ".paseo"));
+  const user =
+    (typeof source.USER === "string" && source.USER.trim().length > 0 ? source.USER.trim() : null) ??
+    (typeof source.USERNAME === "string" && source.USERNAME.trim().length > 0
+      ? source.USERNAME.trim()
+      : "");
+  const material = `paseo-ghostty-ns:v1\0${process.platform}\0${host}\0${user}\0${home}\0${paseoDir}`;
+  return crypto.createHash("sha256").update(material, "utf8").digest("hex").slice(0, 16);
+}
 
 function isExistingDirectory(candidate: string | undefined): candidate is string {
   if (typeof candidate !== "string" || candidate.trim().length === 0) {
@@ -1594,6 +1641,10 @@ export function createServerPlugin(
   const launchCoordinator = deps?.launchCoordinator ?? new LaunchCoordinator();
   const attachmentStore = deps?.attachmentStore ?? new AttachmentStore();
   const baseEnv = deps?.env;
+  const daemonNamespace =
+    typeof deps?.daemonNamespace === "string" && deps.daemonNamespace.trim().length > 0
+      ? deps.daemonNamespace.trim().slice(0, 128)
+      : computeDaemonNamespace({ env: baseEnv });
   const resolveTmuxBinaryFn = deps?.resolveTmuxBinary ?? resolveTmuxBinary;
   const resolveCommandExecutableFn =
     deps?.resolveCommandExecutable ?? resolveCommandExecutable;
@@ -1956,6 +2007,7 @@ export function createServerPlugin(
   server.handle(listSessionsRpc, (input) => {
     return {
       sessions: sessionManager.listSessions(input.workspaceId),
+      daemonNamespace,
     };
   });
 
@@ -2032,6 +2084,26 @@ export function createServerPlugin(
     });
   });
 
+  // R6-H1: Durable per-tab ownership leases surviving Paseo LRU unmounts & transient watch drops.
+  server.handle(renewTabOwnershipRpc, (input) => {
+    assertNotDisposed();
+    return sessionManager.renewTabOwnership(
+      input.workspaceId,
+      input.tabId,
+      input.sessionIds,
+      input.ttlMs,
+    );
+  });
+
+  server.handle(releaseTabOwnershipRpc, (input) => {
+    if (sessionManager.isDisposed) {
+      return { ok: false };
+    }
+    return {
+      ok: sessionManager.releaseTabOwnership(input.workspaceId, input.tabId, input.sessionIds),
+    };
+  });
+
   // Security (M3): `customFontPath` is read EXCLUSIVELY from host settings, never RPC input.
   server.handle(listFontsRpc, async (input) => {
     if (fontDiscovery.isDisposed) {
@@ -2051,11 +2123,23 @@ export function createServerPlugin(
   });
 
   server.handle(readFontChunkRpc, async (input) => {
-    return fontDiscovery.readFontChunk(input.id, input.revision, input.offset, input.length);
+    return fontDiscovery.readFontChunk(
+      input.id,
+      input.revision,
+      input.offset,
+      input.length,
+      input.transferToken,
+    );
   });
 
   server.handle(statFontTransferRpc, async (input) => {
     return fontDiscovery.statFontTransfer(input.id, input.revision);
+  });
+
+  server.handle(releaseFontTransferRpc, (input) => {
+    return {
+      ok: fontDiscovery.releaseFontTransfer(input.transferToken),
+    };
   });
 
   server.handle(uploadAttachmentChunkRpc, async (frame) => {
@@ -2106,6 +2190,7 @@ export function createServerPlugin(
       useGhosttyForPaseoTerminal: settings.useGhosttyForPaseoTerminal,
       showHeaderLauncher: settings.showHeaderLauncher,
       minimalMode: settings.minimalMode,
+      daemonNamespace,
     };
   });
 

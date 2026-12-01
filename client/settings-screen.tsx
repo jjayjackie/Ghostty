@@ -1844,11 +1844,9 @@ export function GhosttySettingsScreen({ host, theme }: PluginSurfaceProps) {
           <SettingsSwitch
             label={t("settings.fields.fontHinting.label")}
             hint={t("settings.fields.fontHinting.hint")}
-            value={values.fontHinting}
-            disabled={settings.saving || reloading}
-            onValueChange={(fontHinting) =>
-              handlePatchImmediate({ fontHinting })
-            }
+            value={false}
+            disabled={true}
+            onValueChange={() => undefined}
           />
           <SettingsSwitch
             label={t("settings.fields.showResizeOverlay.label")}

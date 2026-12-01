@@ -31,6 +31,9 @@ import {
   parseStreamRecoveryError,
   readFontChunkRpc,
   readFontFileRpc,
+  releaseFontTransferRpc,
+  releaseTabOwnershipRpc,
+  renewTabOwnershipRpc,
   resizeSessionRpc,
   sessionOutputSub,
   sessionStatusSub,
@@ -102,6 +105,7 @@ import {
   clearRendererBackendFailure,
   computeSha256Hex,
   encodeImportedPathsForTerminal,
+  generateDurableTabId,
   generateRandomUploadId,
   isWebHost,
   probeWebGpuOrWebGl2Support,
@@ -109,6 +113,7 @@ import {
   subscribeWebOfflineEvent,
   type AppliedFontsReport,
   type GhosttyWebTerminalHandle,
+  type LoadFontsResult,
   type LocalFontBuffer,
   type TerminalConnectInfo,
   type TerminalImportPayload,
@@ -415,7 +420,11 @@ export interface LoadFontBytesChunkedOptions {
     readonly sizeBytes: number;
     readonly sha256: string;
     readonly sourceFormat?: string;
+    readonly transferToken?: string;
   }>;
+  readonly releaseTransfer?: (input: {
+    transferToken: string;
+  }) => Promise<{ readonly ok: boolean }>;
   readonly onCryptoUnavailable?: (reason: string) => void;
 }
 
@@ -433,6 +442,7 @@ export async function loadFontBytesChunked(
     revision?: string;
     offset: number;
     length: number;
+    transferToken?: string;
   }) => Promise<Uint8Array>,
   shouldAbort: () => boolean = () => false,
   computeHash: (bytes: Uint8Array) => Promise<string | null> = computeSha256Hex,
@@ -443,21 +453,29 @@ export async function loadFontBytesChunked(
   }
   let expectedTotal = Math.max(0, Math.floor(descriptor.bytes));
   let expectedSha256 = descriptor.sha256;
+  let transferToken: string | undefined;
 
-  // R4-M13: Call statFontTransferRpc before chunked download whenever
-  // descriptor.sha256 is absent so BOTH cold TTC faces AND raw large fonts get
-  // authoritative SHA-256 verification and exact transfer size!
-  const needsStatForHash =
-    !expectedSha256 &&
-    typeof options?.statFont === "function" &&
-    (descriptor.chunkedRecommended === true ||
-      expectedTotal > CHUNKED_FONT_THRESHOLD_BYTES);
-  if (needsStatForHash) {
-    const stat = await options.statFont!({
+  // R4-M13 / R6-M9: Always call statFontTransferRpc before chunked download
+  // (even for warm descriptors!) to acquire an isolated `transferToken`,
+  // authoritative SHA-256, and exact transfer size!
+  const willUseChunked =
+    descriptor.chunkedRecommended === true ||
+    expectedTotal > CHUNKED_FONT_THRESHOLD_BYTES;
+  if (willUseChunked && typeof options?.statFont === "function") {
+    const stat = await options.statFont({
       id: descriptor.id,
       revision: descriptor.revision,
     });
+    if (
+      typeof stat?.transferToken === "string" &&
+      stat.transferToken.trim().length > 0
+    ) {
+      transferToken = stat.transferToken.trim();
+    }
     if (shouldAbort()) {
+      if (transferToken && typeof options.releaseTransfer === "function") {
+        void options.releaseTransfer({ transferToken }).catch(() => undefined);
+      }
       return new Uint8Array(0);
     }
     if (stat?.sha256) {
@@ -468,7 +486,18 @@ export async function loadFontBytesChunked(
     }
   }
 
+  const releaseTransferIfNeeded = () => {
+    if (transferToken && typeof options?.releaseTransfer === "function") {
+      const tokenToRelease = transferToken;
+      transferToken = undefined;
+      void options
+        .releaseTransfer({ transferToken: tokenToRelease })
+        .catch(() => undefined);
+    }
+  };
+
   if (expectedTotal <= 0) {
+    releaseTransferIfNeeded();
     throw new Error("Font descriptor has zero length");
   }
   const useChunked =
@@ -476,72 +505,83 @@ export async function loadFontBytesChunked(
     expectedTotal > CHUNKED_FONT_THRESHOLD_BYTES;
 
   let assembled: Uint8Array;
-  if (!useChunked) {
-    assembled = await readSingle({
-      id: descriptor.id,
-      revision: descriptor.revision,
-    });
-    if (shouldAbort()) {
-      return new Uint8Array(0);
-    }
-    if (assembled.byteLength === 0) {
-      throw new Error("Font read returned empty payload");
-    }
-  } else {
-    assembled = new Uint8Array(expectedTotal);
-    let offset = 0;
-    while (offset < expectedTotal) {
-      if (shouldAbort()) {
-        return new Uint8Array(0);
-      }
-      const length = Math.min(FONT_CHUNK_BYTES, expectedTotal - offset);
-      const chunk = await readChunk({
+  let completedChunked = false;
+  try {
+    if (!useChunked) {
+      assembled = await readSingle({
         id: descriptor.id,
         revision: descriptor.revision,
-        offset,
-        length,
       });
       if (shouldAbort()) {
         return new Uint8Array(0);
       }
-      if (chunk.byteLength === 0) {
+      if (assembled.byteLength === 0) {
+        throw new Error("Font read returned empty payload");
+      }
+    } else {
+      assembled = new Uint8Array(expectedTotal);
+      let offset = 0;
+      while (offset < expectedTotal) {
+        if (shouldAbort()) {
+          return new Uint8Array(0);
+        }
+        const length = Math.min(FONT_CHUNK_BYTES, expectedTotal - offset);
+        const chunk = await readChunk({
+          id: descriptor.id,
+          revision: descriptor.revision,
+          offset,
+          length,
+          ...(transferToken ? { transferToken } : {}),
+        });
+        if (shouldAbort()) {
+          return new Uint8Array(0);
+        }
+        if (chunk.byteLength === 0) {
+          throw new Error(
+            `Unexpected EOF while streaming font chunk at offset ${offset}/${expectedTotal}`,
+          );
+        }
+        if (chunk.byteLength !== length) {
+          throw new Error(
+            `Unexpected chunk length for font ${descriptor.id} at offset ${offset}: expected ${length}, got ${chunk.byteLength}`,
+          );
+        }
+        if (offset + chunk.byteLength > expectedTotal) {
+          throw new Error(
+            `Chunk overflow for font ${descriptor.id}: ${offset + chunk.byteLength} > ${expectedTotal}`,
+          );
+        }
+        assembled.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      if (offset !== expectedTotal) {
         throw new Error(
-          `Unexpected EOF while streaming font chunk at offset ${offset}/${expectedTotal}`,
+          `Truncated chunked font transfer: got ${offset} of ${expectedTotal} bytes`,
         );
       }
-      if (chunk.byteLength !== length) {
-        throw new Error(
-          `Unexpected chunk length for font ${descriptor.id} at offset ${offset}: expected ${length}, got ${chunk.byteLength}`,
-        );
-      }
-      if (offset + chunk.byteLength > expectedTotal) {
-        throw new Error(
-          `Chunk overflow for font ${descriptor.id}: ${offset + chunk.byteLength} > ${expectedTotal}`,
-        );
-      }
-      assembled.set(chunk, offset);
-      offset += chunk.byteLength;
+      completedChunked = true;
     }
-    if (offset !== expectedTotal) {
-      throw new Error(
-        `Truncated chunked font transfer: got ${offset} of ${expectedTotal} bytes`,
-      );
-    }
-  }
 
-  if (expectedSha256) {
-    const actualSha256 = await computeHash(assembled);
-    if (shouldAbort()) {
-      return new Uint8Array(0);
+    if (expectedSha256) {
+      const actualSha256 = await computeHash(assembled);
+      if (shouldAbort()) {
+        completedChunked = false;
+        return new Uint8Array(0);
+      }
+      if (actualSha256 === null) {
+        options?.onCryptoUnavailable?.("Web Crypto unavailable");
+      } else if (
+        actualSha256.toLowerCase() !== expectedSha256.toLowerCase()
+      ) {
+        completedChunked = false;
+        throw new Error(
+          `SHA-256 mismatch for font ${descriptor.id}: expected ${expectedSha256.slice(0, 12)}, got ${actualSha256.slice(0, 12)}`,
+        );
+      }
     }
-    if (actualSha256 === null) {
-      options?.onCryptoUnavailable?.("Web Crypto unavailable");
-    } else if (
-      actualSha256.toLowerCase() !== expectedSha256.toLowerCase()
-    ) {
-      throw new Error(
-        `SHA-256 mismatch for font ${descriptor.id}: expected ${expectedSha256.slice(0, 12)}, got ${actualSha256.slice(0, 12)}`,
-      );
+  } finally {
+    if (!completedChunked) {
+      releaseTransferIfNeeded();
     }
   }
 
@@ -939,9 +979,30 @@ export function createResyncTracker(
   };
 }
 
+interface ResidentFontRefRecord {
+  count: number;
+  readonly bytes: number;
+  readonly cacheKey: string | null;
+}
+
 class BoundedFontCache {
   private readonly entries = new Map<string, CachedFontEntry>();
+  private readonly residentRefs = new Map<Uint8Array, ResidentFontRefRecord>();
   private totalBytes = 0;
+  private residentUnsharedBytes = 0;
+  private inFlightBytes = 0;
+
+  private isBufferInCache(data: Uint8Array, cacheKey: string | null): boolean {
+    if (cacheKey !== null) {
+      return this.entries.get(cacheKey)?.data === data;
+    }
+    for (const entry of this.entries.values()) {
+      if (entry.data === data) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   private evictKey(key: string): void {
     const existing = this.entries.get(key);
@@ -950,6 +1011,12 @@ class BoundedFontCache {
     }
     this.entries.delete(key);
     this.totalBytes = Math.max(0, this.totalBytes - existing.data.byteLength);
+    // R6-H6: If a mounted pane still holds this evicted backing buffer, transfer
+    // its byte charge to residentUnsharedBytes until all panes dispose it!
+    const refRec = this.residentRefs.get(existing.data);
+    if (refRec && refRec.count > 0) {
+      this.residentUnsharedBytes += refRec.bytes;
+    }
   }
 
   private pruneExpired(now: number): void {
@@ -960,7 +1027,19 @@ class BoundedFontCache {
     }
   }
 
-  private inFlightBytes = 0;
+  private totalChargedBytes(): number {
+    return this.totalBytes + this.residentUnsharedBytes + this.inFlightBytes;
+  }
+
+  private computeResidentBytes(): number {
+    let sum = 0;
+    for (const rec of this.residentRefs.values()) {
+      if (rec.count > 0) {
+        sum += rec.bytes;
+      }
+    }
+    return sum;
+  }
 
   private evictToFit(
     additionalBytes: number,
@@ -969,21 +1048,29 @@ class BoundedFontCache {
     const now = Date.now();
     this.pruneExpired(now);
     while (
-      this.totalBytes + this.inFlightBytes + additionalBytes > budgetBytes &&
+      this.totalChargedBytes() + additionalBytes > budgetBytes &&
       this.entries.size > 0
     ) {
-      const oldestKey = this.entries.keys().next().value;
-      if (oldestKey === undefined) {
+      // Prefer evicting cache entries that are NOT currently pinned by live panes
+      // (since evicting a pinned buffer moves its bytes to residentUnsharedBytes).
+      let candidateKey: string | undefined;
+      for (const [k, entry] of this.entries) {
+        if (!this.residentRefs.has(entry.data)) {
+          candidateKey = k;
+          break;
+        }
+      }
+      if (candidateKey === undefined) {
         break;
       }
-      this.evictKey(oldestKey);
+      this.evictKey(candidateKey);
     }
   }
 
   /**
-   * R5-M10: Enforces a global module-level memory budget across all panes
-   * covering BOTH retained cached fonts (up to 256 MiB) AND concurrent
-   * in-flight font transfers (combined 320 MiB cap).
+   * R5-M10 / R6-H6: Enforces a global module-level memory budget across all
+   * panes covering retained cache (up to 256 MiB) + live unshared resident
+   * buffers + concurrent in-flight transfers (combined 320 MiB cap).
    */
   reserveInFlightBytes(requestedBytes: number): number {
     const safeBytes =
@@ -994,10 +1081,7 @@ class BoundedFontCache {
       return 0;
     }
     this.evictToFit(safeBytes, MAX_GLOBAL_FONT_MEMORY_BYTES);
-    if (
-      this.totalBytes + this.inFlightBytes + safeBytes >
-      MAX_GLOBAL_FONT_MEMORY_BYTES
-    ) {
+    if (this.totalChargedBytes() + safeBytes > MAX_GLOBAL_FONT_MEMORY_BYTES) {
       return -1;
     }
     this.inFlightBytes += safeBytes;
@@ -1010,13 +1094,56 @@ class BoundedFontCache {
     }
   }
 
+  /**
+   * R6-H6: Acquires a live pane reference to an immutable shared `Uint8Array`
+   * font backing buffer (zero `.slice()` copy!), charging uncached/evicted
+   * buffers against the global 320 MiB memory budget through pane disposal.
+   */
+  acquireBuffer(data: Uint8Array, cacheKey: string | null = null): void {
+    if (!data || data.byteLength === 0) {
+      return;
+    }
+    const existing = this.residentRefs.get(data);
+    if (existing) {
+      existing.count += 1;
+      return;
+    }
+    this.residentRefs.set(data, {
+      count: 1,
+      bytes: data.byteLength,
+      cacheKey,
+    });
+    if (!this.isBufferInCache(data, cacheKey)) {
+      this.residentUnsharedBytes += data.byteLength;
+    }
+  }
+
+  releaseBuffer(data: Uint8Array): void {
+    const existing = this.residentRefs.get(data);
+    if (!existing) {
+      return;
+    }
+    existing.count -= 1;
+    if (existing.count <= 0) {
+      this.residentRefs.delete(data);
+      if (!this.isBufferInCache(data, existing.cacheKey)) {
+        this.residentUnsharedBytes = Math.max(
+          0,
+          this.residentUnsharedBytes - existing.bytes,
+        );
+      }
+    }
+  }
+
   getUsage(): {
     readonly cachedBytes: number;
+    readonly residentBytes: number;
     readonly inFlightBytes: number;
     readonly totalBudgetBytes: number;
   } {
     return {
       cachedBytes: this.totalBytes,
+      residentBytes: this.computeResidentBytes(),
       inFlightBytes: this.inFlightBytes,
       totalBudgetBytes: MAX_GLOBAL_FONT_MEMORY_BYTES,
     };
@@ -1024,7 +1151,9 @@ class BoundedFontCache {
 
   clear(): void {
     this.entries.clear();
+    this.residentRefs.clear();
     this.totalBytes = 0;
+    this.residentUnsharedBytes = 0;
     this.inFlightBytes = 0;
   }
 
@@ -1051,44 +1180,70 @@ class BoundedFontCache {
       readonly verified: boolean;
       readonly fallbackReason: string | null;
     },
-  ): void {
+  ): Uint8Array {
     if (data.byteLength === 0 || data.byteLength > MAX_FONT_CACHE_BYTES) {
-      return;
+      return data;
     }
     const now = Date.now();
     this.pruneExpired(now);
     this.evictKey(key);
-    // Evict oldest retained entries until BOTH the 256 MiB retained cache cap
-    // and the 320 MiB combined retained + in-flight cap are satisfied.
+
+    // If `data` was already tracked as residentUnshared, moving it into cache
+    // does not add extra unique bytes beyond its retained footprint.
+    const existingRef = this.residentRefs.get(data);
+    const additionalGlobalBytes = existingRef ? 0 : data.byteLength;
+
     while (
       (this.totalBytes + data.byteLength > MAX_FONT_CACHE_BYTES ||
-        this.totalBytes + this.inFlightBytes + data.byteLength >
+        this.totalChargedBytes() + additionalGlobalBytes >
           MAX_GLOBAL_FONT_MEMORY_BYTES) &&
       this.entries.size > 0
     ) {
-      const oldestKey = this.entries.keys().next().value;
-      if (oldestKey === undefined) {
-        break;
+      let candidateKey: string | undefined;
+      for (const [k, entry] of this.entries) {
+        if (!this.residentRefs.has(entry.data)) {
+          candidateKey = k;
+          break;
+        }
       }
-      this.evictKey(oldestKey);
+      if (candidateKey === undefined) {
+        const oldestKey = this.entries.keys().next().value;
+        if (oldestKey === undefined) {
+          break;
+        }
+        if (this.totalBytes + data.byteLength > MAX_FONT_CACHE_BYTES) {
+          candidateKey = oldestKey;
+        } else {
+          break;
+        }
+      }
+      this.evictKey(candidateKey);
     }
 
     if (
       this.totalBytes + data.byteLength > MAX_FONT_CACHE_BYTES ||
-      this.totalBytes + this.inFlightBytes + data.byteLength >
+      this.totalChargedBytes() + additionalGlobalBytes >
         MAX_GLOBAL_FONT_MEMORY_BYTES
     ) {
-      return;
+      return data;
     }
 
+    // R6-H6: Store ONE immutable shared Uint8Array backing buffer (ZERO .slice() copy!).
     this.entries.set(key, {
-      data: data.slice(),
+      data,
       name,
       cachedAt: now,
       verified: integrity?.verified ?? true,
       fallbackReason: integrity?.fallbackReason ?? null,
     });
     this.totalBytes += data.byteLength;
+    if (existingRef && existingRef.count > 0) {
+      this.residentUnsharedBytes = Math.max(
+        0,
+        this.residentUnsharedBytes - existingRef.bytes,
+      );
+    }
+    return data;
   }
 }
 
@@ -1096,6 +1251,7 @@ const boundedFontCache = new BoundedFontCache();
 
 export function getGlobalFontMemoryUsage(): {
   readonly cachedBytes: number;
+  readonly residentBytes: number;
   readonly inFlightBytes: number;
   readonly totalBudgetBytes: number;
 } {
@@ -1104,6 +1260,44 @@ export function getGlobalFontMemoryUsage(): {
 
 export function clearClientFontCacheForTests(): void {
   boundedFontCache.clear();
+}
+
+interface PersistentPendingFinalAck extends LaunchLeaseDescriptor {
+  readonly workspaceId: string;
+  readonly panelId: string;
+  readonly ownerMountId: number;
+  readonly sessionGen: number;
+  readonly createdAt: number;
+  live: boolean;
+  inFlight: boolean;
+}
+
+const PENDING_FINAL_ACK_TTL_MS = 120_000;
+const TAB_OWNERSHIP_RENEWAL_INTERVAL_MS = 5 * 60 * 1000;
+const SESSION_WATCH_RETRY_BACKOFF_MS: readonly number[] = [
+  500, 1000, 2000, 5000,
+];
+const RESTORE_RETRY_BACKOFF_MS: readonly number[] = [500, 1000, 2000, 4000];
+
+// R6-M3: Module-level Map<claimId, PersistentPendingFinalAck> retained across
+// session switches AND panel remounts until ackLaunchRequestRpc(..., "attached")
+// actually resolves { ok: true } (or TTL expires)!
+const pendingFinalAckLeases = new Map<string, PersistentPendingFinalAck>();
+const pendingFinalAckWakeListeners = new Set<() => void>();
+
+function notifyPendingFinalAckWake(): void {
+  for (const listener of [...pendingFinalAckWakeListeners]) {
+    try {
+      listener();
+    } catch {
+      // Isolate listener errors.
+    }
+  }
+}
+
+export function clearPendingFinalAckLeasesForTests(): void {
+  pendingFinalAckLeases.clear();
+  pendingFinalAckWakeListeners.clear();
 }
 
 function clampInt(value: number, min: number, max: number): number {
@@ -1508,32 +1702,26 @@ interface SessionWatchSubscriberProps {
   readonly workspaceId: string;
   readonly sessionIds: readonly string[];
   readonly onWatchEvent: (event: SessionWatchEvent) => void;
+  readonly onWatchStatusChange?: (status: string) => void;
 }
 
-/**
- * R5-H1: Holds a lightweight daemon-side ownership lease (`ghostty.session.watch`)
- * on ALL active & background sessions owned by this open Ghostty tab so background
- * PTYs are NEVER detach-killed or admission-evicted while the tab is open, and
- * streams real-time alive/exit/title updates with zero PTY output bandwidth!
- */
-function SessionWatchSubscriber({
+interface SessionWatchRunnerProps {
+  readonly workspaceId: string;
+  readonly sortedKey: string;
+  readonly onWatchEvent: (event: SessionWatchEvent) => void;
+  readonly onStatusChange: (status: string) => void;
+}
+
+function SessionWatchRunner({
   workspaceId,
-  sessionIds,
+  sortedKey,
   onWatchEvent,
-}: SessionWatchSubscriberProps) {
+  onStatusChange,
+}: SessionWatchRunnerProps) {
   const onWatchEventRef = useRef(onWatchEvent);
   onWatchEventRef.current = onWatchEvent;
-
-  const sortedKey = useMemo(() => {
-    const unique = new Set<string>();
-    for (const id of sessionIds) {
-      const trimmed = typeof id === "string" ? id.trim() : "";
-      if (trimmed) {
-        unique.add(trimmed);
-      }
-    }
-    return [...unique].sort().slice(0, 16).join("\0");
-  }, [sessionIds]);
+  const onStatusChangeRef = useRef(onStatusChange);
+  onStatusChangeRef.current = onStatusChange;
 
   const watchInput = useMemo(
     () => ({
@@ -1547,8 +1735,103 @@ function SessionWatchSubscriber({
     onWatchEventRef.current(event);
   }, []);
 
-  useSubscription(sessionWatchSub, watchInput, handleEvent);
+  const subState = useSubscription(sessionWatchSub, watchInput, handleEvent);
+
+  useEffect(() => {
+    onStatusChangeRef.current(subState.status);
+  }, [subState.status]);
+
   return null;
+}
+
+/**
+ * R5-H1 / R6-H1: Holds a lightweight daemon-side ownership lease
+ * (`ghostty.session.watch`) on ALL active & background sessions owned by this
+ * open Ghostty tab, monitoring subscription status and automatically retrying
+ * with bounded backoff on `error` / `closed`!
+ */
+function SessionWatchSubscriber({
+  workspaceId,
+  sessionIds,
+  onWatchEvent,
+  onWatchStatusChange,
+}: SessionWatchSubscriberProps) {
+  const [retryNonce, setRetryNonce] = useState<number>(0);
+  const retryCountRef = useRef<number>(0);
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const onWatchStatusChangeRef = useRef(onWatchStatusChange);
+  onWatchStatusChangeRef.current = onWatchStatusChange;
+
+  const sortedKey = useMemo(() => {
+    const unique = new Set<string>();
+    for (const id of sessionIds) {
+      const trimmed = typeof id === "string" ? id.trim() : "";
+      if (trimmed) {
+        unique.add(trimmed);
+      }
+    }
+    return [...unique].sort().slice(0, 16).join("\0");
+  }, [sessionIds]);
+
+  useEffect(() => {
+    retryCountRef.current = 0;
+    if (retryTimerRef.current !== null) {
+      clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+  }, [sortedKey, workspaceId]);
+
+  useEffect(() => {
+    return () => {
+      if (retryTimerRef.current !== null) {
+        clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleStatusChange = useCallback((status: string) => {
+    onWatchStatusChangeRef.current?.(status);
+    if (status === "live") {
+      retryCountRef.current = 0;
+      if (retryTimerRef.current !== null) {
+        clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+      return;
+    }
+    if (status === "error" || status === "closed") {
+      if (retryTimerRef.current !== null) {
+        return;
+      }
+      const delayMs =
+        SESSION_WATCH_RETRY_BACKOFF_MS[
+          Math.min(
+            retryCountRef.current,
+            SESSION_WATCH_RETRY_BACKOFF_MS.length - 1,
+          )
+        ];
+      retryCountRef.current += 1;
+      retryTimerRef.current = setTimeout(() => {
+        retryTimerRef.current = null;
+        setRetryNonce((n) => n + 1);
+      }, delayMs);
+    }
+  }, []);
+
+  if (!sortedKey) {
+    return null;
+  }
+
+  return (
+    <SessionWatchRunner
+      key={`${sortedKey}#${retryNonce}`}
+      workspaceId={workspaceId}
+      sortedKey={sortedKey}
+      onWatchEvent={onWatchEvent}
+      onStatusChange={handleStatusChange}
+    />
+  );
 }
 
 interface ToolbarButtonProps {
@@ -1640,6 +1923,7 @@ export function GhosttyTerminalPanel({
   const readFontFile = useRpc(readFontFileRpc);
   const readFontChunk = useRpc(readFontChunkRpc);
   const statFontTransfer = useRpc(statFontTransferRpc);
+  const releaseFontTransfer = useRpc(releaseFontTransferRpc);
   const uploadAttachmentChunk = useRpc(uploadAttachmentChunkRpc);
   const abortAttachmentUpload = useRpc(abortAttachmentUploadRpc);
   const verifyLocalFile = useRpc(verifyLocalFileRpc);
@@ -1648,6 +1932,8 @@ export function GhosttyTerminalPanel({
   const claimLaunchRequest = useRpc(claimLaunchRequestRpc);
   const ackLaunchRequest = useRpc(ackLaunchRequestRpc);
   const cleanupDetachedSessions = useRpc(cleanupDetachedSessionsRpc);
+  const renewTabOwnership = useRpc(renewTabOwnershipRpc);
+  const releaseTabOwnership = useRpc(releaseTabOwnershipRpc);
 
   const webSupported =
     layout.platform === "web" && Platform.OS === "web" && isWebHost();
@@ -1662,7 +1948,25 @@ export function GhosttyTerminalPanel({
   if (panelIdRef.current === 0) {
     panelIdRef.current = ++nextPanelInstanceId;
   }
-  const tabInstanceId = `panel-${panelIdRef.current}`;
+  // R6-H1 / R6-M2: Durable per-tab identity persisted in `tabState.tabId` so
+  // Paseo LRU eviction + remount reuse the exact same tab ownership identity!
+  const tabIdRef = useRef<string>("");
+  if (!tabIdRef.current) {
+    const persistedTabId =
+      typeof tabState.tabId === "string" && tabState.tabId.trim().length > 0
+        ? tabState.tabId.trim()
+        : null;
+    if (persistedTabId) {
+      tabIdRef.current = persistedTabId;
+    } else {
+      try {
+        tabIdRef.current = generateDurableTabId();
+      } catch {
+        tabIdRef.current = `panel-${panelIdRef.current}`;
+      }
+    }
+  }
+  const tabInstanceId = tabIdRef.current;
 
   const terminalRef = useRef<GhosttyWebTerminalHandle | null>(null);
   const nextSlotIdRef = useRef<number>(1);
@@ -1702,10 +2006,12 @@ export function GhosttyTerminalPanel({
   }
   const setTabState = useCallback(
     (next: GhosttyTabState) => {
-      tabStateRef.current = next;
-      setTabStateRaw(next);
+      const normalized: GhosttyTabState =
+        next.tabId === tabInstanceId ? next : { ...next, tabId: tabInstanceId };
+      tabStateRef.current = normalized;
+      setTabStateRaw(normalized);
     },
-    [setTabStateRaw],
+    [setTabStateRaw, tabInstanceId],
   );
 
   const effectiveSettingsRef = useRef<GhosttySettings>(effectiveSettings);
@@ -1832,14 +2138,40 @@ export function GhosttyTerminalPanel({
     readonly TerminalProfileInfo[]
   >([]);
   const pendingLaunchLeaseRef = useRef<PendingLaunchLease | null>(null);
-  const pendingFinalAckLeaseRef = useRef<PendingLaunchLease | null>(null);
-  const pendingFinalAckInFlightRef = useRef<PendingLaunchLease | null>(null);
   const activeOutputHasBeenLiveRef = useRef<boolean>(false);
   const pendingTakeoverQueueRef = useRef<PendingTakeoverQueueEntry[]>([]);
   const [panelSessions, setPanelSessions] = useState<
     readonly PanelSessionEntry[]
   >([]);
   const panelSessionsRef = useRef<readonly PanelSessionEntry[]>([]);
+  const closingSessionIdsRef = useRef<Set<string>>(new Set());
+  const [closingSessionIds, setClosingSessionIds] = useState<readonly string[]>(
+    [],
+  );
+  const explicitlyClosedSessionIdsRef = useRef<Set<string>>(new Set());
+  const membershipCommitChainRef = useRef<Promise<void>>(Promise.resolve());
+  const watchIsLiveRef = useRef<boolean>(false);
+  const lastRenewedOwnershipKeyRef = useRef<string>("");
+  const restoreRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
+  const restoreRetryCountRef = useRef<number>(0);
+  const inFlightFontLoadsRef = useRef<
+    Map<
+      string,
+      {
+        readonly promise: Promise<{
+          readonly cancelled: boolean;
+          readonly items: readonly {
+            readonly buffer: LocalFontBuffer;
+            readonly cacheKey: string;
+          }[];
+          readonly workerTempRefs: readonly Uint8Array[];
+        }>;
+        waiters: number;
+      }
+    >
+  >(new Map());
   const pendingSavedSessionIdsRef = useRef<readonly string[]>(
     (() => {
       const initial: string[] = [];
@@ -2464,12 +2796,150 @@ export function GhosttyTerminalPanel({
     [],
   );
 
-  const settleLaunchLeaseAsync = useCallback(
+  const clearRestoreRetryTimer = useCallback(() => {
+    if (restoreRetryTimerRef.current !== null) {
+      clearTimeout(restoreRetryTimerRef.current);
+      restoreRetryTimerRef.current = null;
+    }
+  }, []);
+
+  const markSessionClosing = useCallback((sessionId: string) => {
+    if (!sessionId || closingSessionIdsRef.current.has(sessionId)) {
+      return;
+    }
+    closingSessionIdsRef.current.add(sessionId);
+    if (!unmountedRef.current) {
+      setClosingSessionIds([...closingSessionIdsRef.current]);
+    }
+  }, []);
+
+  const unmarkSessionClosing = useCallback((sessionId: string) => {
+    if (!sessionId || !closingSessionIdsRef.current.has(sessionId)) {
+      return;
+    }
+    closingSessionIdsRef.current.delete(sessionId);
+    if (!unmountedRef.current) {
+      setClosingSessionIds([...closingSessionIdsRef.current]);
+    }
+  }, []);
+
+  const enqueueMembershipCommit = useCallback(
+    <T,>(task: () => Promise<T>): Promise<T> => {
+      const next = membershipCommitChainRef.current.then(task, task);
+      membershipCommitChainRef.current = next.then(
+        () => undefined,
+        () => undefined,
+      );
+      return next;
+    },
+    [],
+  );
+
+  const collectOwnedLiveSessionIds = useCallback((): string[] => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const pushId = (raw: string | null | undefined) => {
+      const trimmed = typeof raw === "string" ? raw.trim() : "";
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        out.push(trimmed);
+      }
+    };
+    const activeId = activeSessionIdRef.current;
+    if (
+      activeId &&
+      connectionStatusRef.current !== "ended" &&
+      connectionStatusRef.current !== "exited"
+    ) {
+      pushId(activeId);
+    }
+    for (const entry of panelSessionsRef.current) {
+      if (entry.alive) {
+        pushId(entry.sessionId);
+      }
+    }
+    if (!hydratedBackgroundSessionsRef.current) {
+      for (const savedId of pendingSavedSessionIdsRef.current) {
+        pushId(savedId);
+      }
+    }
+    return out.slice(0, 16);
+  }, []);
+
+  const renewOwnershipIfNeeded = useCallback(
+    (force: boolean = false) => {
+      const ids = collectOwnedLiveSessionIds();
+      if (ids.length === 0) {
+        lastRenewedOwnershipKeyRef.current = "";
+        return;
+      }
+      const key = ids.join("\0");
+      if (!force && key === lastRenewedOwnershipKeyRef.current) {
+        return;
+      }
+      lastRenewedOwnershipKeyRef.current = key;
+      void renewTabOwnership({
+        workspaceId,
+        tabId: tabInstanceId,
+        sessionIds: ids,
+      }).catch(() => {
+        if (lastRenewedOwnershipKeyRef.current === key) {
+          lastRenewedOwnershipKeyRef.current = "";
+        }
+      });
+    },
+    [collectOwnedLiveSessionIds, renewTabOwnership, tabInstanceId, workspaceId],
+  );
+
+  const tryClearEvictedProtectionIfReady = useCallback(() => {
+    if (unmountedRef.current || !hydratedBackgroundSessionsRef.current) {
+      return;
+    }
+    if (panelSessionsRef.current.length === 0 || watchIsLiveRef.current) {
+      clearEvictedPanelSession(workspaceId, panelId, { tabInstanceId });
+    }
+  }, [panelId, tabInstanceId, workspaceId]);
+
+  const handleSessionWatchStatusChange = useCallback(
+    (status: string) => {
+      const isLive = status === "live";
+      watchIsLiveRef.current = isLive;
+      if (isLive) {
+        tryClearEvictedProtectionIfReady();
+      }
+    },
+    [tryClearEvictedProtectionIfReady],
+  );
+
+  // R6-H1: Renew daemon-side durable tab ownership leases whenever owned
+  // session membership changes and periodically while the tab stays mounted.
+  useEffect(() => {
+    if (!webSupported) {
+      return;
+    }
+    renewOwnershipIfNeeded(false);
+  }, [activeSessionId, panelSessions, renewOwnershipIfNeeded, webSupported]);
+
+  useEffect(() => {
+    if (!webSupported) {
+      return;
+    }
+    const timer = setInterval(() => {
+      if (!unmountedRef.current) {
+        renewOwnershipIfNeeded(true);
+      }
+    }, TAB_OWNERSHIP_RENEWAL_INTERVAL_MS);
+    return () => {
+      clearInterval(timer);
+    };
+  }, [renewOwnershipIfNeeded, webSupported]);
+
+  const settleLaunchLeaseDetailedAsync = useCallback(
     async (
       lease: LaunchLeaseDescriptor,
       outcome: "confirm" | "attached" | "release",
       ownerPanelId?: string,
-    ): Promise<boolean> => {
+    ): Promise<"ok" | "rejected" | "transport_error"> => {
       const releaseKey = getLaunchAttemptKey(
         lease.source,
         lease.requestId,
@@ -2504,9 +2974,9 @@ export function GhosttyTerminalPanel({
               ? { ownerPanelId }
               : {}),
           });
-          return result?.ok === true;
+          return result?.ok === true ? "ok" : "rejected";
         } catch {
-          return false;
+          return "transport_error";
         } finally {
           if (outcome === "release") {
             unmarkReleasing();
@@ -2522,7 +2992,9 @@ export function GhosttyTerminalPanel({
             lease.requestId,
             lease.claimId,
             outcome,
-          );
+          )
+            ? "ok"
+            : "rejected";
         } finally {
           unmarkReleasing();
         }
@@ -2532,9 +3004,25 @@ export function GhosttyTerminalPanel({
         lease.requestId,
         lease.claimId,
         outcome,
-      );
+      )
+        ? "ok"
+        : "rejected";
     },
     [ackLaunchRequest, workspaceId],
+  );
+
+  const settleLaunchLeaseAsync = useCallback(
+    async (
+      lease: LaunchLeaseDescriptor,
+      outcome: "confirm" | "attached" | "release",
+      ownerPanelId?: string,
+    ): Promise<boolean> => {
+      return (
+        (await settleLaunchLeaseDetailedAsync(lease, outcome, ownerPanelId)) ===
+        "ok"
+      );
+    },
+    [settleLaunchLeaseDetailedAsync],
   );
 
   const settleLaunchLease = useCallback(
@@ -2560,75 +3048,116 @@ export function GhosttyTerminalPanel({
   releasePendingLaunchLeaseRef.current = releasePendingLaunchLease;
 
   /**
-   * R4-H2 / R5-M2: Confirms the final `"attached"` settlement for a phase-1
-   * confirmed lease ONLY once the output stream is live (or session ended/exited).
-   * Retains `pendingFinalAckLeaseRef` until `ackLaunchRequestRpc(..., "attached")`
-   * ACTUALLY resolves `{ ok: true }`, retrying idempotently with bounded backoff
-   * on transient failure and NEVER prematurely emitting `"attached"` before
-   * output is live or on involuntary eviction!
+   * R4-H2 / R5-M2 / R6-M3: Confirms the final `"attached"` settlement for every
+   * phase-1 confirmed lease ONLY once its output stream has gone live (or the
+   * session ended/exited). Backed by module-level `pendingFinalAckLeases`
+   * Map<claimId, PersistentPendingFinalAck> so pending ACKs survive rapid
+   * session switches AND panel remounts until `ackLaunchRequestRpc(..., "attached")`
+   * ACTUALLY resolves `{ ok: true }` (or TTL expires)!
    */
   const finalizePendingAckLease = useCallback(
     (expectedSessionId?: string | null, expectedSessionGen?: number) => {
-      const pending = pendingFinalAckLeaseRef.current;
-      if (!pending) {
-        return;
+      const now = Date.now();
+      for (const [claimKey, item] of pendingFinalAckLeases) {
+        if (now - item.createdAt >= PENDING_FINAL_ACK_TTL_MS) {
+          pendingFinalAckLeases.delete(claimKey);
+        }
       }
-      if (
-        expectedSessionId !== undefined &&
-        expectedSessionId !== null &&
-        pending.sessionId !== expectedSessionId
-      ) {
-        return;
+
+      const targets: PersistentPendingFinalAck[] = [];
+      for (const entry of pendingFinalAckLeases.values()) {
+        if (entry.workspaceId !== workspaceId || entry.panelId !== panelId) {
+          continue;
+        }
+        const matchesFilter =
+          expectedSessionId !== undefined &&
+          expectedSessionId !== null &&
+          entry.sessionId === expectedSessionId &&
+          (expectedSessionGen === undefined ||
+            entry.ownerMountId !== panelIdRef.current ||
+            entry.sessionGen === expectedSessionGen);
+        if (matchesFilter) {
+          entry.live = true;
+        }
+        if (entry.live && !entry.inFlight) {
+          targets.push(entry);
+        }
       }
-      if (
-        expectedSessionGen !== undefined &&
-        pending.sessionGen !== expectedSessionGen
-      ) {
-        return;
-      }
-      if (pendingFinalAckInFlightRef.current === pending) {
-        return;
-      }
-      pendingFinalAckInFlightRef.current = pending;
-      void (async () => {
-        try {
-          for (let attempt = 0; attempt < MAX_FINAL_ACK_ATTEMPTS; attempt += 1) {
-            if (
-              unmountedRef.current ||
-              pendingFinalAckLeaseRef.current !== pending
+
+      for (const pending of targets) {
+        pending.inFlight = true;
+        void (async () => {
+          try {
+            for (
+              let attempt = 0;
+              attempt < MAX_FINAL_ACK_ATTEMPTS;
+              attempt += 1
             ) {
-              return;
-            }
-            const ok = await settleLaunchLeaseAsync(pending, "attached", panelId);
-            if (ok) {
-              if (pendingFinalAckLeaseRef.current === pending) {
-                pendingFinalAckLeaseRef.current = null;
-              }
-              return;
-            }
-            if (attempt + 1 < MAX_FINAL_ACK_ATTEMPTS) {
-              const delayMs =
-                ACK_INITIAL_BACKOFF_MS[
-                  Math.min(attempt, ACK_INITIAL_BACKOFF_MS.length - 1)
-                ];
-              const keepGoing = await waitCancellable(
-                delayMs,
-                () => pendingFinalAckLeaseRef.current === pending,
-              );
-              if (!keepGoing) {
+              if (
+                unmountedRef.current ||
+                pendingFinalAckLeases.get(pending.claimId) !== pending ||
+                Date.now() - pending.createdAt >= PENDING_FINAL_ACK_TTL_MS
+              ) {
                 return;
               }
+              const status = await settleLaunchLeaseDetailedAsync(
+                pending,
+                "attached",
+                panelId,
+              );
+              if (status === "ok" || status === "rejected") {
+                if (pendingFinalAckLeases.get(pending.claimId) === pending) {
+                  pendingFinalAckLeases.delete(pending.claimId);
+                }
+                return;
+              }
+              if (attempt + 1 < MAX_FINAL_ACK_ATTEMPTS) {
+                const delayMs =
+                  ACK_INITIAL_BACKOFF_MS[
+                    Math.min(attempt, ACK_INITIAL_BACKOFF_MS.length - 1)
+                  ];
+                const keepGoing = await waitCancellable(
+                  delayMs,
+                  () => pendingFinalAckLeases.get(pending.claimId) === pending,
+                );
+                if (!keepGoing) {
+                  return;
+                }
+              }
+            }
+          } finally {
+            pending.inFlight = false;
+            if (
+              unmountedRef.current &&
+              pending.live &&
+              pendingFinalAckLeases.get(pending.claimId) === pending
+            ) {
+              notifyPendingFinalAckWake();
             }
           }
-        } finally {
-          if (pendingFinalAckInFlightRef.current === pending) {
-            pendingFinalAckInFlightRef.current = null;
-          }
-        }
-      })();
+        })();
+      }
     },
-    [panelId, settleLaunchLeaseAsync, waitCancellable],
+    [panelId, settleLaunchLeaseDetailedAsync, waitCancellable, workspaceId],
   );
+
+  // R6-M3: On panel mount/remount (and when a departing mount finishes an
+  // in-flight attempt), immediately flush any surviving live `"attached"` ACKs.
+  useEffect(() => {
+    if (!webSupported) {
+      return;
+    }
+    const listener = () => {
+      if (!unmountedRef.current) {
+        finalizePendingAckLease();
+      }
+    };
+    pendingFinalAckWakeListeners.add(listener);
+    finalizePendingAckLease();
+    return () => {
+      pendingFinalAckWakeListeners.delete(listener);
+    };
+  }, [finalizePendingAckLease, webSupported]);
 
   const confirmPendingLaunchLease = useCallback(
     (sessionId: string, sessionGen: number) => {
@@ -2700,11 +3229,33 @@ export function GhosttyTerminalPanel({
       if (out.length <= MAX_PANEL_SESSIONS) {
         return out;
       }
-      const capped = out.slice(0, MAX_PANEL_SESSIONS);
-      if (activeId && !capped.includes(activeId)) {
-        capped[MAX_PANEL_SESSIONS - 1] = activeId;
-      }
-      return capped;
+      // R6-M1: When temporarily over-cap (pending confirmed closeSessionRpc),
+      // keep activeId and healthy non-victim sessions inside the 8-slot schema
+      // cap by dropping closing/exited/oldest non-active eviction candidates first.
+      const byId = new Map(list.map((item) => [item.sessionId, item]));
+      const excess = out.length - MAX_PANEL_SESSIONS;
+      const dropSet = new Set<string>();
+      const tryDropBy = (predicate: (sid: string) => boolean) => {
+        for (const sid of out) {
+          if (dropSet.size >= excess) {
+            break;
+          }
+          if (sid !== activeId && !dropSet.has(sid) && predicate(sid)) {
+            dropSet.add(sid);
+          }
+        }
+      };
+      tryDropBy(
+        (sid) =>
+          closingSessionIdsRef.current.has(sid) ||
+          evictingSessionIdsRef.current.has(sid),
+      );
+      tryDropBy((sid) => {
+        const entry = byId.get(sid);
+        return entry !== undefined && !entry.alive;
+      });
+      tryDropBy(() => true);
+      return out.filter((sid) => !dropSet.has(sid)).slice(0, MAX_PANEL_SESSIONS);
     },
     [],
   );
@@ -2741,60 +3292,77 @@ export function GhosttyTerminalPanel({
 
   const evictExcessPanelSessionsAsync = useCallback(
     (protectedSessionId: string | null) => {
-      const current = panelSessionsRef.current;
-      if (current.length <= MAX_PANEL_SESSIONS) {
-        return;
-      }
-      const excessCount = current.length - MAX_PANEL_SESSIONS;
-      const victims: PanelSessionEntry[] = [];
-      const chosen = new Set<string>();
-      const pickNextVictim = (): PanelSessionEntry | undefined => {
-        const exitedVictim = current.find(
-          (s) =>
-            !s.alive &&
-            s.sessionId !== protectedSessionId &&
-            s.sessionId !== activeSessionIdRef.current &&
-            !chosen.has(s.sessionId) &&
-            !evictingSessionIdsRef.current.has(s.sessionId),
-        );
-        if (exitedVictim) {
-          return exitedVictim;
+      void enqueueMembershipCommit(async () => {
+        if (unmountedRef.current) {
+          return;
         }
-        return current.find(
-          (s) =>
-            s.sessionId !== protectedSessionId &&
-            s.sessionId !== activeSessionIdRef.current &&
-            !chosen.has(s.sessionId) &&
-            !evictingSessionIdsRef.current.has(s.sessionId),
-        );
-      };
-      for (let i = 0; i < excessCount; i += 1) {
-        const victim = pickNextVictim();
-        if (!victim) {
-          break;
+        const current = panelSessionsRef.current;
+        if (current.length <= MAX_PANEL_SESSIONS) {
+          return;
         }
-        chosen.add(victim.sessionId);
-        victims.push(victim);
-      }
-      if (victims.length === 0) {
-        return;
-      }
-      void (async () => {
+        const excessCount = current.length - MAX_PANEL_SESSIONS;
+        const victims: PanelSessionEntry[] = [];
+        const chosen = new Set<string>();
+        const pickNextVictim = (): PanelSessionEntry | undefined => {
+          const exitedVictim = current.find(
+            (s) =>
+              !s.alive &&
+              s.sessionId !== protectedSessionId &&
+              s.sessionId !== activeSessionIdRef.current &&
+              !chosen.has(s.sessionId) &&
+              !evictingSessionIdsRef.current.has(s.sessionId) &&
+              !closingSessionIdsRef.current.has(s.sessionId),
+          );
+          if (exitedVictim) {
+            return exitedVictim;
+          }
+          return current.find(
+            (s) =>
+              s.sessionId !== protectedSessionId &&
+              s.sessionId !== activeSessionIdRef.current &&
+              !chosen.has(s.sessionId) &&
+              !evictingSessionIdsRef.current.has(s.sessionId) &&
+              !closingSessionIdsRef.current.has(s.sessionId),
+          );
+        };
+        for (let i = 0; i < excessCount; i += 1) {
+          const victim = pickNextVictim();
+          if (!victim) {
+            break;
+          }
+          chosen.add(victim.sessionId);
+          victims.push(victim);
+        }
+        if (victims.length === 0) {
+          return;
+        }
         let evictedAny = false;
         for (const victim of victims) {
           if (unmountedRef.current) {
             return;
           }
           evictingSessionIdsRef.current.add(victim.sessionId);
+          markSessionClosing(victim.sessionId);
           try {
-            // R5-M3: Await confirmed closeSessionRpc BEFORE deleting the evicted
-            // pill so a transient close failure NEVER silently orphans a live PTY!
-            const closed = await confirmCloseSessionWithDaemon(victim.sessionId);
+            // R5-M3 / R6-M1: Await confirmed closeSessionRpc BEFORE deleting the
+            // evicted pill while blocking switching to it via closingSessionIds!
+            const closed = await confirmCloseSessionWithDaemon(
+              victim.sessionId,
+            );
             if (unmountedRef.current) {
               return;
             }
             if (closed.ok) {
               evictedAny = true;
+              explicitlyClosedSessionIdsRef.current.add(victim.sessionId);
+              void releaseTabOwnership({
+                workspaceId,
+                tabId: tabInstanceId,
+                sessionIds: [victim.sessionId],
+              }).catch(() => undefined);
+              clearEvictedPanelSession(workspaceId, panelId, {
+                sessionId: victim.sessionId,
+              });
               const remaining = panelSessionsRef.current.filter(
                 (s) => s.sessionId !== victim.sessionId,
               );
@@ -2815,19 +3383,27 @@ export function GhosttyTerminalPanel({
             }
           } finally {
             evictingSessionIdsRef.current.delete(victim.sessionId);
+            unmarkSessionClosing(victim.sessionId);
           }
         }
         if (evictedAny && !unmountedRef.current) {
           showInlineNotice(t("panel.sessions.capacityEvicted"), "info");
         }
-      })();
+      });
     },
     [
       computePersistedSessionIds,
       confirmCloseSessionWithDaemon,
+      enqueueMembershipCommit,
+      markSessionClosing,
+      panelId,
+      releaseTabOwnership,
       setTabState,
       showInlineNotice,
       t,
+      tabInstanceId,
+      unmarkSessionClosing,
+      workspaceId,
     ],
   );
 
@@ -2993,12 +3569,16 @@ export function GhosttyTerminalPanel({
       if (uniqueBgIds.length === 0) {
         hydratedBackgroundSessionsRef.current = true;
         pendingSavedSessionIdsRef.current = [];
+        tryClearEvictedProtectionIfReady();
         return;
       }
       const verified = new Map<string, PanelSessionEntry>();
       for (const bgId of uniqueBgIds) {
         if (unmountedRef.current) {
           return;
+        }
+        if (explicitlyClosedSessionIdsRef.current.has(bgId)) {
+          continue;
         }
         try {
           const info = await getSession({ sessionId: bgId });
@@ -3027,60 +3607,78 @@ export function GhosttyTerminalPanel({
       if (unmountedRef.current) {
         return;
       }
-      const latestActiveId = activeSessionIdRef.current ?? activeId;
-      const current = panelSessionsRef.current;
-      const currentById = new Map(current.map((item) => [item.sessionId, item]));
-      const ordered: PanelSessionEntry[] = [];
-      const added = new Set<string>();
-      for (const rawId of savedIds) {
-        const trimmed = typeof rawId === "string" ? rawId.trim() : "";
-        if (!trimmed || added.has(trimmed)) {
-          continue;
+      await enqueueMembershipCommit(async () => {
+        if (unmountedRef.current) {
+          return;
         }
-        const entry = currentById.get(trimmed) ?? verified.get(trimmed);
-        if (entry) {
-          added.add(trimmed);
-          ordered.push(entry);
+        const latestActiveId = activeSessionIdRef.current ?? activeId;
+        const current = panelSessionsRef.current;
+        const currentById = new Map(
+          current.map((item) => [item.sessionId, item]),
+        );
+        const ordered: PanelSessionEntry[] = [];
+        const added = new Set<string>();
+        for (const rawId of savedIds) {
+          const trimmed = typeof rawId === "string" ? rawId.trim() : "";
+          if (
+            !trimmed ||
+            added.has(trimmed) ||
+            explicitlyClosedSessionIdsRef.current.has(trimmed)
+          ) {
+            continue;
+          }
+          const entry = currentById.get(trimmed) ?? verified.get(trimmed);
+          if (entry) {
+            added.add(trimmed);
+            ordered.push(entry);
+          }
         }
-      }
-      for (const item of current) {
-        if (!added.has(item.sessionId)) {
-          added.add(item.sessionId);
-          ordered.push(item);
+        for (const item of current) {
+          if (!added.has(item.sessionId)) {
+            added.add(item.sessionId);
+            ordered.push(item);
+          }
         }
-      }
-      // Guarantee latestActiveId is ALWAYS retained in the authoritative merge!
-      if (latestActiveId && !added.has(latestActiveId)) {
-        const fallbackActive =
-          currentById.get(latestActiveId) ??
-          verified.get(latestActiveId) ?? {
-            sessionId: latestActiveId,
-            title: sessionTitleRef.current,
-            shell: shellLabelRef.current,
-            alive: connectionStatusRef.current !== "exited",
-          };
-        added.add(latestActiveId);
-        ordered.push(fallbackActive);
-      }
+        // Guarantee latestActiveId is ALWAYS retained in the authoritative merge!
+        if (
+          latestActiveId &&
+          !added.has(latestActiveId) &&
+          !explicitlyClosedSessionIdsRef.current.has(latestActiveId)
+        ) {
+          const fallbackActive =
+            currentById.get(latestActiveId) ??
+            verified.get(latestActiveId) ?? {
+              sessionId: latestActiveId,
+              title: sessionTitleRef.current,
+              shell: shellLabelRef.current,
+              alive: connectionStatusRef.current !== "exited",
+            };
+          added.add(latestActiveId);
+          ordered.push(fallbackActive);
+        }
 
-      hydratedBackgroundSessionsRef.current = true;
-      pendingSavedSessionIdsRef.current = [];
-      panelSessionsRef.current = ordered;
-      setPanelSessions(ordered);
-      const nextIds = computePersistedSessionIds(ordered, latestActiveId);
-      setTabState({
-        ...tabStateRef.current,
-        sessionIds: nextIds,
+        hydratedBackgroundSessionsRef.current = true;
+        pendingSavedSessionIdsRef.current = [];
+        panelSessionsRef.current = ordered;
+        setPanelSessions(ordered);
+        const nextIds = computePersistedSessionIds(ordered, latestActiveId);
+        setTabState({
+          ...tabStateRef.current,
+          sessionIds: nextIds,
+        });
+        tryClearEvictedProtectionIfReady();
+        if (ordered.length > MAX_PANEL_SESSIONS) {
+          evictExcessPanelSessionsAsync(latestActiveId);
+        }
       });
-      if (ordered.length > MAX_PANEL_SESSIONS) {
-        evictExcessPanelSessionsAsync(latestActiveId);
-      }
     },
     [
       computePersistedSessionIds,
+      enqueueMembershipCommit,
       evictExcessPanelSessionsAsync,
       getSession,
       setTabState,
+      tryClearEvictedProtectionIfReady,
     ],
   );
 
@@ -3110,10 +3708,16 @@ export function GhosttyTerminalPanel({
         readonly launchLease?: LaunchLeaseDescriptor;
         readonly deferLeaseRelease?: boolean;
         readonly preservePreviousSession?: boolean;
+        readonly preservePillFocus?: boolean;
         readonly onLeaseAckAttempted?: () => void;
+        readonly onLeaseConfirmed?: () => void;
         readonly onMissingOrDead?: (kind: "missing" | "dead") => void;
         readonly onAttachFailure?: (
-          reason: "missing_or_dead" | "rpc_error",
+          reason:
+            | "missing_or_dead"
+            | "rpc_error"
+            | "confirm_rejected"
+            | "confirm_transport_error",
         ) => void;
       },
     ): Promise<AttachSessionResult> => {
@@ -3133,6 +3737,11 @@ export function GhosttyTerminalPanel({
         releaseLeaseOnAbort();
         return "missing";
       }
+      // R6-M1: Refuse switching to a session currently closing or evicting!
+      if (closingSessionIdsRef.current.has(targetSessionId)) {
+        releaseLeaseOnAbort();
+        return "cancelled";
+      }
       cancelActiveProvisionalHandover();
       const attempt =
         opts.outerBootstrapAttempt !== undefined
@@ -3143,7 +3752,11 @@ export function GhosttyTerminalPanel({
 
       try {
         const existing = await getSession({ sessionId: targetSessionId });
-        if (unmountedRef.current || attempt !== bootstrapAttemptRef.current) {
+        if (
+          unmountedRef.current ||
+          attempt !== bootstrapAttemptRef.current ||
+          closingSessionIdsRef.current.has(targetSessionId)
+        ) {
           releaseLeaseOnAbort();
           return "cancelled";
         }
@@ -3160,20 +3773,31 @@ export function GhosttyTerminalPanel({
           return "exited";
         }
 
-        // R4-H2 Phase 1: Confirm lease ownership & extend 30s lease BEFORE
-        // binding local state (WITHOUT deleting the pending launch on server!).
+        // R4-H2 / R6-M4 Phase 1: Confirm lease ownership & extend 30s lease
+        // BEFORE binding local state, distinguishing transport errors (retryable,
+        // retain takeover queue & release claim) from explicit server rejection!
         if (opts.launchLease) {
-          opts.onLeaseAckAttempted?.();
-          const confirmed = await settleLaunchLeaseAsync(
+          const confirmStatus = await settleLaunchLeaseDetailedAsync(
             opts.launchLease,
             "confirm",
             panelId,
           );
-          if (!confirmed) {
-            opts.onAttachFailure?.("missing_or_dead");
+          if (confirmStatus === "transport_error") {
+            opts.onAttachFailure?.("confirm_transport_error");
+            releaseLeaseOnAbort();
             return "retryable_error";
           }
-          if (unmountedRef.current || attempt !== bootstrapAttemptRef.current) {
+          opts.onLeaseAckAttempted?.();
+          if (confirmStatus === "rejected") {
+            opts.onAttachFailure?.("confirm_rejected");
+            return "retryable_error";
+          }
+          opts.onLeaseConfirmed?.();
+          if (
+            unmountedRef.current ||
+            attempt !== bootstrapAttemptRef.current ||
+            closingSessionIdsRef.current.has(targetSessionId)
+          ) {
             // Aborted before binding tabState -> release immediately so another
             // panel or reconnect can claim cleanly.
             settleLaunchLease(opts.launchLease, "release");
@@ -3195,6 +3819,7 @@ export function GhosttyTerminalPanel({
         // Preserve previous live session in ordered `panelSessions` before
         // switching active view so concurrent jobs stay one click away!
         const prevSessionId = activeSessionIdRef.current;
+        const prevSessionGen = activeSessionGenRef.current;
         if (
           opts.preservePreviousSession === true &&
           prevSessionId !== null &&
@@ -3209,13 +3834,11 @@ export function GhosttyTerminalPanel({
           });
         }
 
-        // R5-M2: Only settle a previous bound session's pending final ACK if
-        // its output stream had ALREADY gone live; never prematurely emit
-        // `"attached"` for a session whose output never became live!
-        if (activeOutputHasBeenLiveRef.current) {
-          finalizePendingAckLease();
-        } else {
-          pendingFinalAckLeaseRef.current = null;
+        // R5-M2 / R6-M3: If the previous session's output had already gone live,
+        // ensure its module-level `pendingFinalAckLeases` entry stays flushing
+        // without clobbering other sessions' pending final ACKs!
+        if (activeOutputHasBeenLiveRef.current && prevSessionId) {
+          finalizePendingAckLease(prevSessionId, prevSessionGen);
         }
         activeOutputHasBeenLiveRef.current = false;
 
@@ -3230,11 +3853,10 @@ export function GhosttyTerminalPanel({
             clearLaunchTargetPanel(opts.launchLease.requestId);
           }
         }
+        clearRestoreRetryTimer();
+        restoreRetryCountRef.current = 0;
         clearPanelSlotReservationForPanel(workspaceId, panelId);
-        clearEvictedPanelSession(workspaceId, panelId, {
-          tabInstanceId,
-          sessionId: targetSessionId,
-        });
+        tryClearEvictedProtectionIfReady();
         releasePendingLaunchLease();
         clearInlineNotice();
         setRetryProfileTarget(null);
@@ -3307,16 +3929,24 @@ export function GhosttyTerminalPanel({
           title: resolvedTitle,
           initialized: true,
         });
-        // R4-H2 / R5-M2 Phase 2: Keep pendingFinalAckLeaseRef retained until
-        // outputSub reaches live / first frame arrives AND ack resolves { ok: true }.
+        // R4-H2 / R5-M2 / R6-M3 Phase 2: Retain entry in module-level Map keyed
+        // by claimId until outputSub reaches live AND ack resolves { ok: true }.
         if (opts.launchLease) {
-          pendingFinalAckLeaseRef.current = {
+          pendingFinalAckLeases.set(opts.launchLease.claimId, {
             ...opts.launchLease,
+            workspaceId,
+            panelId,
+            ownerMountId: panelIdRef.current,
             sessionGen: nextGen,
-          };
+            createdAt: Date.now(),
+            live: false,
+            inFlight: false,
+          });
         }
         terminalRef.current?.notifyConnected(existing.shell ?? "shell");
-        terminalRef.current?.focus();
+        if (!opts.preservePillFocus) {
+          terminalRef.current?.focus();
+        }
 
         if (existing.cols !== cols || existing.rows !== rows) {
           desiredSizeRef.current = { sessionId: targetSessionId, cols, rows };
@@ -3336,6 +3966,7 @@ export function GhosttyTerminalPanel({
       cancelActiveProvisionalHandover,
       clearInlineNotice,
       clearLaunchAttachFailure,
+      clearRestoreRetryTimer,
       computePersistedSessionIds,
       finalizePendingAckLease,
       flushDesiredResize,
@@ -3347,35 +3978,50 @@ export function GhosttyTerminalPanel({
       resetResizeSync,
       setTabState,
       settleLaunchLease,
-      settleLaunchLeaseAsync,
+      settleLaunchLeaseDetailedAsync,
       tab,
-      tabInstanceId,
+      tryClearEvictedProtectionIfReady,
       upsertPanelSession,
       workspaceId,
     ],
   );
 
   /**
-   * R5-H4: Discriminated pill switching — removes a session from `panelSessions`
-   * ONLY on definitive `"missing"`. Preserves the pill cleanly on `"cancelled"`
-   * (superseded click), marks exited on `"exited"`, and keeps + warns inline on
-   * `"retryable_error"`!
+   * R5-H4 / R6-M1 / R6-L3: Discriminated pill switching — blocks closing
+   * sessions, preserves keyboard roving focus when `preservePillFocus` is true,
+   * removes a session ONLY on definitive `"missing"`, preserves on `"cancelled"`,
+   * marks exited on `"exited"`, and keeps + warns inline on `"retryable_error"`!
    */
   const handleSwitchPanelSession = useCallback(
-    async (entry: PanelSessionEntry) => {
-      if (unmountedRef.current || isSwitchingSession || endingSession) {
+    async (
+      entry: PanelSessionEntry,
+      opts?: { readonly preservePillFocus?: boolean },
+    ) => {
+      if (
+        unmountedRef.current ||
+        isSwitchingSession ||
+        endingSession ||
+        closingSessionIdsRef.current.has(entry.sessionId)
+      ) {
         return;
       }
       if (entry.sessionId === activeSessionIdRef.current) {
-        terminalRef.current?.focus();
+        if (!opts?.preservePillFocus) {
+          terminalRef.current?.focus();
+        }
         return;
       }
       const outcome = await attachExistingSession(entry.sessionId, {
         mode: "reconstruct",
         titleHint: entry.title,
         preservePreviousSession: true,
+        preservePillFocus: opts?.preservePillFocus,
       });
-      if (unmountedRef.current || outcome === "attached" || outcome === "cancelled") {
+      if (
+        unmountedRef.current ||
+        outcome === "attached" ||
+        outcome === "cancelled"
+      ) {
         return;
       }
       if (outcome === "missing") {
@@ -3417,52 +4063,84 @@ export function GhosttyTerminalPanel({
   );
 
   /**
-   * R5-M3: Awaits confirmed `closeSessionRpc` (with `getSessionRpc` convergence
-   * check) BEFORE removing a background pill from `panelSessions`, keeping the
-   * live pill visible with an inline error on transient failure so no live PTY
-   * is silently orphaned!
+   * R5-M3 / R6-M1 / R6-H1: Serialized background close with `closingSessionIds`
+   * guard, confirmed `closeSessionRpc`, and explicit `releaseTabOwnershipRpc`.
    */
   const handleClosePanelSession = useCallback(
     async (entry: PanelSessionEntry) => {
-      if (unmountedRef.current || isSwitchingSession || endingSession) {
+      if (
+        unmountedRef.current ||
+        isSwitchingSession ||
+        endingSession ||
+        closingSessionIdsRef.current.has(entry.sessionId)
+      ) {
         return;
       }
       if (entry.sessionId === activeSessionIdRef.current) {
         await endSessionHandlerRef.current();
         return;
       }
-      const closed = await confirmCloseSessionWithDaemon(entry.sessionId);
-      if (unmountedRef.current) {
-        return;
-      }
-      if (!closed.ok) {
-        showInlineNotice(
-          t("status.endFailed", {
-            message: closed.error ?? "Failed to close session",
-          }),
-          "error",
-        );
-        return;
-      }
-      const remaining = removePanelSession(entry.sessionId);
-      setTabState({
-        ...tabStateRef.current,
-        sessionIds: computePersistedSessionIds(
-          remaining,
-          activeSessionIdRef.current,
-        ),
+      await enqueueMembershipCommit(async () => {
+        if (
+          unmountedRef.current ||
+          closingSessionIdsRef.current.has(entry.sessionId)
+        ) {
+          return;
+        }
+        markSessionClosing(entry.sessionId);
+        try {
+          const closed = await confirmCloseSessionWithDaemon(entry.sessionId);
+          if (unmountedRef.current) {
+            return;
+          }
+          if (!closed.ok) {
+            showInlineNotice(
+              t("status.endFailed", {
+                message: closed.error ?? "Failed to close session",
+              }),
+              "error",
+            );
+            return;
+          }
+          explicitlyClosedSessionIdsRef.current.add(entry.sessionId);
+          void releaseTabOwnership({
+            workspaceId,
+            tabId: tabInstanceId,
+            sessionIds: [entry.sessionId],
+          }).catch(() => undefined);
+          clearEvictedPanelSession(workspaceId, panelId, {
+            sessionId: entry.sessionId,
+          });
+          const remaining = removePanelSession(entry.sessionId);
+          setTabState({
+            ...tabStateRef.current,
+            sessionIds: computePersistedSessionIds(
+              remaining,
+              activeSessionIdRef.current,
+            ),
+          });
+          terminalRef.current?.focus();
+        } finally {
+          unmarkSessionClosing(entry.sessionId);
+        }
       });
-      terminalRef.current?.focus();
     },
     [
       computePersistedSessionIds,
       confirmCloseSessionWithDaemon,
       endingSession,
+      enqueueMembershipCommit,
       isSwitchingSession,
+      markSessionClosing,
+      panelId,
+      releaseTabOwnership,
       removePanelSession,
       setTabState,
       showInlineNotice,
       t,
+      tabInstanceId,
+      unmarkSessionClosing,
+      workspaceId,
     ],
   );
 
@@ -3501,30 +4179,40 @@ export function GhosttyTerminalPanel({
   }, [webSupported]);
 
   /**
-   * R3-H2 + R3-M1 + R5-H2: Track live sessions whose React panel was unmounted
-   * (e.g. Paseo LRU retention cap: 3 eviction) keyed by `(workspaceId, panelId,
-   * tabInstanceId)` so sibling `"terminal"` tabs never overwrite or clear each
-   * other's protected sessions!
+   * R3-H2 + R3-M1 + R5-H2 + R6-H1: Track live sessions whose React panel was
+   * unmounted (e.g. Paseo LRU retention cap: 3 eviction) keyed by durable
+   * `(workspaceId, panelId, tabInstanceId)` AND renew durable daemon-side tab
+   * ownership leases on unmount! Never prematurely clear evicted protection on
+   * mount before background hydration completes & watches are live.
    */
   useEffect(() => {
-    clearEvictedPanelSession(workspaceId, panelId, { tabInstanceId });
     return () => {
       clearPanelSlotReservationForPanel(workspaceId, panelId);
       const liveIds: string[] = [];
       const seen = new Set<string>();
+      const pushLiveId = (raw: string | null | undefined) => {
+        const trimmed = typeof raw === "string" ? raw.trim() : "";
+        if (trimmed && !seen.has(trimmed)) {
+          seen.add(trimmed);
+          liveIds.push(trimmed);
+        }
+      };
       const activeLiveId = activeSessionIdRef.current;
       if (
         activeLiveId !== null &&
         connectionStatusRef.current !== "ended" &&
         connectionStatusRef.current !== "exited"
       ) {
-        seen.add(activeLiveId);
-        liveIds.push(activeLiveId);
+        pushLiveId(activeLiveId);
       }
       for (const entry of panelSessionsRef.current) {
-        if (entry.alive && entry.sessionId && !seen.has(entry.sessionId)) {
-          seen.add(entry.sessionId);
-          liveIds.push(entry.sessionId);
+        if (entry.alive) {
+          pushLiveId(entry.sessionId);
+        }
+      }
+      if (!hydratedBackgroundSessionsRef.current) {
+        for (const savedId of pendingSavedSessionIdsRef.current) {
+          pushLiveId(savedId);
         }
       }
       if (liveIds.length > 0) {
@@ -3532,9 +4220,14 @@ export function GhosttyTerminalPanel({
           sessionIds: liveIds,
           tabInstanceId,
         });
+        void renewTabOwnership({
+          workspaceId,
+          tabId: tabInstanceId,
+          sessionIds: liveIds.slice(0, 16),
+        }).catch(() => undefined);
       }
     };
-  }, [panelId, tabInstanceId, workspaceId]);
+  }, [panelId, renewTabOwnership, tabInstanceId, workspaceId]);
 
   useEffect(() => {
     unmountedRef.current = false;
@@ -3542,13 +4235,13 @@ export function GhosttyTerminalPanel({
       unmountedRef.current = true;
       bootstrapAttemptRef.current += 1;
       fontLoadGenerationRef.current += 1;
-      // R5-M2: NEVER prematurely emit `"attached"` on unmount/involuntary
-      // eviction before output is live! Only release an unbound claim lease.
-      pendingFinalAckLeaseRef.current = null;
-      pendingFinalAckInFlightRef.current = null;
+      // R5-M2 / R6-M3: NEVER prematurely emit `"attached"` on unmount/eviction
+      // AND NEVER drop already-live module-level `pendingFinalAckLeases` entries
+      // (a remounted panel will finish flushing them!). Only release an unbound claim.
       releasePendingLaunchLeaseRef.current();
       clearResizeRetryTimer();
       clearLaunchRetryTimer();
+      clearRestoreRetryTimer();
       if (inlineNoticeTimerRef.current !== null) {
         clearTimeout(inlineNoticeTimerRef.current);
         inlineNoticeTimerRef.current = null;
@@ -3567,7 +4260,12 @@ export function GhosttyTerminalPanel({
         );
       }
     };
-  }, [clearLaunchRetryTimer, clearResizeRetryTimer, closeSession]);
+  }, [
+    clearLaunchRetryTimer,
+    clearResizeRetryTimer,
+    clearRestoreRetryTimer,
+    closeSession,
+  ]);
 
   useEffect(() => {
     if (settingsState.status === "loading" || !webSupported) {
@@ -3600,247 +4298,402 @@ export function GhosttyTerminalPanel({
   }
 
   /**
-   * R5-M11: Publishes `"loaded"` / `"fallback"` / `"error"` to Font Diagnostics
-   * ONLY AFTER `restty.setFonts(...)` / `lifecycle.init()` actually succeeds or
-   * fails — preserving cached `"Web Crypto unavailable"` integrity warnings!
+   * R6-H6: Releases resident shared font buffer references when a terminal
+   * canvas unmounts or replaces its applied fonts so global memory accounting
+   * stays exact through pane disposal.
    */
-  const handleFontsApplied = useCallback(
-    (report: AppliedFontsReport) => {
-      if (unmountedRef.current) {
-        return;
+  const handleFontsDisposed = useCallback(
+    (disposedFonts: readonly LocalFontBuffer[]) => {
+      for (const font of disposedFonts) {
+        if (font?.data) {
+          boundedFontCache.releaseBuffer(font.data);
+        }
       }
-      const meta = pendingFontApplyMetaRef.current;
-      if (!meta || meta.fontReloadKey !== report.fontReloadKey) {
-        return;
-      }
-      const finalStatuses: ClientFontRendererStatusRecord[] = report.ok
-        ? [...meta.fetchedStatuses]
-        : meta.fetchedStatuses.map((rec) =>
-            rec.status === "error"
-              ? rec
-              : {
-                  ...rec,
-                  status: "error" as const,
-                  reason: report.error ?? "Renderer failed to apply fonts",
-                },
-          );
-      if (finalStatuses.length > 0) {
-        recordClientFontRendererStatuses(meta.hostId, finalStatuses);
-      }
-      publishFontDiagnostics(meta.hostId, meta.baseDiagnostics, meta.descriptors);
     },
     [],
   );
 
   /**
-   * R5-M5 + R4-M13 / R4-M16 / R4-L4 + R5-M10 / R5-M11:
-   * - Advances `fontLoadGenerationRef` immediately on font selection change.
-   * - Enforces global module-level font memory budget across all mounted panes.
-   * - Preserves cached integrity status (`verified`, `fallbackReason`) on cache hits.
-   * - Defers `"loaded"` publication until `restty.setFonts(...)` actually succeeds!
+   * R5-M11 / R6-M13: Publishes `"loaded"` / `"fallback"` / `"error"` to Font
+   * Diagnostics ONLY AFTER `restty.setFonts(...)` / GPU `lifecycle.init()`
+   * actually succeeds or fails, reconciling strictly per-font against
+   * `report.accepted` and `report.rejected` so invalid-magic omitted fonts are
+   * ALWAYS marked `"error"`, never `"loaded"`!
    */
-  const loadHostFonts = useCallback(async (): Promise<LocalFontBuffer[]> => {
+  const handleFontsApplied = useCallback((report: AppliedFontsReport) => {
     if (unmountedRef.current) {
-      return [];
+      return;
     }
-    const generation = ++fontLoadGenerationRef.current;
+    const meta = pendingFontApplyMetaRef.current;
+    if (!meta || meta.fontReloadKey !== report.fontReloadKey) {
+      return;
+    }
+    const rejectedByKey = new Map<string, string>();
+    const rejectedByName = new Map<string, string>();
+    if (Array.isArray(report.rejected)) {
+      for (const ref of report.rejected) {
+        if (ref.id && ref.revision) {
+          rejectedByKey.set(`${ref.id}\0${ref.revision}`, ref.reason);
+        } else if (ref.name) {
+          rejectedByName.set(ref.name, ref.reason);
+        }
+      }
+    }
+    const hasAcceptedList = Array.isArray(report.accepted);
+    const acceptedKeys = new Set<string>();
+    const acceptedNames = new Set<string>();
+    if (hasAcceptedList && report.accepted) {
+      for (const ref of report.accepted) {
+        if (ref.id && ref.revision) {
+          acceptedKeys.add(`${ref.id}\0${ref.revision}`);
+        } else if (ref.name) {
+          acceptedNames.add(ref.name);
+        }
+      }
+    }
+
+    const finalStatuses: ClientFontRendererStatusRecord[] =
+      meta.fetchedStatuses.map((rec) => {
+        if (rec.status === "error") {
+          return rec;
+        }
+        const compositeKey = `${rec.id}\0${rec.revision}`;
+        const rejectedReason =
+          rejectedByKey.get(compositeKey) ??
+          rejectedByName.get(rec.familyName);
+        if (rejectedReason !== undefined) {
+          return {
+            ...rec,
+            status: "error" as const,
+            reason: rejectedReason,
+          };
+        }
+        if (!report.ok) {
+          return {
+            ...rec,
+            status: "error" as const,
+            reason: report.error ?? "Renderer failed to apply fonts",
+          };
+        }
+        if (
+          hasAcceptedList &&
+          !acceptedKeys.has(compositeKey) &&
+          !acceptedNames.has(rec.familyName)
+        ) {
+          return {
+            ...rec,
+            status: "error" as const,
+            reason: "Font was rejected or omitted by renderer",
+          };
+        }
+        return rec;
+      });
+    if (finalStatuses.length > 0) {
+      recordClientFontRendererStatuses(meta.hostId, finalStatuses);
+    }
+    publishFontDiagnostics(meta.hostId, meta.baseDiagnostics, meta.descriptors);
+  }, []);
+
+  /**
+   * R5-M5 + R4-M13 / R4-M16 / R4-L4 + R5-M10 / R5-M11 + R6-H6 / R6-M9 / R6-M12:
+   * - Advances `fontLoadGenerationRef` ONLY on fontReloadKey change or unmount
+   *   and coalesces concurrent identical loads across active + staging canvases.
+   * - Returns discriminated `LoadFontsResult` (`{ status: "cancelled" }` vs
+   *   `{ status: "loaded", buffers }`) so superseded loads NEVER clear fonts!
+   * - Eliminates `.slice()` copies (ONE immutable shared `Uint8Array` backing
+   *   buffer with per-caller `acquireBuffer` / `onFontsDisposed` ref-counting).
+   * - Passes `releaseTransfer` so aborted chunked downloads release server tokens.
+   */
+  const loadHostFonts = useCallback(async (): Promise<LoadFontsResult> => {
+    if (unmountedRef.current) {
+      return { status: "cancelled" };
+    }
+    const generation = fontLoadGenerationRef.current;
     const capturedReloadKey = fontReloadKey;
+    const coalescedKey = `${generation}\0${capturedReloadKey}`;
     const isSuperseded = () =>
       unmountedRef.current ||
       fontLoadGenerationRef.current !== generation ||
       latestFontReloadKeyRef.current !== capturedReloadKey;
 
-    const preferredFamily = effectiveSettings.fontFamily.trim();
-    const preferredCjkFamily = effectiveSettings.cjkFontFamily.trim();
-
-    const listed = await listFonts({
-      preferredFamily: preferredFamily || undefined,
-      preferredCjkFamily: preferredCjkFamily || undefined,
-    }).catch(() => null);
-
-    if (!listed || isSuperseded()) {
-      return [];
-    }
-
-    const baseDiagnostics: FontDiagnosticEntry[] = Array.isArray(
-      listed.diagnostics,
-    )
-      ? listed.diagnostics.map((entry) => ({ ...entry }))
-      : [];
-    const fetchedStatuses: ClientFontRendererStatusRecord[] = [];
-    const errorStatuses: ClientFontRendererStatusRecord[] = [];
-
-    if (listed.fonts.length === 0) {
-      pendingFontApplyMetaRef.current = {
-        fontReloadKey: capturedReloadKey,
-        hostId: host.id,
-        baseDiagnostics,
-        descriptors: listed.fonts,
-        fetchedStatuses: [],
-      };
-      publishFontDiagnostics(host.id, baseDiagnostics, listed.fonts);
-      return [];
-    }
-
-    const buffers = await mapWithConcurrencyLimit(
-      listed.fonts,
-      MAX_CONCURRENT_FONT_FETCHES,
-      async (descriptor): Promise<LocalFontBuffer | null> => {
-        if (isSuperseded()) {
-          return null;
-        }
-        const cacheKey = `${host.id}\0${descriptor.id}\0${descriptor.revision}`;
-        const cached = boundedFontCache.get(cacheKey);
-        if (cached) {
-          // R5-M11: Preserve cached integrity status (e.g. "Web Crypto unavailable")
-          fetchedStatuses.push({
-            id: descriptor.id,
-            revision: descriptor.revision,
-            familyName: descriptor.name,
-            faceName: descriptor.faceName,
-            faceIndex: descriptor.faceIndex,
-            kind: descriptor.kind,
-            status:
-              !cached.verified && cached.fallbackReason !== null
-                ? "fallback"
-                : "loaded",
-            reason: cached.fallbackReason,
-          });
-          return {
-            data: cached.data.slice(),
-            name: descriptor.name,
-            id: descriptor.id,
-            revision: descriptor.revision,
-            kind: descriptor.kind,
-            weight: descriptor.weight,
-            metrics: descriptor.metrics,
-          };
-        }
-
-        // Reserve actual delivered face bytes (NEVER the whole multi-face TTC
-        // archive `fileSizeBytes` like 74.30 MiB PingFang.ttc when extracted
-        // single-face `descriptor.bytes` like 12.61 MiB is known!).
-        const estimatedBytes = Math.max(
-          0,
-          Math.floor(
-            descriptor.bytes > 0
-              ? descriptor.bytes
-              : (descriptor.fileSizeBytes ?? 0),
-          ),
-        );
-        const reservedBytes = boundedFontCache.reserveInFlightBytes(
-          estimatedBytes,
-        );
-        if (reservedBytes < 0) {
-          const reason = "Global font memory budget exceeded";
-          const errRec: ClientFontRendererStatusRecord = {
-            id: descriptor.id,
-            revision: descriptor.revision,
-            familyName: descriptor.name,
-            faceName: descriptor.faceName,
-            faceIndex: descriptor.faceIndex,
-            kind: descriptor.kind,
-            status: "error",
-            reason,
-          };
-          errorStatuses.push(errRec);
-          fetchedStatuses.push(errRec);
-          return null;
-        }
-
-        let cryptoWarningReason: string | null = null;
-        let inFlightReleased = false;
-        const releaseReservation = () => {
-          if (!inFlightReleased) {
-            inFlightReleased = true;
-            boundedFontCache.releaseInFlightBytes(reservedBytes);
+    let entry = inFlightFontLoadsRef.current.get(coalescedKey);
+    if (!entry) {
+      const preferredFamily = effectiveSettings.fontFamily.trim();
+      const preferredCjkFamily = effectiveSettings.cjkFontFamily.trim();
+      const promise = (async () => {
+        const workerTempRefs: Uint8Array[] = [];
+        const releaseAllWorkerTempRefs = () => {
+          while (workerTempRefs.length > 0) {
+            const buf = workerTempRefs.pop();
+            if (buf) {
+              boundedFontCache.releaseBuffer(buf);
+            }
           }
         };
-        try {
-          const bytes = await loadFontBytesChunked(
-            descriptor,
-            readFontFile,
-            readFontChunk,
-            isSuperseded,
-            computeSha256Hex,
-            {
-              statFont: statFontTransfer,
-              onCryptoUnavailable: (reason) => {
-                cryptoWarningReason = reason;
-              },
-            },
-          );
-          if (isSuperseded() || bytes.byteLength === 0) {
-            return null;
-          }
-          // Release in-flight reservation BEFORE caching so a large 256 MiB font
-          // is never double-counted against the 320 MiB combined budget!
-          releaseReservation();
-          boundedFontCache.set(cacheKey, bytes, descriptor.name, {
-            verified: cryptoWarningReason === null,
-            fallbackReason: cryptoWarningReason,
-          });
-          fetchedStatuses.push({
-            id: descriptor.id,
-            revision: descriptor.revision,
-            familyName: descriptor.name,
-            faceName: descriptor.faceName,
-            faceIndex: descriptor.faceIndex,
-            kind: descriptor.kind,
-            status: cryptoWarningReason !== null ? "fallback" : "loaded",
-            reason: cryptoWarningReason,
-          });
-          return {
-            data: bytes.slice(),
-            name: descriptor.name,
-            id: descriptor.id,
-            revision: descriptor.revision,
-            kind: descriptor.kind,
-            weight: descriptor.weight,
-            metrics: descriptor.metrics,
-          };
-        } catch (err) {
-          if (isSuperseded()) {
-            return null;
-          }
-          const reason = err instanceof Error ? err.message : String(err);
-          const errRec: ClientFontRendererStatusRecord = {
-            id: descriptor.id,
-            revision: descriptor.revision,
-            familyName: descriptor.name,
-            faceName: descriptor.faceName,
-            faceIndex: descriptor.faceIndex,
-            kind: descriptor.kind,
-            status: "error",
-            reason,
-          };
-          errorStatuses.push(errRec);
-          fetchedStatuses.push(errRec);
-          return null;
-        } finally {
-          releaseReservation();
+
+        const listed = await listFonts({
+          preferredFamily: preferredFamily || undefined,
+          preferredCjkFamily: preferredCjkFamily || undefined,
+        }).catch(() => null);
+
+        if (isSuperseded()) {
+          return { cancelled: true, items: [], workerTempRefs: [] };
         }
-      },
-    );
+        if (!listed) {
+          return { cancelled: false, items: [], workerTempRefs: [] };
+        }
 
-    if (isSuperseded()) {
-      return [];
+        const baseDiagnostics: FontDiagnosticEntry[] = Array.isArray(
+          listed.diagnostics,
+        )
+          ? listed.diagnostics.map((item) => ({ ...item }))
+          : [];
+        const fetchedStatuses: ClientFontRendererStatusRecord[] = [];
+        const errorStatuses: ClientFontRendererStatusRecord[] = [];
+
+        if (listed.fonts.length === 0) {
+          pendingFontApplyMetaRef.current = {
+            fontReloadKey: capturedReloadKey,
+            hostId: host.id,
+            baseDiagnostics,
+            descriptors: listed.fonts,
+            fetchedStatuses: [],
+          };
+          publishFontDiagnostics(host.id, baseDiagnostics, listed.fonts);
+          return { cancelled: false, items: [], workerTempRefs: [] };
+        }
+
+        const items = await mapWithConcurrencyLimit(
+          listed.fonts,
+          MAX_CONCURRENT_FONT_FETCHES,
+          async (
+            descriptor,
+          ): Promise<{
+            readonly buffer: LocalFontBuffer;
+            readonly cacheKey: string;
+          } | null> => {
+            if (isSuperseded()) {
+              return null;
+            }
+            const cacheKey = `${host.id}\0${descriptor.id}\0${descriptor.revision}`;
+            const cached = boundedFontCache.get(cacheKey);
+            if (cached) {
+              boundedFontCache.acquireBuffer(cached.data, cacheKey);
+              workerTempRefs.push(cached.data);
+              // R5-M11: Preserve cached integrity status (e.g. "Web Crypto unavailable")
+              fetchedStatuses.push({
+                id: descriptor.id,
+                revision: descriptor.revision,
+                familyName: descriptor.name,
+                faceName: descriptor.faceName,
+                faceIndex: descriptor.faceIndex,
+                kind: descriptor.kind,
+                status:
+                  !cached.verified && cached.fallbackReason !== null
+                    ? "fallback"
+                    : "loaded",
+                reason: cached.fallbackReason,
+              });
+              return {
+                cacheKey,
+                buffer: {
+                  // R6-H6: Share immutable cached backing buffer (ZERO .slice() copy!)
+                  data: cached.data,
+                  name: descriptor.name,
+                  id: descriptor.id,
+                  revision: descriptor.revision,
+                  kind: descriptor.kind,
+                  weight: descriptor.weight,
+                  metrics: descriptor.metrics,
+                },
+              };
+            }
+
+            // Reserve actual delivered face bytes (NEVER the whole multi-face TTC
+            // archive `fileSizeBytes` when extracted single-face `descriptor.bytes` is known!).
+            const estimatedBytes = Math.max(
+              0,
+              Math.floor(
+                descriptor.bytes > 0
+                  ? descriptor.bytes
+                  : (descriptor.fileSizeBytes ?? 0),
+              ),
+            );
+            const reservedBytes = boundedFontCache.reserveInFlightBytes(
+              estimatedBytes,
+            );
+            if (reservedBytes < 0) {
+              const reason = "Global font memory budget exceeded";
+              const errRec: ClientFontRendererStatusRecord = {
+                id: descriptor.id,
+                revision: descriptor.revision,
+                familyName: descriptor.name,
+                faceName: descriptor.faceName,
+                faceIndex: descriptor.faceIndex,
+                kind: descriptor.kind,
+                status: "error",
+                reason,
+              };
+              errorStatuses.push(errRec);
+              fetchedStatuses.push(errRec);
+              return null;
+            }
+
+            let cryptoWarningReason: string | null = null;
+            let inFlightReleased = false;
+            const releaseReservation = () => {
+              if (!inFlightReleased) {
+                inFlightReleased = true;
+                boundedFontCache.releaseInFlightBytes(reservedBytes);
+              }
+            };
+            try {
+              const bytes = await loadFontBytesChunked(
+                descriptor,
+                readFontFile,
+                readFontChunk,
+                isSuperseded,
+                computeSha256Hex,
+                {
+                  statFont: statFontTransfer,
+                  releaseTransfer: releaseFontTransfer,
+                  onCryptoUnavailable: (reason) => {
+                    cryptoWarningReason = reason;
+                  },
+                },
+              );
+              if (isSuperseded() || bytes.byteLength === 0) {
+                return null;
+              }
+              // Release in-flight reservation BEFORE caching so a large font
+              // is never double-counted against the 320 MiB combined budget!
+              releaseReservation();
+              const sharedBytes = boundedFontCache.set(
+                cacheKey,
+                bytes,
+                descriptor.name,
+                {
+                  verified: cryptoWarningReason === null,
+                  fallbackReason: cryptoWarningReason,
+                },
+              );
+              boundedFontCache.acquireBuffer(sharedBytes, cacheKey);
+              workerTempRefs.push(sharedBytes);
+              fetchedStatuses.push({
+                id: descriptor.id,
+                revision: descriptor.revision,
+                familyName: descriptor.name,
+                faceName: descriptor.faceName,
+                faceIndex: descriptor.faceIndex,
+                kind: descriptor.kind,
+                status: cryptoWarningReason !== null ? "fallback" : "loaded",
+                reason: cryptoWarningReason,
+              });
+              return {
+                cacheKey,
+                buffer: {
+                  // R6-H6: Share immutable cached backing buffer (ZERO .slice() copy!)
+                  data: sharedBytes,
+                  name: descriptor.name,
+                  id: descriptor.id,
+                  revision: descriptor.revision,
+                  kind: descriptor.kind,
+                  weight: descriptor.weight,
+                  metrics: descriptor.metrics,
+                },
+              };
+            } catch (err) {
+              if (isSuperseded()) {
+                return null;
+              }
+              const reason = err instanceof Error ? err.message : String(err);
+              const errRec: ClientFontRendererStatusRecord = {
+                id: descriptor.id,
+                revision: descriptor.revision,
+                familyName: descriptor.name,
+                faceName: descriptor.faceName,
+                faceIndex: descriptor.faceIndex,
+                kind: descriptor.kind,
+                status: "error",
+                reason,
+              };
+              errorStatuses.push(errRec);
+              fetchedStatuses.push(errRec);
+              return null;
+            } finally {
+              releaseReservation();
+            }
+          },
+        );
+
+        if (isSuperseded()) {
+          releaseAllWorkerTempRefs();
+          return { cancelled: true, items: [], workerTempRefs: [] };
+        }
+
+        pendingFontApplyMetaRef.current = {
+          fontReloadKey: capturedReloadKey,
+          hostId: host.id,
+          baseDiagnostics,
+          descriptors: listed.fonts,
+          fetchedStatuses,
+        };
+        // Immediately record transfer/hash errors, while deferring `"loaded"` until
+        // `handleFontsApplied` confirms `restty.setFonts(...)` actually succeeded!
+        if (errorStatuses.length > 0) {
+          recordClientFontRendererStatuses(host.id, errorStatuses);
+          publishFontDiagnostics(host.id, baseDiagnostics, listed.fonts);
+        }
+        return { cancelled: false, items, workerTempRefs };
+      })();
+
+      const createdEntry = { promise, waiters: 0 };
+      entry = createdEntry;
+      inFlightFontLoadsRef.current.set(coalescedKey, createdEntry);
+      void promise.finally(() => {
+        if (inFlightFontLoadsRef.current.get(coalescedKey) === createdEntry) {
+          inFlightFontLoadsRef.current.delete(coalescedKey);
+        }
+      });
     }
 
-    pendingFontApplyMetaRef.current = {
-      fontReloadKey: capturedReloadKey,
-      hostId: host.id,
-      baseDiagnostics,
-      descriptors: listed.fonts,
-      fetchedStatuses,
+    entry.waiters += 1;
+    let outcome: {
+      readonly cancelled: boolean;
+      readonly items: readonly {
+        readonly buffer: LocalFontBuffer;
+        readonly cacheKey: string;
+      }[];
+      readonly workerTempRefs: readonly Uint8Array[];
     };
-    // Immediately record transfer/hash errors, while deferring `"loaded"` until
-    // `handleFontsApplied` confirms `restty.setFonts(...)` actually succeeded!
-    if (errorStatuses.length > 0) {
-      recordClientFontRendererStatuses(host.id, errorStatuses);
-      publishFontDiagnostics(host.id, baseDiagnostics, listed.fonts);
+    try {
+      outcome = await entry.promise;
+    } finally {
+      entry.waiters = Math.max(0, entry.waiters - 1);
     }
-    return buffers;
+
+    const releaseTempIfLastWaiter = () => {
+      if (entry && entry.waiters === 0) {
+        for (const buf of outcome.workerTempRefs) {
+          boundedFontCache.releaseBuffer(buf);
+        }
+      }
+    };
+
+    if (outcome.cancelled || isSuperseded()) {
+      releaseTempIfLastWaiter();
+      return { status: "cancelled" };
+    }
+
+    // Acquire one resident reference per live canvas caller BEFORE releasing
+    // the shared worker's temporary references.
+    const buffers: LocalFontBuffer[] = [];
+    for (const item of outcome.items) {
+      boundedFontCache.acquireBuffer(item.buffer.data, item.cacheKey);
+      buffers.push(item.buffer);
+    }
+    releaseTempIfLastWaiter();
+    return { status: "loaded", buffers };
   }, [
     effectiveSettings.cjkFontFamily,
     effectiveSettings.fontFamily,
@@ -3849,6 +4702,7 @@ export function GhosttyTerminalPanel({
     listFonts,
     readFontChunk,
     readFontFile,
+    releaseFontTransfer,
     statFontTransfer,
   ]);
 
@@ -4107,7 +4961,7 @@ export function GhosttyTerminalPanel({
         freshTabCleanedRef.current = true;
         const protectedIds = getProtectedSessionIdsForWorkspace(
           workspaceId,
-          `panel-${panelIdRef.current}`,
+          tabInstanceId,
         );
         const mergedExclude = [
           ...new Set([
@@ -4246,17 +5100,20 @@ export function GhosttyTerminalPanel({
             launchLease: clientLease,
             preservePreviousSession: allowReplaceBusy,
             onAttachFailure: (reason) => {
+              const isTransient =
+                reason === "rpc_error" || reason === "confirm_transport_error";
               const failureState = recordLaunchAttachFailure(
                 "client",
                 clientLease.requestId,
                 clientLease.sessionId,
-                reason === "rpc_error",
+                isTransient,
               );
-              if (reason === "rpc_error") {
+              if (isTransient) {
                 recordTransientRetry(failureState);
               }
               if (
                 reason === "missing_or_dead" ||
+                reason === "confirm_rejected" ||
                 failureState.attempts >= MAX_LAUNCH_ATTACH_ATTEMPTS
               ) {
                 removePendingTakeover(clientLease.requestId);
@@ -4455,17 +5312,21 @@ export function GhosttyTerminalPanel({
                 leaseAckState.attempted = true;
               },
               onAttachFailure: (reason) => {
+                const isTransient =
+                  reason === "rpc_error" ||
+                  reason === "confirm_transport_error";
                 const failureState = recordLaunchAttachFailure(
                   "server",
                   serverLease.requestId,
                   serverLease.sessionId,
-                  reason === "rpc_error",
+                  isTransient,
                 );
-                if (reason === "rpc_error") {
+                if (isTransient) {
                   recordTransientRetry(failureState);
                 }
                 if (
                   reason === "missing_or_dead" ||
+                  reason === "confirm_rejected" ||
                   failureState.attempts >= MAX_LAUNCH_ATTACH_ATTEMPTS
                 ) {
                   removePendingTakeover(serverLease.requestId);
@@ -4529,6 +5390,7 @@ export function GhosttyTerminalPanel({
       removePendingTakeover,
       scheduleLaunchRetryTimer,
       settleLaunchLease,
+      tabInstanceId,
       waitCancellable,
       workspaceId,
     ],
@@ -4607,7 +5469,7 @@ export function GhosttyTerminalPanel({
   const applyPendingLaunchError = useCallback(
     (err: GhosttyPendingLaunchError) => {
       clearPanelSlotReservationForPanel(workspaceId, panelId);
-      clearEvictedPanelSession(workspaceId, panelId, { tabInstanceId });
+      tryClearEvictedProtectionIfReady();
       activeSessionIdRef.current = null;
       resetResizeSync(null);
       resetActiveStartupDelivery(null, 0);
@@ -4631,7 +5493,14 @@ export function GhosttyTerminalPanel({
       );
       terminalRef.current?.notifyError(formattedMessage);
     },
-    [panelId, resetActiveStartupDelivery, resetResizeSync, t, workspaceId],
+    [
+      panelId,
+      resetActiveStartupDelivery,
+      resetResizeSync,
+      t,
+      tryClearEvictedProtectionIfReady,
+      workspaceId,
+    ],
   );
 
   const bootstrapSession = useCallback(
@@ -4726,6 +5595,8 @@ export function GhosttyTerminalPanel({
             restoreCandidates.push(candidateId);
           }
         }
+        let sawRestoreTransportError = false;
+        let lastRestoreErrorMessage: string | null = null;
         for (const savedSessionId of restoreCandidates) {
           try {
             const existing = await getSession({ sessionId: savedSessionId });
@@ -4733,6 +5604,8 @@ export function GhosttyTerminalPanel({
               return;
             }
             if (existing.exists && existing.alive) {
+              clearRestoreRetryTimer();
+              restoreRetryCountRef.current = 0;
               const needsInitialAttach =
                 existing.initialAttachCompleted === false;
               const restoreMode: StreamSubscribeMode = needsInitialAttach
@@ -4757,14 +5630,8 @@ export function GhosttyTerminalPanel({
               );
 
               clearPanelSlotReservationForPanel(workspaceId, panelId);
-              clearEvictedPanelSession(workspaceId, panelId, {
-                tabInstanceId,
-                sessionIds:
-                  persistedSavedIds.length > 0
-                    ? persistedSavedIds
-                    : [savedSessionId],
-              });
               releasePendingLaunchLease();
+              clearInlineNotice();
               activeSessionIdRef.current = savedSessionId;
               activeSessionGenRef.current = nextGen;
               appliedOffsetRef.current = startOffset;
@@ -4803,7 +5670,8 @@ export function GhosttyTerminalPanel({
               tab.setModified(false);
               if (
                 !tabStateRef.current.initialized ||
-                tabStateRef.current.sessionId !== savedSessionId
+                tabStateRef.current.sessionId !== savedSessionId ||
+                !tabStateRef.current.tabId
               ) {
                 setTabState({
                   ...tabStateRef.current,
@@ -4824,6 +5692,7 @@ export function GhosttyTerminalPanel({
               } else {
                 hydratedBackgroundSessionsRef.current = true;
                 pendingSavedSessionIdsRef.current = [];
+                tryClearEvictedProtectionIfReady();
               }
               terminalRef.current?.notifyConnected(existing.shell ?? "shell");
 
@@ -4837,14 +5706,64 @@ export function GhosttyTerminalPanel({
               }
               return;
             }
-          } catch {
-            // Existing session lookup failed; try next candidate or fall through.
+          } catch (err) {
+            if (attempt !== bootstrapAttemptRef.current) {
+              return;
+            }
+            sawRestoreTransportError = true;
+            lastRestoreErrorMessage =
+              err instanceof Error ? err.message : String(err);
           }
         }
 
-        // All persisted saved sessions were dead/absent — hydration is complete.
+        // R6-H2: If persisted saved sessions existed and restore encountered a
+        // transport/RPC error (NOT authoritative daemon exists===false / alive===false
+        // for all candidates), preserve saved IDs, DO NOT spawn a fresh shell,
+        // surface reconnect state, and schedule bounded automatic restore retry!
+        if (restoreCandidates.length > 0 && sawRestoreTransportError) {
+          if (!tabStateRef.current.tabId) {
+            setTabState({
+              ...tabStateRef.current,
+              tabId: tabInstanceId,
+            });
+          }
+          const retryMsg =
+            lastRestoreErrorMessage ??
+            "Temporary connection error while restoring session — retrying…";
+          connectionStatusRef.current = "connecting";
+          setConnectionStatus("connecting");
+          setStatusMessage(retryMsg);
+          showInlineNotice(retryMsg, "warning");
+          if (!unmountedRef.current) {
+            clearRestoreRetryTimer();
+            const delayMs =
+              RESTORE_RETRY_BACKOFF_MS[
+                Math.min(
+                  restoreRetryCountRef.current,
+                  RESTORE_RETRY_BACKOFF_MS.length - 1,
+                )
+              ];
+            restoreRetryCountRef.current += 1;
+            restoreRetryTimerRef.current = setTimeout(() => {
+              restoreRetryTimerRef.current = null;
+              if (
+                !unmountedRef.current &&
+                activeSessionIdRef.current === null &&
+                !bootstrapInFlightRef.current
+              ) {
+                void bootstrapSessionRef.current(gridSizeRef.current);
+              }
+            }, delayMs);
+          }
+          return;
+        }
+
+        // All persisted saved sessions were authoritatively dead/absent — hydration complete.
+        clearRestoreRetryTimer();
+        restoreRetryCountRef.current = 0;
         hydratedBackgroundSessionsRef.current = true;
         pendingSavedSessionIdsRef.current = [];
+        tryClearEvictedProtectionIfReady();
 
         // R3-H1 / R5-H2: Only trigger panel-scoped detached-session cleanup when
         // THIS panel was opened via a plugin reveal marker (`markRevealOpen`) on
@@ -4894,10 +5813,7 @@ export function GhosttyTerminalPanel({
         }
 
         clearPanelSlotReservationForPanel(workspaceId, panelId);
-        clearEvictedPanelSession(workspaceId, panelId, {
-          tabInstanceId,
-          sessionId: created.sessionId,
-        });
+        tryClearEvictedProtectionIfReady();
         const nextGen = ++nextSessionGenRef.current;
         activeSessionIdRef.current = created.sessionId;
         activeSessionGenRef.current = nextGen;
@@ -4992,6 +5908,8 @@ export function GhosttyTerminalPanel({
       applyPendingLaunchError,
       bumpStatusSubNonce,
       bumpSubNonce,
+      clearInlineNotice,
+      clearRestoreRetryTimer,
       closeSession,
       computePersistedSessionIds,
       createSession,
@@ -5007,8 +5925,10 @@ export function GhosttyTerminalPanel({
       resetResizeSync,
       scheduleLaunchDrain,
       setTabState,
+      showInlineNotice,
       tab,
       tabInstanceId,
+      tryClearEvictedProtectionIfReady,
       upsertPanelSession,
       workspaceId,
     ],
@@ -5175,7 +6095,6 @@ export function GhosttyTerminalPanel({
         }
       }
 
-      const localHost = isLocalDaemonHost(host);
       // R5-M5 / R5-M6: Unpredictable 128-bit random ownerToken & batchId!
       const ownerToken = generateRandomUploadId("own");
       const batchId = generateRandomUploadId("batch");
@@ -5249,11 +6168,13 @@ export function GhosttyTerminalPanel({
                     fullSha256 = null;
                   }
                 }
-                if (fullSha256 !== null || localHost) {
+                // R6-M8: Always require cryptographic full-file SHA-256
+                // (`fullSha256`) regardless of `host.id` — never trust host.id === "local"!
+                if (fullSha256 !== null) {
                   const verified = await verifyLocalFile({
                     filePath: file.localPath,
                     ...(verifiedSize > 0 ? { expectedSize: verifiedSize } : {}),
-                    ...(fullSha256 !== null ? { fullSha256 } : {}),
+                    fullSha256,
                   });
                   if (abortIfSessionSwitched()) {
                     return;
@@ -5426,32 +6347,10 @@ export function GhosttyTerminalPanel({
             }
           }
         } else {
-          // R4-M4 / R5-M7: For URI-only drops without a File object, ONLY
-          // fast-path local verification on trusted local host (`host.id === "local"`)!
-          if (!localHost) {
-            showInlineNotice(t("status.importRemoteUriUnsupported"), "error");
-            return;
-          }
-          for (const uriPath of payload.uriPaths) {
-            if (abortIfSessionSwitched()) {
-              return;
-            }
-            try {
-              const verified = await verifyLocalFile({ filePath: uriPath });
-              if (abortIfSessionSwitched()) {
-                return;
-              }
-              if (verified.exists && verified.normalizedPath) {
-                resolvedPaths.push(verified.normalizedPath);
-              }
-            } catch (err) {
-              if (abortIfSessionSwitched()) {
-                return;
-              }
-              const message = err instanceof Error ? err.message : String(err);
-              lastErrorMessage = t("status.importFailed", { message });
-            }
-          }
+          // R6-M8: Never trust `host.id === "local"` to bypass file byte hashing;
+          // URI-only drops without a `File` object cannot prove content identity!
+          showInlineNotice(t("status.importRemoteUriUnsupported"), "error");
+          return;
         }
 
         if (abortIfSessionSwitched()) {
@@ -5513,7 +6412,6 @@ export function GhosttyTerminalPanel({
     [
       abortAttachmentUpload,
       clearInlineNotice,
-      host,
       showInlineNotice,
       t,
       uploadAttachmentChunk,
@@ -5810,10 +6708,7 @@ export function GhosttyTerminalPanel({
       setHistoryGapNotice(false);
       clearInlineNotice();
       setRetryProfileTarget(null);
-      clearEvictedPanelSession(workspaceId, panelId, {
-        tabInstanceId,
-        sessionId: target.sessionId,
-      });
+      tryClearEvictedProtectionIfReady();
       setTmuxBarOpen(false);
       setExitCode(null);
       setStatusMessage(null);
@@ -5857,6 +6752,12 @@ export function GhosttyTerminalPanel({
       stagingHandle.focus();
 
       if (previousSessionId && previousSessionId !== target.sessionId) {
+        explicitlyClosedSessionIdsRef.current.add(previousSessionId);
+        void releaseTabOwnership({
+          workspaceId,
+          tabId: tabInstanceId,
+          sessionIds: [previousSessionId],
+        }).catch(() => undefined);
         void closeSession({ sessionId: previousSessionId }).catch(
           () => undefined,
         );
@@ -5866,13 +6767,17 @@ export function GhosttyTerminalPanel({
       abortProvisionalHandover,
       clearInlineNotice,
       closeSession,
+      computePersistedSessionIds,
       drainBufferedFramesToStagingCanvas,
       flushDesiredResize,
-      panelId,
+      releaseTabOwnership,
       resetActiveStartupDelivery,
       resetResizeSync,
       setTabState,
       tab,
+      tabInstanceId,
+      tryClearEvictedProtectionIfReady,
+      upsertPanelSession,
       workspaceId,
     ],
   );
@@ -6189,10 +7094,11 @@ export function GhosttyTerminalPanel({
       ? removePanelSession(prevEndedId)
       : panelSessionsRef.current;
     consumePendingLaunchLeaseForSession();
-    clearEvictedPanelSession(workspaceId, panelId, {
-      tabInstanceId,
-      ...(prevEndedId ? { sessionId: prevEndedId } : {}),
-    });
+    if (prevEndedId) {
+      clearEvictedPanelSession(workspaceId, panelId, {
+        sessionId: prevEndedId,
+      });
+    }
     clearInlineNotice();
     setRetryProfileTarget(null);
     activeSessionGenRef.current = ++nextSessionGenRef.current;
@@ -6479,7 +7385,6 @@ export function GhosttyTerminalPanel({
       ) {
         consumePendingLaunchLeaseForSession(sessionId);
         clearEvictedPanelSession(workspaceId, panelId, {
-          tabInstanceId,
           sessionId,
         });
         markPanelSessionExited(sessionId);
@@ -6541,7 +7446,6 @@ export function GhosttyTerminalPanel({
       if (event.type === "exit") {
         consumePendingLaunchLeaseForSession(sessionId);
         clearEvictedPanelSession(workspaceId, panelId, {
-          tabInstanceId,
           sessionId,
         });
         markPanelSessionExited(sessionId);
@@ -6671,7 +7575,6 @@ export function GhosttyTerminalPanel({
           }
           if (!info.alive) {
             clearEvictedPanelSession(workspaceId, panelId, {
-              tabInstanceId,
               sessionId,
             });
             markPanelSessionExited(sessionId);
@@ -7399,12 +8302,11 @@ export function GhosttyTerminalPanel({
           title: created.title ?? null,
           initialized: true,
         });
+        clearRestoreRetryTimer();
+        restoreRetryCountRef.current = 0;
         clearInlineNotice();
         setRetryProfileTarget(null);
-        clearEvictedPanelSession(workspaceId, panelId, {
-          tabInstanceId,
-          sessionId: created.sessionId,
-        });
+        tryClearEvictedProtectionIfReady();
         terminalRef.current?.notifyConnected(created.shell);
         terminalRef.current?.focus();
       } catch (err) {
@@ -7423,7 +8325,9 @@ export function GhosttyTerminalPanel({
       bumpStatusSubNonce,
       bumpSubNonce,
       clearInlineNotice,
+      clearRestoreRetryTimer,
       closeSession,
+      computePersistedSessionIds,
       createSession,
       endingSession,
       gpuBackend,
@@ -7436,6 +8340,8 @@ export function GhosttyTerminalPanel({
       showInlineNotice,
       t,
       tab,
+      tryClearEvictedProtectionIfReady,
+      upsertPanelSession,
       workspaceId,
     ],
   );
@@ -7459,6 +8365,9 @@ export function GhosttyTerminalPanel({
       for (const candidate of orderedCandidates) {
         if (unmountedRef.current) {
           return true;
+        }
+        if (closingSessionIdsRef.current.has(candidate.sessionId)) {
+          continue;
         }
         const switched = await attachExistingSession(candidate.sessionId, {
           mode: "reconstruct",
@@ -7493,18 +8402,24 @@ export function GhosttyTerminalPanel({
   );
 
   /**
-   * R2-M2 + R3-L1 + R5-M3 + R5-H4: Acknowledged and convergent End Session.
-   * Awaits closeSessionRpc FIRST; if close fails or returns { ok: false } due to
-   * a lost ack or already-gone session, verifies via getSessionRpc — converging
-   * cleanly when !check.exists, or preserving tabState.sessionId on true failure.
+   * R2-M2 + R3-L1 + R5-M3 + R5-H4 + R6-H1 + R6-M1 + R6-L3: Acknowledged and
+   * convergent End Session with `closingSessionIds` guard, explicit
+   * `releaseTabOwnershipRpc`, and preserved inline error notice if auto-switch
+   * to a remaining session fails transiently.
    */
   const handleEndSession = useCallback(async () => {
     const sessionIdToClose = activeSessionIdRef.current;
-    if (!sessionIdToClose || endingSession || isSwitchingSession) {
+    if (
+      !sessionIdToClose ||
+      endingSession ||
+      isSwitchingSession ||
+      closingSessionIdsRef.current.has(sessionIdToClose)
+    ) {
       return;
     }
 
     cancelActiveProvisionalHandover();
+    markSessionClosing(sessionIdToClose);
     setEndingSession(true);
     try {
       let confirmedEnded = false;
@@ -7534,6 +8449,13 @@ export function GhosttyTerminalPanel({
         }
       }
 
+      explicitlyClosedSessionIdsRef.current.add(sessionIdToClose);
+      void releaseTabOwnership({
+        workspaceId,
+        tabId: tabInstanceId,
+        sessionIds: [sessionIdToClose],
+      }).catch(() => undefined);
+
       if (activeSessionIdRef.current !== sessionIdToClose) {
         // R5-M3: Reconcile removal by exact sessionId even if a concurrent takeover won!
         const reconciled = removePanelSession(sessionIdToClose);
@@ -7554,6 +8476,7 @@ export function GhosttyTerminalPanel({
       const remainingAfterClose = removePanelSession(sessionIdToClose);
 
       bootstrapAttemptRef.current += 1;
+      clearRestoreRetryTimer();
       consumePendingLaunchLeaseForSession(sessionIdToClose);
       activeSessionGenRef.current = ++nextSessionGenRef.current;
       activeSessionIdRef.current = null;
@@ -7577,10 +8500,11 @@ export function GhosttyTerminalPanel({
       setIsResyncing(false);
       setResyncExhausted(false);
       setHistoryGapNotice(false);
-      clearInlineNotice();
+      if (panelSessionsRef.current.length === 0) {
+        clearInlineNotice();
+      }
       setRetryProfileTarget(null);
       clearEvictedPanelSession(workspaceId, panelId, {
-        tabInstanceId,
         sessionId: sessionIdToClose,
       });
       setTmuxBarOpen(false);
@@ -7599,18 +8523,22 @@ export function GhosttyTerminalPanel({
       const message = err instanceof Error ? err.message : String(err);
       showInlineNotice(t("status.endFailed", { message }), "error");
     } finally {
+      unmarkSessionClosing(sessionIdToClose);
       setEndingSession(false);
     }
   }, [
     cancelActiveProvisionalHandover,
     clearInlineNotice,
+    clearRestoreRetryTimer,
     closeSession,
     computePersistedSessionIds,
     consumePendingLaunchLeaseForSession,
     endingSession,
     getSession,
     isSwitchingSession,
+    markSessionClosing,
     panelId,
+    releaseTabOwnership,
     removePanelSession,
     resetActiveStartupDelivery,
     resetResizeSync,
@@ -7620,6 +8548,7 @@ export function GhosttyTerminalPanel({
     tab,
     tabInstanceId,
     trySwitchToRemainingPanelSession,
+    unmarkSessionClosing,
     workspaceId,
   ]);
   endSessionHandlerRef.current = handleEndSession;
@@ -7962,12 +8891,11 @@ export function GhosttyTerminalPanel({
         }
 
         cancelActiveProvisionalHandover();
+        clearRestoreRetryTimer();
+        restoreRetryCountRef.current = 0;
         releasePendingLaunchLease();
         clearPanelSlotReservationForPanel(workspaceId, panelId);
-        clearEvictedPanelSession(workspaceId, panelId, {
-          tabInstanceId,
-          sessionId: created.sessionId,
-        });
+        tryClearEvictedProtectionIfReady();
         setRetryProfileTarget(null);
 
         // Preserve any existing live session in `panelSessions` so adding a
@@ -8067,6 +8995,7 @@ export function GhosttyTerminalPanel({
       bumpSubNonce,
       cancelActiveProvisionalHandover,
       clearInlineNotice,
+      clearRestoreRetryTimer,
       closeSession,
       computePersistedSessionIds,
       createSession,
@@ -8084,6 +9013,7 @@ export function GhosttyTerminalPanel({
       showInlineNotice,
       t,
       tab,
+      tryClearEvictedProtectionIfReady,
       upsertPanelSession,
       workspaceId,
     ],
@@ -8227,14 +9157,24 @@ export function GhosttyTerminalPanel({
       return;
     }
     return registerMountedPanel({
-      instanceId: `panel-${panelIdRef.current}`,
+      instanceId: tabInstanceId,
       workspaceId,
       panelId,
+      keepEvictedProtectionUntilHydrated: true,
       isBusy: () => isPanelBusy(),
       isVisible: () => terminalRef.current?.isVisible() ?? false,
       getActiveSessionId: () => activeSessionIdRef.current,
-      getOwnedSessionIds: () =>
-        panelSessionsRef.current.map((entry) => entry.sessionId),
+      getOwnedSessionIds: () => {
+        const ids = panelSessionsRef.current.map((entry) => entry.sessionId);
+        if (!hydratedBackgroundSessionsRef.current) {
+          for (const savedId of pendingSavedSessionIdsRef.current) {
+            if (!ids.includes(savedId)) {
+              ids.push(savedId);
+            }
+          }
+        }
+        return ids;
+      },
       wakeForLaunch: (requestId?: string) => {
         if (unmountedRef.current || isPanelBusy()) {
           return;
@@ -8264,7 +9204,7 @@ export function GhosttyTerminalPanel({
         void launchNewSessionHandlerRef.current();
       },
     });
-  }, [isPanelBusy, panelId, webSupported, workspaceId]);
+  }, [isPanelBusy, panelId, tabInstanceId, webSupported, workspaceId]);
 
   const contextMenuLabels = useMemo(
     () => ({
@@ -8506,15 +9446,38 @@ export function GhosttyTerminalPanel({
         onLive={handleLaunchSubLive}
       />
 
-      {panelSessions.length > 0 ? (
-        <SessionWatchSubscriber
-          workspaceId={workspaceId}
-          sessionIds={panelSessions.map((entry) => entry.sessionId)}
-          onWatchEvent={handleSessionWatchEvent}
-        />
-      ) : null}
+      {(() => {
+        const watchedIds: string[] = [];
+        const seenWatched = new Set<string>();
+        for (const entry of panelSessions) {
+          if (entry.sessionId && !seenWatched.has(entry.sessionId)) {
+            seenWatched.add(entry.sessionId);
+            watchedIds.push(entry.sessionId);
+          }
+        }
+        if (!hydratedBackgroundSessionsRef.current) {
+          for (const savedId of pendingSavedSessionIdsRef.current) {
+            if (savedId && !seenWatched.has(savedId)) {
+              seenWatched.add(savedId);
+              watchedIds.push(savedId);
+            }
+          }
+        }
+        if (watchedIds.length === 0) {
+          return null;
+        }
+        return (
+          <SessionWatchSubscriber
+            workspaceId={workspaceId}
+            sessionIds={watchedIds}
+            onWatchEvent={handleSessionWatchEvent}
+            onWatchStatusChange={handleSessionWatchStatusChange}
+          />
+        );
+      })()}
 
-      {panelSessions.length >= 2 ? (
+      {panelSessions.length >= 2 ||
+      (panelSessions.length === 1 && activeSessionId === null) ? (
         <View
           testID="ghostty-session-strip"
           accessibilityRole="tablist"
@@ -8529,6 +9492,9 @@ export function GhosttyTerminalPanel({
           <View style={styles.sessionStripList}>
             {panelSessions.map((entry, idx) => {
               const isActive = entry.sessionId === activeSessionId;
+              const isClosing = closingSessionIds.includes(entry.sessionId);
+              const isRovingFocusStop =
+                isActive || (activeSessionId === null && idx === 0);
               const label =
                 entry.title || entry.shell || entry.sessionId.slice(0, 8);
               const dotColor = !entry.alive
@@ -8542,6 +9508,21 @@ export function GhosttyTerminalPanel({
                 readonly stopPropagation?: () => void;
               }) => {
                 const key = rawEvt?.key;
+                if (key === "Enter" || key === " ") {
+                  rawEvt.preventDefault?.();
+                  rawEvt.stopPropagation?.();
+                  if (isClosing) {
+                    return;
+                  }
+                  if (entry.sessionId === activeSessionIdRef.current) {
+                    terminalRef.current?.focus();
+                  } else {
+                    void handleSwitchPanelSession(entry, {
+                      preservePillFocus: false,
+                    });
+                  }
+                  return;
+                }
                 if (
                   key !== "ArrowLeft" &&
                   key !== "ArrowRight" &&
@@ -8569,12 +9550,17 @@ export function GhosttyTerminalPanel({
                   return;
                 }
                 sessionTabRefsRef.current.get(targetEntry.sessionId)?.focus?.();
-                if (targetEntry.sessionId !== activeSessionIdRef.current) {
-                  void handleSwitchPanelSession(targetEntry);
+                if (
+                  targetEntry.sessionId !== activeSessionIdRef.current &&
+                  !closingSessionIdsRef.current.has(targetEntry.sessionId)
+                ) {
+                  void handleSwitchPanelSession(targetEntry, {
+                    preservePillFocus: true,
+                  });
                 }
               };
               const rovingTabProps = {
-                tabIndex: isActive ? 0 : -1,
+                tabIndex: isRovingFocusStop ? 0 : -1,
                 onKeyDown: handleSessionTabKeyDown,
               } as Record<string, unknown>;
               return (
@@ -8590,6 +9576,7 @@ export function GhosttyTerminalPanel({
                       borderColor: isActive
                         ? theme.colors.accent
                         : theme.colors.border,
+                      opacity: isClosing ? 0.5 : 1,
                     },
                   ]}
                 >
@@ -8606,11 +9593,14 @@ export function GhosttyTerminalPanel({
                     }}
                     testID={`ghostty-session-tab-${entry.sessionId}`}
                     accessibilityRole="tab"
-                    accessibilityState={{ selected: isActive }}
+                    accessibilityState={{
+                      selected: isActive,
+                      disabled: isClosing || isSwitchingSession || endingSession,
+                    }}
                     accessibilityLabel={t("panel.sessions.switchSession", {
                       title: label,
                     })}
-                    disabled={isSwitchingSession || endingSession}
+                    disabled={isClosing || isSwitchingSession || endingSession}
                     onPress={() => {
                       void handleSwitchPanelSession(entry);
                     }}
@@ -8645,7 +9635,7 @@ export function GhosttyTerminalPanel({
                     testID={`ghostty-session-close-${entry.sessionId}`}
                     accessibilityRole="button"
                     accessibilityLabel={`${t("panel.sessions.closeSession")}: ${label}`}
-                    disabled={isSwitchingSession || endingSession}
+                    disabled={isClosing || isSwitchingSession || endingSession}
                     onPress={() => {
                       void handleClosePanelSession(entry);
                     }}
@@ -9571,6 +10561,7 @@ export function GhosttyTerminalPanel({
                   handleSlotFontsLoadingChange(slotId, loading);
                 }}
                 onFontsApplied={isStaging ? undefined : handleFontsApplied}
+                onFontsDisposed={handleFontsDisposed}
                 onFontScaleOverridesChange={
                   isStaging
                     ? undefined

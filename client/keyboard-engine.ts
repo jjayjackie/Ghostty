@@ -496,7 +496,51 @@ const KITTY_KEYPAD_CODE: Readonly<Record<string, { readonly codePoint: number; r
     NumpadSubtract: { codePoint: 57412, text: "-" },
     NumpadAdd: { codePoint: 57413, text: "+" },
     NumpadEnter: { codePoint: 57414, text: "" },
+    NumpadEqual: { codePoint: 57415, text: "=" },
+    NumpadComma: { codePoint: 57416, text: "," },
   };
+
+/**
+ * R6-L2: Dedicated Kitty functional keypad codes for NumLock-OFF navigation
+ * keys (`KP_LEFT`..`KP_BEGIN`: 57417..57427), plus legacy cursor/tilde mapping.
+ */
+const KITTY_KEYPAD_NAV_BY_KEY: Readonly<
+  Record<
+    string,
+    {
+      readonly codePoint: number;
+      readonly legacyCursorFinal?: string;
+      readonly legacyTildeNum?: number;
+      readonly legacyName: string;
+    }
+  >
+> = {
+  ArrowLeft: { codePoint: 57417, legacyCursorFinal: "D", legacyName: "ArrowLeft" },
+  ArrowRight: { codePoint: 57418, legacyCursorFinal: "C", legacyName: "ArrowRight" },
+  ArrowUp: { codePoint: 57419, legacyCursorFinal: "A", legacyName: "ArrowUp" },
+  ArrowDown: { codePoint: 57420, legacyCursorFinal: "B", legacyName: "ArrowDown" },
+  PageUp: { codePoint: 57421, legacyTildeNum: 5, legacyName: "PageUp" },
+  PageDown: { codePoint: 57422, legacyTildeNum: 6, legacyName: "PageDown" },
+  Home: { codePoint: 57423, legacyCursorFinal: "H", legacyName: "Home" },
+  End: { codePoint: 57424, legacyCursorFinal: "F", legacyName: "End" },
+  Insert: { codePoint: 57425, legacyTildeNum: 2, legacyName: "Insert" },
+  Delete: { codePoint: 57426, legacyTildeNum: 3, legacyName: "Delete" },
+  Clear: { codePoint: 57427, legacyCursorFinal: "E", legacyName: "Clear" },
+};
+
+const KITTY_KEYPAD_NAV_KEY_BY_CODE: Readonly<Record<string, string>> = {
+  Numpad0: "Insert",
+  Numpad1: "End",
+  Numpad2: "ArrowDown",
+  Numpad3: "PageDown",
+  Numpad4: "ArrowLeft",
+  Numpad5: "Clear",
+  Numpad6: "ArrowRight",
+  Numpad7: "Home",
+  Numpad8: "ArrowUp",
+  Numpad9: "PageUp",
+  NumpadDecimal: "Delete",
+};
 
 const CODE_TO_ASCII_PAIR: Readonly<Record<string, readonly [string, string]>> =
   {
@@ -584,6 +628,13 @@ const TILDE_KEY_NUM: Readonly<Record<string, number>> = {
 type ResolvedKey =
   | { readonly kind: "modifier"; readonly codePoint: number }
   | { readonly kind: "keypad"; readonly codePoint: number; readonly text: string }
+  | {
+      readonly kind: "keypad_nav";
+      readonly codePoint: number;
+      readonly legacyCursorFinal?: string;
+      readonly legacyTildeNum?: number;
+      readonly legacyName: string;
+    }
   | { readonly kind: "enter" }
   | { readonly kind: "tab" }
   | { readonly kind: "backspace" }
@@ -701,9 +752,32 @@ function resolvePhysicalKey(
     return null;
   }
 
-  // R4-M9: Distinct keypad codes (Kitty `flags & 8` uses 57399..57414; legacy maps NumpadEnter -> enter)
+  // R4-M9 / R6-L2: Distinct keypad codes — distinguish NumLock-OFF navigation
+  // keypad keys (`Home`/`End`/`Arrow*`/`PageUp`/`PageDown`/`Insert`/`Delete`/`Clear`
+  // -> Kitty 57417..57427) from NumLock-ON text keypad keys (`0-9 . + - * /` -> 57399..57416)!
   const keypad = KITTY_KEYPAD_CODE[code];
   if (keypad) {
+    const numLockExplicitlyOff =
+      typeof event.getModifierState === "function" &&
+      event.getModifierState("NumLock") === false;
+    const navByEventKey = KITTY_KEYPAD_NAV_BY_KEY[key];
+    const navFallbackKey =
+      !navByEventKey &&
+      (key === "Unidentified" || (numLockExplicitlyOff && key.length !== 1))
+        ? KITTY_KEYPAD_NAV_KEY_BY_CODE[code]
+        : undefined;
+    const navEntry =
+      navByEventKey ??
+      (navFallbackKey ? KITTY_KEYPAD_NAV_BY_KEY[navFallbackKey] : undefined);
+    if (navEntry) {
+      return {
+        kind: "keypad_nav",
+        codePoint: navEntry.codePoint,
+        legacyCursorFinal: navEntry.legacyCursorFinal,
+        legacyTildeNum: navEntry.legacyTildeNum,
+        legacyName: navEntry.legacyName,
+      };
+    }
     return { kind: "keypad", codePoint: keypad.codePoint, text: keypad.text };
   }
 
@@ -889,8 +963,17 @@ function encodeKittyKey(
     return `\x1b[${resolved.codePoint};${modParam}${eventSuffix}u`;
   }
 
+  // R6-L2: NumLock-OFF keypad navigation keys emit dedicated Kitty KP_* codes
+  // (`57417..57427`) even under `disambiguate` (`flags & 1`) without `report-all` (`flags & 8`)!
+  if (resolved.kind === "keypad_nav") {
+    if (bits === 0 && !eventSuffix) {
+      return `\x1b[${resolved.codePoint}u`;
+    }
+    return `\x1b[${resolved.codePoint};${modParam}${eventSuffix}u`;
+  }
+
   // R4-M9 / R5-M13: Distinct keypad keycodes when (flags & 8) is active or modified;
-  // without report-all-keys, unmodified keypad keys stay on the plain-text path on press AND repeat.
+  // without report-all-keys, unmodified text keypad keys stay on the plain-text path on press AND repeat.
   if (resolved.kind === "keypad") {
     if (!reportAllKeys && bits === 0 && eventType === "keydown") {
       return null;
@@ -1081,6 +1164,26 @@ function encodeLegacyFunctionalKey(
       return `\x1b[${resolved.num}~`;
     }
     return `\x1b[${resolved.num};${modParam}~`;
+  }
+
+  if (resolved.kind === "keypad_nav") {
+    if (resolved.legacyCursorFinal) {
+      return encodeLegacyFunctionalKey(
+        { kind: "cursor", name: resolved.legacyName, final: resolved.legacyCursorFinal },
+        event,
+        modeState,
+        options,
+      );
+    }
+    if (resolved.legacyTildeNum !== undefined) {
+      return encodeLegacyFunctionalKey(
+        { kind: "tilde", name: resolved.legacyName, num: resolved.legacyTildeNum },
+        event,
+        modeState,
+        options,
+      );
+    }
+    return null;
   }
 
   return null;

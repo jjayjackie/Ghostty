@@ -28,6 +28,9 @@ import {
   patchLauncherSettingsRpc,
   readFontChunkRpc,
   readFontFileRpc,
+  releaseFontTransferRpc,
+  releaseTabOwnershipRpc,
+  renewTabOwnershipRpc,
   resizeSessionRpc,
   sessionOutputSub,
   sessionStatusSub,
@@ -235,11 +238,12 @@ describe("shared/contracts", () => {
     expect(emptyParsed.initialized).toBe(false);
     expect(emptyParsed.sessionIds).toEqual([]);
 
-    // Backwards-compatible parse of legacy persisted tab state without sessionIds
+    // Backwards-compatible parse of legacy persisted tab state without sessionIds or tabId
     const partialParsed = GhosttyTabStateSchema.parse({
       sessionId: "sess-123",
     });
     expect(partialParsed).toEqual({
+      tabId: null,
       sessionId: "sess-123",
       sessionIds: [],
       title: null,
@@ -248,12 +252,17 @@ describe("shared/contracts", () => {
     });
 
     const initializedParsed = GhosttyTabStateSchema.parse({
+      tabId: "tab-abc-123",
       sessionId: "sess-123",
       sessionIds: ["sess-123", "sess-456"],
       initialized: true,
     });
+    expect(initializedParsed.tabId).toBe("tab-abc-123");
     expect(initializedParsed.initialized).toBe(true);
     expect(initializedParsed.sessionIds).toEqual(["sess-123", "sess-456"]);
+
+    expect(GhosttyTabStateSchema.safeParse({ tabId: "" }).success).toBe(false);
+    expect(GhosttyTabStateSchema.safeParse({ tabId: "t".repeat(129) }).success).toBe(false);
 
     expect(
       GhosttyTabStateSchema.safeParse({
@@ -290,6 +299,7 @@ describe("shared/contracts", () => {
       readFontFileRpc,
       readFontChunkRpc,
       statFontTransferRpc,
+      releaseFontTransferRpc,
       uploadAttachmentChunkRpc,
       abortAttachmentUploadRpc,
       verifyLocalFileRpc,
@@ -301,6 +311,8 @@ describe("shared/contracts", () => {
       launchEventsSub,
       workspaceSessionsSub,
       cleanupDetachedSessionsRpc,
+      renewTabOwnershipRpc,
+      releaseTabOwnershipRpc,
     ];
 
     const names = contracts.map((contract) => contract.name);
@@ -1189,6 +1201,108 @@ describe("shared/contracts", () => {
         closedCount: 1.5,
       }).success,
     ).toBe(false);
+
+    // R6-H1: Tab ownership lease RPCs
+    expect(renewTabOwnershipRpc.name).toBe("ghostty.sessions.renew-ownership");
+    expect(releaseTabOwnershipRpc.name).toBe("ghostty.sessions.release-ownership");
+    expect(
+      renewTabOwnershipRpc.input.parse({
+        workspaceId: "ws-1",
+        tabId: "tab-1",
+        sessionIds: ["s-1", "s-2"],
+        ttlMs: 900_000,
+      }),
+    ).toEqual({
+      workspaceId: "ws-1",
+      tabId: "tab-1",
+      sessionIds: ["s-1", "s-2"],
+      ttlMs: 900_000,
+    });
+    expect(
+      renewTabOwnershipRpc.input.safeParse({
+        workspaceId: "ws-1",
+        tabId: "tab-1",
+        sessionIds: ["s-1"],
+        ttlMs: 9_999,
+      }).success,
+    ).toBe(false);
+    expect(
+      renewTabOwnershipRpc.input.safeParse({
+        workspaceId: "ws-1",
+        tabId: "tab-1",
+        sessionIds: Array.from({ length: 17 }, (_, i) => `s-${i}`),
+      }).success,
+    ).toBe(false);
+    expect(
+      renewTabOwnershipRpc.output.parse({ ok: true, leasedSessionIds: ["s-1"] }),
+    ).toEqual({ ok: true, leasedSessionIds: ["s-1"] });
+    expect(
+      releaseTabOwnershipRpc.input.parse({ workspaceId: "ws-1", tabId: "tab-1" }),
+    ).toEqual({ workspaceId: "ws-1", tabId: "tab-1" });
+    expect(
+      releaseTabOwnershipRpc.input.parse({
+        workspaceId: "ws-1",
+        tabId: "tab-1",
+        sessionIds: ["s-1"],
+      }),
+    ).toEqual({ workspaceId: "ws-1", tabId: "tab-1", sessionIds: ["s-1"] });
+    expect(releaseTabOwnershipRpc.output.parse({ ok: true })).toEqual({ ok: true });
+
+    // R6-M16: daemonNamespace on listSessionsRpc & listTerminalProfilesRpc
+    expect(
+      listSessionsRpc.output.parse({
+        sessions: [],
+        daemonNamespace: "0123456789abcdef",
+      }).daemonNamespace,
+    ).toBe("0123456789abcdef");
+    expect(
+      listTerminalProfilesRpc.output.parse({
+        profiles: [],
+        useGhosttyForPaseoTerminal: true,
+        showHeaderLauncher: true,
+        minimalMode: true,
+        daemonNamespace: "0123456789abcdef",
+      }).daemonNamespace,
+    ).toBe("0123456789abcdef");
+
+    // R6-M9: transferToken on statFontTransferRpc / readFontChunkRpc & releaseFontTransferRpc
+    expect(releaseFontTransferRpc.name).toBe("ghostty.fonts.release-transfer");
+    expect(
+      statFontTransferRpc.output.parse({
+        id: "font-1",
+        revision: "0123456789abcdef",
+        sizeBytes: 1024,
+        sha256: "a".repeat(64),
+        sourceFormat: "ttc-extracted",
+        transferToken: "0123456789abcdef0123456789abcdef",
+      }).transferToken,
+    ).toBe("0123456789abcdef0123456789abcdef");
+    expect(
+      readFontChunkRpc.input.parse({
+        id: "font-1",
+        offset: 0,
+        length: 1024,
+        transferToken: "0123456789abcdef0123456789abcdef",
+      }).transferToken,
+    ).toBe("0123456789abcdef0123456789abcdef");
+    expect(
+      releaseFontTransferRpc.input.parse({
+        transferToken: "0123456789abcdef0123456789abcdef",
+      }),
+    ).toEqual({ transferToken: "0123456789abcdef0123456789abcdef" });
+    expect(releaseFontTransferRpc.input.safeParse({ transferToken: "" }).success).toBe(false);
+    expect(releaseFontTransferRpc.output.parse({ ok: true })).toEqual({ ok: true });
+
+    // R6-L6: locked-off fontHinting hint clearly mentions text-shaper@0.1.28 in both locales
+    expect(TRANSLATION_RESOURCES.en.settings.fields.fontHinting.hint).toMatch(
+      /locked off|disabled/i,
+    );
+    expect(TRANSLATION_RESOURCES.en.settings.fields.fontHinting.hint).toMatch(
+      /text-shaper@0\.1\.28/,
+    );
+    expect(TRANSLATION_RESOURCES["zh-CN"].settings.fields.fontHinting.hint).toMatch(
+      /text-shaper@0\.1\.28/,
+    );
   });
 
   it("validates font metrics, chunked font transfer, diagnostics, and attachment RPC contracts", () => {

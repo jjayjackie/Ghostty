@@ -158,7 +158,7 @@ export const TRANSLATION_RESOURCES = {
         },
         fontHinting: {
           label: "Font hinting",
-          hint: "Crisp rendering (integer-advance nearest-neighbor snapping, 1:1 physical-pixel snapping, stem-contrast LUT, linear alpha blending) is always enabled. Toggles restty's hinting preference (off by default to avoid TrueType bytecode glyph artifacts).",
+          hint: "Currently locked off for pinned text-shaper@0.1.28 compatibility (avoids TrueType bytecode glyph artifacts). The 4-stage crisp rendering pipeline (integer-advance nearest-neighbor snapping, 1:1 physical-pixel snapping, stem-contrast LUT, linear alpha blending) remains active.",
         },
         scrollbackMb: {
           label: "Scrollback memory (MB)",
@@ -354,7 +354,7 @@ export const TRANSLATION_RESOURCES = {
         },
         fontHinting: {
           label: "字体微调 (Hinting)",
-          hint: "锐利渲染管线（整数步进最近邻对齐、1:1 物理像素对齐、笔画对比度 LUT 与线性 Alpha 混合）始终启用；此选项仅切换 restty 的微调偏好（默认关闭以避免 TrueType 字节码字形异常）。",
+          hint: "当前因固定版本 text-shaper@0.1.28 兼容性已锁定关闭（避免 TrueType 字节码字形异常）；4 阶段锐利渲染管线（整数步进最近邻对齐、1:1 物理像素对齐、笔画对比度 LUT 与线性 Alpha 混合）仍保持启用。",
         },
         scrollbackMb: {
           label: "回滚缓冲区大小 (MB)",

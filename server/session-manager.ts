@@ -38,6 +38,9 @@ export const MAX_CONFIGURED_REPLAY_BYTES = 2 * 1024 * 1024; // 2 MiB
 export const DEFAULT_EXITED_SESSION_TTL_MS = 5 * 60 * 1000; // 5 minutes
 export const DEFAULT_DETACHED_SESSION_TTL_MS = 15 * 60 * 1000; // 15 minutes (legacy exported constant)
 export const DEFAULT_UNWATCHED_DETACHED_SESSION_TTL_MS = 10 * 60 * 1000; // 10 minutes (survives Paseo cap:3 tab eviction, R3-H1)
+export const DEFAULT_TAB_OWNERSHIP_LEASE_TTL_MS = 15 * 60 * 1000; // 15 minutes durable per-tab lease across LRU unmounts & watch drops (R6-H1)
+export const MAX_TAB_OWNERSHIP_LEASE_TTL_MS = 3_600_000; // 60 minutes max tab ownership lease
+export const MAX_TAB_OWNERSHIP_LEASES = 512;
 export const DEFAULT_SESSION_RESERVATION_MS = 15 * 1000; // 15 seconds newly-created attach grace before orphan cleanup (R2-H3)
 export const DEFAULT_MIN_DETACHED_EVICTION_AGE_MS = 30 * 1000; // 30 seconds
 export const DEFAULT_EVICTION_WAIT_TIMEOUT_MS = 2500; // 2.5 seconds
@@ -68,6 +71,7 @@ export interface SessionManagerOptions {
   exitedSessionTtlMs?: number;
   detachedSessionTtlMs?: number;
   unwatchedDetachedSessionTtlMs?: number;
+  tabOwnershipLeaseTtlMs?: number;
   sessionReservationMs?: number;
   minDetachedEvictionAgeMs?: number;
   evictionWaitTimeoutMs?: number;
@@ -209,6 +213,14 @@ interface SessionWatchSubscriber {
   signal: AbortSignal;
   onAbort: () => void;
   resolveLifecycle: () => void;
+}
+
+interface TabOwnershipLease {
+  readonly key: string;
+  readonly workspaceId: string;
+  readonly tabId: string;
+  readonly sessionIds: Set<string>;
+  expiresAt: number;
 }
 
 interface ClosingProcessEntry {
@@ -424,6 +436,7 @@ export class SessionManager {
   private readonly defaultMaxReplayBytes: number;
   private readonly exitedSessionTtlMs: number;
   private readonly detachedSessionTtlMs: number;
+  private readonly tabOwnershipLeaseTtlMs: number;
   private readonly sessionReservationMs: number;
   private readonly minDetachedEvictionAgeMs: number;
   private readonly evictionWaitTimeoutMs: number;
@@ -437,8 +450,10 @@ export class SessionManager {
   private readonly workspaceWatchers = new Map<string, Set<WorkspaceSessionWatcher>>();
   private readonly sessionWatchers = new Map<string, Set<SessionWatchSubscriber>>();
   private readonly activeSessionWatches = new Set<SessionWatchSubscriber>();
+  private readonly tabLeases = new Map<string, TabOwnershipLease>();
   private readonly closingProcesses = new Set<ClosingProcessEntry>();
   private readonly disposeWaiters = new Set<() => void>();
+  private tabLeaseExpiryTimer: ReturnType<typeof setTimeout> | null = null;
   private createAdmissionTail: Promise<void> = Promise.resolve();
   private disposed = false;
   private nextSubscriberId = 0;
@@ -463,6 +478,13 @@ export class SessionManager {
       resolvedDetachedTtl === Number.POSITIVE_INFINITY
         ? Number.POSITIVE_INFINITY
         : Math.max(0, Math.floor(resolvedDetachedTtl));
+    this.tabOwnershipLeaseTtlMs = Math.max(
+      1,
+      Math.min(
+        MAX_TAB_OWNERSHIP_LEASE_TTL_MS,
+        Math.floor(options?.tabOwnershipLeaseTtlMs ?? DEFAULT_TAB_OWNERSHIP_LEASE_TTL_MS),
+      ),
+    );
     this.sessionReservationMs = Math.max(
       0,
       Math.floor(options?.sessionReservationMs ?? DEFAULT_SESSION_RESERVATION_MS),
@@ -525,6 +547,259 @@ export class SessionManager {
 
   getSessionWatchRefCount(sessionId: string): number {
     return this.sessions.get(sessionId)?.watchRefs ?? 0;
+  }
+
+  hasActiveTabLease(sessionId: string): boolean {
+    this.pruneExpiredTabLeases();
+    return this.hasActiveTabLeaseNoPrune(sessionId);
+  }
+
+  getActiveTabLeaseCount(): number {
+    this.pruneExpiredTabLeases();
+    return this.tabLeases.size;
+  }
+
+  private hasActiveTabLeaseNoPrune(sessionId: string): boolean {
+    for (const lease of this.tabLeases.values()) {
+      if (lease.sessionIds.has(sessionId)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private rearmDetachIfUnowned(sessionId: string): void {
+    if (this.disposed) return;
+    const session = this.sessions.get(sessionId);
+    if (
+      session &&
+      session.alive &&
+      session.outputSubscribers.size === 0 &&
+      session.watchRefs === 0 &&
+      !this.hasActiveTabLeaseNoPrune(sessionId) &&
+      !this.isWorkspaceWatched(session.workspaceId)
+    ) {
+      session.detachedAt = this.now();
+      this.scheduleDetachTimer(session);
+    }
+  }
+
+  private clearTabLeaseExpiryTimer(): void {
+    if (this.tabLeaseExpiryTimer !== null) {
+      clearTimeout(this.tabLeaseExpiryTimer);
+      this.tabLeaseExpiryTimer = null;
+    }
+  }
+
+  private rescheduleTabLeaseExpiryTimer(): void {
+    this.clearTabLeaseExpiryTimer();
+    if (this.disposed || this.tabLeases.size === 0) {
+      return;
+    }
+    let earliest = Number.POSITIVE_INFINITY;
+    for (const lease of this.tabLeases.values()) {
+      if (lease.expiresAt < earliest) {
+        earliest = lease.expiresAt;
+      }
+    }
+    if (!Number.isFinite(earliest)) {
+      return;
+    }
+    const delayMs = Math.max(1, earliest - this.now());
+    const timer = setTimeout(() => {
+      this.tabLeaseExpiryTimer = null;
+      this.pruneExpiredTabLeases();
+    }, delayMs);
+    timer.unref?.();
+    this.tabLeaseExpiryTimer = timer;
+  }
+
+  private pruneExpiredTabLeases(): void {
+    if (this.tabLeases.size === 0) {
+      this.clearTabLeaseExpiryTimer();
+      return;
+    }
+    const currentNow = this.now();
+    const expiredSessionIds = new Set<string>();
+    let removedAny = false;
+    for (const [key, lease] of [...this.tabLeases.entries()]) {
+      if (currentNow >= lease.expiresAt || lease.sessionIds.size === 0) {
+        this.tabLeases.delete(key);
+        removedAny = true;
+        for (const sid of lease.sessionIds) {
+          expiredSessionIds.add(sid);
+        }
+      }
+    }
+    if (removedAny) {
+      this.rescheduleTabLeaseExpiryTimer();
+      for (const sid of expiredSessionIds) {
+        this.rearmDetachIfUnowned(sid);
+      }
+    }
+  }
+
+  private removeSessionFromAllTabLeases(sessionId: string): void {
+    if (this.tabLeases.size === 0) return;
+    let changed = false;
+    for (const [key, lease] of [...this.tabLeases.entries()]) {
+      if (lease.sessionIds.delete(sessionId)) {
+        changed = true;
+        if (lease.sessionIds.size === 0) {
+          this.tabLeases.delete(key);
+        }
+      }
+    }
+    if (changed) {
+      this.rescheduleTabLeaseExpiryTimer();
+    }
+  }
+
+  /**
+   * R6-H1: Renews a durable per-tab ownership lease over live sessions in `workspaceId`.
+   * Strictly enforces workspace isolation, cancels `detachTimer` for leased sessions,
+   * and re-arms `detachTimer` for any previously leased session dropped from `sessionIds`
+   * if it now has zero active subscribers, watchers, or other tab leases.
+   */
+  renewTabOwnership(
+    workspaceId: string,
+    tabId: string,
+    sessionIds: readonly string[],
+    ttlMs?: number,
+  ): { readonly ok: boolean; readonly leasedSessionIds: string[] } {
+    if (this.disposed) {
+      return { ok: false, leasedSessionIds: [] };
+    }
+    const normalizedWorkspace = workspaceId.trim();
+    const normalizedTabId = tabId.trim();
+    if (!normalizedWorkspace || !normalizedTabId) {
+      return { ok: false, leasedSessionIds: [] };
+    }
+
+    this.pruneExpiredTabLeases();
+
+    const effectiveTtl =
+      ttlMs !== undefined && Number.isFinite(ttlMs)
+        ? Math.max(1, Math.min(MAX_TAB_OWNERSHIP_LEASE_TTL_MS, Math.floor(ttlMs)))
+        : this.tabOwnershipLeaseTtlMs;
+    const key = `${normalizedWorkspace}\0${normalizedTabId}`;
+    const prev = this.tabLeases.get(key);
+
+    const nextSet = new Set<string>();
+    for (const rawId of sessionIds) {
+      const sid = rawId.trim();
+      if (!sid) continue;
+      const session = this.sessions.get(sid);
+      if (session && session.workspaceId.trim() === normalizedWorkspace) {
+        nextSet.add(sid);
+        if (nextSet.size >= 16) break;
+      }
+    }
+
+    const droppedIds = new Set<string>();
+    if (prev) {
+      for (const oldSid of prev.sessionIds) {
+        if (!nextSet.has(oldSid)) {
+          droppedIds.add(oldSid);
+        }
+      }
+    }
+
+    if (nextSet.size === 0) {
+      this.tabLeases.delete(key);
+    } else {
+      if (prev) {
+        this.tabLeases.delete(key);
+      } else if (this.tabLeases.size >= MAX_TAB_OWNERSHIP_LEASES) {
+        const oldestKey = this.tabLeases.keys().next().value;
+        if (oldestKey !== undefined) {
+          const evicted = this.tabLeases.get(oldestKey);
+          this.tabLeases.delete(oldestKey);
+          if (evicted) {
+            for (const sid of evicted.sessionIds) {
+              droppedIds.add(sid);
+            }
+          }
+        }
+      }
+
+      const expiresAt = this.now() + effectiveTtl;
+      this.tabLeases.set(key, {
+        key,
+        workspaceId: normalizedWorkspace,
+        tabId: normalizedTabId,
+        sessionIds: nextSet,
+        expiresAt,
+      });
+
+      for (const sid of nextSet) {
+        const session = this.sessions.get(sid);
+        if (session && session.alive) {
+          session.detachedAt = null;
+          this.clearDetachTimer(session);
+        }
+      }
+    }
+
+    this.rescheduleTabLeaseExpiryTimer();
+    for (const sid of droppedIds) {
+      this.rearmDetachIfUnowned(sid);
+    }
+
+    return {
+      ok: true,
+      leasedSessionIds: [...nextSet],
+    };
+  }
+
+  /**
+   * R6-H1: Releases specific `sessionIds` (or all sessions) leased by `(workspaceId, tabId)`
+   * and immediately re-arms `detachTimer` for any newly unowned live sessions.
+   */
+  releaseTabOwnership(
+    workspaceId: string,
+    tabId: string,
+    sessionIds?: readonly string[],
+  ): boolean {
+    if (this.disposed) {
+      return false;
+    }
+    const normalizedWorkspace = workspaceId.trim();
+    const normalizedTabId = tabId.trim();
+    if (!normalizedWorkspace || !normalizedTabId) {
+      return false;
+    }
+
+    this.pruneExpiredTabLeases();
+    const key = `${normalizedWorkspace}\0${normalizedTabId}`;
+    const existing = this.tabLeases.get(key);
+    if (!existing) {
+      return true;
+    }
+
+    const releasedIds = new Set<string>();
+    if (sessionIds === undefined) {
+      for (const sid of existing.sessionIds) {
+        releasedIds.add(sid);
+      }
+      this.tabLeases.delete(key);
+    } else {
+      for (const rawId of sessionIds) {
+        const sid = rawId.trim();
+        if (sid && existing.sessionIds.delete(sid)) {
+          releasedIds.add(sid);
+        }
+      }
+      if (existing.sessionIds.size === 0) {
+        this.tabLeases.delete(key);
+      }
+    }
+
+    this.rescheduleTabLeaseExpiryTimer();
+    for (const sid of releasedIds) {
+      this.rearmDetachIfUnowned(sid);
+    }
+    return true;
   }
 
   private isWorkspaceWatched(workspaceId: string): boolean {
@@ -1083,6 +1358,7 @@ export class SessionManager {
       }
     }
 
+    this.pruneExpiredTabLeases();
     const currentNow = this.now();
     const toClose: string[] = [];
     for (const session of this.sessions.values()) {
@@ -1092,7 +1368,13 @@ export class SessionManager {
       }
       if (excluded.has(session.sessionId)) continue;
       if (session.provisional) continue;
-      if (session.outputSubscribers.size > 0 || session.watchRefs > 0) continue;
+      if (
+        session.outputSubscribers.size > 0 ||
+        session.watchRefs > 0 ||
+        this.hasActiveTabLeaseNoPrune(session.sessionId)
+      ) {
+        continue;
+      }
       if (currentNow < session.reservedUntil) continue;
       toClose.push(session.sessionId);
     }
@@ -1119,6 +1401,7 @@ export class SessionManager {
     }
 
     this.sessions.delete(sessionId);
+    this.removeSessionFromAllTabLeases(sessionId);
     this.notifySessionWatchers(session, false);
     this.notifyWorkspaceWatchers(session.workspaceId);
     this.clearSessionGcTimer(session);
@@ -1654,6 +1937,8 @@ export class SessionManager {
     }
     this.activeSessionWatches.clear();
     this.sessionWatchers.clear();
+    this.clearTabLeaseExpiryTimer();
+    this.tabLeases.clear();
 
     for (const watcherSet of [...this.workspaceWatchers.values()]) {
       for (const watcher of [...watcherSet]) {
@@ -1847,8 +2132,9 @@ export class SessionManager {
     }
 
     // 4. Select a single eligible detached victim (older than minDetachedEvictionAgeMs,
-    //    non-provisional, detached, not tab-pinned by a workspace watcher, and not the
-    //    replaceSessionId handover source).
+    //    non-provisional, detached, not tab-pinned by a workspace watcher or durable tab lease,
+    //    and not the replaceSessionId handover source).
+    this.pruneExpiredTabLeases();
     const now = this.now();
     let oldestDetached: ManagedSession | null = null;
     for (const candidate of this.sessions.values()) {
@@ -1857,6 +2143,7 @@ export class SessionManager {
         !candidate.provisional &&
         candidate.outputSubscribers.size === 0 &&
         candidate.watchRefs === 0 &&
+        !this.hasActiveTabLeaseNoPrune(candidate.sessionId) &&
         !this.isWorkspaceWatched(candidate.workspaceId) &&
         candidate.detachedAt !== null &&
         now - candidate.detachedAt >= this.minDetachedEvictionAgeMs &&
@@ -2029,10 +2316,12 @@ export class SessionManager {
 
   private scheduleDetachTimer(session: ManagedSession): void {
     this.clearDetachTimer(session);
+    this.pruneExpiredTabLeases();
     if (
       !session.alive ||
       session.outputSubscribers.size > 0 ||
       session.watchRefs > 0 ||
+      this.hasActiveTabLeaseNoPrune(session.sessionId) ||
       this.isWorkspaceWatched(session.workspaceId)
     ) {
       return;
@@ -2042,11 +2331,13 @@ export class SessionManager {
     }
     const timer = setTimeout(() => {
       session.detachTimer = null;
+      this.pruneExpiredTabLeases();
       if (
         this.sessions.get(session.sessionId) === session &&
         session.alive &&
         session.outputSubscribers.size === 0 &&
         session.watchRefs === 0 &&
+        !this.hasActiveTabLeaseNoPrune(session.sessionId) &&
         !this.isWorkspaceWatched(session.workspaceId)
       ) {
         this.close(session.sessionId);
@@ -2087,6 +2378,7 @@ export class SessionManager {
 
   private purgeSession(session: ManagedSession): void {
     const existed = this.sessions.delete(session.sessionId);
+    this.removeSessionFromAllTabLeases(session.sessionId);
     this.clearSessionGcTimer(session);
     this.clearDetachTimer(session);
     this.detachAllSubscribers(session);
@@ -2368,7 +2660,11 @@ export class SessionManager {
       session.alive &&
       session.outputSubscribers.size === 0
     ) {
-      if (session.watchRefs > 0 || this.isWorkspaceWatched(session.workspaceId)) {
+      if (
+        session.watchRefs > 0 ||
+        this.hasActiveTabLease(session.sessionId) ||
+        this.isWorkspaceWatched(session.workspaceId)
+      ) {
         session.detachedAt = null;
         this.clearDetachTimer(session);
       } else {
@@ -2455,6 +2751,7 @@ export class SessionManager {
         session.alive &&
         session.outputSubscribers.size === 0 &&
         session.watchRefs === 0 &&
+        !this.hasActiveTabLease(session.sessionId) &&
         !this.isWorkspaceWatched(session.workspaceId)
       ) {
         session.detachedAt = currentNow;
@@ -2536,7 +2833,8 @@ export class SessionManager {
           session.workspaceId.trim() === watcher.workspaceId &&
           session.alive &&
           session.outputSubscribers.size === 0 &&
-          session.watchRefs === 0
+          session.watchRefs === 0 &&
+          !this.hasActiveTabLease(session.sessionId)
         ) {
           session.detachedAt = now;
           this.scheduleDetachTimer(session);

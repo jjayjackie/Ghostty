@@ -17,6 +17,7 @@ export const DEFAULT_INFLIGHT_UPLOAD_TTL_MS = 5 * 60 * 1000; // 5 minutes
 export const DEFAULT_ATTACHMENT_CLEANUP_INTERVAL_MS = 60 * 1000; // 1 minute
 export const DEFAULT_RECENT_PROTECTION_MS = 30 * 1000; // 30 seconds batch-sibling eviction protection
 export const DEFAULT_BATCH_PIN_TTL_MS = 120 * 1000; // 120 seconds active-batch pin protection (R5-M6)
+export const MAX_CONCURRENT_VERIFY_HASHES = 4; // R6-M7: bounded concurrency for streaming fullSha256 verify
 
 const VALID_UPLOAD_ID_PATTERN = /^[a-zA-Z0-9_-]{8,128}$/;
 const FORBIDDEN_PATH_CHAR_PATTERN = /[\x00-\x1f\x7f]/;
@@ -51,6 +52,8 @@ export interface AttachmentStoreOptions {
   readonly cleanupIntervalMs?: number;
   readonly recentProtectionMs?: number;
   readonly batchPinTtlMs?: number;
+  readonly maxConcurrentVerifyHashes?: number;
+  readonly onBeforeFullVerifyHash?: (canonicalPath: string) => Promise<void> | void;
   readonly unlinkFile?: (filePath: string) => Promise<void>;
   readonly now?: () => number;
 }
@@ -77,6 +80,7 @@ interface InFlightUpload {
   busy: boolean;
   aborted: boolean;
   finalized: boolean;
+  cleanupPromise: Promise<void> | null;
 }
 
 interface StoredAttachmentEntry {
@@ -87,6 +91,7 @@ interface StoredAttachmentEntry {
   readonly expiresAt: number;
   evictionReserved: boolean;
   deleting: boolean;
+  deletePromise: Promise<boolean> | null;
 }
 
 /**
@@ -210,14 +215,21 @@ export class AttachmentStore {
   private readonly cleanupIntervalMs: number;
   private readonly recentProtectionMs: number;
   private readonly batchPinTtlMs: number;
+  private readonly maxConcurrentVerifyHashes: number;
+  private readonly onBeforeFullVerifyHash:
+    | ((canonicalPath: string) => Promise<void> | void)
+    | undefined;
   private readonly unlinkFile: (filePath: string) => Promise<void>;
   private readonly now: () => number;
   private readonly inFlight = new Map<string, InFlightUpload>();
   private readonly stored = new Map<string, StoredAttachmentEntry>();
   private readonly pinnedStoredPaths = new Map<string, number>();
+  private readonly orphanedParts = new Map<string, number>();
+  private readonly retryingOrphanParts = new Set<string>();
   private storedBytes = 0;
-  private pendingEvictionBytes = 0;
   private reservedInFlightBytes = 0;
+  private orphanedPartBytes = 0;
+  private activeVerifyHashes = 0;
   private rootDir: string | null = null;
   private initDirPromise: Promise<string> | null = null;
   private cleanupTimer: ReturnType<typeof setInterval> | null = null;
@@ -252,6 +264,11 @@ export class AttachmentStore {
       rawRecentProtectionMs <= 0 ? 0 : Math.floor(rawRecentProtectionMs);
     const rawBatchPinTtlMs = options?.batchPinTtlMs ?? DEFAULT_BATCH_PIN_TTL_MS;
     this.batchPinTtlMs = rawBatchPinTtlMs <= 0 ? 0 : Math.floor(rawBatchPinTtlMs);
+    this.maxConcurrentVerifyHashes = Math.max(
+      1,
+      Math.floor(options?.maxConcurrentVerifyHashes ?? MAX_CONCURRENT_VERIFY_HASHES),
+    );
+    this.onBeforeFullVerifyHash = options?.onBeforeFullVerifyHash;
     this.unlinkFile = options?.unlinkFile ?? ((filePath) => fsp.unlink(filePath));
     this.now = options?.now ?? (() => Date.now());
   }
@@ -277,7 +294,15 @@ export class AttachmentStore {
   }
 
   get totalReservedBytes(): number {
-    return this.reservedInFlightBytes;
+    return this.reservedInFlightBytes + this.orphanedPartBytes;
+  }
+
+  get orphanedPartCount(): number {
+    return this.orphanedParts.size;
+  }
+
+  get activeVerifyHashCount(): number {
+    return this.activeVerifyHashes;
   }
 
   async uploadChunk(input: UploadAttachmentChunkPayload): Promise<UploadAttachmentChunkOutput> {
@@ -350,11 +375,12 @@ export class AttachmentStore {
       };
     }
 
-    // R4-H4, R5-M5 & R5-M6: Perform synchronous pre-await admission (pruning, duplicate-uploadId
-    // check, concurrent cap check, and aggregate completed + in-flight quota reservation)
+    // R4-H4, R5-M5 & R6-M6: Perform synchronous pre-await admission (pruning, duplicate-uploadId
+    // check, concurrent cap check, and aggregate physical stored + reserved quota reservation)
     // BEFORE the very first `await` so parallel callers cannot race or exceed limits.
     const pendingAsyncCleanups: Array<Promise<void>> = [];
-    this.pruneExpiredSync(pendingAsyncCleanups);
+    const currentCallExpiredEntries: StoredAttachmentEntry[] = [];
+    this.pruneExpiredSync(pendingAsyncCleanups, currentCallExpiredEntries);
 
     const existing = this.inFlight.get(input.uploadId);
     const normalizedMimeType = input.mimeType ?? "application/octet-stream";
@@ -401,7 +427,7 @@ export class AttachmentStore {
         };
       }
 
-      const plan = this.planQuotaEvictionSync(input.totalSize);
+      const plan = this.planQuotaEvictionSync(input.totalSize, currentCallExpiredEntries);
       if (plan === null) {
         if (pendingAsyncCleanups.length > 0) {
           await Promise.allSettled(pendingAsyncCleanups);
@@ -432,6 +458,7 @@ export class AttachmentStore {
         busy: true,
         aborted: false,
         finalized: false,
+        cleanupPromise: null,
       };
       this.inFlight.set(input.uploadId, upload);
       this.reservedInFlightBytes += input.totalSize;
@@ -529,11 +556,11 @@ export class AttachmentStore {
       }
 
       if (needsStagingInit) {
-        // R5-M6: Confirm quota actually holds AFTER confirmed unlinks (if an unlink failed
-        // with a non-ENOENT error, bytes stayed charged so reject cleanly without exceeding cap).
-        const effectiveOccupied =
-          Math.max(0, this.storedBytes - this.pendingEvictionBytes) + this.reservedInFlightBytes;
-        if (effectiveOccupied > this.maxTotalBytes) {
+        // R6-M6: Confirm strict physical quota holds AFTER awaited unlinks — NEVER subtract
+        // unfinished pending deletions from `storedBytes` or `orphanedPartBytes`!
+        const physicalOccupied =
+          this.storedBytes + this.reservedInFlightBytes + this.orphanedPartBytes;
+        if (physicalOccupied > this.maxTotalBytes) {
           await this.cleanupUploadObject(upload);
           return {
             ok: false,
@@ -728,6 +755,7 @@ export class AttachmentStore {
         expiresAt: createdAt + this.ttlMs,
         evictionReserved: false,
         deleting: false,
+        deletePromise: null,
       });
       this.storedBytes += upload.writtenBytes;
       // R5-M6: Pin completed files that belong to an explicit batch or completed while sibling
@@ -924,30 +952,67 @@ export class AttachmentStore {
       }
 
       if (expectedFullSha !== undefined) {
-        const fullHash = crypto.createHash("sha256");
-        const chunkLen = Math.min(VERIFY_FULL_HASH_CHUNK_BYTES, Math.max(1, stat.size));
-        const chunkBuf = new Uint8Array(chunkLen);
-        let pos = 0;
-        while (pos < stat.size) {
-          const toRead = Math.min(chunkBuf.byteLength, stat.size - pos);
-          const { bytesRead } = await fh.read(chunkBuf, 0, toRead, pos);
-          if (bytesRead <= 0) {
+        // R6-M7: Enforce maxFileBytes cap BEFORE streaming full-file SHA-256 even when expectedSize is omitted
+        if (stat.size > this.maxFileBytes) {
+          return { exists: false, normalizedPath: null };
+        }
+        // R6-M7: Enforce bounded concurrency cap on full-file SHA-256 streaming
+        if (this.activeVerifyHashes >= this.maxConcurrentVerifyHashes) {
+          return { exists: false, normalizedPath: null };
+        }
+        this.activeVerifyHashes++;
+        try {
+          if (this.onBeforeFullVerifyHash) {
+            await this.onBeforeFullVerifyHash(canonicalPath);
+          }
+          if (this.disposed) {
             return { exists: false, normalizedPath: null };
           }
-          fullHash.update(chunkBuf.subarray(0, bytesRead));
-          pos += bytesRead;
-        }
-        const postStat = await fh.stat();
-        if (
-          !postStat.isFile() ||
-          postStat.size !== stat.size ||
-          postStat.dev !== stat.dev ||
-          postStat.ino !== stat.ino
-        ) {
-          return { exists: false, normalizedPath: null };
-        }
-        if (fullHash.digest("hex") !== expectedFullSha) {
-          return { exists: false, normalizedPath: null };
+          const fullHash = crypto.createHash("sha256");
+          const chunkLen = Math.min(VERIFY_FULL_HASH_CHUNK_BYTES, Math.max(1, stat.size));
+          const chunkBuf = new Uint8Array(chunkLen);
+          let pos = 0;
+          while (pos < stat.size) {
+            const toRead = Math.min(chunkBuf.byteLength, stat.size - pos);
+            const { bytesRead } = await fh.read(chunkBuf, 0, toRead, pos);
+            if (bytesRead <= 0) {
+              return { exists: false, normalizedPath: null };
+            }
+            fullHash.update(chunkBuf.subarray(0, bytesRead));
+            pos += bytesRead;
+          }
+          const postStat = await fh.stat();
+          if (
+            !postStat.isFile() ||
+            postStat.size !== stat.size ||
+            postStat.dev !== stat.dev ||
+            postStat.ino !== stat.ino
+          ) {
+            return { exists: false, normalizedPath: null };
+          }
+          // R6-M7: Re-verify canonical realpath + path stat match the exact hashed descriptor
+          // AFTER hashing finishes so a concurrent rename/swap during hashing is caught!
+          const postRealPath = await fsp.realpath(filePath);
+          if (
+            postRealPath !== canonicalPath ||
+            FORBIDDEN_PATH_CHAR_PATTERN.test(postRealPath)
+          ) {
+            return { exists: false, normalizedPath: null };
+          }
+          const postPathStat = await fsp.stat(postRealPath);
+          if (
+            !postPathStat.isFile() ||
+            postPathStat.dev !== stat.dev ||
+            postPathStat.ino !== stat.ino ||
+            postPathStat.size !== stat.size
+          ) {
+            return { exists: false, normalizedPath: null };
+          }
+          if (fullHash.digest("hex") !== expectedFullSha) {
+            return { exists: false, normalizedPath: null };
+          }
+        } finally {
+          this.activeVerifyHashes = Math.max(0, this.activeVerifyHashes - 1);
         }
       }
 
@@ -984,10 +1049,12 @@ export class AttachmentStore {
     }
     this.inFlight.clear();
     this.reservedInFlightBytes = 0;
+    this.orphanedParts.clear();
+    this.retryingOrphanParts.clear();
+    this.orphanedPartBytes = 0;
     this.stored.clear();
     this.pinnedStoredPaths.clear();
     this.storedBytes = 0;
-    this.pendingEvictionBytes = 0;
 
     if (this.initDirPromise !== null) {
       await this.initDirPromise.catch(() => undefined);
@@ -1023,8 +1090,43 @@ export class AttachmentStore {
     return true;
   }
 
-  private pruneExpiredSync(pendingCleanups: Array<Promise<void>>): void {
+  private async retryDeleteOrphanPart(partPath: string): Promise<void> {
+    if (this.retryingOrphanParts.has(partPath)) {
+      return;
+    }
+    const charged = this.orphanedParts.get(partPath);
+    if (charged === undefined) {
+      return;
+    }
+    this.retryingOrphanParts.add(partPath);
+    try {
+      await this.unlinkFile(partPath);
+      if (this.orphanedParts.delete(partPath)) {
+        this.orphanedPartBytes = Math.max(0, this.orphanedPartBytes - charged);
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT") {
+        if (this.orphanedParts.delete(partPath)) {
+          this.orphanedPartBytes = Math.max(0, this.orphanedPartBytes - charged);
+        }
+      }
+    } finally {
+      this.retryingOrphanParts.delete(partPath);
+    }
+  }
+
+  private pruneExpiredSync(
+    pendingCleanups: Array<Promise<void>>,
+    ownedExpiredEntries?: StoredAttachmentEntry[],
+  ): void {
     const currentNow = this.now();
+
+    for (const partPath of [...this.orphanedParts.keys()]) {
+      if (!this.retryingOrphanParts.has(partPath)) {
+        pendingCleanups.push(this.retryDeleteOrphanPart(partPath));
+      }
+    }
 
     for (const upload of [...this.inFlight.values()]) {
       if (!upload.busy && currentNow - upload.lastActivityAt >= this.inFlightTtlMs) {
@@ -1046,7 +1148,7 @@ export class AttachmentStore {
         !this.isEntryPinned(entry, currentNow)
       ) {
         entry.evictionReserved = true;
-        this.pendingEvictionBytes += entry.sizeBytes;
+        ownedExpiredEntries?.push(entry);
         pendingCleanups.push(
           this.confirmedDeleteStoredEntry(entry).then(() => undefined),
         );
@@ -1055,21 +1157,28 @@ export class AttachmentStore {
   }
 
   /**
-   * Synchronously selects unprotected, unpinned, non-evicting stored files in FIFO order
-   * to bring `effectiveStoredBytes + reservedInFlightBytes + neededBytes <= maxTotalBytes`.
-   * Marks selected entries `evictionReserved` so parallel callers cannot double-claim them,
-   * while keeping bytes charged in `storedBytes` until `confirmedDeleteStoredEntry` succeeds (R5-M6).
-   * Returns `null` without mutating any entry if quota cannot be satisfied safely.
+   * R6-M6: Synchronously selects unprotected, unpinned, non-evicting stored files in FIFO order
+   * to bring `physicalOccupied + neededBytes <= maxTotalBytes`.
+   * NEVER subtracts unfinished pending deletions from OTHER callers — only entries whose unlink
+   * THIS exact call will await before writing (`ownedExpiredEntries` + returned victims) are
+   * projected, and physical quota is strictly re-verified AFTER all awaited unlinks complete!
    */
-  private planQuotaEvictionSync(neededBytes: number): StoredAttachmentEntry[] | null {
-    const effectiveStored = Math.max(0, this.storedBytes - this.pendingEvictionBytes);
-    if (effectiveStored + this.reservedInFlightBytes + neededBytes <= this.maxTotalBytes) {
+  private planQuotaEvictionSync(
+    neededBytes: number,
+    ownedExpiredEntries: readonly StoredAttachmentEntry[] = [],
+  ): StoredAttachmentEntry[] | null {
+    const physicalOccupied =
+      this.storedBytes + this.reservedInFlightBytes + this.orphanedPartBytes;
+    if (physicalOccupied + neededBytes <= this.maxTotalBytes) {
       return [];
     }
 
     const currentNow = this.now();
     const candidatesToEvict: StoredAttachmentEntry[] = [];
-    let projectedBytes = effectiveStored + this.reservedInFlightBytes + neededBytes;
+    let projectedBytes = physicalOccupied + neededBytes;
+    for (const expired of ownedExpiredEntries) {
+      projectedBytes -= expired.sizeBytes;
+    }
 
     for (const entry of this.stored.values()) {
       if (projectedBytes <= this.maxTotalBytes) {
@@ -1094,78 +1203,115 @@ export class AttachmentStore {
 
     for (const evicted of candidatesToEvict) {
       evicted.evictionReserved = true;
-      this.pendingEvictionBytes += evicted.sizeBytes;
     }
     return candidatesToEvict;
   }
 
   /**
-   * R5-M6: Keeps bytes charged in `storedBytes` until filesystem deletion is confirmed
+   * R5-M6 & R6-M6: Keeps bytes charged in `storedBytes` until filesystem deletion is confirmed
    * (`unlinkFile` succeeds or throws `ENOENT`). Non-`ENOENT` errors keep the entry and
    * its byte charge intact so quota accounting never under-counts live disk usage.
    */
   private async confirmedDeleteStoredEntry(entry: StoredAttachmentEntry): Promise<boolean> {
     if (this.stored.get(entry.path) !== entry) {
-      if (entry.evictionReserved) {
-        entry.evictionReserved = false;
-        this.pendingEvictionBytes = Math.max(0, this.pendingEvictionBytes - entry.sizeBytes);
-      }
+      entry.evictionReserved = false;
       return true;
     }
-    if (entry.deleting) {
-      return false;
+    if (entry.deletePromise !== null) {
+      return entry.deletePromise;
     }
     entry.deleting = true;
-    try {
-      await this.unlinkFile(entry.path);
-      if (this.stored.get(entry.path) === entry) {
-        this.stored.delete(entry.path);
-        this.storedBytes = Math.max(0, this.storedBytes - entry.sizeBytes);
-        this.pinnedStoredPaths.delete(entry.path);
-      }
-      return true;
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException | null)?.code;
-      if (code === "ENOENT") {
+    const run = (async (): Promise<boolean> => {
+      try {
+        await this.unlinkFile(entry.path);
         if (this.stored.get(entry.path) === entry) {
           this.stored.delete(entry.path);
           this.storedBytes = Math.max(0, this.storedBytes - entry.sizeBytes);
           this.pinnedStoredPaths.delete(entry.path);
         }
         return true;
-      }
-      return false;
-    } finally {
-      entry.deleting = false;
-      if (entry.evictionReserved) {
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | null)?.code;
+        if (code === "ENOENT") {
+          if (this.stored.get(entry.path) === entry) {
+            this.stored.delete(entry.path);
+            this.storedBytes = Math.max(0, this.storedBytes - entry.sizeBytes);
+            this.pinnedStoredPaths.delete(entry.path);
+          }
+          return true;
+        }
+        return false;
+      } finally {
+        entry.deleting = false;
         entry.evictionReserved = false;
-        this.pendingEvictionBytes = Math.max(0, this.pendingEvictionBytes - entry.sizeBytes);
+        entry.deletePromise = null;
       }
-    }
+    })();
+    entry.deletePromise = run;
+    return run;
   }
 
-  private async cleanupUploadObject(upload: InFlightUpload): Promise<void> {
+  /**
+   * R6-M6: Keeps `reservedBytes` charged until `.part` unlink is confirmed (`unlinkFile`
+   * succeeds or returns `ENOENT`). On non-`ENOENT` unlink failure, transfers the byte
+   * charge into `orphanedParts` (still charged in `totalReservedBytes` and quota checks!)
+   * and retries deletion on subsequent `pruneExpired` / `uploadChunk` calls.
+   */
+  private cleanupUploadObject(upload: InFlightUpload): Promise<void> {
+    if (upload.cleanupPromise !== null) {
+      return upload.cleanupPromise;
+    }
     upload.aborted = true;
     if (this.inFlight.get(upload.uploadId) === upload) {
       this.inFlight.delete(upload.uploadId);
     }
-    if (upload.reservedBytes > 0) {
-      this.reservedInFlightBytes = Math.max(
-        0,
-        this.reservedInFlightBytes - upload.reservedBytes,
-      );
-      upload.reservedBytes = 0;
-    }
-    const handle = upload.handle;
-    upload.handle = null;
-    if (handle !== null) {
-      await handle.close().catch(() => {});
-    }
-    const partPath = upload.partPath;
-    upload.partPath = null;
-    if (partPath !== null && !upload.finalized) {
-      await fsp.rm(partPath, { force: true }).catch(() => {});
-    }
+
+    const cleanup = (async (): Promise<void> => {
+      const handle = upload.handle;
+      upload.handle = null;
+      if (handle !== null) {
+        await handle.close().catch(() => {});
+      }
+
+      const partPath = upload.partPath;
+      upload.partPath = null;
+      const heldBytes = upload.reservedBytes;
+
+      const releaseHeldBytes = (): void => {
+        if (upload.reservedBytes > 0) {
+          this.reservedInFlightBytes = Math.max(
+            0,
+            this.reservedInFlightBytes - upload.reservedBytes,
+          );
+          upload.reservedBytes = 0;
+        }
+      };
+
+      if (partPath === null || upload.finalized) {
+        releaseHeldBytes();
+        return;
+      }
+
+      try {
+        await this.unlinkFile(partPath);
+        releaseHeldBytes();
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | null)?.code;
+        if (code === "ENOENT" || this.disposed) {
+          releaseHeldBytes();
+          return;
+        }
+        // Retain physical byte charge in orphanedParts & schedule retry until unlink succeeds!
+        releaseHeldBytes();
+        if (heldBytes > 0 && !this.orphanedParts.has(partPath)) {
+          this.orphanedParts.set(partPath, heldBytes);
+          this.orphanedPartBytes += heldBytes;
+        }
+      }
+    })();
+
+    upload.cleanupPromise = cleanup;
+    return cleanup;
   }
 
   private async ensureTempDir(): Promise<string> {

@@ -11,6 +11,7 @@ import {
   MAX_ATTACHMENT_FILE_BYTES,
   MAX_ATTACHMENT_TOTAL_BYTES,
   MAX_CONCURRENT_ATTACHMENT_UPLOADS,
+  MAX_CONCURRENT_VERIFY_HASHES,
   sanitizeAttachmentFileName,
   sniffAttachmentImageExtension,
 } from "../server/attachment-store";
@@ -1083,6 +1084,305 @@ describe("AttachmentStore", () => {
       }
     } finally {
       await store.dispose();
+    }
+  });
+
+  it("never subtracts pending eviction unlinks before unlink completes and retains failed .part unlink charges until cleaned (R6-M6)", async () => {
+    let fakeNow = 200_000;
+    let releaseEvictUnlink!: () => void;
+    const evictUnlinkGate = new Promise<void>((resolve) => {
+      releaseEvictUnlink = resolve;
+    });
+    let signalEvictUnlinkEntered!: () => void;
+    const evictUnlinkEntered = new Promise<void>((resolve) => {
+      signalEvictUnlinkEntered = resolve;
+    });
+    let pauseFirstUnlink = false;
+    let failPartUnlinkMode: "real" | "eacces" | "enoent" = "real";
+
+    const store = new AttachmentStore({
+      baseTmpDir: tmpBase,
+      maxFileBytes: 64,
+      maxTotalBytes: 100,
+      ttlMs: 10_000,
+      recentProtectionMs: 50,
+      cleanupIntervalMs: 0,
+      now: () => fakeNow,
+      unlinkFile: async (filePath) => {
+        if (filePath.endsWith(".part")) {
+          if (failPartUnlinkMode === "eacces") {
+            throw Object.assign(new Error("permission denied on part"), { code: "EACCES" });
+          }
+          if (failPartUnlinkMode === "enoent") {
+            await fs.unlink(filePath).catch(() => {});
+            throw Object.assign(new Error("part gone"), { code: "ENOENT" });
+          }
+          await fs.unlink(filePath);
+          return;
+        }
+        if (pauseFirstUnlink) {
+          pauseFirstUnlink = false;
+          signalEvictUnlinkEntered();
+          await evictUnlinkGate;
+        }
+        await fs.unlink(filePath);
+      },
+    });
+
+    try {
+      const makePayload = (size: number, fill: number): Uint8Array => {
+        const buf = new Uint8Array(size).fill(fill);
+        buf.set(PNG_HEADER, 0);
+        return buf;
+      };
+
+      // 1. Seed 1 completed file of 60 bytes (quota = 100 bytes)
+      const seed = await store.uploadChunk({
+        uploadId: "r6m6_seed_00001",
+        fileName: "seed.png",
+        mimeType: "image/png",
+        totalSize: 60,
+        offset: 0,
+        chunk: makePayload(60, 0x11),
+        isFinal: true,
+      });
+      expect(seed.ok).toBe(true);
+      expect(store.totalStoredBytes).toBe(60);
+
+      // Advance past recentProtectionMs so seed is eligible for eviction, and pause inside unlink
+      fakeNow += 1_000;
+      pauseFirstUnlink = true;
+
+      const uploadAPromise = store.uploadChunk({
+        uploadId: "r6m6_upload_001",
+        fileName: "a.png",
+        mimeType: "image/png",
+        totalSize: 60,
+        offset: 0,
+        chunk: makePayload(60, 0x22),
+        isFinal: true,
+      });
+      await evictUnlinkEntered;
+
+      // While upload A is mid-unlink of seed: seed's 60 physical bytes MUST STILL be charged
+      // in totalStoredBytes, AND upload A holds 60 reserved bytes. Even a 40-byte upload B
+      // (which would fit once seed is gone: 60+40=100) MUST NOT see fake freed space before
+      // unlink finishes!
+      expect(store.totalStoredBytes).toBe(60);
+      expect(store.totalReservedBytes).toBe(60);
+
+      const uploadB = await store.uploadChunk({
+        uploadId: "r6m6_upload_002",
+        fileName: "b.png",
+        mimeType: "image/png",
+        totalSize: 40,
+        offset: 0,
+        chunk: makePayload(40, 0x33),
+        isFinal: true,
+      });
+      expect(uploadB.ok).toBe(false);
+      expect(uploadB.error).toMatch(/quota/i);
+
+      releaseEvictUnlink();
+      const uploadA = await uploadAPromise;
+      expect(uploadA.ok).toBe(true);
+      expect(store.totalStoredBytes).toBe(60);
+      expect(store.totalReservedBytes).toBe(0);
+
+      // Now that seed's unlink confirmed, the 40-byte upload fits strictly within 100-byte quota!
+      const uploadBAfter = await store.uploadChunk({
+        uploadId: "r6m6_upload_003",
+        fileName: "b-after.png",
+        mimeType: "image/png",
+        totalSize: 40,
+        offset: 0,
+        chunk: makePayload(40, 0x34),
+        isFinal: true,
+      });
+      expect(uploadBAfter.ok).toBe(true);
+      expect(store.totalStoredBytes).toBe(100);
+
+      // Clean out stored files so quota is 0/100 for Part 2
+      fakeNow += 20_000;
+      await store.pruneExpired();
+      expect(store.totalStoredBytes).toBe(0);
+
+      // 2. Failed .part unlink (EACCES) during abortUpload MUST keep bytes charged in
+      //    totalReservedBytes + orphanedPartCount until retry succeeds or sees ENOENT!
+      const partial = await store.uploadChunk({
+        uploadId: "r6m6_part_00001",
+        ownerToken: "tok-1",
+        fileName: "partial.png",
+        mimeType: "image/png",
+        totalSize: 60,
+        offset: 0,
+        chunk: makePayload(20, 0x44),
+        isFinal: false,
+      });
+      expect(partial.ok).toBe(true);
+      expect(store.totalReservedBytes).toBe(60);
+
+      failPartUnlinkMode = "eacces";
+      expect(await store.abortUpload("r6m6_part_00001", "tok-1")).toBe(true);
+      expect(store.activeUploadCount).toBe(0);
+      expect(store.orphanedPartCount).toBe(1);
+      expect(store.totalReservedBytes).toBe(60);
+
+      // New 60-byte upload MUST be rejected while orphaned 60-byte .part still occupies quota!
+      const blockedByOrphan = await store.uploadChunk({
+        uploadId: "r6m6_after_0001",
+        fileName: "after.png",
+        mimeType: "image/png",
+        totalSize: 60,
+        offset: 0,
+        chunk: makePayload(60, 0x55),
+        isFinal: true,
+      });
+      expect(blockedByOrphan.ok).toBe(false);
+      expect(blockedByOrphan.error).toMatch(/quota/i);
+      expect(store.orphanedPartCount).toBe(1);
+      expect(store.totalReservedBytes).toBe(60);
+
+      // Once retry unlink sees ENOENT (or succeeds), orphan charge is released and upload succeeds!
+      failPartUnlinkMode = "enoent";
+      await store.pruneExpired();
+      expect(store.orphanedPartCount).toBe(0);
+      expect(store.totalReservedBytes).toBe(0);
+
+      failPartUnlinkMode = "real";
+      const admitted = await store.uploadChunk({
+        uploadId: "r6m6_after_0002",
+        fileName: "admitted.png",
+        mimeType: "image/png",
+        totalSize: 60,
+        offset: 0,
+        chunk: makePayload(60, 0x66),
+        isFinal: true,
+      });
+      expect(admitted.ok).toBe(true);
+      expect(store.totalStoredBytes).toBe(60);
+    } finally {
+      failPartUnlinkMode = "real";
+      await store.dispose();
+    }
+  });
+
+  it("enforces maxFileBytes before fullSha256 without expectedSize, caps concurrent full hashes, and catches mid-hash file renames (R6-M7)", async () => {
+    expect(MAX_CONCURRENT_VERIFY_HASHES).toBe(4);
+
+    // 1. File exceeding maxFileBytes with fullSha256 and NO expectedSize rejects BEFORE hashing
+    let oversizedHashHookCalled = false;
+    const boundedStore = new AttachmentStore({
+      baseTmpDir: tmpBase,
+      maxFileBytes: 128,
+      maxTotalBytes: 1024,
+      maxConcurrentVerifyHashes: 2,
+      cleanupIntervalMs: 0,
+      onBeforeFullVerifyHash: () => {
+        oversizedHashHookCalled = true;
+      },
+    });
+    try {
+      const tooBigBuf = new Uint8Array(256).fill(0xab);
+      tooBigBuf.set(PNG_HEADER, 0);
+      const tooBigPath = path.join(tmpBase, "too-big-verify.png");
+      await fs.writeFile(tooBigPath, tooBigBuf);
+      const tooBigSha = crypto.createHash("sha256").update(tooBigBuf).digest("hex");
+
+      expect(
+        await boundedStore.verifyLocalFile(tooBigPath, undefined, {
+          fullSha256: tooBigSha,
+        }),
+      ).toEqual({
+        exists: false,
+        normalizedPath: null,
+      });
+      expect(oversizedHashHookCalled).toBe(false);
+    } finally {
+      await boundedStore.dispose();
+    }
+
+    // 2. Bounded concurrency cap (maxConcurrentVerifyHashes: 2) rejects 3rd concurrent full hash
+    const validBuf = new Uint8Array(96).fill(0x55);
+    validBuf.set(PNG_HEADER, 0);
+    const validPath = path.join(tmpBase, "concurrent-hash.png");
+    await fs.writeFile(validPath, validBuf);
+    const validCanonical = await fs.realpath(validPath);
+    const validSha = crypto.createHash("sha256").update(validBuf).digest("hex");
+
+    const hashReleases: Array<() => void> = [];
+    const capStore = new AttachmentStore({
+      baseTmpDir: tmpBase,
+      maxFileBytes: 256,
+      maxConcurrentVerifyHashes: 2,
+      cleanupIntervalMs: 0,
+      onBeforeFullVerifyHash: async () => {
+        await new Promise<void>((resolve) => {
+          hashReleases.push(resolve);
+        });
+      },
+    });
+    try {
+      const h1 = capStore.verifyLocalFile(validPath, validBuf.byteLength, { fullSha256: validSha });
+      const h2 = capStore.verifyLocalFile(validPath, validBuf.byteLength, { fullSha256: validSha });
+      const deadline = Date.now() + 2000;
+      while (hashReleases.length < 2 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(hashReleases).toHaveLength(2);
+      expect(capStore.activeVerifyHashCount).toBe(2);
+
+      // 3rd concurrent full-file hash fails fast cleanly without exceeding cap
+      const h3 = await capStore.verifyLocalFile(validPath, validBuf.byteLength, {
+        fullSha256: validSha,
+      });
+      expect(h3).toEqual({ exists: false, normalizedPath: null });
+      expect(capStore.activeVerifyHashCount).toBe(2);
+
+      hashReleases[0]!();
+      hashReleases[1]!();
+      expect(await h1).toEqual({ exists: true, normalizedPath: validCanonical });
+      expect(await h2).toEqual({ exists: true, normalizedPath: validCanonical });
+      expect(capStore.activeVerifyHashCount).toBe(0);
+    } finally {
+      for (const rel of hashReleases) rel();
+      await capStore.dispose();
+    }
+
+    // 3. Mid-hash atomic rename (swapping filePath to a different inode while hashing fd)
+    //    MUST be caught by post-hash realpath + stat (dev, ino) verification!
+    const swapTargetPath = path.join(tmpBase, "swap-target.png");
+    const swapReplacementPath = path.join(tmpBase, "swap-replacement.png");
+    const replacementBuf = new Uint8Array(96).fill(0x99);
+    replacementBuf.set(PNG_HEADER, 0);
+    await fs.writeFile(swapTargetPath, validBuf);
+    await fs.writeFile(swapReplacementPath, replacementBuf);
+
+    let performedSwap = false;
+    const swapStore = new AttachmentStore({
+      baseTmpDir: tmpBase,
+      maxFileBytes: 256,
+      cleanupIntervalMs: 0,
+      onBeforeFullVerifyHash: async () => {
+        if (!performedSwap) {
+          performedSwap = true;
+          await fs.rename(swapReplacementPath, swapTargetPath);
+        }
+      },
+    });
+    try {
+      expect(
+        await swapStore.verifyLocalFile(swapTargetPath, validBuf.byteLength, {
+          fullSha256: validSha,
+        }),
+      ).toEqual({
+        exists: false,
+        normalizedPath: null,
+      });
+      expect(performedSwap).toBe(true);
+      expect(swapStore.activeVerifyHashCount).toBe(0);
+    } finally {
+      await swapStore.dispose();
     }
   });
 });

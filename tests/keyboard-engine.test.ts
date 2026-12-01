@@ -879,4 +879,89 @@ describe("Universal Terminal Keyboard Engine (client/keyboard-engine.ts)", () =>
       "\x1b[101;3u",
     );
   });
+
+  it("R6-L2: under Kitty disambiguate (flags & 1) without report-all, NumLock-OFF keypad navigation keys emit dedicated Kitty codes (57417..57427) while NumLock-ON text keypad keys stay null", () => {
+    const kitty1 = updateTerminalModeState(INITIAL_TERMINAL_MODE_STATE, "\x1b[>1u");
+    const kitty3 = updateTerminalModeState(INITIAL_TERMINAL_MODE_STATE, "\x1b[>3u");
+    const decckm = updateTerminalModeState(INITIAL_TERMINAL_MODE_STATE, "\x1b[?1h");
+    const numLockOff = (k: string) => k === "NumLock" ? false : false;
+    const numLockOn = (k: string) => k === "NumLock";
+
+    const navCases: ReadonlyArray<readonly [string, string, number, string]> = [
+      ["Numpad4", "ArrowLeft", 57417, "\x1b[D"],
+      ["Numpad6", "ArrowRight", 57418, "\x1b[C"],
+      ["Numpad8", "ArrowUp", 57419, "\x1b[A"],
+      ["Numpad2", "ArrowDown", 57420, "\x1b[B"],
+      ["Numpad9", "PageUp", 57421, "\x1b[5~"],
+      ["Numpad3", "PageDown", 57422, "\x1b[6~"],
+      ["Numpad7", "Home", 57423, "\x1b[H"],
+      ["Numpad1", "End", 57424, "\x1b[F"],
+      ["Numpad0", "Insert", 57425, "\x1b[2~"],
+      ["NumpadDecimal", "Delete", 57426, "\x1b[3~"],
+      ["Numpad5", "Clear", 57427, "\x1b[E"],
+    ];
+
+    for (const [code, key, cp, legacySeq] of navCases) {
+      // Kitty disambiguate (flags = 1) -> dedicated Kitty KP_* functional codepoint!
+      expect(
+        encodeTerminalKeyEvent(
+          keyEvt({ key, code, getModifierState: numLockOff }),
+          kitty1,
+          WIN_OPTS,
+        ),
+      ).toBe(`\x1b[${cp}u`);
+      // Modified Ctrl+Nav under Kitty flags = 1
+      expect(
+        encodeTerminalKeyEvent(
+          keyEvt({ key, code, ctrlKey: true, getModifierState: numLockOff }),
+          kitty1,
+          WIN_OPTS,
+        ),
+      ).toBe(`\x1b[${cp};5u`);
+      // Legacy mode falls back to standard cursor / tilde sequence
+      expect(
+        encodeTerminalKeyEvent(
+          keyEvt({ key, code, getModifierState: numLockOff }),
+          INITIAL_TERMINAL_MODE_STATE,
+          WIN_OPTS,
+        ),
+      ).toBe(legacySeq);
+    }
+
+    // Kitty flags = 3 (disambiguate | report-event-types): keyup emits :3
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "ArrowUp", code: "Numpad8", getModifierState: numLockOff }),
+        kitty3,
+        { ...WIN_OPTS, eventType: "keyup" },
+      ),
+    ).toBe("\x1b[57419;1:3u");
+    // Legacy DECCKM maps NumLock-OFF Numpad8 -> \x1bOA
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "ArrowUp", code: "Numpad8", getModifierState: numLockOff }),
+        decckm,
+        WIN_OPTS,
+      ),
+    ).toBe("\x1bOA");
+
+    // NumLock-ON text keypad keys (0-9 . + - * /) remain null under flags=1!
+    for (const [code, key] of [
+      ["Numpad0", "0"],
+      ["Numpad8", "8"],
+      ["NumpadDecimal", "."],
+      ["NumpadAdd", "+"],
+      ["NumpadSubtract", "-"],
+      ["NumpadMultiply", "*"],
+      ["NumpadDivide", "/"],
+    ] as const) {
+      expect(
+        encodeTerminalKeyEvent(
+          keyEvt({ key, code, getModifierState: numLockOn }),
+          kitty1,
+          WIN_OPTS,
+        ),
+      ).toBeNull();
+    }
+  });
 });

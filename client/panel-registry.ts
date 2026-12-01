@@ -2,6 +2,7 @@ export interface MountedPanelRegistration {
   readonly instanceId: string;
   readonly workspaceId: string;
   readonly panelId: string;
+  readonly keepEvictedProtectionUntilHydrated?: boolean;
   readonly isBusy: () => boolean;
   readonly isVisible?: () => boolean;
   readonly getActiveSessionId?: () => string | null;
@@ -184,39 +185,42 @@ export function registerMountedPanel(
   entry: MountedPanelRegistration,
 ): () => void {
   mountedPanels.set(entry.instanceId, entry);
-  // R5-H2: Never wipe a sibling tab instance's evicted protection just because
-  // another tab with the same `panelId` mounted! Only clear THIS instance's own
-  // eviction entry or session IDs explicitly reclaimed by this mounted panel.
-  evictedAlivePanels.delete(
-    evictedSlotKey(entry.workspaceId, entry.panelId, entry.instanceId),
-  );
-  const reclaimedIds = new Set<string>();
-  try {
-    const active = entry.getActiveSessionId?.();
-    if (typeof active === "string" && active.trim()) {
-      reclaimedIds.add(active.trim());
+  // R5-H2 / R6-H1: Never wipe a sibling tab instance's evicted protection just
+  // because another tab with the same `panelId` mounted, AND when
+  // `keepEvictedProtectionUntilHydrated` is true keep THIS tab's evicted entry
+  // protected until background hydration completes & watches are live!
+  if (!entry.keepEvictedProtectionUntilHydrated) {
+    evictedAlivePanels.delete(
+      evictedSlotKey(entry.workspaceId, entry.panelId, entry.instanceId),
+    );
+    const reclaimedIds = new Set<string>();
+    try {
+      const active = entry.getActiveSessionId?.();
+      if (typeof active === "string" && active.trim()) {
+        reclaimedIds.add(active.trim());
+      }
+    } catch {
+      // Isolate getter errors.
     }
-  } catch {
-    // Isolate getter errors.
-  }
-  try {
-    const owned = entry.getOwnedSessionIds?.();
-    if (Array.isArray(owned)) {
-      for (const id of owned) {
-        if (typeof id === "string" && id.trim()) {
-          reclaimedIds.add(id.trim());
+    try {
+      const owned = entry.getOwnedSessionIds?.();
+      if (Array.isArray(owned)) {
+        for (const id of owned) {
+          if (typeof id === "string" && id.trim()) {
+            reclaimedIds.add(id.trim());
+          }
         }
       }
+    } catch {
+      // Isolate getter errors.
     }
-  } catch {
-    // Isolate getter errors.
-  }
-  if (reclaimedIds.size > 0) {
-    removeSessionIdsFromEvictedEntries(
-      entry.workspaceId,
-      entry.panelId,
-      reclaimedIds,
-    );
+    if (reclaimedIds.size > 0) {
+      removeSessionIdsFromEvictedEntries(
+        entry.workspaceId,
+        entry.panelId,
+        reclaimedIds,
+      );
+    }
   }
   notifyPanelOccupancyChange();
   return () => {
@@ -729,6 +733,20 @@ export function consumeRevealOpen(
     if (scoped) {
       revealOpenMarkers.delete(scopedKey);
       return scoped.expiresAt > now;
+    }
+  }
+  // R6-M2: Never allow a fresh sibling tab to consume an unscoped reveal marker
+  // and trigger orphan cleanup while ANY OTHER evicted tab instance still has
+  // protected live sessions for `(workspaceId, panelId)`!
+  for (const evicted of evictedAlivePanels.values()) {
+    if (
+      evicted.workspaceId === workspaceId &&
+      evicted.panelId === panelId &&
+      evicted.sessionIds.length > 0 &&
+      (trimmedInstance === undefined ||
+        evicted.tabInstanceId !== trimmedInstance)
+    ) {
+      return false;
     }
   }
   const key = slotKey(workspaceId, panelId);

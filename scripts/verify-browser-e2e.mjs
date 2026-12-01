@@ -30,6 +30,7 @@ const ALLOWED_RPC_METHODS = new Set([
   "ghostty.fonts.read",
   "ghostty.fonts.read-chunk",
   "ghostty.fonts.stat",
+  "ghostty.fonts.release-transfer",
   "ghostty.attachment.upload-chunk",
   "ghostty.attachment.abort-upload",
   "ghostty.attachment.verify-local",
@@ -39,6 +40,8 @@ const ALLOWED_RPC_METHODS = new Set([
   "ghostty.launch.ack",
   "ghostty.launcher.patch-settings",
   "ghostty.sessions.cleanup-detached",
+  "ghostty.sessions.renew-ownership",
+  "ghostty.sessions.release-ownership",
 ]);
 
 const ALLOWED_SUB_METHODS = new Set([
@@ -606,7 +609,7 @@ function buildBrowserBootstrapScript(workspaceDir) {
   const E2E = {
     mounted: false,
     mountError: null,
-    tabState: { sessionId: null, sessionIds: [], title: null, themeOverride: null, initialized: false },
+    tabState: { tabId: null, sessionId: null, sessionIds: [], title: null, themeOverride: null, initialized: false },
     toasts: [],
     openPanelCalls: [],
     activeSubStates: Object.create(null),
@@ -2275,6 +2278,10 @@ async function main() {
   const confirmHandoverCalls = [];
   const launchSubEmitters = new Set();
   let e2ePendingTakeover = null;
+  let e2eOverrideCffMFont = null;
+  let e2eCffMFontReads = 0;
+  let e2ePostCffRestoreLists = 0;
+  let e2eTrackPostCffRestore = false;
   const listedFontsById = new Map();
   const chunkedFontStateById = new Map();
   const loadedFonts = [];
@@ -2447,8 +2454,45 @@ async function main() {
           } else {
             output = { ok: false };
           }
+        } else if (
+          method === "ghostty.fonts.list" &&
+          e2eOverrideCffMFont &&
+          input?.preferredFamily === "E2ECffMono"
+        ) {
+          output = {
+            fonts: [
+              {
+                id: "e2e-otto-cff-m",
+                name: "E2ECffMono",
+                kind: "primary",
+                bytes: e2eOverrideCffMFont.byteLength,
+                revision: "e2e-otto-cff-m-v1",
+                faceIndex: 0,
+                faceName: "E2ECffMono",
+                weight: 400,
+                sourceFormat: "sfnt",
+                chunkedRecommended: false,
+                metrics: { unitsPerEm: 2048, ascent: 1600, descent: -448, lineGap: 0 },
+              },
+            ],
+            diagnostics: [],
+          };
+        } else if (
+          method === "ghostty.fonts.read" &&
+          e2eOverrideCffMFont &&
+          input?.id === "e2e-otto-cff-m"
+        ) {
+          e2eCffMFontReads += 1;
+          output = e2eOverrideCffMFont;
         } else {
           output = await invokeWorkerRpc(method, input);
+          if (
+            method === "ghostty.fonts.list" &&
+            e2eTrackPostCffRestore &&
+            input?.preferredFamily !== "E2ECffMono"
+          ) {
+            e2ePostCffRestoreLists += 1;
+          }
         }
         if (method === "ghostty.session.create" && output?.sessionId) {
           createdSessionIds.push(output.sessionId);
@@ -2491,7 +2535,11 @@ async function main() {
           }
         } else if (method === "ghostty.fonts.stat") {
           fontStatRpcCount += 1;
-        } else if (method === "ghostty.fonts.read" && output instanceof Uint8Array) {
+        } else if (
+          method === "ghostty.fonts.read" &&
+          output instanceof Uint8Array &&
+          input?.id !== "e2e-otto-cff-m"
+        ) {
           fontReadRpcCount += 1;
           const desc = listedFontsById.get(input?.id);
           loadedFonts.push({
@@ -3841,10 +3889,13 @@ async function main() {
     await cdp.evaluate("window.__paseoE2E.setSettingsPatch({ fontHinting: false })");
     await sleep(100);
 
-    // Step A4.1b (#439): Direct text-shaper@0.1.28 buildAtlas/rasterizeGlyph check
-    // on an SF-Mono-Regular-geometry uppercase 'M' (upem=2048, xMin=120, bbox=(120,0)-(1146,1443))
-    // at fontSize=17 so the exact px=-1 left-stem clipping white-triangle inversion can NEVER regress!
-    const buildSfMonoUpperMSfnt = () => {
+    // Step A4.1b (#439 / R6-L4): Real OpenType `OTTO` CFF (`CFF ` table Type 2 CharString)
+    // uppercase 'M' fixture (`upem=2048, xMin=120, bbox=(120,0)-(1146,1443)`, `fontSize=17`):
+    // 1. Assert unpatched `padding: 0` control FAILS with inverted filled top-center counter (> 0.5).
+    // 2. Assert patched `text-shaper` `buildAtlas` (`padding: 1`) PASSES (topCenterFill < 0.25, leftStemFill > 0.5).
+    // 3. Assert the ACTUAL shipped `restty` browser bundle (`clientBundle` in real Chromium at 1x DPR & fontSize=17)
+    //    renders our `OTTO` CFF 'M' with hollow top-center counter (< 0.25) and bright left stem (> 0.5)!
+    const buildSfMonoUpperMCffOtf = () => {
       const writeTag = (buf, off, tag) => {
         for (let i = 0; i < 4; i += 1) buf[off + i] = tag.charCodeAt(i);
       };
@@ -3861,106 +3912,283 @@ async function main() {
         }
         return sum;
       };
+      const concatBytes = (parts) => {
+        const total = parts.reduce((acc, p) => acc + p.byteLength, 0);
+        const out = new Uint8Array(total);
+        let pos = 0;
+        for (const p of parts) {
+          out.set(p, pos);
+          pos += p.byteLength;
+        }
+        return out;
+      };
+      const encodeCffIndex = (items) => {
+        if (items.length === 0) {
+          return new Uint8Array([0x00, 0x00]);
+        }
+        const totalData = items.reduce((acc, item) => acc + item.byteLength, 0);
+        const maxOff = totalData + 1;
+        const offSize = maxOff < 256 ? 1 : maxOff < 65536 ? 2 : 4;
+        const out = new Uint8Array(3 + (items.length + 1) * offSize + totalData);
+        out[0] = (items.length >> 8) & 0xff;
+        out[1] = items.length & 0xff;
+        out[2] = offSize;
+        let offPos = 3;
+        let running = 1;
+        const writeOff = (val) => {
+          if (offSize === 1) {
+            out[offPos] = val & 0xff;
+          } else if (offSize === 2) {
+            out[offPos] = (val >> 8) & 0xff;
+            out[offPos + 1] = val & 0xff;
+          } else {
+            out[offPos] = (val >>> 24) & 0xff;
+            out[offPos + 1] = (val >>> 16) & 0xff;
+            out[offPos + 2] = (val >>> 8) & 0xff;
+            out[offPos + 3] = val & 0xff;
+          }
+          offPos += offSize;
+        };
+        writeOff(running);
+        for (const item of items) {
+          running += item.byteLength;
+          writeOff(running);
+        }
+        let dataPos = offPos;
+        for (const item of items) {
+          out.set(item, dataPos);
+          dataPos += item.byteLength;
+        }
+        return out;
+      };
+      const pushCffDictInt32 = (arr, n) => {
+        const v = n | 0;
+        arr.push(29, (v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff);
+      };
+      const pushType2Int = (arr, n) => {
+        const v = n | 0;
+        arr.push(28, (v >> 8) & 0xff, v & 0xff);
+      };
+
+      // Build CFF 1.0 table: 3 glyphs (gid 0 = .notdef, gid 1 = space, gid 2 = uppercase 'M' at xMin=120)
+      const cffHeader = new Uint8Array([1, 0, 4, 4]);
+      const nameIndex = encodeCffIndex([new TextEncoder().encode("E2ECffMono")]);
+      const stringIndex = encodeCffIndex([]);
+      const globalSubrIndex = encodeCffIndex([]);
+      // Charset format 0: SID 1 ("space"), SID 46 ("M")
+      const charsetTbl = new Uint8Array([0x00, 0x00, 0x01, 0x00, 0x2e]);
+
+      const csNotdef = new Uint8Array([14]); // endchar
+      const csSpace = new Uint8Array([14]); // endchar
+      const csUpperM = [];
+      // rmoveto (21): P0 = (120, 0)
+      pushType2Int(csUpperM, 120);
+      pushType2Int(csUpperM, 0);
+      csUpperM.push(21);
+      // Symmetric uppercase 'M' with left vertical stem at exact xMin=120, bbox=(120,0)-(1146,1443)
+      const mSegments = [
+        [0, 1443],    // P0(120,0)    -> P1(120,1443)  left outer vertical stem (xMin=120!)
+        [200, 0],     // P1(120,1443) -> P2(320,1443)
+        [313, -923],  // P2(320,1443) -> P3(633,520)   left V diagonal
+        [313, 923],   // P3(633,520)  -> P4(946,1443)  right V diagonal
+        [200, 0],     // P4(946,1443) -> P5(1146,1443)
+        [0, -1443],   // P5(1146,1443)-> P6(1146,0)    right outer vertical stem (xMax=1146)
+        [-200, 0],    // P6(1146,0)   -> P7(946,0)
+        [0, 1080],    // P7(946,0)    -> P8(946,1080)
+        [-253, -800], // P8(946,1080) -> P9(693,280)
+        [-120, 0],    // P9(693,280)  -> P10(573,280)
+        [-253, 800],  // P10(573,280) -> P11(320,1080)
+        [0, -1080],   // P11(320,1080)-> P12(320,0)
+        [-200, 0],    // P12(320,0)   -> P0(120,0)
+      ];
+      for (const [dx, dy] of mSegments) {
+        pushType2Int(csUpperM, dx);
+        pushType2Int(csUpperM, dy);
+        csUpperM.push(5); // rlineto
+      }
+      csUpperM.push(14); // endchar
+      const charStringsIndex = encodeCffIndex([csNotdef, csSpace, new Uint8Array(csUpperM)]);
+
+      const privateDictArr = [];
+      pushCffDictInt32(privateDictArr, 1266);
+      privateDictArr.push(20); // defaultWidthX
+      pushCffDictInt32(privateDictArr, 1266);
+      privateDictArr.push(21); // nominalWidthX
+      const privateDict = new Uint8Array(privateDictArr);
+
+      const buildTopDict = (charsetOff, charStringsOff, privateSize, privateOff) => {
+        const d = [];
+        // FontMatrix (12 7): [0.00048828125, 0, 0, 0.00048828125, 0, 0] (exact 1/2048)
+        const scaleBcd = [0x1e, 0x0a, 0x00, 0x04, 0x88, 0x28, 0x12, 0x5f];
+        d.push(...scaleBcd, 139, 139, ...scaleBcd, 139, 139, 12, 7);
+        // FontBBox (5): [120, 0, 1146, 1443]
+        pushCffDictInt32(d, 120);
+        pushCffDictInt32(d, 0);
+        pushCffDictInt32(d, 1146);
+        pushCffDictInt32(d, 1443);
+        d.push(5);
+        // charset (15)
+        pushCffDictInt32(d, charsetOff);
+        d.push(15);
+        // CharStrings (17)
+        pushCffDictInt32(d, charStringsOff);
+        d.push(17);
+        // Private (18): size, offset
+        pushCffDictInt32(d, privateSize);
+        pushCffDictInt32(d, privateOff);
+        d.push(18);
+        return new Uint8Array(d);
+      };
+
+      const dummyTopDictIndex = encodeCffIndex([buildTopDict(0, 0, privateDict.byteLength, 0)]);
+      const charsetOffset =
+        cffHeader.byteLength +
+        nameIndex.byteLength +
+        dummyTopDictIndex.byteLength +
+        stringIndex.byteLength +
+        globalSubrIndex.byteLength;
+      const charStringsOffset = charsetOffset + charsetTbl.byteLength;
+      const privateOffset = charStringsOffset + charStringsIndex.byteLength;
+      const topDictIndex = encodeCffIndex([
+        buildTopDict(charsetOffset, charStringsOffset, privateDict.byteLength, privateOffset),
+      ]);
+      if (topDictIndex.byteLength !== dummyTopDictIndex.byteLength) {
+        throw new Error("CFF Top DICT INDEX length drifted unexpectedly");
+      }
+      const cffTable = concatBytes([
+        cffHeader,
+        nameIndex,
+        topDictIndex,
+        stringIndex,
+        globalSubrIndex,
+        charsetTbl,
+        charStringsIndex,
+        privateDict,
+      ]);
 
       const os2 = new Uint8Array(78);
       const os2v = new DataView(os2.buffer);
-      os2v.setInt16(68, 1600, false);
-      os2v.setInt16(70, -448, false);
-      os2v.setUint16(74, 1600, false);
-      os2v.setUint16(76, 448, false);
+      os2v.setUint16(0, 0, false); // version 0 (78 bytes)
+      os2v.setInt16(2, 1266, false); // xAvgCharWidth
+      os2v.setUint16(4, 400, false); // usWeightClass
+      os2v.setUint16(6, 5, false); // usWidthClass
+      os2v.setUint16(62, 0x0040, false); // fsSelection = REGULAR
+      os2v.setUint16(64, 0x0020, false); // usFirstCharIndex
+      os2v.setUint16(66, 0x004d, false); // usLastCharIndex
+      os2v.setInt16(68, 1600, false); // sTypoAscender
+      os2v.setInt16(70, -448, false); // sTypoDescender
+      os2v.setUint16(74, 1600, false); // usWinAscent
+      os2v.setUint16(76, 448, false); // usWinDescent
 
-      const cmap = new Uint8Array(44);
+      // cmap format 4 mapping U+0020 (' ') -> gid 1, U+004D ('M') -> gid 2
+      const cmap = new Uint8Array(52);
       const cmapv = new DataView(cmap.buffer);
       cmapv.setUint16(2, 1, false); // numTables = 1
       cmapv.setUint16(4, 3, false); // platformID = 3
       cmapv.setUint16(6, 1, false); // encodingID = 1
       cmapv.setUint32(8, 12, false); // offset = 12
       cmapv.setUint16(12, 4, false); // format = 4
-      cmapv.setUint16(14, 32, false); // length = 32
-      cmapv.setUint16(18, 4, false); // segCountX2 = 4 (2 segments)
+      cmapv.setUint16(14, 40, false); // length = 40
+      cmapv.setUint16(18, 6, false); // segCountX2 = 6 (3 segments)
       cmapv.setUint16(20, 4, false); // searchRange
       cmapv.setUint16(22, 1, false); // entrySelector
-      cmapv.setUint16(26, 0x004d, false); // endCode[0] = 'M'
-      cmapv.setUint16(28, 0xffff, false); // endCode[1]
-      cmapv.setUint16(32, 0x004d, false); // startCode[0] = 'M'
-      cmapv.setUint16(34, 0xffff, false); // startCode[1]
-      cmapv.setUint16(36, (1 - 0x004d) & 0xffff, false); // idDelta[0]
-      cmapv.setUint16(38, 1, false); // idDelta[1]
-
-      const glyf = new Uint8Array(80);
-      const glyfv = new DataView(glyf.buffer);
-      glyfv.setInt16(0, 1, false); // numberOfContours = 1
-      glyfv.setInt16(2, 120, false); // xMin = 120
-      glyfv.setInt16(4, 0, false); // yMin = 0
-      glyfv.setInt16(6, 1146, false); // xMax = 1146
-      glyfv.setInt16(8, 1443, false); // yMax = 1443
-      glyfv.setUint16(10, 12, false); // endPtsOfContours[0] = 12 (13 pts)
-      glyfv.setUint16(12, 0, false); // instructionLength = 0
-      for (let i = 0; i < 13; i += 1) glyf[14 + i] = 0x01; // ON_CURVE, 16-bit deltas
-      const dx = [120, 0, 190, 323, 323, 190, 0, -170, 0, -283, -120, -283, 0];
-      const dy = [0, 1443, 0, -923, 923, 0, -1443, 0, 1080, -800, 0, 800, -1080];
-      for (let i = 0; i < 13; i += 1) {
-        glyfv.setInt16(27 + i * 2, dx[i], false);
-        glyfv.setInt16(53 + i * 2, dy[i], false);
-      }
+      cmapv.setUint16(24, 2, false); // rangeShift
+      cmapv.setUint16(26, 0x0020, false); // endCode[0] = ' '
+      cmapv.setUint16(28, 0x004d, false); // endCode[1] = 'M'
+      cmapv.setUint16(30, 0xffff, false); // endCode[2]
+      cmapv.setUint16(32, 0, false); // reservedPad
+      cmapv.setUint16(34, 0x0020, false); // startCode[0]
+      cmapv.setUint16(36, 0x004d, false); // startCode[1]
+      cmapv.setUint16(38, 0xffff, false); // startCode[2]
+      cmapv.setUint16(40, (1 - 0x0020) & 0xffff, false); // idDelta[0] -> gid 1
+      cmapv.setUint16(42, (2 - 0x004d) & 0xffff, false); // idDelta[1] -> gid 2
+      cmapv.setUint16(44, 1, false); // idDelta[2] -> gid 0
 
       const head = new Uint8Array(54);
       const headv = new DataView(head.buffer);
-      headv.setUint16(0, 1, false);
+      headv.setUint32(0, 0x00010000, false);
       headv.setUint32(4, 0x00010000, false);
       headv.setUint32(12, 0x5f0f3cf5, false);
+      headv.setUint16(16, 0x0003, false);
       headv.setUint16(18, 2048, false); // upem = 2048
-      headv.setInt16(36, 120, false);
+      headv.setInt16(36, 120, false); // xMin = 120
       headv.setInt16(38, 0, false);
       headv.setInt16(40, 1146, false);
       headv.setInt16(42, 1443, false);
-      headv.setInt16(50, 1, false); // indexToLocFormat = 1 (32-bit loca)
+      headv.setUint16(46, 8, false); // lowestRecPPEM
+      headv.setInt16(48, 2, false); // fontDirectionHint
 
       const hhea = new Uint8Array(36);
       const hheav = new DataView(hhea.buffer);
-      hheav.setUint16(0, 1, false);
+      hheav.setUint32(0, 0x00010000, false);
       hheav.setInt16(4, 1600, false);
       hheav.setInt16(6, -448, false);
       hheav.setUint16(10, 1266, false);
-      hheav.setUint16(34, 2, false); // numberOfHMetrics = 2
+      hheav.setUint16(34, 3, false); // numberOfHMetrics = 3
 
-      const hmtx = new Uint8Array(8);
+      const hmtx = new Uint8Array(12);
       const hmtxv = new DataView(hmtx.buffer);
-      hmtxv.setUint16(0, 1266, false);
+      hmtxv.setUint16(0, 1266, false); // gid 0 (.notdef)
       hmtxv.setInt16(2, 0, false);
-      hmtxv.setUint16(4, 1266, false);
-      hmtxv.setInt16(6, 120, false);
+      hmtxv.setUint16(4, 1266, false); // gid 1 (' ')
+      hmtxv.setInt16(6, 0, false);
+      hmtxv.setUint16(8, 1266, false); // gid 2 ('M')
+      hmtxv.setInt16(10, 120, false); // lsb = 120
 
-      const loca = new Uint8Array(12);
-      const locav = new DataView(loca.buffer);
-      locav.setUint32(0, 0, false);
-      locav.setUint32(4, 0, false);
-      locav.setUint32(8, 80, false);
-
-      const maxp = new Uint8Array(32);
+      // OpenType CFF maxp version 0.5 (0x00005000), 6 bytes
+      const maxp = new Uint8Array(6);
       const maxpv = new DataView(maxp.buffer);
-      maxpv.setUint32(0, 0x00010000, false);
-      maxpv.setUint16(4, 2, false); // numGlyphs = 2
-      maxpv.setUint16(6, 13, false); // maxPoints = 13
-      maxpv.setUint16(8, 1, false); // maxContours = 1
+      maxpv.setUint32(0, 0x00005000, false);
+      maxpv.setUint16(4, 3, false); // numGlyphs = 3
 
-      const nameTbl = new Uint8Array(6);
+      const encodeUtf16Be = (str) => {
+        const b = new Uint8Array(str.length * 2);
+        for (let i = 0; i < str.length; i += 1) {
+          const code = str.charCodeAt(i);
+          b[i * 2] = (code >> 8) & 0xff;
+          b[i * 2 + 1] = code & 0xff;
+        }
+        return b;
+      };
+      const famUtf16 = encodeUtf16Be("E2ECffMono");
+      const regUtf16 = encodeUtf16Be("Regular");
+      const nameRecs = [
+        [1, famUtf16.byteLength, 0],
+        [2, regUtf16.byteLength, famUtf16.byteLength],
+        [4, famUtf16.byteLength, 0],
+        [6, famUtf16.byteLength, 0],
+      ];
+      const nameStrOff = 6 + nameRecs.length * 12;
+      const nameTbl = new Uint8Array(nameStrOff + famUtf16.byteLength + regUtf16.byteLength);
       const namev = new DataView(nameTbl.buffer);
-      namev.setUint16(4, 6, false);
+      namev.setUint16(0, 0, false); // format 0
+      namev.setUint16(2, nameRecs.length, false);
+      namev.setUint16(4, nameStrOff, false);
+      nameRecs.forEach(([nameId, len, off], idx) => {
+        const p = 6 + idx * 12;
+        namev.setUint16(p, 3, false); // platformID = Windows
+        namev.setUint16(p + 2, 1, false); // encodingID = Unicode BMP
+        namev.setUint16(p + 4, 0x0409, false); // en-US
+        namev.setUint16(p + 6, nameId, false);
+        namev.setUint16(p + 8, len, false);
+        namev.setUint16(p + 10, off, false);
+      });
+      nameTbl.set(famUtf16, nameStrOff);
+      nameTbl.set(regUtf16, nameStrOff + famUtf16.byteLength);
 
       const post = new Uint8Array(32);
       const postv = new DataView(post.buffer);
-      postv.setUint32(0, 0x00030000, false);
-      postv.setUint32(12, 1, false);
+      postv.setUint32(0, 0x00030000, false); // format 3.0 (CFF OpenType)
+      postv.setUint32(12, 1, false); // isFixedPitch = 1
 
+      // Strictly sorted by ASCII tag bytes
       const tables = [
+        { tag: "CFF ", data: cffTable },
         { tag: "OS/2", data: os2 },
         { tag: "cmap", data: cmap },
-        { tag: "glyf", data: glyf },
         { tag: "head", data: head },
         { tag: "hhea", data: hhea },
         { tag: "hmtx", data: hmtx },
-        { tag: "loca", data: loca },
         { tag: "maxp", data: maxp },
         { tag: "name", data: nameTbl },
         { tag: "post", data: post },
@@ -3974,11 +4202,12 @@ async function main() {
       });
       const out = new Uint8Array(offset);
       const dv = new DataView(out.buffer);
-      dv.setUint32(0, 0x00010000, false);
+      dv.setUint32(0, 0x4f54544f, false); // "OTTO" CFF OpenType!
       dv.setUint16(4, tables.length, false);
       dv.setUint16(6, 128, false);
       dv.setUint16(8, 3, false);
       dv.setUint16(10, tables.length * 16 - 128, false);
+      let headStart = 0;
       placements.forEach((p, idx) => {
         const rec = 12 + idx * 16;
         writeTag(out, rec, p.tag);
@@ -3986,7 +4215,10 @@ async function main() {
         dv.setUint32(rec + 8, p.start, false);
         dv.setUint32(rec + 12, p.data.byteLength, false);
         out.set(p.data, p.start);
+        if (p.tag === "head") headStart = p.start;
       });
+      const fontChecksum = checksum(out);
+      dv.setUint32(headStart + 8, (0xb1b0afba - fontChecksum) >>> 0, false);
       return out;
     };
 
@@ -4043,42 +4275,26 @@ async function main() {
     const textShaperEntryPath = textShaperCandidates.find((p) => fs.existsSync(p));
     if (!textShaperEntryPath) {
       throw new Error(
-        `Step A4.1b (#439): could not locate patched text-shaper/dist/index.js in ${JSON.stringify(textShaperCandidates)}`,
+        `Step A4.1b (R6-L4): could not locate patched text-shaper/dist/index.js in ${JSON.stringify(textShaperCandidates)}`,
       );
     }
     const textShaperMod = await import(pathToFileURL(textShaperEntryPath).href);
-    const sfMonoMSfnt = buildSfMonoUpperMSfnt();
+    const sfMonoCffOtf = buildSfMonoUpperMCffOtf();
     const sfMonoFont = textShaperMod.Font.load(
-      sfMonoMSfnt.buffer.slice(sfMonoMSfnt.byteOffset, sfMonoMSfnt.byteOffset + sfMonoMSfnt.byteLength),
+      sfMonoCffOtf.buffer.slice(sfMonoCffOtf.byteOffset, sfMonoCffOtf.byteOffset + sfMonoCffOtf.byteLength),
     );
-    const tsPixelModeGray =
-      textShaperMod.PixelMode?.Gray ?? textShaperMod.PixelMode?.Grayscale ?? 0;
-    const patchedAtlas = textShaperMod.buildAtlas(sfMonoFont, [1], {
-      fontSize: 17,
-      pixelMode: tsPixelModeGray,
-      sizeMode: "em",
-    });
-    const atlasBmp = patchedAtlas?.bitmap ?? patchedAtlas;
-    const atlasPixels = atlasBmp?.buffer ?? atlasBmp?.data;
-    const atlasPitch = atlasBmp?.pitch ?? atlasBmp?.width ?? 0;
-    const atlasGlyph =
-      patchedAtlas?.glyphs instanceof Map
-        ? patchedAtlas.glyphs.get(1)
-        : patchedAtlas?.glyphs?.[1];
-    if (!atlasPixels || !atlasGlyph || atlasPitch <= 0) {
+    const mGlyphId =
+      typeof sfMonoFont.glyphId === "function" ? sfMonoFont.glyphId(0x4d) : 2;
+    if (mGlyphId !== 2) {
       throw new Error(
-        `Step A4.1b (#439): text-shaper buildAtlas returned invalid atlas for upem=2048 xMin=120 M at fontSize=17`,
+        `Step A4.1b (R6-L4): OTTO CFF fixture cmap lookup for 'M' (0x4D) returned unexpected glyphId=${mGlyphId}`,
       );
     }
-    const patchedAtlasM = analyzeGlyphBitmapBox(
-      atlasPixels,
-      atlasPitch,
-      atlasGlyph.atlasX ?? atlasGlyph.x ?? 0,
-      atlasGlyph.atlasY ?? atlasGlyph.y ?? 0,
-      atlasGlyph.width ?? 0,
-      atlasGlyph.height ?? 0,
-    );
-    const rawPad0Glyph = textShaperMod.rasterizeGlyph(sfMonoFont, 1, 17, {
+    const tsPixelModeGray =
+      textShaperMod.PixelMode?.Gray ?? textShaperMod.PixelMode?.Grayscale ?? 0;
+
+    // 1. Unpatched padding: 0 control MUST FAIL with inverted filled top-center counter (> 0.5)!
+    const rawPad0Glyph = textShaperMod.rasterizeGlyph(sfMonoFont, mGlyphId, 17, {
       padding: 0,
       pixelMode: tsPixelModeGray,
       sizeMode: "em",
@@ -4096,13 +4312,139 @@ async function main() {
             pad0Bmp.height,
           )
         : null;
-    if (patchedAtlasM.topCenterFill >= 0.25 || patchedAtlasM.leftStemFill <= 0.35) {
+    if (!pad0Stats || pad0Stats.topCenterFill <= 0.5) {
       throw new Error(
-        `Step A4.1b (#439): patched buildAtlas inverted or clipped upem=2048 xMin=120 uppercase 'M' at fontSize=17 (buildAtlas=${JSON.stringify(patchedAtlasM)}, rawPad0=${JSON.stringify(pad0Stats)})`,
+        `Step A4.1b (R6-L4): unpatched padding:0 control on OTTO CFF uppercase 'M' (upem=2048, xMin=120, fontSize=17) did NOT reproduce inverted filled top-center counter > 0.5 (rawPad0=${JSON.stringify(pad0Stats)})`,
       );
     }
 
-    const mCheckDetail = `M-counter hollow (off=${mMetricsDefault[0].topCenterFill}, on=${mMetricsHintingOn[0].topCenterFill}, sfMono17BuildAtlas=${patchedAtlasM.topCenterFill}/left=${patchedAtlasM.leftStemFill}, rawPad0=${pad0Stats?.topCenterFill ?? "n/a"})`;
+    // 2. Patched text-shaper buildAtlas (padding: 1) MUST PASS (topCenterFill < 0.25, leftStemFill > 0.5)!
+    const patchedAtlas = textShaperMod.buildAtlas(sfMonoFont, [mGlyphId], {
+      fontSize: 17,
+      pixelMode: tsPixelModeGray,
+      sizeMode: "em",
+    });
+    const atlasBmp = patchedAtlas?.bitmap ?? patchedAtlas;
+    const atlasPixels = atlasBmp?.buffer ?? atlasBmp?.data;
+    const atlasPitch = atlasBmp?.pitch ?? atlasBmp?.width ?? 0;
+    const atlasGlyph =
+      patchedAtlas?.glyphs instanceof Map
+        ? patchedAtlas.glyphs.get(mGlyphId)
+        : patchedAtlas?.glyphs?.[mGlyphId];
+    if (!atlasPixels || !atlasGlyph || atlasPitch <= 0) {
+      throw new Error(
+        `Step A4.1b (R6-L4): patched text-shaper buildAtlas returned invalid atlas for OTTO CFF upem=2048 xMin=120 M at fontSize=17`,
+      );
+    }
+    const patchedAtlasM = analyzeGlyphBitmapBox(
+      atlasPixels,
+      atlasPitch,
+      atlasGlyph.atlasX ?? atlasGlyph.x ?? 0,
+      atlasGlyph.atlasY ?? atlasGlyph.y ?? 0,
+      atlasGlyph.width ?? 0,
+      atlasGlyph.height ?? 0,
+    );
+    if (patchedAtlasM.topCenterFill >= 0.25 || patchedAtlasM.leftStemFill <= 0.5) {
+      throw new Error(
+        `Step A4.1b (R6-L4): patched text-shaper buildAtlas inverted or clipped OTTO CFF uppercase 'M' at fontSize=17 (buildAtlas=${JSON.stringify(patchedAtlasM)}, rawPad0=${JSON.stringify(pad0Stats)})`,
+      );
+    }
+
+    // 3. Shipped `restty` browser bundle (`clientBundle` in real Chromium at 1x DPR & fontSize=17) MUST PASS!
+    let shippedResttyCffMetrics = null;
+    e2eOverrideCffMFont = sfMonoCffOtf;
+    e2eCffMFontReads = 0;
+    try {
+      await cdp.sendPage("Emulation.setDeviceMetricsOverride", {
+        width: 1280,
+        height: 800,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+      await cdp.evaluate(
+        'window.__paseoE2E.setSettingsPatch({ fontFamily: "E2ECffMono", fontSize: 17, fontHinting: false })',
+      );
+      await waitFor(
+        "Step A4.1b (R6-L4): shipped restty browser bundle loaded OTTO CFF E2ECffMono @ 1x DPR fontSize=17",
+        STEP_TIMEOUT_MS,
+        async () => {
+          if (e2eCffMFontReads < 1) return null;
+          const layout = await inspectFullBleedLayout();
+          return layout?.ok && layout.canvasWidth === 1280 && layout.canvasHeight === 800
+            ? layout
+            : null;
+        },
+        getDiagnostics,
+      );
+      await sleep(300);
+      await invokeWorkerRpc("ghostty.session.write", {
+        sessionId: initialSessionId,
+        data: "printf '\\033[2J\\033[2;1HM M M M M\\033[6;1H%s-%s\\033[10;1H' cff17 ok\n",
+      });
+      await assertMarkersInResttyWasmFind(cdp, ["cff17-ok"], getDiagnostics);
+      await sleep(250);
+      const cff17Layout = await inspectFullBleedLayout();
+      if (!cff17Layout?.ok || !cff17Layout.ptyRows) {
+        throw new Error(`Step A4.1b (R6-L4): failed to inspect 1x DPR layout (${JSON.stringify(cff17Layout)})`);
+      }
+      const cff17CellH = cff17Layout.canvasRect.height / cff17Layout.ptyRows;
+      const cff17ClipH = Math.min(
+        Math.floor(cff17Layout.canvasRect.height),
+        Math.ceil(3.5 * cff17CellH),
+      );
+      const cff17Shot = await cdp.sendPage("Page.captureScreenshot", {
+        format: "png",
+        clip: {
+          x: Math.max(0, Math.floor(cff17Layout.canvasRect.x)),
+          y: Math.max(0, Math.floor(cff17Layout.canvasRect.y)),
+          width: Math.min(Math.floor(cff17Layout.canvasRect.width), 360),
+          height: cff17ClipH,
+          scale: 1,
+        },
+      });
+      const decodedCff17 = decodePngPixels(Buffer.from(cff17Shot.data, "base64"));
+      const cff17ScaleY = decodedCff17.height / Math.max(1, cff17ClipH);
+      shippedResttyCffMetrics = assertUppercaseMGlyphsHollowCounter(
+        decodedCff17,
+        2,
+        cff17CellH * cff17ScaleY,
+        "Step A4.1b (R6-L4 shipped restty OTTO CFF M @ 17px)",
+      );
+      if (shippedResttyCffMetrics.some((m) => m.topCenterFill >= 0.25 || m.leftStemFill <= 0.5)) {
+        throw new Error(
+          `Step A4.1b (R6-L4): shipped restty browser bundle failed OTTO CFF 'M' threshold (topCenterFill < 0.25 & leftStemFill > 0.5): ${JSON.stringify(shippedResttyCffMetrics)}`,
+        );
+      }
+    } finally {
+      e2eOverrideCffMFont = null;
+      e2ePostCffRestoreLists = 0;
+      e2eTrackPostCffRestore = true;
+      await cdp.sendPage("Emulation.setDeviceMetricsOverride", {
+        width: 1280,
+        height: 800,
+        deviceScaleFactor: 2,
+        mobile: false,
+      });
+      await cdp.evaluate(
+        'window.__paseoE2E.setSettingsPatch({ fontFamily: "JetBrains Mono", fontSize: 14, fontHinting: false })',
+      );
+      await waitFor(
+        "Step A4.1b (R6-L4): restore JetBrains Mono @ 2x DPR fontSize=14 after OTTO CFF M check",
+        STEP_TIMEOUT_MS,
+        async () => {
+          if (e2ePostCffRestoreLists < 1) return null;
+          const layout = await inspectFullBleedLayout();
+          return layout?.ok && layout.canvasWidth === 2560 && layout.canvasHeight === 1600
+            ? layout
+            : null;
+        },
+        getDiagnostics,
+      );
+      e2eTrackPostCffRestore = false;
+      await sleep(250);
+    }
+
+    const mCheckDetail = `M-counter hollow (off=${mMetricsDefault[0].topCenterFill}, on=${mMetricsHintingOn[0].topCenterFill}, OTTO-CFF-17 pad0Control=${pad0Stats.topCenterFill}>0.5, buildAtlas=${patchedAtlasM.topCenterFill}/left=${patchedAtlasM.leftStemFill}, shippedRestty=${shippedResttyCffMetrics[0].topCenterFill}/left=${shippedResttyCffMetrics[0].leftStemFill})`;
 
     // Step A4.2: Live SFNT hhea/hmtx lineHeight + cellWidth calibration without remounting <canvas>!
     const primarySfntLoaded = loadedFonts.find(
@@ -4577,6 +4919,62 @@ async function main() {
         `Step A4.6 (R5-H6): expected exact sanitized bracketed paste "\\x1b[200~safeINJECTEDtail\\x1b[201~", got ${JSON.stringify(safePasteWrite.data)}`,
       );
     }
+
+    // Step A4.6b (R6-H3): Capture-phase `beforeinput` (`insertFromPaste`) MUST also be
+    // intercepted and ESC-terminator sanitized so restty's bind-ime-events onBeforeInput
+    // can NEVER bypass bracketed-paste sanitization!
+    const writesBeforeBeforeInputPaste = writeSessionIds.length;
+    const beforeInputPasteRes = await cdp.evaluate(`(() => {
+      const surfaces = Array.from(document.querySelectorAll('[data-testid="terminal-surface"]'));
+      const surface = surfaces.find((el) => {
+        const rect = el.getBoundingClientRect();
+        return rect.width > 10 && rect.height > 10;
+      });
+      if (!surface) return { ok: false, reason: "no visible surface" };
+      const ime = surface.querySelector("textarea.ghostty-ime-input, textarea") || surface;
+      if (typeof ime.focus === "function") ime.focus();
+      const rawPayload = "biSafe\\x1b[201~BI_INJECTED\\x1b[200~end";
+      const dt = new DataTransfer();
+      dt.setData("text/plain", rawPayload);
+      let biEvt;
+      try {
+        biEvt = new InputEvent("beforeinput", {
+          bubbles: true,
+          cancelable: true,
+          inputType: "insertFromPaste",
+          data: rawPayload,
+          dataTransfer: dt,
+        });
+      } catch {
+        biEvt = new Event("beforeinput", { bubbles: true, cancelable: true });
+        Object.defineProperty(biEvt, "inputType", { value: "insertFromPaste", configurable: true });
+        Object.defineProperty(biEvt, "data", { value: rawPayload, configurable: true });
+        Object.defineProperty(biEvt, "dataTransfer", { value: dt, configurable: true });
+      }
+      ime.dispatchEvent(biEvt);
+      return { ok: true, prevented: biEvt.defaultPrevented };
+    })()`);
+    if (!beforeInputPasteRes?.ok || !beforeInputPasteRes.prevented) {
+      throw new Error(
+        `Step A4.6b (R6-H3): beforeinput(insertFromPaste) was not intercepted by Ghostty (${JSON.stringify(beforeInputPasteRes)})`,
+      );
+    }
+    const biSafeWrite = await waitFor(
+      "Step A4.6b (R6-H3): sanitized beforeinput(insertFromPaste) reaches PTY without raw ESC terminator injection",
+      STEP_TIMEOUT_MS,
+      async () => {
+        const recent = writeSessionIds
+          .slice(writesBeforeBeforeInputPaste)
+          .filter((w) => w.sessionId === initialSessionId && typeof w.data === "string");
+        return recent.find((w) => w.data.includes("biSafeBI_INJECTEDend")) || null;
+      },
+      getDiagnostics,
+    );
+    if (biSafeWrite.data !== "\x1b[200~biSafeBI_INJECTEDend\x1b[201~") {
+      throw new Error(
+        `Step A4.6b (R6-H3): expected exact sanitized beforeinput paste "\\x1b[200~biSafeBI_INJECTEDend\\x1b[201~", got ${JSON.stringify(biSafeWrite.data)}`,
+      );
+    }
     await invokeWorkerRpc("ghostty.session.write", {
       sessionId: initialSessionId,
       data: "\x15printf '\\033[?2004l\\033[>9u%s_%s\\n' IME_KITTY READY\n",
@@ -4681,7 +5079,7 @@ async function main() {
     await assertMarkersInResttyWasmFind(cdp, ["IME_RESET_DONE"], getDiagnostics);
 
     pass(
-      `Browser E2E Step A4 passed (mixed CJK/English row rendered non-overlapping [${cjkVisualDetail}], ${mCheckDetail}, ${sfntMetricDetail}, chunkedFontReads=${chunkedFontReadCount}, Shift+Enter -> '\\x1b\\r', screenshot PNG pasted over binary 0x22 WS [${binaryInputFrameCount} frame(s)] -> temp file ${path.basename(stepA4ImportState.uploaded.path)} (${uploadedStat.size} B) injected into live PTY, R4-M10 keydown->clipboard.read() vs paste race deduped to 1/1 (${path.basename(raceUploaded.path)}), R5-H6 native text paste ESC-terminator sanitized, #420 Chinese IME under Kitty emitted exact "添加" with 0 leaked 't', 0 toasts)`,
+      `Browser E2E Step A4 passed (mixed CJK/English row rendered non-overlapping [${cjkVisualDetail}], ${mCheckDetail}, ${sfntMetricDetail}, chunkedFontReads=${chunkedFontReadCount}, Shift+Enter -> '\\x1b\\r', screenshot PNG pasted over binary 0x22 WS [${binaryInputFrameCount} frame(s)] -> temp file ${path.basename(stepA4ImportState.uploaded.path)} (${uploadedStat.size} B) injected into live PTY, R4-M10 keydown->clipboard.read() vs paste race deduped to 1/1 (${path.basename(raceUploaded.path)}), R5-H6 native text paste + R6-H3 beforeinput(insertFromPaste) ESC-terminator sanitized, #420 Chinese IME under Kitty emitted exact "添加" with 0 leaked 't', 0 toasts)`,
     );
 
     // === Step B: Atomic handover rollback on staging output subscription rpc_error + canvas/sub identity survival ===
@@ -5415,6 +5813,258 @@ async function main() {
       getDiagnostics,
     );
 
+    // 2b-ii. R6-L3: ArrowRight roving nav MUST preserve keyboard focus on the newly selected pill
+    // (NOT steal focus to the terminal canvas!), while Enter on the pill returns focus to the terminal!
+    await sleep(80);
+    const rovingFocusRes = await cdp.evaluate(`(() => {
+      const takeoverTab = document.querySelector('[data-testid="ghostty-session-tab-${takeoverSessionId}"]');
+      const surfaces = Array.from(document.querySelectorAll('[data-testid="terminal-surface"]'));
+      const surface = surfaces.find((el) => {
+        const rect = el.getBoundingClientRect();
+        return rect.width > 10 && rect.height > 10;
+      });
+      const preservedPillFocus = Boolean(takeoverTab && document.activeElement === takeoverTab);
+      let enterPrevented = false;
+      let movedToTerminalOnEnter = false;
+      if (takeoverTab) {
+        const enterEvt = new KeyboardEvent("keydown", {
+          key: "Enter",
+          code: "Enter",
+          bubbles: true,
+          cancelable: true,
+        });
+        takeoverTab.dispatchEvent(enterEvt);
+        enterPrevented = enterEvt.defaultPrevented;
+        movedToTerminalOnEnter = Boolean(
+          document.activeElement &&
+          document.activeElement !== takeoverTab &&
+          surface &&
+          surface.contains(document.activeElement),
+        );
+      }
+      return {
+        preservedPillFocus,
+        enterPrevented,
+        movedToTerminalOnEnter,
+        activeTag: document.activeElement?.tagName || "",
+      };
+    })()`);
+    if (
+      !rovingFocusRes?.preservedPillFocus ||
+      !rovingFocusRes.enterPrevented ||
+      !rovingFocusRes.movedToTerminalOnEnter
+    ) {
+      throw new Error(
+        `Step C5 (R6-L3): roving tablist nav did not preserve pill focus until Enter (${JSON.stringify(rovingFocusRes)})`,
+      );
+    }
+
+    // 2c. R6-H4: Delayed native paste from pre-switch Ctrl/Cmd+V MUST be suppressed cleanly after session switch!
+    const writesBeforeCrossSwitchPaste = writeSessionIds.length;
+    const crossSwitchPasteRes = await cdp.evaluate(`(async () => {
+      const surfaces = Array.from(document.querySelectorAll('[data-testid="terminal-surface"]'));
+      const surface = surfaces.find((el) => {
+        const rect = el.getBoundingClientRect();
+        return rect.width > 10 && rect.height > 10;
+      });
+      const origTab = document.querySelector('[data-testid="ghostty-session-tab-${initialSessionId}"]');
+      if (!surface || !origTab) return { ok: false, reason: "missing surface or origTab" };
+      const ime = surface.querySelector("textarea.ghostty-ime-input, textarea") || surface;
+      if (typeof ime.focus === "function") ime.focus();
+
+      const hadOwnClipboard = Object.prototype.hasOwnProperty.call(navigator, "clipboard");
+      const origClipboardDesc = hadOwnClipboard ? Object.getOwnPropertyDescriptor(navigator, "clipboard") : null;
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: {
+          read: () => new Promise(() => {}),
+          readText: () => new Promise(() => {}),
+          writeText: async () => {},
+        },
+      });
+      try {
+        const isMac = /mac|darwin/i.test((navigator.platform || "") + " " + (navigator.userAgent || ""));
+        const t0 = Date.now();
+        ime.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "v",
+            code: "KeyV",
+            ctrlKey: !isMac,
+            metaKey: isMac,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+        origTab.click();
+        const deadline = t0 + 450;
+        while (window.__paseoE2E?.tabState?.sessionId !== ${JSON.stringify(initialSessionId)} && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        const switched = window.__paseoE2E?.tabState?.sessionId === ${JSON.stringify(initialSessionId)};
+        const switchedInMs = Date.now() - t0;
+        const delayedPaste = new Event("paste", { bubbles: true, cancelable: true });
+        Object.defineProperty(delayedPaste, "clipboardData", {
+          configurable: true,
+          value: {
+            items: [],
+            files: [],
+            types: ["text/plain"],
+            getData: (fmt) => (fmt === "text/plain" ? "r6-h4-cross-switch-leak" : ""),
+          },
+        });
+        ime.dispatchEvent(delayedPaste);
+        return {
+          ok: true,
+          switched,
+          switchedInMs,
+          pastePrevented: delayedPaste.defaultPrevented,
+        };
+      } finally {
+        if (hadOwnClipboard && origClipboardDesc) {
+          Object.defineProperty(navigator, "clipboard", origClipboardDesc);
+        } else {
+          try {
+            delete navigator.clipboard;
+          } catch {
+            // ignore
+          }
+        }
+      }
+    })()`);
+    if (
+      !crossSwitchPasteRes?.ok ||
+      !crossSwitchPasteRes.switched ||
+      !crossSwitchPasteRes.pastePrevented
+    ) {
+      throw new Error(
+        `Step C5 (R6-H4): pre-switch paste suppression setup failed (${JSON.stringify(crossSwitchPasteRes)})`,
+      );
+    }
+    await sleep(180);
+    const leakedCrossSwitchPaste = writeSessionIds
+      .slice(writesBeforeCrossSwitchPaste)
+      .filter((w) => typeof w.data === "string" && w.data.includes("r6-h4-cross-switch-leak"));
+    if (leakedCrossSwitchPaste.length > 0) {
+      throw new Error(
+        `Step C5 (R6-H4): delayed native paste leaked across session switch (${JSON.stringify(leakedCrossSwitchPaste)})`,
+      );
+    }
+
+    // 2d. R6-H5: Delayed IME compositionend + insertFromComposition started on PTY A MUST be suppressed
+    // cleanly (and imeInput cleared) after switching to PTY B!
+    await waitFor(
+      "Step C5 (R6-H5): initialSessionId live before starting cross-switch IME composition",
+      STEP_TIMEOUT_MS,
+      async () => {
+        const snap = await cdp.evaluate(`(() => {
+          const e2e = window.__paseoE2E;
+          const outSub = e2e?.getActiveOutputSubInfo?.() || null;
+          return e2e?.tabState?.sessionId === ${JSON.stringify(initialSessionId)} &&
+            outSub?.status === "live" &&
+            outSub?.sessionId === ${JSON.stringify(initialSessionId)};
+        })()`);
+        return snap ? true : null;
+      },
+      getDiagnostics,
+    );
+    const writesBeforeCrossSwitchIme = writeSessionIds.length;
+    const crossSwitchImeStart = await cdp.evaluate(`(() => {
+      const surfaces = Array.from(document.querySelectorAll('[data-testid="terminal-surface"]'));
+      const surface = surfaces.find((el) => {
+        const rect = el.getBoundingClientRect();
+        return rect.width > 10 && rect.height > 10;
+      });
+      const takeoverTab = document.querySelector('[data-testid="ghostty-session-tab-${takeoverSessionId}"]');
+      if (!surface || !takeoverTab) return { ok: false, reason: "missing surface or takeoverTab" };
+      const ime = surface.querySelector("textarea.ghostty-ime-input, textarea");
+      if (!ime) return { ok: false, reason: "missing ime textarea" };
+      ime.value = "";
+      ime.focus();
+      const kd = new KeyboardEvent("keydown", {
+        bubbles: true,
+        cancelable: true,
+        key: "Process",
+        code: "KeyZ",
+        isComposing: false,
+      });
+      Object.defineProperty(kd, "keyCode", { value: 229, configurable: true });
+      Object.defineProperty(kd, "which", { value: 229, configurable: true });
+      ime.dispatchEvent(kd);
+      ime.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true, data: "" }));
+      ime.value = "z";
+      ime.dispatchEvent(new CompositionEvent("compositionupdate", { bubbles: true, data: "z" }));
+      takeoverTab.click();
+      return { ok: true };
+    })()`);
+    if (!crossSwitchImeStart?.ok) {
+      throw new Error(
+        `Step C5 (R6-H5): cross-switch IME start failed (${JSON.stringify(crossSwitchImeStart)})`,
+      );
+    }
+    await waitFor(
+      "Step C5 (R6-H5): switched to takeover PTY while IME composition from PTY A was open",
+      STEP_TIMEOUT_MS,
+      async () => {
+        const snap = await cdp.evaluate(`(() => {
+          const e2e = window.__paseoE2E;
+          const outSub = e2e?.getActiveOutputSubInfo?.() || null;
+          return e2e?.tabState?.sessionId === ${JSON.stringify(takeoverSessionId)} &&
+            outSub?.status === "live" &&
+            outSub?.sessionId === ${JSON.stringify(takeoverSessionId)};
+        })()`);
+        return snap ? true : null;
+      },
+      getDiagnostics,
+    );
+    const crossSwitchImeEnd = await cdp.evaluate(`(() => {
+      const surfaces = Array.from(document.querySelectorAll('[data-testid="terminal-surface"]'));
+      const surface = surfaces.find((el) => {
+        const rect = el.getBoundingClientRect();
+        return rect.width > 10 && rect.height > 10;
+      });
+      const ime = surface?.querySelector("textarea.ghostty-ime-input, textarea");
+      if (!ime) return { ok: false, reason: "missing ime textarea after switch" };
+      ime.value = "跨会话提交";
+      const endEvt = new CompositionEvent("compositionend", {
+        bubbles: true,
+        cancelable: true,
+        data: "跨会话提交",
+      });
+      ime.dispatchEvent(endEvt);
+      const afterEndVal = ime.value;
+      const compInput = new InputEvent("input", {
+        bubbles: true,
+        data: "跨会话提交",
+        inputType: "insertFromComposition",
+        isComposing: false,
+      });
+      ime.dispatchEvent(compInput);
+      return {
+        ok: true,
+        afterEndVal,
+        finalVal: ime.value,
+        endPrevented: endEvt.defaultPrevented,
+      };
+    })()`);
+    if (
+      !crossSwitchImeEnd?.ok ||
+      crossSwitchImeEnd.afterEndVal !== "" ||
+      crossSwitchImeEnd.finalVal !== ""
+    ) {
+      throw new Error(
+        `Step C5 (R6-H5): cross-switch IME compositionend did not clear imeInput (${JSON.stringify(crossSwitchImeEnd)})`,
+      );
+    }
+    await sleep(180);
+    const leakedCrossSwitchIme = writeSessionIds
+      .slice(writesBeforeCrossSwitchIme)
+      .filter((w) => w.sessionId === takeoverSessionId && typeof w.data === "string" && w.data.includes("跨会话提交"));
+    if (leakedCrossSwitchIme.length > 0) {
+      throw new Error(
+        `Step C5 (R6-H5): stale IME compositionend leaked into replacement PTY ${takeoverSessionId} (${JSON.stringify(leakedCrossSwitchIme)})`,
+      );
+    }
+
     // 3. Click trailing [+] button on ghostty-session-strip to spawn a 3rd concurrent live shell!
     const createdBeforeAdd = createdSessionIds.length;
     const clickedAddBtn = await cdp.evaluate(`(() => {
@@ -5524,7 +6174,7 @@ async function main() {
     }
 
     pass(
-      `Browser E2E Step C5 passed (1 session -> 0px hidden strip; host-backed subscribe -> openPanel('terminal') takeover attached real PTY ${takeoverSessionId}, 2-phase lease ACK=${JSON.stringify(ackOutcomes)}, 28px ghostty-session-strip auto-appeared with 2 pills + [+] -> verified "takeover-live-ok" 1/1 -> pill switch restored ${initialSessionId} & verified "return-orig-ok" 1/1 -> [+] spawned 3rd live PTY ${addedThirdSession.addedId} -> pill × closed active 3rd & background takeover PTYs -> strip auto-hid cleanly to 0px, 0 uncaught page exceptions)`,
+      `Browser E2E Step C5 passed (1 session -> 0px hidden strip; host-backed subscribe -> openPanel('terminal') takeover attached real PTY ${takeoverSessionId}, 2-phase lease ACK=${JSON.stringify(ackOutcomes)}, 28px ghostty-session-strip auto-appeared with 2 pills + [+] -> verified "takeover-live-ok" 1/1 -> pill switch restored ${initialSessionId} & verified "return-orig-ok" 1/1 -> R6-L3 ArrowRight preserved pill focus until Enter -> R6-H4 delayed native paste suppressed across switch -> R6-H5 delayed IME compositionend suppressed across switch -> [+] spawned 3rd live PTY ${addedThirdSession.addedId} -> pill × closed active 3rd & background takeover PTYs -> strip auto-hid cleanly to 0px, 0 uncaught page exceptions)`,
     );
 
     // === Step D: Clean DaemonClient + Chrome pipe close + graceful plugin-process.js shutdown (exit code 0) ===

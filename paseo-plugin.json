@@ -18,6 +18,6 @@
   },
   "build": [
     ["npm", "ci", "--omit=dev", "--ignore-scripts"],
-    ["node", "scripts/patch-restty-types.mjs"]
+    ["node", "scripts/patch-restty-types.mjs", "--strict"]
   ]
 }

@@ -1372,7 +1372,7 @@ describe("FontDiscoveryService Feature A (TTC extraction, CJK labels, chunked re
         listed.diagnostics.some((d) => d.slot === "emoji" && d.status === "bundled"),
       ).toBe(true);
 
-      // R4-M13: statFontTransfer on cold TTC face extracts ONCE into disk artifact and returns authoritative sha256
+      // R4-M13 & R6-M9: statFontTransfer on cold TTC face extracts ONCE into disk artifact and returns authoritative sha256 + transferToken
       const cjkRegStat = await service.statFontTransfer(cjkReg.id, cjkReg.revision);
       expect(statFontTransferRpc.output.parse(cjkRegStat)).toEqual({
         id: cjkReg.id,
@@ -1380,6 +1380,7 @@ describe("FontDiscoveryService Feature A (TTC extraction, CJK labels, chunked re
         sizeBytes: expectedFace2.byteLength,
         sha256: expectedFace2Sha,
         sourceFormat: "ttc-extracted",
+        transferToken: expect.stringMatching(/^[a-f0-9]{32}$/),
       });
       expect(service.completedTtcExtractionCount).toBe(1);
       expect(service.extractedFaceCacheBytes).toBe(0);
@@ -1399,10 +1400,12 @@ describe("FontDiscoveryService Feature A (TTC extraction, CJK labels, chunked re
       // Honest streaming budget (never > 4 MiB)
       expect(observedInFlightBudgets[0]).toBeLessThanOrEqual(STREAMING_TTC_COPY_CHUNK_BYTES * 2);
 
-      // Read entire face in 20+ tiny chunks -> ZERO additional extractions!
+      // Read entire face in 20+ tiny chunks passing transferToken -> ZERO additional extractions & releases lease on EOF!
       const chunks: Uint8Array[] = [];
       for (let off = 0; off < cjkRegStat.sizeBytes; off += 64) {
-        chunks.push(await service.readFontChunk(cjkReg.id, cjkReg.revision, off, 64));
+        chunks.push(
+          await service.readFontChunk(cjkReg.id, cjkReg.revision, off, 64, cjkRegStat.transferToken),
+        );
       }
       expect(Array.from(Buffer.concat(chunks))).toEqual(Array.from(expectedFace2));
       expect(service.completedTtcExtractionCount).toBe(1);
@@ -1734,21 +1737,34 @@ describe("FontDiscoveryService Feature A (TTC extraction, CJK labels, chunked re
       expect(service.reservedArtifactDiskBytes).toBe(expectedFace2.byteLength);
 
       // Release cjkReg -> reservation transfers atomically into extractedArtifactCacheBytes,
-      // and cjkReg is now pinned by an active transfer lease!
+      // and cjkReg is now pinned by an active transferToken lease!
       releaseFirstExtract();
       const regStat = await regStatPromise;
       expect(regStat.sizeBytes).toBe(expectedFace2.byteLength);
+      expect(regStat.transferToken).toMatch(/^[a-f0-9]{32}$/);
       expect(service.reservedArtifactDiskBytes).toBe(0);
       expect(service.extractedArtifactCacheBytes).toBe(expectedFace2.byteLength);
       expect(service.isArtifactPinned(cjkReg.id, cjkReg.revision)).toBe(true);
       expect(service.pinnedArtifactCount).toBe(1);
 
       // Part B: While cjkReg is actively streaming (partial chunks read), eviction MUST refuse to delete it!
-      const chunk0 = await service.readFontChunk(cjkReg.id, cjkReg.revision, 0, 128);
+      const chunk0 = await service.readFontChunk(
+        cjkReg.id,
+        cjkReg.revision,
+        0,
+        128,
+        regStat.transferToken,
+      );
       expect(chunk0.byteLength).toBe(128);
       // Advance 40s and read chunk 1 -> refreshes 60s lease TTL!
       fakeNow += 40_000;
-      const chunk1 = await service.readFontChunk(cjkReg.id, cjkReg.revision, 128, 128);
+      const chunk1 = await service.readFontChunk(
+        cjkReg.id,
+        cjkReg.revision,
+        128,
+        128,
+        regStat.transferToken,
+      );
       expect(chunk1.byteLength).toBe(128);
       // Advance another 40s (80s total since stat, only 40s since chunk1 refresh) -> STILL pinned!
       fakeNow += 40_000;
@@ -1763,6 +1779,7 @@ describe("FontDiscoveryService Feature A (TTC extraction, CJK labels, chunked re
         cjkReg.revision,
         256,
         regStat.sizeBytes - 256,
+        regStat.transferToken,
       );
       expect(Array.from(Buffer.concat([chunk0, chunk1, remaining]))).toEqual(
         Array.from(expectedFace2),
@@ -1773,6 +1790,8 @@ describe("FontDiscoveryService Feature A (TTC extraction, CJK labels, chunked re
       // Now cjkBold succeeds and evicts unpinned cjkReg cleanly!
       const boldStat = await service.statFontTransfer(cjkBold.id, cjkBold.revision);
       expect(boldStat.sizeBytes).toBe(expectedFace4.byteLength);
+      expect(boldStat.transferToken).toMatch(/^[a-f0-9]{32}$/);
+      expect(boldStat.transferToken).not.toBe(regStat.transferToken);
       expect(service.isArtifactPinned(cjkBold.id, cjkBold.revision)).toBe(true);
       expect(service.extractedArtifactCacheBytes).toBe(expectedFace4.byteLength);
 
@@ -1787,14 +1806,245 @@ describe("FontDiscoveryService Feature A (TTC extraction, CJK labels, chunked re
     }
   });
 
+  it("rejects TTC tables overlapping sibling face directories and structurally invalid head/maxp/hhea/hmtx across inspection, buffered, and streaming extraction (R6-L1)", async () => {
+    const validTtc = buildSyntheticTtc(createPingFangMockSpecs(), { version: 2 });
+
+    // Helper to assert ALL 3 paths reject a corrupted TTC face
+    const assertAllPathsRejectFace = async (
+      corruptTtc: Uint8Array,
+      faceIndex: number,
+      errorPattern: RegExp,
+      label: string,
+    ): Promise<void> => {
+      const info = await inspectFontBuffer(corruptTtc);
+      expect(info.faces.some((f) => f.faceIndex === faceIndex)).toBe(false);
+
+      await expect(extractSingleFaceFromTtcBuffer(corruptTtc, faceIndex)).rejects.toThrow(
+        errorPattern,
+      );
+
+      const outPath = path.join(tmpDir, `r6-l1-${label}.sfnt`);
+      const outFh = await fs.open(
+        outPath,
+        fsConstants.O_RDWR | fsConstants.O_CREAT | fsConstants.O_EXCL,
+        0o600,
+      );
+      try {
+        await expect(
+          extractSingleFaceFromTtcToFileHandle(
+            async (ranges) =>
+              ranges.map(([off, len]) =>
+                corruptTtc.subarray(off, Math.min(corruptTtc.byteLength, off + len)),
+              ),
+            corruptTtc.byteLength,
+            faceIndex,
+            outFh,
+          ),
+        ).rejects.toThrow(errorPattern);
+      } finally {
+        await outFh.close();
+      }
+    };
+
+    // 1. Face 2 table points directly into SIBLING face 0's table directory!
+    const siblingOverlapTtc = validTtc.slice();
+    const sibView = new DataView(
+      siblingOverlapTtc.buffer,
+      siblingOverlapTtc.byteOffset,
+      siblingOverlapTtc.byteLength,
+    );
+    const face0Off = sibView.getUint32(12, false);
+    const face2Off = sibView.getUint32(12 + 2 * 4, false);
+    sibView.setUint32(face2Off + 12 + 8, face0Off + 20, false);
+    await assertAllPathsRejectFace(
+      siblingOverlapTtc,
+      2,
+      /invalid sfnt table directory/i,
+      "sibling-dir-overlap",
+    );
+
+    // Helper to locate a specific tag record inside face 2's directory in validTtc
+    const findFaceTableRecord = (
+      ttc: Uint8Array,
+      faceIdx: number,
+      targetTag: string,
+    ): { recordOff: number; tableOff: number; tableLen: number } => {
+      const v = new DataView(ttc.buffer, ttc.byteOffset, ttc.byteLength);
+      const fOff = v.getUint32(12 + faceIdx * 4, false);
+      const numTables = v.getUint16(fOff + 4, false);
+      for (let i = 0; i < numTables; i++) {
+        const recOff = fOff + 12 + i * 16;
+        const tag = String.fromCharCode(
+          ttc[recOff]!,
+          ttc[recOff + 1]!,
+          ttc[recOff + 2]!,
+          ttc[recOff + 3]!,
+        );
+        if (tag === targetTag) {
+          return {
+            recordOff: recOff,
+            tableOff: v.getUint32(recOff + 8, false),
+            tableLen: v.getUint32(recOff + 12, false),
+          };
+        }
+      }
+      throw new Error(`Tag ${targetTag} not found in face ${faceIdx}`);
+    };
+
+    // 2. maxp.numGlyphs === 0 -> rejected across inspection, buffered, and streaming extraction
+    const zeroGlyphsTtc = validTtc.slice();
+    const maxpRec = findFaceTableRecord(zeroGlyphsTtc, 2, "maxp");
+    new DataView(zeroGlyphsTtc.buffer).setUint16(maxpRec.tableOff + 4, 0, false);
+    await assertAllPathsRejectFace(
+      zeroGlyphsTtc,
+      2,
+      /structure validation.*numGlyphs/i,
+      "maxp-zero-glyphs",
+    );
+
+    // 3. hhea.numberOfHMetrics === 0 -> rejected across all 3 paths
+    const zeroHMetricsTtc = validTtc.slice();
+    const hheaRecZero = findFaceTableRecord(zeroHMetricsTtc, 2, "hhea");
+    new DataView(zeroHMetricsTtc.buffer).setUint16(hheaRecZero.tableOff + 34, 0, false);
+    await assertAllPathsRejectFace(
+      zeroHMetricsTtc,
+      2,
+      /structure validation.*numberOfHMetrics/i,
+      "hhea-zero-hmetrics",
+    );
+
+    // 4. hhea.numberOfHMetrics > maxp.numGlyphs -> rejected across all 3 paths
+    const overflowHMetricsTtc = validTtc.slice();
+    const hheaRecOver = findFaceTableRecord(overflowHMetricsTtc, 2, "hhea");
+    new DataView(overflowHMetricsTtc.buffer).setUint16(hheaRecOver.tableOff + 34, 5, false);
+    await assertAllPathsRejectFace(
+      overflowHMetricsTtc,
+      2,
+      /structure validation.*numberOfHMetrics/i,
+      "hhea-overflow-hmetrics",
+    );
+
+    // 5. hmtx too short for numberOfHMetrics=1, numGlyphs=10 (requires 1*4 + 9*2 = 22 bytes, has 4 bytes)
+    const shortHmtxTtc = validTtc.slice();
+    const maxpRecShort = findFaceTableRecord(shortHmtxTtc, 2, "maxp");
+    new DataView(shortHmtxTtc.buffer).setUint16(maxpRecShort.tableOff + 4, 10, false);
+    await assertAllPathsRejectFace(
+      shortHmtxTtc,
+      2,
+      /structure validation.*hmtx/i,
+      "hmtx-too-short",
+    );
+  });
+
+  it("isolates concurrent per-transfer transferTokens on cold+warm artifacts and retains bytes until unlink confirms (R6-M9)", async () => {
+    const pingFangBytes = buildSyntheticTtc(createPingFangMockSpecs(), {
+      version: 2,
+      sharedCmapBytes: new Uint8Array(256).fill(0x4b),
+    });
+    const expectedFace2 = await extractSingleFaceFromTtcBuffer(pingFangBytes, 2);
+    const expectedFace4 = await extractSingleFaceFromTtcBuffer(pingFangBytes, 4);
+    await fs.writeFile(path.join(fontsDir, "PingFang.ttc"), pingFangBytes);
+
+    const diskCap = Math.max(expectedFace2.byteLength, expectedFace4.byteLength) + 64;
+    let unlinkMode: "real" | "eacces" | "enoent" = "real";
+    const service = new FontDiscoveryService({
+      fontDirs: [fontsDir],
+      homeDir: tmpDir,
+      scanCacheTtlMs: 0,
+      maxExtractedCacheBytes: 128, // force disk artifact path
+      maxExtractedArtifactDiskBytes: diskCap,
+      artifactTransferLeaseTtlMs: 60_000,
+      artifactBaseTmpDir: tmpDir,
+      unlinkArtifact: async (filePath) => {
+        if (unlinkMode === "eacces") {
+          throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+        }
+        if (unlinkMode === "enoent") {
+          await fs.unlink(filePath).catch(() => {});
+          throw Object.assign(new Error("not found"), { code: "ENOENT" });
+        }
+        await fs.unlink(filePath);
+      },
+    });
+
+    try {
+      const listed = await service.listFontsWithDiagnostics({
+        preferredCjkFamily: "PingFang SC",
+      });
+      const cjkFonts = listed.fonts.filter((f) => f.kind === "cjk");
+      const cjkReg = cjkFonts[0]!;
+      const cjkBold = cjkFonts[1]!;
+
+      // 1. Cold + warm statFontTransfer BOTH issue distinct CSPRNG transferTokens
+      const statA = await service.statFontTransfer(cjkReg.id, cjkReg.revision);
+      const statB = await service.statFontTransfer(cjkReg.id, cjkReg.revision);
+      expect(statA.transferToken).toMatch(/^[a-f0-9]{32}$/);
+      expect(statB.transferToken).toMatch(/^[a-f0-9]{32}$/);
+      expect(statB.transferToken).not.toBe(statA.transferToken);
+      expect(service.completedTtcExtractionCount).toBe(1);
+      expect(service.activeTransferLeaseCount).toBe(2);
+      expect(service.pinnedArtifactCount).toBe(1);
+
+      // 2. Transfer B finishing through EOF releases ONLY tokenB — tokenA MUST stay pinned!
+      const allB = await service.readFontChunk(
+        cjkReg.id,
+        cjkReg.revision,
+        0,
+        statB.sizeBytes,
+        statB.transferToken,
+      );
+      expect(allB.byteLength).toBe(expectedFace2.byteLength);
+      expect(service.activeTransferLeaseCount).toBe(1);
+      expect(service.isArtifactPinned(cjkReg.id, cjkReg.revision)).toBe(true);
+      await expect(service.statFontTransfer(cjkBold.id, cjkBold.revision)).rejects.toThrow(
+        /disk cache is full/i,
+      );
+
+      // Untokenized EOF read ALSO MUST NOT release tokenA!
+      await service.readFontChunk(cjkReg.id, cjkReg.revision, 0, statA.sizeBytes);
+      expect(service.activeTransferLeaseCount).toBe(1);
+      expect(service.isArtifactPinned(cjkReg.id, cjkReg.revision)).toBe(true);
+
+      // Explicit releaseFontTransfer(tokenA) releases tokenA cleanly (idempotent on 2nd call)
+      expect(service.releaseFontTransfer(statA.transferToken!)).toBe(true);
+      expect(service.releaseFontTransfer(statA.transferToken!)).toBe(false);
+      expect(service.activeTransferLeaseCount).toBe(0);
+      expect(service.pinnedArtifactCount).toBe(0);
+
+      // 3. Failed eviction unlink (EACCES) MUST keep artifact bytes charged & reject new extraction!
+      unlinkMode = "eacces";
+      await expect(service.statFontTransfer(cjkBold.id, cjkBold.revision)).rejects.toThrow(
+        /disk cache is full/i,
+      );
+      expect(service.extractedArtifactCacheBytes).toBe(expectedFace2.byteLength);
+      expect(service.orphanedArtifactCount).toBe(1);
+
+      // Once retry unlink confirms ENOENT, bytes are freed and cjkBold commits cleanly!
+      unlinkMode = "enoent";
+      const boldStat = await service.statFontTransfer(cjkBold.id, cjkBold.revision);
+      expect(boldStat.sizeBytes).toBe(expectedFace4.byteLength);
+      expect(boldStat.transferToken).toMatch(/^[a-f0-9]{32}$/);
+      expect(service.orphanedArtifactCount).toBe(0);
+      expect(service.extractedArtifactCacheBytes).toBe(expectedFace4.byteLength);
+    } finally {
+      unlinkMode = "real";
+      await service.dispose();
+    }
+  });
+
   it.skipIf(process.platform === "win32")(
-    "uses native fs.open with zero Python read spawns when permitted, and falls back to at most 1 persistent streaming Python helper on EACCES or forced dir_fd (R5-M9)",
+    "routes POSIX font reads strictly via dir_fd PersistentPythonFontReader, awaits evicted reader exit before spawning at cap, and assembles multi-chunk frames O(N) (R6-M10 & R6-M11)",
     async () => {
       expect(DEFAULT_PERSISTENT_FONT_READER_IDLE_MS).toBe(5_000);
 
+      // Build a ~320 KiB SFNT so framed stdout responses span multiple OS pipe chunks (O(N) assembly)
+      const largePayload = new Uint8Array(320 * 1024);
+      for (let i = 0; i < largePayload.byteLength; i++) {
+        largePayload[i] = (i * 31 + 7) & 0xff;
+      }
       const monoBytes = buildSyntheticSfnt({
         familyName: "StreamMono",
-        payloadBytes: new Uint8Array(2048).fill(0x71),
+        payloadBytes: largePayload,
       });
       const ttcBytes = buildSyntheticTtc(createPingFangMockSpecs(), {
         version: 2,
@@ -1807,110 +2057,132 @@ describe("FontDiscoveryService Feature A (TTC extraction, CJK labels, chunked re
       await fs.writeFile(path.join(fontsDir, "StreamMono-Regular.ttf"), monoBytes);
       await fs.writeFile(path.join(fontsDir, "PingFang.ttc"), ttcBytes);
 
-      // 1. Native fs.open fast path enabled -> ZERO Python "read" helper spawns across stat, chunks & TTC!
-      let nativeFastReadSpawns = 0;
-      const nativeFastService = new FontDiscoveryService({
+      // 1. R6-M10: posix-python-dirfd routes ALL reads (metadata + stat + chunks + TTC extraction)
+      //    strictly through PersistentPythonFontReader with <= 1 reader per file & clean idle close!
+      let dirFdReadSpawns = 0;
+      const dirFdService = new FontDiscoveryService({
         fontDirs: [fontsDir],
         homeDir: tmpDir,
         scanCacheTtlMs: 0,
         usePosixDirFdHelper: true,
         useLinuxProcDirFd: false,
-        allowNativeFastPathForPosix: true,
+        maxConcurrentHelpers: 2,
+        persistentReaderIdleMs: 1_000,
         maxExtractedCacheBytes: 128, // force disk artifact TTC streaming path
         artifactBaseTmpDir: tmpDir,
         onBeforeHelperSpawn: (kind) => {
-          if (kind === "read") nativeFastReadSpawns++;
+          if (kind === "read") dirFdReadSpawns++;
         },
       });
       try {
-        const listed = await nativeFastService.listFonts({
+        const listed = await dirFdService.listFonts({
           preferredFamily: "StreamMono",
           preferredCjkFamily: "PingFang SC",
         });
         const primary = listed.find((f) => f.kind === "primary")!;
         const cjk = listed.find((f) => f.kind === "cjk")!;
 
-        const rawStat = await nativeFastService.statFontTransfer(primary.id, primary.revision);
+        // Raw SFNT: statFontTransfer + multi-chunk readFontChunk reuses existing persistent reader!
+        const rawStat = await dirFdService.statFontTransfer(primary.id, primary.revision);
         expect(rawStat.sha256).toBe(expectedMonoSha);
-        const rawChunks: Uint8Array[] = [];
-        for (let off = 0; off < rawStat.sizeBytes; off += 256) {
-          rawChunks.push(await nativeFastService.readFontChunk(primary.id, primary.revision, off, 256));
-        }
-        expect(Array.from(Buffer.concat(rawChunks))).toEqual(Array.from(monoBytes));
+        // Single large chunk spans multiple 64 KiB OS pipe reads -> verifies O(N) Buffer[] frame assembly
+        const fullRaw = await dirFdService.readFontChunk(
+          primary.id,
+          primary.revision,
+          0,
+          rawStat.sizeBytes,
+        );
+        expect(fullRaw.byteLength).toBe(monoBytes.byteLength);
+        expect(crypto.createHash("sha256").update(fullRaw).digest("hex")).toBe(expectedMonoSha);
 
-        const ttcStat = await nativeFastService.statFontTransfer(cjk.id, cjk.revision);
-        expect(ttcStat.sha256).toBe(expectedFace2Sha);
-        const ttcChunks: Uint8Array[] = [];
-        for (let off = 0; off < ttcStat.sizeBytes; off += 256) {
-          ttcChunks.push(await nativeFastService.readFontChunk(cjk.id, cjk.revision, off, 256));
-        }
-        expect(Array.from(Buffer.concat(ttcChunks))).toEqual(Array.from(expectedFace2));
-
-        // ZERO Python "read" helpers spawned on the native fast path!
-        expect(nativeFastReadSpawns).toBe(0);
-        expect(nativeFastService.activePersistentReaderCount).toBe(0);
-      } finally {
-        await nativeFastService.dispose();
-      }
-
-      // 2. Native fs.open fails with EACCES -> falls back to persistent streaming Python reader
-      //    spawning AT MOST 1 helper per file across statFontTransfer + multi-chunk reads + TTC extraction,
-      //    and closes cleanly after persistentReaderIdleMs!
-      let fallbackReadSpawns = 0;
-      const fallbackService = new FontDiscoveryService({
-        fontDirs: [fontsDir],
-        homeDir: tmpDir,
-        scanCacheTtlMs: 0,
-        usePosixDirFdHelper: true,
-        useLinuxProcDirFd: false,
-        allowNativeFastPathForPosix: true,
-        persistentReaderIdleMs: 300,
-        maxExtractedCacheBytes: 128, // force disk artifact TTC streaming path
-        artifactBaseTmpDir: tmpDir,
-        nativeFontOpenOverride: async () => {
-          throw Object.assign(new Error("permission denied"), { code: "EACCES" });
-        },
-        onBeforeHelperSpawn: (kind) => {
-          if (kind === "read") fallbackReadSpawns++;
-        },
-      });
-      try {
-        const listed = await fallbackService.listFonts({
-          preferredFamily: "StreamMono",
-          preferredCjkFamily: "PingFang SC",
-        });
-        const primary = listed.find((f) => f.kind === "primary")!;
-        const cjk = listed.find((f) => f.kind === "cjk")!;
-
-        // Raw SFNT: statFontTransfer + 9 readFontChunk calls -> AT MOST 1 Python helper spawn!
-        const rawStat = await fallbackService.statFontTransfer(primary.id, primary.revision);
-        expect(rawStat.sha256).toBe(expectedMonoSha);
-        const rawParts: Uint8Array[] = [];
-        for (let off = 0; off < rawStat.sizeBytes; off += 256) {
-          rawParts.push(await fallbackService.readFontChunk(primary.id, primary.revision, off, 256));
-        }
-        expect(Array.from(Buffer.concat(rawParts))).toEqual(Array.from(monoBytes));
-        expect(fallbackReadSpawns).toBe(1);
-        expect(fallbackService.activePersistentReaderCount).toBe(1);
-
-        // TTC disk extraction (header + dir + 8 tables) + chunk reads -> AT MOST 1 additional helper spawn!
-        const ttcStat = await fallbackService.statFontTransfer(cjk.id, cjk.revision);
+        // TTC disk extraction + chunk reads reuses existing persistent reader for PingFang.ttc!
+        const ttcStat = await dirFdService.statFontTransfer(cjk.id, cjk.revision);
         expect(ttcStat.sha256).toBe(expectedFace2Sha);
         const ttcParts: Uint8Array[] = [];
         for (let off = 0; off < ttcStat.sizeBytes; off += 256) {
-          ttcParts.push(await fallbackService.readFontChunk(cjk.id, cjk.revision, off, 256));
+          ttcParts.push(
+            await dirFdService.readFontChunk(cjk.id, cjk.revision, off, 256, ttcStat.transferToken),
+          );
         }
         expect(Array.from(Buffer.concat(ttcParts))).toEqual(Array.from(expectedFace2));
-        expect(fallbackReadSpawns).toBe(2);
 
-        // Wait past persistentReaderIdleMs (300ms) -> persistent readers auto-close cleanly!
-        await new Promise((resolve) => setTimeout(resolve, 650));
-        expect(fallbackService.activePersistentReaderCount).toBe(0);
-        expect(fallbackService.activeHelperCount).toBe(0);
+        // AT MOST 1 persistent reader per file across discovery metadata + stat + chunks + extraction!
+        expect(dirFdReadSpawns).toBe(2);
+        expect(dirFdService.activePersistentReaderCount).toBe(2);
+        expect(dirFdService.activeHelperSlotCount).toBe(2);
+
+        // Wait past persistentReaderIdleMs (1000ms) -> readers auto-close & release all helper slots!
+        const idleDeadline = Date.now() + 4_000;
+        while (
+          (dirFdService.activePersistentReaderCount > 0 ||
+            dirFdService.closingPersistentReaderCount > 0 ||
+            dirFdService.activeHelperCount > 0 ||
+            dirFdService.activeHelperSlotCount > 0) &&
+          Date.now() < idleDeadline
+        ) {
+          await new Promise((resolve) => setTimeout(resolve, 40));
+        }
+        expect(dirFdService.activePersistentReaderCount).toBe(0);
+        expect(dirFdService.closingPersistentReaderCount).toBe(0);
+        expect(dirFdService.activeHelperCount).toBe(0);
+        expect(dirFdService.activeHelperSlotCount).toBe(0);
       } finally {
-        await fallbackService.dispose();
+        await dirFdService.dispose();
+      }
+
+      // 2. R6-M11: With maxConcurrentHelpers=1, switching to a 2nd font MUST evict the idle
+      //    persistent reader AND await its exit BEFORE spawning the next helper (live helpers <= 1)!
+      let maxObservedLiveHelpersAtSpawn = 0;
+      let maxObservedClosingAtSpawn = 0;
+      const singleSlotService = new FontDiscoveryService({
+        fontDirs: [fontsDir],
+        homeDir: tmpDir,
+        scanCacheTtlMs: 0,
+        usePosixDirFdHelper: true,
+        useLinuxProcDirFd: false,
+        maxConcurrentHelpers: 1,
+        persistentReaderIdleMs: 5_000,
+        maxExtractedCacheBytes: 128,
+        artifactBaseTmpDir: tmpDir,
+        onBeforeHelperSpawn: () => {
+          maxObservedLiveHelpersAtSpawn = Math.max(
+            maxObservedLiveHelpersAtSpawn,
+            singleSlotService.activeHelperCount,
+          );
+          maxObservedClosingAtSpawn = Math.max(
+            maxObservedClosingAtSpawn,
+            singleSlotService.closingPersistentReaderCount,
+          );
+        },
+      });
+      try {
+        const listed = await singleSlotService.listFonts({
+          preferredFamily: "StreamMono",
+          preferredCjkFamily: "PingFang SC",
+        });
+        const primary = listed.find((f) => f.kind === "primary")!;
+        const cjk = listed.find((f) => f.kind === "cjk")!;
+
+        const rawStat = await singleSlotService.statFontTransfer(primary.id, primary.revision);
+        expect(rawStat.sha256).toBe(expectedMonoSha);
+        expect(singleSlotService.activePersistentReaderCount).toBe(1);
+        expect(singleSlotService.activeHelperSlotCount).toBe(1);
+
+        // Now stat TTC -> must evict StreamMono reader & await its exit BEFORE spawning PingFang reader!
+        const ttcStat = await singleSlotService.statFontTransfer(cjk.id, cjk.revision);
+        expect(ttcStat.sha256).toBe(expectedFace2Sha);
+        expect(singleSlotService.activePersistentReaderCount).toBe(1);
+        expect(singleSlotService.activeHelperSlotCount).toBe(1);
+
+        // Before EVERY spawn, prior evicted helper had ALREADY exited (0 live, 0 closing)!
+        expect(maxObservedLiveHelpersAtSpawn).toBe(0);
+        expect(maxObservedClosingAtSpawn).toBe(0);
+      } finally {
+        await singleSlotService.dispose();
+        expect(singleSlotService.activeHelperCount).toBe(0);
+        expect(singleSlotService.activeHelperSlotCount).toBe(0);
       }
     },
-    15_000,
+    20_000,
   );
 });
