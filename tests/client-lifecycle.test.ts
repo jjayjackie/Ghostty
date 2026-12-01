@@ -6194,7 +6194,8 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
         input: {
           workspaceId: "ws-1",
           ownerPanelId: "terminal",
-          excludeSessionIds: [],
+          // Evicted-alive "sess-1" from unmounted "terminal-2" stays protected!
+          excludeSessionIds: ["sess-1"],
         },
       },
     ]);
@@ -6237,7 +6238,8 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
         input: {
           workspaceId: "ws-1",
           ownerPanelId: "terminal",
-          excludeSessionIds: ["sess-fresh-paseo"],
+          // Protects freshly claimed launch + mounted freshPanel ("sess-2") + evicted "terminal-2" ("sess-1")!
+          excludeSessionIds: ["sess-fresh-paseo", "sess-2", "sess-1"],
         },
       },
     ]);
@@ -7420,7 +7422,14 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       expect(tab1.getTabState().sessionId).toBe("sess-antigravity-2");
       expect([...registeredPanels.keys()]).toEqual(["terminal"]);
 
-      // 3. Ending Tab 1 keeps ws-1 subscribed and idle Tab 1 reuses "terminal"!
+      // 3. Ending takeover session auto-switches back to remaining live sess-1;
+      // ending sess-1 leaves Tab 1 idle while keeping ws-1 subscribed so idle Tab 1 reuses "terminal"!
+      await act(async () => {
+        findButton(tab1.container, "End").click();
+      });
+      await flushAsync(12);
+      expect(tab1.getTabState().sessionId).toBe("sess-1");
+
       await act(async () => {
         findButton(tab1.container, "End").click();
       });

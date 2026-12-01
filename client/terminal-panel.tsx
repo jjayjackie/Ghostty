@@ -1669,10 +1669,10 @@ export function GhosttyTerminalPanel({
   >([]);
   const panelSessionsRef = useRef<readonly PanelSessionEntry[]>([]);
   const hydratedBackgroundSessionsRef = useRef<boolean>(false);
-  const handleLaunchNewSessionRef = useRef<
+  const launchNewSessionHandlerRef = useRef<
     (profile?: { readonly id: string; readonly name: string }) => Promise<void>
   >(async () => undefined);
-  const handleEndSessionRef = useRef<() => Promise<void>>(
+  const endSessionHandlerRef = useRef<() => Promise<void>>(
     async () => undefined,
   );
   const bootstrapInFlightRef = useRef<boolean>(false);
@@ -2887,7 +2887,7 @@ export function GhosttyTerminalPanel({
         return;
       }
       if (entry.sessionId === activeSessionIdRef.current) {
-        await handleEndSessionRef.current();
+        await endSessionHandlerRef.current();
         return;
       }
       const remaining = removePanelSession(entry.sessionId);
@@ -6746,7 +6746,7 @@ export function GhosttyTerminalPanel({
     tab,
     workspaceId,
   ]);
-  handleEndSessionRef.current = handleEndSession;
+  endSessionHandlerRef.current = handleEndSession;
 
   /**
    * R2-H4 + BR1-H4: Suspend active & provisional subscriptions BEFORE
@@ -7202,7 +7202,7 @@ export function GhosttyTerminalPanel({
       workspaceId,
     ],
   );
-  handleLaunchNewSessionRef.current = handleLaunchNewSession;
+  launchNewSessionHandlerRef.current = handleLaunchNewSession;
 
   const handleLaunchEvent = useCallback(
     (event: GhosttyLaunchEvent) => {
@@ -7372,7 +7372,7 @@ export function GhosttyTerminalPanel({
         if (unmountedRef.current || rendererErrorRef.current !== null) {
           return;
         }
-        void handleLaunchNewSessionRef.current();
+        void launchNewSessionHandlerRef.current();
       },
     });
   }, [isPanelBusy, panelId, webSupported, workspaceId]);

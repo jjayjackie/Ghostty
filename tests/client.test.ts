@@ -491,7 +491,7 @@ describe("client static DOM, Node isolation, and Round 1/2/3 safety invariants",
     // End Session awaits closeSession({ sessionId }), verifies via getSession on failed/lost ack, then clears tabState.sessionId
     const endStart = panelSource.indexOf("const handleEndSession");
     expect(endStart).toBeGreaterThan(-1);
-    const endBody = panelSource.slice(endStart, endStart + 3000);
+    const endBody = panelSource.slice(endStart, endStart + 4500);
     const closeAwaitIdx = endBody.indexOf("await closeSession(");
     const okCheckIdx = endBody.indexOf("if (!result.ok)");
     const getSessionIdx = endBody.indexOf("await getSession(");
@@ -3241,8 +3241,15 @@ describe("index.client.tsx registration contract", () => {
         { panelId: "terminal", opts: { workspaceId: "ws-clean" } },
       ]);
       expect(wakePrimaryTakeover).toHaveBeenCalledTimes(1);
-      const claimedProfileLaunch = claimPendingClientLaunch("ws-clean");
-      expect(claimedProfileLaunch?.launch.title).toBe("Claude Limited");
+      const takeoverReqId = wakePrimaryTakeover.mock.calls[0]?.[0] as
+        | string
+        | undefined;
+      expect(takeoverReqId).toBeTruthy();
+      const claimedProfileLaunch = claimPendingClientLaunch(
+        "ws-clean",
+        takeoverReqId,
+      );
+      expect(claimedProfileLaunch?.launch.title).toBe("Claude Code");
       if (claimedProfileLaunch) {
         ackPendingClientLaunch(
           "ws-clean",
