@@ -797,7 +797,7 @@ function buildBrowserBootstrapScript(workspaceDir) {
     });
 
     const Pressable = React.forwardRef(function Pressable(
-      { style, testID, disabled, accessibilityRole, accessibilityLabel, accessibilityState, onPress, children },
+      { style, testID, disabled, accessibilityRole, accessibilityLabel, accessibilityState, tabIndex, onKeyDown, onPress, children },
       ref,
     ) {
       const resolvedStyle = typeof style === "function" ? style({ pressed: false }) : style;
@@ -819,6 +819,7 @@ function buildBrowserBootstrapScript(workspaceDir) {
           type: "button",
           role: accessibilityRole && accessibilityRole !== "button" ? accessibilityRole : undefined,
           disabled: Boolean(disabled),
+          tabIndex: typeof tabIndex === "number" ? tabIndex : undefined,
           "aria-label": accessibilityLabel,
           "aria-selected":
             accessibilityState && typeof accessibilityState.selected === "boolean"
@@ -826,6 +827,7 @@ function buildBrowserBootstrapScript(workspaceDir) {
               : undefined,
           "data-testid": testID,
           style: css,
+          onKeyDown: typeof onKeyDown === "function" ? onKeyDown : undefined,
           onClick: () => {
             if (!disabled && typeof onPress === "function") onPress();
           },
@@ -4333,7 +4335,7 @@ async function main() {
       ime.value = "";
       if (typeof ime.focus === "function") ime.focus();
 
-      // 1. Exact browser initial Chinese pinyin keydown BEFORE compositionstart (`key: "Process"`, `keyCode: 229`, `isComposing: false`)
+      // 1. Exact browser initial Chinese pinyin keydown BEFORE compositionstart (key: "Process", keyCode: 229, isComposing: false)
       const kd = new KeyboardEvent("keydown", {
         bubbles: true,
         cancelable: true,
@@ -4358,7 +4360,7 @@ async function main() {
       ime.dispatchEvent(preeditInput);
 
       // 3. compositionend("添加") -> keyup("Process", "KeyT")
-      ime.value = "";
+      ime.value = "添加";
       ime.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "添加" }));
       const ku = new KeyboardEvent("keyup", {
         bubbles: true,
