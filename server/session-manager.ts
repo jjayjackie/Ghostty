@@ -1108,7 +1108,6 @@ export class SessionManager {
     }
 
     session.detachedAt = null;
-    session.reservedUntil = 0;
     this.clearDetachTimer(session);
 
     const subscriberId = ++this.nextSubscriberId;
@@ -1146,6 +1145,9 @@ export class SessionManager {
     };
 
     session.outputSubscribers.add(subscriber);
+    // Once a real viewer has attached, clear the initial 15s unattached creation
+    // reservation so a subsequent tab close + reopen can reap this session cleanly.
+    session.reservedUntil = 0;
     if (session.primarySubscriberId === null) {
       session.primarySubscriberId = subscriber.id;
     }

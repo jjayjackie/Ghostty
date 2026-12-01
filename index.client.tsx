@@ -544,6 +544,11 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
           if (disposed || !event?.workspaceId) {
             return;
           }
+          // Release wakeups only wake already-mounted workspace panels — never
+          // re-open a Ghostty tab that the user intentionally closed.
+          if (event.reason === "released") {
+            return;
+          }
           if (!knownWorkspaceIds.has(event.workspaceId)) {
             knownWorkspaceIds.add(event.workspaceId);
             ensureHeaderButton(event.workspaceId);

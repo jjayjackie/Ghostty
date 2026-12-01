@@ -2705,4 +2705,130 @@ describe("index.client.tsx registration contract", () => {
     expect(claimPendingClientLaunch("ws-fifo")).toBeNull();
     unsubWake();
   });
+
+  it("Batch B Bug 2A: index.client.tsx ignores reason='released' launchEventsSub wakeups so closing Ghostty tab never self-reopens, while opening on fresh launches", async () => {
+    let launchCallback:
+      | ((event: Record<string, unknown>) => void)
+      | undefined;
+    const openPanel = vi.fn();
+
+    const mockClient = {
+      addWorkspacePanel: vi.fn(() => vi.fn()),
+      addCommandCenterItem: vi.fn(() => vi.fn()),
+      addSettingsScreen: vi.fn(() => vi.fn()),
+      openPanel,
+      subscribe: vi.fn(
+        (
+          contract: { name?: string },
+          _input: Record<string, unknown>,
+          cb: (event: Record<string, unknown>) => void,
+        ) => {
+          if (contract?.name === "ghostty.launch.events") {
+            launchCallback = cb;
+          }
+          return vi.fn();
+        },
+      ),
+    } as unknown as PluginClientContext;
+
+    const cleanup = contribute(mockClient);
+    expect(launchCallback).toBeDefined();
+
+    // Release wakeups MUST NOT call client.openPanel (prevents closed Ghostty tab from re-opening)
+    launchCallback!({
+      requestId: "req-released-1",
+      workspaceId: "ws-close-check",
+      sessionId: "sess-released-1",
+      title: "Antigravity Limited",
+      shell: "/usr/local/bin/antigravity",
+      cwd: "/tmp",
+      backend: "node-pty",
+      createdAt: Date.now(),
+      source: "paseo-terminal",
+      reason: "released",
+    });
+    expect(openPanel).not.toHaveBeenCalled();
+
+    // Fresh launch (reason: "launch") MUST open "terminal" for that workspace
+    launchCallback!({
+      requestId: "req-launch-1",
+      workspaceId: "ws-close-check",
+      sessionId: "sess-launch-1",
+      title: "Antigravity Limited",
+      shell: "/usr/local/bin/antigravity",
+      cwd: "/tmp",
+      backend: "node-pty",
+      createdAt: Date.now(),
+      source: "paseo-terminal",
+      reason: "launch",
+    });
+    expect(openPanel).toHaveBeenCalledTimes(1);
+    expect(openPanel).toHaveBeenCalledWith("terminal", {
+      workspaceId: "ws-close-check",
+    });
+
+    // Legacy / omitted reason still opens cleanly
+    launchCallback!({
+      requestId: "req-launch-2",
+      workspaceId: "ws-close-check",
+      sessionId: "sess-launch-2",
+      title: "Default Shell",
+      shell: "/bin/zsh",
+      cwd: "/tmp",
+      backend: "node-pty",
+      createdAt: Date.now(),
+      source: "paseo-terminal",
+    });
+    expect(openPanel).toHaveBeenCalledTimes(2);
+
+    // Also verify claimPendingClientLaunch excludeIds skips excluded entries to return next eligible entry
+    const skipped = publishPendingClientLaunch({
+      workspaceId: "ws-skip-check",
+      sessionId: "sess-skip-1",
+      title: "Skip Me",
+      shell: "/bin/zsh",
+      cwd: "/tmp",
+      backend: "node-pty",
+      streamOffset: 0,
+    });
+    const eligible = publishPendingClientLaunch({
+      workspaceId: "ws-skip-check",
+      sessionId: "sess-skip-2",
+      title: "Pick Me",
+      shell: "/bin/zsh",
+      cwd: "/tmp",
+      backend: "node-pty",
+      streamOffset: 0,
+    });
+    try {
+      const picked = claimPendingClientLaunch(
+        "ws-skip-check",
+        undefined,
+        new Set([skipped.id]),
+      );
+      expect(picked?.launch.id).toBe(eligible.id);
+      if (picked) {
+        expect(
+          ackPendingClientLaunch(
+            "ws-skip-check",
+            picked.launch.id,
+            picked.claimId,
+            "attached",
+          ),
+        ).toBe(true);
+      }
+    } finally {
+      const remaining = claimPendingClientLaunch("ws-skip-check", skipped.id);
+      if (remaining) {
+        ackPendingClientLaunch(
+          "ws-skip-check",
+          remaining.launch.id,
+          remaining.claimId,
+          "attached",
+        );
+      }
+    }
+
+    void cleanup();
+  });
 });

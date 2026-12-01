@@ -1186,7 +1186,8 @@ function createSettingsHarness() {
   const root = createRoot(
     container as unknown as Parameters<typeof createRoot>[0],
   );
-  activeMounts.push({ root, container });
+  const mountEntry = { root, container };
+  activeMounts.push(mountEntry);
 
   const props: PluginSurfaceProps = {
     theme: DARK_THEME,
@@ -1332,7 +1333,8 @@ function createPanelHarness(
   const root = createRoot(
     container as unknown as Parameters<typeof createRoot>[0],
   );
-  activeMounts.push({ root, container });
+  const mountEntry = { root, container };
+  activeMounts.push(mountEntry);
 
   let persistedTabState: GhosttyTabState = {
     sessionId: initialSessionId,
@@ -1402,11 +1404,24 @@ function createPanelHarness(
     await flushAsync(6);
   };
 
+  const unmount = async () => {
+    const idx = activeMounts.indexOf(mountEntry);
+    if (idx >= 0) {
+      activeMounts.splice(idx, 1);
+    }
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+    await flushAsync(6);
+  };
+
   return {
     container,
     tab,
     getTabState: () => persistedTabState,
     mount,
+    unmount,
     rerender,
     setSize,
     triggerLayout,
@@ -5615,7 +5630,10 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     // bootstrapSession retained its outer attempt and fell back to creating sess-1 cleanly
     expect(requireActiveOutputSub("sess-1").input.sessionId).toBe("sess-1");
 
-    // Part B: Live claimed launch event acks "attached" with exact claimId strictly AFTER REPLAY_END arrives
+    // Part B (H5 + Batch B Bug 2B): Live claimed launch event confirms "attached"
+    // with exact claimId immediately upon session bind + tabState persistence
+    // (BEFORE REPLAY_END), so closing the tab immediately never re-releases it,
+    // and emits ZERO floating top-bar toast.show calls.
     const liveLaunch: GhosttyLaunchEvent = {
       requestId: "req-live-1",
       workspaceId: "ws-1",
@@ -5635,6 +5653,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
 
     const launchSub = getActiveLaunchSubs("ws-1")[0];
     harness.rpcCalls.length = 0;
+    harness.toastShow.mockClear();
 
     await act(async () => {
       launchSub.setState({ status: "live" });
@@ -5643,16 +5662,22 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     await flushAsync(16);
 
     const liveSub = requireActiveOutputSub("sess-live-1");
-    // Before REPLAY_END or live output, lease MUST NOT be acked as attached yet
+    expect(panel.getTabState().sessionId).toBe("sess-live-1");
+    expect(panel.getTabState().initialized).toBe(true);
+    // Confirmed "attached" immediately on bind (before REPLAY_END) with exact claimId!
     expect(
       harness.rpcCalls.filter(
         (c) =>
           c.method === "ghostty.launch.ack" &&
+          c.input.workspaceId === "ws-1" &&
           c.input.requestId === "req-live-1" &&
+          c.input.claimId === "claim-live-1" &&
           c.input.outcome === "attached",
       ),
-    ).toEqual([]);
+    ).toHaveLength(1);
+    expect(harness.toastShow).not.toHaveBeenCalled();
 
+    // Arriving REPLAY_END afterwards must not send a duplicate ack
     await act(async () => {
       liveSub.setState({ status: "live" });
       liveSub.onEventRef.current(
@@ -5671,15 +5696,21 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     await flushAsync(8);
 
     expect(
-      harness.rpcCalls.some(
+      harness.rpcCalls.filter(
         (c) =>
           c.method === "ghostty.launch.ack" &&
-          c.input.workspaceId === "ws-1" &&
           c.input.requestId === "req-live-1" &&
-          c.input.claimId === "claim-live-1" &&
           c.input.outcome === "attached",
       ),
-    ).toBe(true);
+    ).toHaveLength(1);
+    expect(
+      harness.rpcCalls.filter(
+        (c) =>
+          c.method === "ghostty.launch.ack" &&
+          c.input.requestId === "req-live-1" &&
+          c.input.outcome === "release",
+      ),
+    ).toEqual([]);
   });
 
   it("M1: defers frame-progress stall watchdog while DEC mode 2026 synchronized output is active on focus", async () => {
@@ -6550,5 +6581,461 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       mode: "initial",
       viewerId: expect.any(String),
     });
+  });
+
+  it("Batch B Bug 1: emits ZERO top-bar-blocking toast.show calls across launch/copy/tmux/restart/end and renders dismissible inline notices inside the panel", async () => {
+    let tmuxMode: "unavailable" | "empty" = "unavailable";
+    harness.customRpcHandlers.set("ghostty.tmux.list", () => ({
+      available: tmuxMode !== "unavailable",
+      sessions: [],
+    }));
+    harness.customRpcHandlers.set("ghostty.session.get", (input) => ({
+      exists: true,
+      alive: true,
+      exitCode: null,
+      cwd: "/workspace/demo",
+      shell: "/usr/local/bin/antigravity",
+      cols: 120,
+      rows: 36,
+      backend: "node-pty",
+      title:
+        input.sessionId === "sess-paseo-quiet"
+          ? "Antigravity Limited"
+          : "Default Shell",
+      streamOffset: 0,
+      replayStartOffset: 0,
+      initialAttachCompleted: false,
+    }));
+
+    let launchClaimed = false;
+    harness.customRpcHandlers.set("ghostty.launch.claim", () => {
+      if (!launchClaimed) {
+        launchClaimed = true;
+        return {
+          launch: {
+            requestId: "req-quiet-1",
+            workspaceId: "ws-1",
+            sessionId: "sess-paseo-quiet",
+            title: "Antigravity Limited",
+            shell: "/usr/local/bin/antigravity",
+            cwd: "/workspace/demo",
+            backend: "node-pty",
+            createdAt: Date.now(),
+            source: "paseo-terminal",
+            reason: "launch",
+          } satisfies GhosttyLaunchEvent,
+          claimId: "claim-quiet-1",
+        };
+      }
+      return { launch: null, claimId: null };
+    });
+
+    const panel = createPanelHarness(null, {
+      initialized: false,
+      minimalMode: false,
+    });
+    await panel.mount();
+
+    // Paseo takeover launch produced ZERO floating toast.show calls
+    expect(panel.getTabState().sessionId).toBe("sess-paseo-quiet");
+    expect(harness.toastShow).not.toHaveBeenCalled();
+
+    // Copy with no selection -> inline notice banner inside panel (NO toast.show)
+    await act(async () => {
+      findButton(panel.container, "Copy").click();
+    });
+    await flushAsync(4);
+    expect(panel.container.textContent ?? "").toContain(
+      "Nothing selected to copy",
+    );
+    expect(harness.toastShow).not.toHaveBeenCalled();
+
+    // Dismiss inline notice via its X button
+    await act(async () => {
+      findButton(panel.container, "Dismiss notice").click();
+    });
+    await flushAsync(4);
+    expect(panel.container.textContent ?? "").not.toContain(
+      "Nothing selected to copy",
+    );
+
+    // Copy with active selection -> inline success notice inside panel (NO toast.show)
+    const inst = harness.resttyInstances[0];
+    (
+      inst as unknown as {
+        copySelectionToClipboard: () => Promise<boolean>;
+      }
+    ).copySelectionToClipboard = async () => true;
+    await act(async () => {
+      findButton(panel.container, "Copy").click();
+    });
+    await flushAsync(4);
+    expect(panel.container.textContent ?? "").toContain("Selection copied");
+    expect(harness.toastShow).not.toHaveBeenCalled();
+
+    // tmux unavailable -> inline warning notice inside panel (NO toast.show)
+    tmuxMode = "unavailable";
+    await act(async () => {
+      findButton(panel.container, "tmux").click();
+    });
+    await flushAsync(6);
+    expect(panel.container.textContent ?? "").toContain(
+      "tmux is not available on this host",
+    );
+    expect(harness.toastShow).not.toHaveBeenCalled();
+
+    // tmux available with 0 sessions -> inline info notice inside panel (NO toast.show)
+    tmuxMode = "empty";
+    await act(async () => {
+      findButton(panel.container, "tmux").click();
+    });
+    await flushAsync(6);
+    expect(panel.container.textContent ?? "").toContain(
+      "No active tmux sessions",
+    );
+    expect(harness.toastShow).not.toHaveBeenCalled();
+
+    // End session -> inline "Session ended." banner (clears inlineNotice, ZERO toast.show)
+    await act(async () => {
+      findButton(panel.container, "End").click();
+    });
+    await flushAsync(8);
+    expect(panel.container.textContent ?? "").toContain("Session ended.");
+    expect(panel.container.textContent ?? "").not.toContain(
+      "No active tmux sessions",
+    );
+    expect(harness.toastShow).not.toHaveBeenCalled();
+
+    // Restart from ended state -> ZERO toast.show
+    await act(async () => {
+      findButton(panel.container, "Restart").click();
+    });
+    await flushAsync(12);
+    expect(harness.toastShow).not.toHaveBeenCalled();
+  });
+
+  it("Batch B Bug 2B: settles launch lease 'attached' immediately on bind so closing before REPLAY_END never releases, while pre-bind unmount/error still releases", async () => {
+    // Case A: Pre-bind unmount while getSession is still in flight -> MUST settle "release"
+    let resolvePendingGet!: (value: Record<string, unknown>) => void;
+    let claimedPreBind = false;
+    harness.customRpcHandlers.set("ghostty.launch.claim", () => {
+      if (!claimedPreBind) {
+        claimedPreBind = true;
+        return {
+          launch: {
+            requestId: "req-prebind-unmount",
+            workspaceId: "ws-1",
+            sessionId: "sess-prebind-unmount",
+            title: "Prebind Unmount",
+            shell: "/bin/zsh",
+            cwd: "/workspace/demo",
+            backend: "node-pty",
+            createdAt: Date.now(),
+            source: "paseo-terminal",
+            reason: "launch",
+          } satisfies GhosttyLaunchEvent,
+          claimId: "claim-prebind-unmount",
+        };
+      }
+      return { launch: null, claimId: null };
+    });
+    harness.customRpcHandlers.set(
+      "ghostty.session.get",
+      () =>
+        new Promise<Record<string, unknown>>((resolve) => {
+          resolvePendingGet = resolve;
+        }),
+    );
+
+    const panelPreBind = createPanelHarness(null, { initialized: false });
+    await panelPreBind.mount();
+    expect(resolvePendingGet).toBeTypeOf("function");
+
+    // Unmount BEFORE getSession resolves, then resolve getSession
+    await panelPreBind.unmount();
+    resolvePendingGet({
+      exists: true,
+      alive: true,
+      exitCode: null,
+      cwd: "/workspace/demo",
+      shell: "/bin/zsh",
+      cols: 120,
+      rows: 36,
+      backend: "node-pty",
+      title: "Prebind Unmount",
+      streamOffset: 0,
+      replayStartOffset: 0,
+      initialAttachCompleted: false,
+    });
+    await flushAsync(12);
+
+    expect(
+      harness.rpcCalls.filter(
+        (c) =>
+          c.method === "ghostty.launch.ack" &&
+          c.input.requestId === "req-prebind-unmount" &&
+          c.input.claimId === "claim-prebind-unmount" &&
+          c.input.outcome === "release",
+      ),
+    ).toHaveLength(1);
+    expect(
+      harness.rpcCalls.filter(
+        (c) =>
+          c.method === "ghostty.launch.ack" &&
+          c.input.requestId === "req-prebind-unmount" &&
+          c.input.outcome === "attached",
+      ),
+    ).toEqual([]);
+
+    // Case B: Pre-bind getSession RPC error -> MUST settle "release"
+    harness.rpcCalls.length = 0;
+    let claimedRpcErr = false;
+    harness.customRpcHandlers.set("ghostty.launch.claim", () => {
+      if (!claimedRpcErr) {
+        claimedRpcErr = true;
+        return {
+          launch: {
+            requestId: "req-prebind-err",
+            workspaceId: "ws-1",
+            sessionId: "sess-prebind-err",
+            title: "Prebind Error",
+            shell: "/bin/zsh",
+            cwd: "/workspace/demo",
+            backend: "node-pty",
+            createdAt: Date.now(),
+            source: "paseo-terminal",
+            reason: "launch",
+          } satisfies GhosttyLaunchEvent,
+          claimId: "claim-prebind-err",
+        };
+      }
+      return { launch: null, claimId: null };
+    });
+    harness.customRpcHandlers.set("ghostty.session.get", () => {
+      throw new Error("transient rpc error");
+    });
+
+    const panelRpcErr = createPanelHarness(null, { initialized: false });
+    await panelRpcErr.mount();
+    expect(
+      harness.rpcCalls.filter(
+        (c) =>
+          c.method === "ghostty.launch.ack" &&
+          c.input.requestId === "req-prebind-err" &&
+          c.input.claimId === "claim-prebind-err" &&
+          c.input.outcome === "release",
+      ),
+    ).toHaveLength(1);
+    await panelRpcErr.unmount();
+
+    // Case C: Post-bind immediate close/unmount BEFORE REPLAY_END -> MUST settle "attached" and NEVER "release"
+    harness.rpcCalls.length = 0;
+    let claimedPostBind = false;
+    harness.customRpcHandlers.set("ghostty.launch.claim", () => {
+      if (!claimedPostBind) {
+        claimedPostBind = true;
+        return {
+          launch: {
+            requestId: "req-postbind-close",
+            workspaceId: "ws-1",
+            sessionId: "sess-postbind-close",
+            title: "Antigravity Limited",
+            shell: "/usr/local/bin/antigravity",
+            cwd: "/workspace/demo",
+            backend: "node-pty",
+            createdAt: Date.now(),
+            source: "paseo-terminal",
+            reason: "launch",
+          } satisfies GhosttyLaunchEvent,
+          claimId: "claim-postbind-close",
+        };
+      }
+      return { launch: null, claimId: null };
+    });
+    harness.customRpcHandlers.set("ghostty.session.get", () => ({
+      exists: true,
+      alive: true,
+      exitCode: null,
+      cwd: "/workspace/demo",
+      shell: "/usr/local/bin/antigravity",
+      cols: 120,
+      rows: 36,
+      backend: "node-pty",
+      title: "Antigravity Limited",
+      streamOffset: 0,
+      replayStartOffset: 0,
+      initialAttachCompleted: false,
+    }));
+
+    const panelPostBind = createPanelHarness(null, { initialized: false });
+    await panelPostBind.mount();
+    expect(panelPostBind.getTabState().sessionId).toBe("sess-postbind-close");
+    expect(
+      harness.rpcCalls.filter(
+        (c) =>
+          c.method === "ghostty.launch.ack" &&
+          c.input.requestId === "req-postbind-close" &&
+          c.input.claimId === "claim-postbind-close" &&
+          c.input.outcome === "attached",
+      ),
+    ).toHaveLength(1);
+
+    // Immediately close/unmount panel BEFORE any REPLAY_END arrives!
+    await panelPostBind.unmount();
+
+    expect(
+      harness.rpcCalls.filter(
+        (c) =>
+          c.method === "ghostty.launch.ack" &&
+          c.input.requestId === "req-postbind-close" &&
+          c.input.outcome === "release",
+      ),
+    ).toEqual([]);
+  });
+
+  it("Batch B Bug 2B: closing an active Paseo-launched session tab and ending the last session settle cleanly without releasing or toasting", async () => {
+    const now = Date.now();
+    const closedIds = new Set<string>();
+    let claimedOnce = false;
+
+    harness.customRpcHandlers.set("ghostty.launch.claim", () => {
+      if (!claimedOnce) {
+        claimedOnce = true;
+        return {
+          launch: {
+            requestId: "req-tab-close-1",
+            workspaceId: "ws-1",
+            sessionId: "sess-paseo-close-1",
+            title: "Antigravity Limited",
+            shell: "/usr/local/bin/antigravity",
+            cwd: "/workspace/demo",
+            backend: "node-pty",
+            createdAt: now,
+            source: "paseo-terminal",
+            reason: "launch",
+          } satisfies GhosttyLaunchEvent,
+          claimId: "claim-tab-close-1",
+        };
+      }
+      return { launch: null, claimId: null };
+    });
+
+    harness.customRpcHandlers.set("ghostty.session.list", () => ({
+      sessions: [
+        ...(closedIds.has("sess-paseo-close-1")
+          ? []
+          : [
+              {
+                sessionId: "sess-paseo-close-1",
+                workspaceId: "ws-1",
+                cwd: "/workspace/demo",
+                shell: "/usr/local/bin/antigravity",
+                alive: true,
+                exitCode: null,
+                createdAt: now,
+                title: "Antigravity Limited",
+              },
+            ]),
+        ...(closedIds.has("sess-zsh-survivor")
+          ? []
+          : [
+              {
+                sessionId: "sess-zsh-survivor",
+                workspaceId: "ws-1",
+                cwd: "/workspace/demo",
+                shell: "/bin/zsh",
+                alive: true,
+                exitCode: null,
+                createdAt: now - 1000,
+                title: null,
+              },
+            ]),
+      ],
+    }));
+
+    harness.customRpcHandlers.set("ghostty.session.get", (input) => {
+      const sid = String(input.sessionId ?? "");
+      if (closedIds.has(sid)) {
+        return {
+          exists: false,
+          alive: false,
+          exitCode: 0,
+          cwd: null,
+          shell: null,
+          cols: null,
+          rows: null,
+          backend: null,
+          title: null,
+          streamOffset: null,
+          replayStartOffset: null,
+          initialAttachCompleted: true,
+        };
+      }
+      return {
+        exists: true,
+        alive: true,
+        exitCode: null,
+        cwd: "/workspace/demo",
+        shell:
+          sid === "sess-paseo-close-1"
+            ? "/usr/local/bin/antigravity"
+            : "/bin/zsh",
+        cols: 120,
+        rows: 36,
+        backend: "node-pty",
+        title: sid === "sess-paseo-close-1" ? "Antigravity Limited" : null,
+        streamOffset: 0,
+        replayStartOffset: 0,
+        initialAttachCompleted: sid !== "sess-paseo-close-1",
+      };
+    });
+
+    harness.customRpcHandlers.set("ghostty.session.close", (input) => {
+      closedIds.add(String(input.sessionId ?? ""));
+      return { ok: true };
+    });
+
+    const panel = createPanelHarness(null, {
+      initialized: false,
+      minimalMode: false,
+    });
+    await panel.mount();
+
+    expect(panel.getTabState().sessionId).toBe("sess-paseo-close-1");
+    expect(findButton(panel.container, "Close Antigravity Limited")).toBeTruthy();
+
+    // Close active Paseo-launched tab BEFORE REPLAY_END -> switches cleanly to zsh, ZERO release acks, ZERO toast.show
+    await act(async () => {
+      findButton(panel.container, "Close Antigravity Limited").click();
+    });
+    await flushAsync(16);
+
+    expect(panel.getTabState().sessionId).toBe("sess-zsh-survivor");
+    expect(requireActiveOutputSub("sess-zsh-survivor").input.sessionId).toBe(
+      "sess-zsh-survivor",
+    );
+    expect(
+      harness.rpcCalls.filter(
+        (c) =>
+          c.method === "ghostty.launch.ack" && c.input.outcome === "release",
+      ),
+    ).toEqual([]);
+    expect(harness.toastShow).not.toHaveBeenCalled();
+
+    // End the last remaining session -> renders inline "Session ended." cleanly, ZERO release acks, ZERO toast.show
+    await act(async () => {
+      findButton(panel.container, "End").click();
+    });
+    await flushAsync(12);
+
+    expect(panel.getTabState().sessionId).toBeNull();
+    expect(panel.container.textContent ?? "").toContain("Session ended.");
+    expect(
+      harness.rpcCalls.filter(
+        (c) =>
+          c.method === "ghostty.launch.ack" && c.input.outcome === "release",
+      ),
+    ).toEqual([]);
+    expect(harness.toastShow).not.toHaveBeenCalled();
   });
 });

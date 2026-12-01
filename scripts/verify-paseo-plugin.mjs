@@ -3671,6 +3671,24 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
   if (typeof launchSubCallback !== "function") {
     throw new Error("Compiled clientBundle did not subscribe to ghostty.launch.events");
   }
+  // Batch B Bug 2A: reason="released" wakeups MUST NOT re-open a closed Ghostty panel!
+  launchSubCallback({
+    requestId: "req-sandbox-released",
+    workspaceId: "ws-sandbox-2",
+    sessionId: "sess-sandbox-released",
+    title: "Released Launch",
+    shell: "/bin/sh",
+    cwd: "/tmp",
+    backend: "node-pty",
+    createdAt: Date.now(),
+    source: "paseo-terminal",
+    reason: "released",
+  });
+  if (openedPanelsByClient.length !== 2) {
+    throw new Error(
+      `Batch B Bug 2A: launchEventsSub opened panel on reason="released" (opened=${JSON.stringify(openedPanelsByClient)})`,
+    );
+  }
   launchSubCallback({
     requestId: "req-sandbox-1",
     workspaceId: "ws-sandbox-2",
@@ -3681,6 +3699,7 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
     backend: "node-pty",
     createdAt: Date.now(),
     source: "paseo-terminal",
+    reason: "launch",
   });
   if (
     openedPanelsByClient.length !== 3 ||

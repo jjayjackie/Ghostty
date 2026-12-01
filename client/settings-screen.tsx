@@ -840,7 +840,6 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
       if (!ok) {
         return null;
       }
-      toast.show(t("settings.saved"), { variant: "success" });
       return parsed.data;
     },
     [readyRevision, settings, t, toast],
@@ -930,11 +929,6 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
       acknowledgedConflictRevision !== readyRevision
     ) {
       setAcknowledgedConflictRevision(readyRevision);
-      const firstServerValue = activeConflicts[activeConflictKeys[0]] ?? "";
-      toast.show(
-        t("settings.fieldConflict", { serverValue: firstServerValue }),
-        { variant: "warning" },
-      );
       return;
     }
 
@@ -996,16 +990,8 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
     if (ok) {
       clearDirtyAndConflicts();
       syncAllInputsToDraft(createTextDraft(DEFAULT_GHOSTTY_SETTINGS));
-      toast.show(t("settings.resetConfirm"), { variant: "success" });
     }
-  }, [
-    clearDirtyAndConflicts,
-    reloading,
-    settings,
-    syncAllInputsToDraft,
-    t,
-    toast,
-  ]);
+  }, [clearDirtyAndConflicts, reloading, settings, syncAllInputsToDraft]);
 
   /**
    * R3-M6: Safe Reload. Never arms draft clearing before settings.reload() resolves;

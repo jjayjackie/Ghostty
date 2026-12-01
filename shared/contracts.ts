@@ -188,6 +188,7 @@ export const GhosttyLaunchEventSchema = z.object({
   backend: PtyBackendSchema,
   createdAt: z.number(),
   source: z.enum(["paseo-terminal", "profile-launcher"]),
+  reason: z.enum(["launch", "released"]).optional(),
 });
 
 export type GhosttyLaunchEvent = z.output<typeof GhosttyLaunchEventSchema>;

@@ -404,14 +404,19 @@ export class LaunchCoordinator {
       this.pending.delete(oldestKey);
     }
 
-    this.pending.set(event.requestId, {
-      event,
+    const launchEvent: GhosttyLaunchEvent = {
+      ...event,
+      reason: "launch",
+    };
+
+    this.pending.set(launchEvent.requestId, {
+      event: launchEvent,
       expiresAt: this.now() + this.ttlMs,
       leaseExpiresAt: 0,
       activeClaimId: null,
     });
 
-    this.notifySubscribers(event);
+    this.notifySubscribers(launchEvent, { wakeAppLauncher: true });
   }
 
   /**
@@ -486,8 +491,31 @@ export class LaunchCoordinator {
 
     entry.activeClaimId = null;
     entry.leaseExpiresAt = 0;
-    this.notifySubscribers(entry.event);
+    const releasedEvent: GhosttyLaunchEvent = {
+      ...entry.event,
+      reason: "released",
+    };
+    // Wake ONLY already-mounted workspace-scoped panel subscribers (`sub.workspaceId === target`),
+    // NEVER app-lifetime multi-workspace panel openers (`sub.workspaceId === null`), so releasing
+    // a lease never re-opens a closed Ghostty tab.
+    this.notifySubscribers(releasedEvent, { wakeAppLauncher: false });
     return true;
+  }
+
+  /**
+   * Purges any pending (unacknowledged) launch entries referencing `sessionId`
+   * when that session is explicitly closed, preventing stale re-claims or re-opens.
+   */
+  discardSession(sessionId: string): number {
+    if (this.disposed) return 0;
+    let removed = 0;
+    for (const [key, entry] of this.pending.entries()) {
+      if (entry.event.sessionId === sessionId) {
+        this.pending.delete(key);
+        removed++;
+      }
+    }
+    return removed;
   }
 
   /**
@@ -587,12 +615,18 @@ export class LaunchCoordinator {
     this.activeDesktopWebRenderers = 0;
   }
 
-  private notifySubscribers(event: GhosttyLaunchEvent): void {
+  private notifySubscribers(
+    event: GhosttyLaunchEvent,
+    options?: { readonly wakeAppLauncher?: boolean },
+  ): void {
     const targetWorkspace = event.workspaceId.trim();
+    const wakeAppLauncher = options?.wakeAppLauncher !== false;
     for (const sub of [...this.subscribers]) {
       if (sub.closed || sub.signal.aborted) continue;
       const matchesSingle = sub.workspaceId === targetWorkspace;
       const matchesMulti =
+        wakeAppLauncher &&
+        sub.workspaceId === null &&
         sub.eligibleDesktopRenderer &&
         sub.workspaceIds !== null &&
         sub.workspaceIds.has(targetWorkspace);
@@ -690,7 +724,90 @@ export interface TakeoverCommitServerOptions {
   ) => Promise<boolean>;
 }
 
-const TRANSIENT_WRAP_ENV_KEYS = new Set(["SHLVL", "OLDPWD", "_"]);
+const TRANSIENT_WRAP_ENV_KEYS = new Set([
+  "SHLVL",
+  "OLDPWD",
+  "_",
+  "ELECTRON_RUN_AS_NODE",
+]);
+
+export interface BuildTakeoverWrapArgvOptions {
+  readonly platform?: NodeJS.Platform;
+  readonly execPath?: string;
+  readonly isElectronRuntime?: boolean;
+  readonly envBin?: string | null;
+  readonly nodeBin?: string | null;
+}
+
+/**
+ * Builds the `terminal.create.before` 2-phase commit wrapper argv.
+ *
+ * On packaged macOS/Linux Electron builds (`Paseo.app`), the daemon runs via Electron's
+ * binary (`process.execPath`) with `ELECTRON_RUN_AS_NODE=1`, while Paseo's
+ * `createExternalProcessEnv` (`server/paseo-env.js`) unconditionally strips
+ * `ELECTRON_RUN_AS_NODE` before spawning any terminal (including `wrap`). Prefixing
+ * `[envBin, "ELECTRON_RUN_AS_NODE=1", runtimeExecPath, ...]` on POSIX restores
+ * Node-mode execution inside the short-lived commit wrapper after Paseo scrubs the
+ * spawn env, while `TRANSIENT_WRAP_ENV_KEYS` strips `ELECTRON_RUN_AS_NODE` before
+ * spawning the Ghostty PTY so Electron GUI apps launched in the shell stay unaffected.
+ */
+export function buildTakeoverWrapArgv(
+  socketPath: string,
+  takeoverToken: string,
+  options?: BuildTakeoverWrapArgvOptions,
+): readonly string[] {
+  const platform = options?.platform ?? process.platform;
+  const runtimeExecPath = options?.execPath ?? process.execPath;
+  const isElectronRuntime =
+    options?.isElectronRuntime ??
+    typeof (process.versions as Record<string, string | undefined>).electron === "string";
+
+  if (platform !== "win32") {
+    const resolvedEnvBin =
+      options?.envBin !== undefined
+        ? options.envBin
+        : fs.existsSync("/usr/bin/env")
+          ? "/usr/bin/env"
+          : resolveCommandExecutable("env");
+    if (typeof resolvedEnvBin === "string" && resolvedEnvBin.length > 0) {
+      return [
+        resolvedEnvBin,
+        "ELECTRON_RUN_AS_NODE=1",
+        runtimeExecPath,
+        "-e",
+        TAKEOVER_COMMIT_WRAP_SCRIPT,
+        "--",
+        socketPath,
+        takeoverToken,
+      ] as const;
+    }
+    const fallbackBin =
+      isElectronRuntime && typeof options?.nodeBin === "string" && options.nodeBin.length > 0
+        ? options.nodeBin
+        : runtimeExecPath;
+    return [
+      fallbackBin,
+      "-e",
+      TAKEOVER_COMMIT_WRAP_SCRIPT,
+      "--",
+      socketPath,
+      takeoverToken,
+    ] as const;
+  }
+
+  const winExecBin =
+    isElectronRuntime && typeof options?.nodeBin === "string" && options.nodeBin.length > 0
+      ? options.nodeBin
+      : runtimeExecPath;
+  return [
+    winExecBin,
+    "-e",
+    TAKEOVER_COMMIT_WRAP_SCRIPT,
+    "--",
+    socketPath,
+    takeoverToken,
+  ] as const;
+}
 
 function extractSafeWrapEnv(raw: unknown): Record<string, string> {
   const result: Record<string, string> = {};
@@ -1630,8 +1747,10 @@ export function createServerPlugin(
     return sessionManager.resize(input.sessionId, input.cols, input.rows);
   });
 
-  // Idempotent close (R3-L1): converges cleanly when retrying after a lost ack.
+  // Idempotent close (R3-L1): converges cleanly when retrying after a lost ack,
+  // and purges any lingering unacknowledged LaunchCoordinator entry for that session.
   server.handle(closeSessionRpc, (input) => {
+    launchCoordinator.discardSession(input.sessionId);
     const closed = sessionManager.close(input.sessionId);
     const alreadyAbsent = !sessionManager.getSession(input.sessionId).exists;
     return {
@@ -1921,16 +2040,25 @@ export function createServerPlugin(
             defaultShell: settings.defaultShell,
           });
 
+          const envBin =
+            process.platform !== "win32"
+              ? fs.existsSync("/usr/bin/env")
+                ? "/usr/bin/env"
+                : resolveCommandExecutableFn("env", { env: baseEnv })
+              : null;
+          const isElectronRuntime =
+            typeof (process.versions as Record<string, string | undefined>).electron === "string";
+          const nodeBin = isElectronRuntime
+            ? resolveCommandExecutableFn("node", { env: baseEnv })
+            : null;
+
           return {
             ...request,
-            wrap: [
-              process.execPath,
-              "-e",
-              TAKEOVER_COMMIT_WRAP_SCRIPT,
-              "--",
-              socketPath,
-              takeoverToken,
-            ] as const,
+            wrap: buildTakeoverWrapArgv(socketPath, takeoverToken, {
+              envBin,
+              nodeBin,
+              isElectronRuntime,
+            }),
           };
         })
       : () => {};

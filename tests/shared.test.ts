@@ -749,6 +749,25 @@ describe("shared/contracts", () => {
       source: "paseo-terminal",
     });
     expect(sampleLaunch.source).toBe("paseo-terminal");
+    expect(sampleLaunch.reason).toBeUndefined();
+    expect(
+      GhosttyLaunchEventSchema.parse({
+        ...sampleLaunch,
+        reason: "launch",
+      }).reason,
+    ).toBe("launch");
+    expect(
+      GhosttyLaunchEventSchema.parse({
+        ...sampleLaunch,
+        reason: "released",
+      }).reason,
+    ).toBe("released");
+    expect(
+      GhosttyLaunchEventSchema.safeParse({
+        ...sampleLaunch,
+        reason: "invalid-reason",
+      }).success,
+    ).toBe(false);
     expect(
       GhosttyLaunchEventSchema.safeParse({
         ...sampleLaunch,

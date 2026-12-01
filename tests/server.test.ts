@@ -27,6 +27,7 @@ import contribute, {
   TAKEOVER_COMMIT_WRAP_SCRIPT,
   TakeoverCommitServer,
   buildAuthoritativeTakeoverEnv,
+  buildTakeoverWrapArgv,
   createServerPlugin,
   isEligibleInteractiveTakeoverRequest,
   matchesProfileArgsTemplate,
@@ -5578,8 +5579,73 @@ describe("index.server.ts contribute()", () => {
         SHLVL: "2",
         OLDPWD: "/old",
         _: "/usr/bin/node",
+        ELECTRON_RUN_AS_NODE: "1",
       }),
     ).toEqual({ KEEP: "yes" });
+
+    // Packaged Electron Desktop wrap argv (POSIX env ELECTRON_RUN_AS_NODE=1 + fallbacks)
+    expect(
+      buildTakeoverWrapArgv("/tmp/c.sock", "tok123", {
+        platform: "darwin",
+        execPath: "/Applications/Paseo.app/Contents/MacOS/Paseo",
+        isElectronRuntime: true,
+        envBin: "/usr/bin/env",
+      }),
+    ).toEqual([
+      "/usr/bin/env",
+      "ELECTRON_RUN_AS_NODE=1",
+      "/Applications/Paseo.app/Contents/MacOS/Paseo",
+      "-e",
+      TAKEOVER_COMMIT_WRAP_SCRIPT,
+      "--",
+      "/tmp/c.sock",
+      "tok123",
+    ]);
+    expect(
+      buildTakeoverWrapArgv("/tmp/c.sock", "tok123", {
+        platform: "linux",
+        execPath: "/opt/Paseo/paseo",
+        isElectronRuntime: true,
+        envBin: null,
+        nodeBin: "/usr/local/bin/node",
+      }),
+    ).toEqual([
+      "/usr/local/bin/node",
+      "-e",
+      TAKEOVER_COMMIT_WRAP_SCRIPT,
+      "--",
+      "/tmp/c.sock",
+      "tok123",
+    ]);
+    expect(
+      buildTakeoverWrapArgv("\\\\.\\pipe\\p", "tok123", {
+        platform: "win32",
+        execPath: "C:\\Paseo\\Paseo.exe",
+        isElectronRuntime: true,
+        nodeBin: "C:\\Program Files\\nodejs\\node.exe",
+      }),
+    ).toEqual([
+      "C:\\Program Files\\nodejs\\node.exe",
+      "-e",
+      TAKEOVER_COMMIT_WRAP_SCRIPT,
+      "--",
+      "\\\\.\\pipe\\p",
+      "tok123",
+    ]);
+    expect(
+      buildTakeoverWrapArgv("\\\\.\\pipe\\p", "tok123", {
+        platform: "win32",
+        execPath: "C:\\Program Files\\nodejs\\node.exe",
+        isElectronRuntime: false,
+      }),
+    ).toEqual([
+      "C:\\Program Files\\nodejs\\node.exe",
+      "-e",
+      TAKEOVER_COMMIT_WRAP_SCRIPT,
+      "--",
+      "\\\\.\\pipe\\p",
+      "tok123",
+    ]);
 
     // 2. Setup plugin with custom profiles + mock PTY harness
     const wsDir = path.join(tmpDir, "ws-profiles");
@@ -6212,12 +6278,24 @@ describe("index.server.ts contribute()", () => {
       );
 
       expect(composed.wrap).toBeDefined();
-      expect(composed.wrap?.[0]).toBe(process.execPath);
-      expect(composed.wrap?.[1]).toBe("-e");
-      expect(composed.wrap?.[2]).toBe(TAKEOVER_COMMIT_WRAP_SCRIPT);
-      expect(composed.wrap?.[3]).toBe("--");
-      const socketPath = composed.wrap?.[4] ?? "";
-      const token = composed.wrap?.[5] ?? "";
+      const wrapArgv = composed.wrap ?? [];
+      if (process.platform !== "win32") {
+        expect(wrapArgv[0]).toBe("/usr/bin/env");
+        expect(wrapArgv[1]).toBe("ELECTRON_RUN_AS_NODE=1");
+        expect(wrapArgv[2]).toBe(process.execPath);
+        expect(wrapArgv[3]).toBe("-e");
+        expect(wrapArgv[4]).toBe(TAKEOVER_COMMIT_WRAP_SCRIPT);
+        expect(wrapArgv[5]).toBe("--");
+      } else {
+        expect(wrapArgv[0]).toBe(process.execPath);
+        expect(wrapArgv[1]).toBe("-e");
+        expect(wrapArgv[2]).toBe(TAKEOVER_COMMIT_WRAP_SCRIPT);
+        expect(wrapArgv[3]).toBe("--");
+      }
+      const dashIdx = wrapArgv.indexOf("--");
+      expect(dashIdx).toBeGreaterThanOrEqual(3);
+      const socketPath = wrapArgv[dashIdx + 1] ?? "";
+      const token = wrapArgv[dashIdx + 2] ?? "";
       expect(socketPath.length).toBeGreaterThan(0);
       expect(token).toMatch(/^[a-f0-9]{64}$/);
       capturedState.socketPath = socketPath;
@@ -6233,8 +6311,10 @@ describe("index.server.ts contribute()", () => {
         expect(dirStat.mode & 0o777).toBe(0o700);
       }
 
+      // Simulate Paseo's createExternalProcessEnv stripping ELECTRON_RUN_AS_NODE AND Hook #2 deleting STRIPPED_SECRET!
       const childEnv: NodeJS.ProcessEnv = { ...process.env, ...composed.env };
       delete childEnv.STRIPPED_SECRET;
+      delete childEnv.ELECTRON_RUN_AS_NODE;
       const wrapResult = await executeWrappedLaunch(
         composed.wrap!,
         "/mock/bin/claude-limited",
@@ -6253,6 +6333,8 @@ describe("index.server.ts contribute()", () => {
         RESET_VAR: "baseline",
       });
       expect(harness.spawned[1].options.authoritativeEnv?.STRIPPED_SECRET).toBeUndefined();
+      // ELECTRON_RUN_AS_NODE injected by /usr/bin/env for the commit wrapper MUST NOT leak into the Ghostty PTY!
+      expect(harness.spawned[1].options.authoritativeEnv?.ELECTRON_RUN_AS_NODE).toBeUndefined();
 
       await flushMicrotasks();
       expect(globalEvents).toHaveLength(1);
@@ -6262,6 +6344,13 @@ describe("index.server.ts contribute()", () => {
         workspaceId: "ws-p",
         title: "Claude Limited",
         source: "paseo-terminal",
+        reason: "launch",
+      });
+      expect(wsEvents[0]).toMatchObject({
+        workspaceId: "ws-p",
+        title: "Claude Limited",
+        source: "paseo-terminal",
+        reason: "launch",
       });
 
       // R2-H1: Replaying the exact same single-use wrap/token MUST exit non-zero (NAK) and spawn 0 PTYs!
@@ -6378,8 +6467,11 @@ describe("index.server.ts contribute()", () => {
         ),
       ).toEqual({ ok: false });
 
-      // R2-M5: Explicit "release" with active claimId clears lease AND broadcasts a wake event to ws-p panels!
+      // R2-M5 & Bug 2: Explicit "release" with active claimId clears lease AND wakes ONLY
+      // workspace-scoped mounted panels (`subWs`, tagged `reason: "released"`), NEVER app-lifetime
+      // multi-workspace openers (`subGlobal`), so releasing a lease never re-opens a closed tab!
       const wsEventsBeforeRelease = wsEvents.length;
+      const globalEventsBeforeRelease = globalEvents.length;
       expect(
         await ackLaunchHandler(
           {
@@ -6394,6 +6486,8 @@ describe("index.server.ts contribute()", () => {
       await flushMicrotasks();
       expect(wsEvents.length).toBe(wsEventsBeforeRelease + 1);
       expect(wsEvents[wsEvents.length - 1].requestId).toBe(firstRequestId);
+      expect(wsEvents[wsEvents.length - 1].reason).toBe("released");
+      expect(globalEvents.length).toBe(globalEventsBeforeRelease);
 
       // Re-claim produces a fresh claimId; stale claimId1 can NEVER release or attach claimId2!
       const reclaimed = (await claimHandler(
@@ -6456,6 +6550,22 @@ describe("index.server.ts contribute()", () => {
           { paseo: paseoWithProfiles },
         ),
       ).toEqual({ ok: false });
+
+      // Closing a session via closeSessionRpc purges any unacknowledged pending launch for it
+      const closeHandler = mock.rpcHandlers.get(closeSessionRpc.name)!;
+      const secondLaunch = globalEvents[1];
+      expect(
+        await closeHandler(
+          { sessionId: secondLaunch.sessionId },
+          { paseo: paseoWithProfiles },
+        ),
+      ).toEqual({ ok: true });
+      expect(
+        await claimHandler(
+          { workspaceId: "ws-p", requestId: secondLaunch.requestId },
+          { paseo: paseoWithProfiles },
+        ),
+      ).toEqual({ launch: null, claimId: null });
 
       // 9. R2-H1: Failed commit spawn MUST return NAK and exit non-zero (1) with stderr diagnostic,
       //    without publishing a broken launch event!
@@ -6737,8 +6847,21 @@ describe("index.server.ts contribute()", () => {
       },
       signal: desktopCtrl.signal,
     });
-    expect(coord.subscriberCount).toBe(3);
-    expect(coord.activeDesktopWebRendererCount).toBe(1);
+    const panelReceived: GhosttyLaunchEvent[] = [];
+    const panelCtrl = new AbortController();
+    const panelSub = coord.subscribe({
+      workspaceId: "ws-a",
+      clientPlatform: "web",
+      desktopRenderer: true,
+      gpuSupported: true,
+      canOpenPanel: true,
+      push: async (ev) => {
+        panelReceived.push(ev);
+      },
+      signal: panelCtrl.signal,
+    });
+    expect(coord.subscriberCount).toBe(4);
+    expect(coord.activeDesktopWebRendererCount).toBe(2);
     expect(coord.hasEligibleDesktopRendererForWorkspace("ws-a")).toBe(true);
     expect(coord.hasEligibleDesktopRendererForWorkspace("ws-b")).toBe(false);
 
@@ -6751,17 +6874,24 @@ describe("index.server.ts contribute()", () => {
     // First claim leases "r2" with unique claimId (does NOT delete it); second claim returns null while leased
     const claimA = coord.claimLaunch("ws-a");
     expect(claimA.launch?.requestId).toBe("r2");
+    expect(claimA.launch?.reason).toBe("launch");
     expect(claimA.claimId).not.toBeNull();
     expect(coord.claimLaunch("ws-a", "r2")).toEqual({ launch: null, claimId: null });
     expect(coord.pendingCount).toBe(2);
 
-    // R2-M5: Release with active claimId clears lease immediately AND wakes subscribed ws-a panel!
+    // R2-M5 & Bug 2: Release wakes ONLY workspace-scoped panelSub with reason: "released",
+    // and NEVER wakes app-lifetime workspaceIds subscriber desktopSub!
     await flushMicrotasks();
-    const receivedBeforeRelease = desktopReceived.length;
+    expect(desktopReceived.every((ev) => ev.reason === "launch")).toBe(true);
+    expect(panelReceived.every((ev) => ev.reason === "launch")).toBe(true);
+    const desktopBeforeRelease = desktopReceived.length;
+    const panelBeforeRelease = panelReceived.length;
     expect(coord.ackLaunch("ws-a", "r2", claimA.claimId!, "release")).toBe(true);
     await flushMicrotasks();
-    expect(desktopReceived.length).toBe(receivedBeforeRelease + 1);
-    expect(desktopReceived[desktopReceived.length - 1].requestId).toBe("r2");
+    expect(desktopReceived.length).toBe(desktopBeforeRelease);
+    expect(panelReceived.length).toBe(panelBeforeRelease + 1);
+    expect(panelReceived[panelReceived.length - 1].requestId).toBe("r2");
+    expect(panelReceived[panelReceived.length - 1].reason).toBe("released");
 
     const claimB = coord.claimLaunch("ws-a", "r2");
     expect(claimB.launch?.requestId).toBe("r2");
@@ -6785,9 +6915,17 @@ describe("index.server.ts contribute()", () => {
     expect(coord.claimLaunch("ws-a", "r2")).toEqual({ launch: null, claimId: null });
     expect(coord.pendingCount).toBe(1);
 
-    // Aborting desktopSub drops eligible renderer count back to 0
+    // discardSession removes pending launches matching a closed sessionId
+    coord.publishLaunch(makeEv("r-discard"));
+    expect(coord.discardSession("sess-r-discard")).toBe(1);
+    expect(coord.claimLaunch("ws-a", "r-discard")).toEqual({ launch: null, claimId: null });
+    expect(coord.pendingCount).toBe(1);
+
+    // Aborting both eligible desktop subscribers drops eligible renderer count back to 0
     desktopCtrl.abort();
+    panelCtrl.abort();
     await expect(desktopSub).resolves.toBeUndefined();
+    await expect(panelSub).resolves.toBeUndefined();
     expect(coord.activeDesktopWebRendererCount).toBe(0);
     expect(coord.hasEligibleDesktopRendererForWorkspace("ws-a")).toBe(false);
 
