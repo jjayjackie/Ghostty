@@ -7798,6 +7798,11 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
 
     const panel = createPanelHarness();
     await panel.mount();
+    await waitForCondition(
+      () =>
+        harness.resttyInstances.length > 0 &&
+        getFontDiagnosticsSnapshot(panel.hostId).length > 0,
+    );
 
     const chunkCalls = harness.rpcCalls.filter(
       (c) => c.method === "ghostty.fonts.read-chunk",

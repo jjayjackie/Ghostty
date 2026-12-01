@@ -436,7 +436,9 @@ describe("AttachmentStore", () => {
         normalizedPath: null,
       });
       expect(
-        await store.verifyLocalFile(path.join(tmpBase, "sub", "..", "photo with spaces.png")),
+        await store.verifyLocalFile(
+          `${tmpBase}${path.sep}sub${path.sep}..${path.sep}photo with spaces.png`,
+        ),
       ).toEqual({
         exists: false,
         normalizedPath: null,

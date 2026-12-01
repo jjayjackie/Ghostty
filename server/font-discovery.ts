@@ -80,11 +80,11 @@ export function normalizeCjkFontLabel(
   if (label.length === 0) {
     label = "CJK Font";
   }
-  if (options?.bold && !/\bbold\b/i.test(label)) {
-    label = `${label} Bold`;
-  }
   if (!WIDE_FONT_HINTS_PATTERN.test(label)) {
     label = `${label} CJK`;
+  }
+  if (options?.bold && !/\bbold\b/i.test(label)) {
+    label = `${label} Bold`;
   }
   return label;
 }
