@@ -1,38 +1,27 @@
-# Ghostty Terminal for Paseo
+# Ghostty for Paseo
 
 <p align="center">
-  <img src="assets/icon.png" alt="Ghostty Terminal icon" width="96" height="96" />
+  <img src="assets/icon.png" alt="Ghostty icon" width="96" height="96" />
 </p>
 
-GPU-accelerated **Ghostty WASM** terminal workspace pane for [Paseo](https://paseo.sh) (`>= 0.18.0`), powered by [`restty`](https://github.com/wiedymi/restty) (`libghostty-vt` compiled to WebAssembly) with deterministic WebGPU/WebGL2 initialization, framed binary PTY streaming with byte-offset deduplication, and zero-CDN local font loading.
+A GPU-accelerated **Ghostty WebAssembly** terminal panel for [Paseo](https://paseo.sh) (`>= 0.18.0`), powered by [`restty`](https://github.com/wiedymi/restty) (`libghostty-vt` WASM) with crisp fractional-DPI rendering, offline CJK/Nerd/Emoji fonts, and seamless clipboard screenshot import.
 
-> 中文简介请参阅 [OVERVIEW.zh-CN.md](OVERVIEW.zh-CN.md)（支持完整的英文与简体中文界面）。更新日志请参阅 [CHANGELOG.md](CHANGELOG.md)。
+> 简体中文简介请参阅 [OVERVIEW.zh-CN.md](OVERVIEW.zh-CN.md) · 更新日志请参阅 [CHANGELOG.md](CHANGELOG.md)
 
-![Ghostty Terminal workspace pane in Paseo](assets/screenshot-main.png)
+![Ghostty terminal workspace pane in Paseo](assets/screenshot-main.png)
 
-## Features
+## Highlights
 
-- **Ghostty `libghostty-vt` WASM engine (`restty@0.3.0`)**: Runs Ghostty's terminal state machine in WebAssembly with SIMD128 support and zero runtime network fetches.
-- **Deterministic WebGPU and WebGL2 GPU rendering with automatic recovery**: Uses `surface.autoInit: false` with awaited `pane.runtime.lifecycle.init()`, event-driven backend reporting (`webgpu` / `webgl2` / explicit unavailable diagnostics), full-bleed 4-edge viewport sizing & bidirectional HiDPI DPR transitions, Paseo `<RetainedPanel display: none>` hide/restore pausing without `10x4` grid collapse, pane-scoped WebGPU/WebGL2 context-loss & stalled draw-loop watchdog auto-recovery (preserving the active PTY session), serialized font application, explicit **Reload GPU** reinitialization, programming ligatures, configurable font hinting, Kitty Graphics Protocol images, OSC 8 hyperlinks, and cursor-anchored IME composition.
-- **Automatic CJK / English mixed typography & razor-sharp text rendering**: Uses `fontSizeMode: "em"`, 1:1 physical-pixel canvas CSS snapping (`canvas.width / dpr`, `canvas.height / dpr` eliminating fractional-DPI bilinear blur on Windows 125%/150% displays and odd split widths), DPR-aware font hinting enabled by default (`fontHinting: true`, `"normal"` below `1.75x` / `"light"` on Retina), automatic optical CJK scaling (`computeAutoCjkScale`), `WIDE_FONT_HINTS` 2-cell normalization (`maxSpan = 2`), and cloned primary SFNT metric calibration (`patchPrimaryFontMetricsSfnt` updating `hhea` ascender/descender symmetrically and `hmtx` advance widths with valid SFNT checksums) so Chinese and English text align crisply with zero manual tuning required by default — including macOS `SF-Mono-Regular.otf` (via `/System/Applications/Utilities/Terminal.app/Contents/Resources/Fonts` when present) / `Menlo` / `PingFang SC` Regular + Bold and Linux/Windows CJK families — with optional `cjkFontFamily`, `cjkFontScale`, `lineHeight`, and `cellWidth` overrides.
-- **Large CJK / TTC font loading (up to 256 MiB), chunked binary transfer & live Font Diagnostics**: Zero-dependency streaming SFNT/TTC parser & single-face SFNT extractor (`server/ttf-ttc.ts`) reads only ~20–60 KiB of headers/tables during discovery, deterministically selects Regular + optional Bold TTC faces, extracts standalone SFNT payloads, and streams fonts over single-shot (`<= 24 MiB`) or 1–4 MiB chunked binary RPC (`ghostty.fonts.read-chunk` up to 256 MiB offset, 2 MiB client chunks with Web Crypto SHA-256 verification, 160 MiB client LRU cache, 96 MiB server extracted cache, and 320 MiB aggregate server in-flight budget) alongside a live **Font Diagnostics** view in Settings.
-- **Custom Paseo-themed right-click context menu, complete keyboard shortcuts & cross-OS screenshot / image / file import**: Floating localized (`en` / `zh-CN`) right-click menu (**Copy**, **Paste** with clipboard image + text support, **Find**, **Clear**) replacing Electron's disabled native canvas Copy menu; capture-phase shortcut dispatcher (`resolveTerminalShortcutAction`) with strict CJK IME (`isComposing` / `keyCode === 229`) protection and Paseo host shortcut pass-through, macOS line/word editing fixes (`Cmd+Left/Right/Backspace`, `Option+Left/Right/Backspace/Enter`), Kitty-protocol-aware `Shift+Enter` multiline newlines (`\x1b[13;2u` or `\x1b\r`) for Claude Code (`claude`), Codex (`codex`), and Antigravity CLI (`agy`), `Cmd+F` / `Ctrl+Shift+F` search without `Cmd+Shift+F` Focus Mode collision, `Cmd+Shift+K` / `Ctrl+Shift+L` clear scrollback, smart copy, and `Cmd`/`Ctrl` + `=`/`-`/`0` live zoom. Cross-OS clipboard screenshot/image paste (prioritizing `image/*` items even when Windows/macOS clipboard managers also set `text/plain`, with async `navigator.clipboard.read()` fallback on Windows/Linux `Ctrl+V`/`Ctrl+Shift+V`, macOS `Cmd+V`/`Ctrl+V`, and right-click Paste — forwarding `0x16` on macOS `Ctrl+V` when no image is present) and container `dragover`/`drop` file import use a daemon-verified local-path fast-path (`ghostty.attachment.verify-local`) and 2 MiB chunked binary `GAF\x01` temporary attachment upload (`ghostty.attachment.upload-chunk`, up to 24 MiB per file, `0o700`/`0o600`, 30 min TTL) with daemon-OS-aware shell quoting and bracketed paste framing.
-- **Minimal edge-to-edge mode (default on)**: Hides the top status and action toolbar by default (`minimalMode: true`) so the Ghostty canvas fills 100% of the workspace panel edge to edge; toggle **Minimal Mode (Hide Top Toolbar)** off in **Settings > Plugins > Ghostty Terminal** or via Command Center actions (`Toggle Ghostty Minimal Mode`, `Toggle Paseo Terminal -> Ghostty`, `Ghostty Settings`, plus per-profile `Ghostty: <Profile>` launchers) even when both minimal mode is on and the workspace header button is hidden.
-- **Clean single-menu-entry Paseo architecture & reliable opt-in Terminal takeover**: Registers strictly ONE **Ghostty Terminal** panel (`panelId: "terminal"`) in Paseo's `+` New Tab menu (zero `terminal-2`..`terminal-9` menu clutter, with automatic startup cleanup of any legacy `paseo.ghostty.overflowPanels.*` keys, and zero nested sub-tab bar so `+ -> Ghostty Terminal` natively opens unlimited separate top-level Paseo tabs). Reads live Paseo `Terminal profiles` (`Claude Limited`, `Codex Limited`, `Antigravity Limited`, etc.) directly from daemon configuration (`paseo.config.get()`), exposes a direct one-click workspace header **Ghostty** quick-launch button (`client.addHeaderButton` with `behavior.kind: "action"`, toggleable via `showHeaderLauncher`) plus sanitized Command Center profile launchers (`Ghostty: <Profile>`), an in-panel **Profiles** bar (when toolbar is shown), non-blocking inline panel and settings notices/errors (zero host-overlay floating toasts anywhere in the plugin), panel-scoped automatic orphan PTY cleanup on fresh top-level Ghostty tab reopen (`GhosttyTabState.initialized` + `ghostty.sessions.cleanup-detached`, reaping only unowned or same-panel abandoned sessions while protecting 10-minute evicted tabs, 15s newly-created reservations, and pending launches), and an opt-in **Launch Paseo Terminals in Ghostty** switch (`useGhosttyForPaseoTerminal`) powered by Paseo's official `terminal.create.before` daemon hook keeping all active workspaces eligible (`wakeMountedPanelForTakeover` cleanly focusing and attaching user-initiated Paseo Terminal / Profile launches even when a Ghostty tab is already open!) via a policy-safe 2-phase local Unix IPC commit with packaged macOS `Paseo.app` `/usr/bin/env ELECTRON_RUN_AS_NODE=1` wrapper preservation, explicit `0x06` ACK / visible non-zero failure on `0x15` NAK or timeout, authoritative final hook environment propagation (preserving variable removals and rejecting oversized truncation), strict exact/template profile argument matching, per-workspace GPU-ready renderer capability verification at both staging and commit, unique `claimId`-checked launch settlement with pre-bind confirmation and `reason: "released"` close-safety, and authoritative revisioned `settingsRpc` persistence with optimistic-concurrency conflict retries (leaving `agent`, `script`, `worktree`, and `PASEO_GHOSTTY_BYPASS=1` CLI/SDK terminals untouched).
-- **Out-of-the-box Powerline separators, Nerd Fonts icons, Color Emoji & Unicode Symbols (zero CDN)**: Bundles MIT-licensed `SymbolsNerdFont-Regular.ttf` (`ryanoasis/nerd-fonts@v3.4.0`, `server/bundled-nerd-symbols-font.ts`) alongside SIL OFL 1.1 `NotoEmoji[wght].ttf` (`google/fonts@v3.002`, served as `"Noto Color Emoji"` to trigger `restty@0.3.0`'s Canvas2D native Apple/Windows/Linux Color Emoji rendering rather than shipping macOS's 180 MiB `sbix` `Apple Color Emoji.ttc`) and `NotoSansSymbols2-Regular.ttf` (`notofonts/noto-fonts@2021-11-02`, covering technical, clock, dingbat, and geometric symbols absent from `Apple Symbols.ttf`) in `server/bundled-emoji-symbols-fonts.ts` — all cryptographically verified and Brotli-compressed strictly in GitHub Actions via `.github/workflows/sync-nerd-symbols-font.yml` (adding 0 bytes to `clientBundle`) and streamed over binary `0x21` font RPC.
-- **Whole-terminal WASM search**: Built-in find overlay (`Cmd+F` on macOS / `Ctrl+Shift+F` on Linux/Windows) backed directly by the Ghostty terminal buffer.
-- **Zero-CDN local font discovery**: Discovers monospace (including macOS `Terminal.app` `SF-Mono-Regular.otf` when present, with token-boundary `NF`/`NFM`/`Powerline` detection and Nerd-patched preference), Nerd Font/symbol, CJK Regular + Bold, and emoji fonts directly from the Paseo daemon host (`.ttf`, `.otf`, and macOS `.ttc` collections up to 256 MiB with streaming TTC header parsing and single-face SFNT extraction) requiring a true descriptor-relative `dirfd` no-follow backend (`/proc/self/fd` on Linux or isolated `python3 -I -S` `os.open(..., dir_fd=...)` with `os.pread` on macOS — never falling back to pathname scans), with `O_NOFOLLOW | O_NONBLOCK` checks, magic-header validation, post-read identity verification, coalesced font reads under a 320 MiB aggregate in-flight budget and 96 MiB server extracted-face LRU cache, helper concurrency slots bound to POSIX process groups across all exit paths (reaping surviving descendants inline and reclaiming quarantined slots automatically via a bounded `ESRCH` watcher), bounded client fetch concurrency (`2` workers), and revision-keyed 160 MiB client LRU caching. `customFontPath` is read exclusively from host settings.
-- **Framed binary PTY streaming (`GTF\x01`)**: Server-managed POSIX PTY sessions stream top-level `Uint8Array` frames carrying a 24-byte `GTF\x01` header (flags including `REPLAY`, `REPLAY_END`, `CATCHUP`, `SESSION_ALIVE`, `SESSION_EXITED`, `PRIMARY_VIEWER`, `INITIAL`, and `STARTUP_PROBE`, monotonic byte offset, stream generation, and payload length) with explicit `mode: "initial" | "reconstruct" | "continue"` subscriptions, idempotent `replyId`-deduplicated startup query delivery & `ghostty.session.ack-initial` confirmation (plus `STREAM_FLAG_STARTUP_PROBE` recovery when a secondary viewer is promoted before initial ack), exact output-processing reply scoping (never dropping user input/pastes), single primary reply-owning viewer designation with live promotion, wrapped-ring gap-free resume (`decideGapRecovery` continuing seamlessly from `appliedOffset` without resetting scrollback even during partial reconstruction or pending initial attach), ordered `SESSION_EXITED` delivery on natural exit and explicit shared-PTY close, isolated per-viewer overflow recovery, structured resize error reporting with desired-size retry, input backpressure feedback, double-buffered off-screen handover gated on live `output` + `status` subscriptions and a fresh server `ghostty.session.confirm-handover` round-trip + isolated active status-error retries under a 10s deadline, an acknowledged **End** button, and idle detached-session reclamation.
-- **Hardened PTY backend**: Dynamically uses the daemon host's `node-pty` (`encoding: null` on POSIX, Unix `_writeStream._writeQueue` backpressure accounting) with an automatic isolated system `python3 -I -S` nonblocking PTY fallback (including control-driven `CLOSE` shutdown, bounded post-exit draining, and parent-EOF process-group reaping).
-- **Optional `tmux` workflow**: Discover active `tmux` sessions on the daemon host (verified with `tmux has-session` and attached strictly by immutable `$N` `#{session_id}`) or auto-attach verified workspace-owned sessions using session-local `tmux show-options -qv` ownership checks, canonical `.`/`:` -> `_` session naming, unified numeric suffix matching (`-2`, `-10`, ...), and create-only `tmux new-session` (without `-A`) so foreign or untagged sessions are never hijacked or retagged.
-- **Paseo theme sync, Ghostty themes & conflict-safe settings**: Sync automatically with Paseo's light/dark theme colors, pick from built-in Ghostty color schemes (TokyoNight, Catppuccin Mocha, Gruvbox Dark, Dracula, Nord, and more), or paste custom Ghostty theme syntax, with field-level remote conflict detection in settings.
-- **Bilingual UI**: Native English (`en`) and Simplified Chinese (`zh-CN`) translations via Paseo's plugin i18n API.
+- **GPU-accelerated WebAssembly terminal**: Runs Ghostty's `libghostty-vt` state machine offline with WebGPU (automatic WebGL2 fallback), 1:1 physical-pixel canvas snapping for sharp fractional-DPI text, DPR-adaptive font hinting, Kitty Graphics Protocol images, OSC 8 hyperlinks, and automatic recovery from GPU context loss or stalled frames.
+- **Balanced CJK & Latin typography out of the box**: Automatically discovers local daemon fonts up to **256 MiB** (including macOS `SF Mono`, `Menlo`, `PingFang SC`, `Songti`, and Linux CJK families) via streaming TTC header inspection and single-face extraction, paired with bundled `Symbols Nerd Font`, `Noto Color Emoji`, and `Noto Sans Symbols 2` for zero-CDN Powerline, Nerd icons, Color Emoji, and Unicode symbols.
+- **Built for AI coding CLIs (`claude`, `codex`, `agy`)**: Full terminal shortcut matrix with `Shift+Enter` / `Option+Enter` multiline input, macOS line/word editing, live zoom, whole-terminal search, clear scrollback, strict CJK IME protection, and a Paseo-themed right-click context menu (**Copy**, **Paste**, **Find**, **Clear**).
+- **Cross-OS screenshot paste & file drag-and-drop**: Paste screenshots from Windows (`Win+V`, Snipaste, ShareX, Explorer) or macOS clipboard managers (Paste, Maccy, Raycast, CleanShot, PixPin, Finder) or drag files straight into the terminal. Local files resolve directly with zero upload; clipboard images and remote files stream safely to a private daemon temp folder and insert daemon-OS-aware paths.
+- **Clean Paseo workspace integration**: Registers a single **Ghostty** item in Paseo's `+` New Tab menu (zero menu clutter, zero nested sub-tab bar, zero host-overlay floating toasts), defaults to edge-to-edge **Minimal Mode**, syncs with Paseo light/dark themes, supports optional `tmux` sessions, and includes opt-in **Launch Paseo Terminals in Ghostty** takeover.
+- **Bilingual UI & live diagnostics**: Native English (`en`) and Simplified Chinese (`zh-CN`) interface with conflict-safe host settings and a live **Font Diagnostics** panel.
 
 ## Installation
 
-This repository is configured for **Git distribution** (`"private": true`, committed `package-lock.json`, and `paseo-plugin.json#build` running `npm ci --omit=dev --ignore-scripts` followed by `node scripts/patch-restty-types.mjs`).
-
-Install directly from GitHub using the Paseo CLI:
+Install directly from GitHub with the Paseo CLI:
 
 ```bash
 paseo plugin install https://github.com/jjayjackie/paseo-ghostty-terminal
@@ -41,98 +30,84 @@ paseo plugin install https://github.com/jjayjackie/paseo-ghostty-terminal
 After installation:
 
 1. Open any workspace in Paseo.
-2. Click the **`+`** new-tab button in the workspace panel bar and choose **Ghostty Terminal**, or open the Command Center (`Cmd+K` / `Ctrl+K`) and run **Open Ghostty Terminal**.
-3. Configure preferences in **Settings > Plugins > Ghostty Terminal**.
+2. Click **`+`** in the workspace tab bar and choose **Ghostty**, click the workspace header **Ghostty** button, or press `Cmd+K` / `Ctrl+K` and run **Open Ghostty**.
+3. Customize preferences in **Settings > Plugins > Ghostty**.
 
-> **Note on npm publishing**: Because `package.json` sets `"private": true` and `paseo-plugin.json#build` executes `npm ci --omit=dev --ignore-scripts`, this package is intentionally guarded against accidental un-shrinkwrapped npm publishing. If you fork and publish to npm instead of Git, follow Paseo's publishing guide: set `"private": false`, remove the Git-only `npm ci` command from `paseo-plugin.json#build` (keeping `["node", "scripts/patch-restty-types.mjs"]`), and generate `npm-shrinkwrap.json` (`npm install --package-lock-only --ignore-scripts && npm shrinkwrap`).
+> **Forking for npm**: This repo sets `"private": true` for Git distribution. To publish a fork to npm instead, follow Paseo's publishing guide: set `"private": false`, remove `["npm", "ci", "--omit=dev", "--ignore-scripts"]` from `paseo-plugin.json#build` (keeping `["node", "scripts/patch-restty-types.mjs"]`), and generate `npm-shrinkwrap.json`.
 
-![Ghostty Terminal settings screen in Paseo](assets/screenshot-settings.png)
+![Ghostty settings screen in Paseo](assets/screenshot-settings.png)
 
-## Settings guide
+## Keyboard Shortcuts
 
-All settings are stored at `host` scope (`ghostty_terminal_settings`) on your Paseo daemon. Concurrent edits from another client are detected per field with inline conflict prompts rather than silently overwritten:
+All shortcuts automatically yield during CJK IME composition (`isComposing`) and preserve global Paseo shortcuts (`Cmd+K`, `Cmd+W`, `Cmd+Shift+W`, `Cmd+T`, `Cmd+Shift+T`, `Cmd+Shift+F`, `Cmd+1`–`Cmd+9`, `Cmd+,`, `Cmd+B`, `Cmd+E`, `Cmd+[`/`]`, `Cmd+\`).
 
-| Setting | Type / Values | Default | Description |
+| Action | macOS | Windows / Linux |
+| --- | --- | --- |
+| Search scrollback | `Cmd+F` | `Ctrl+Shift+F` |
+| Copy selection | `Cmd+C` or Right-Click **Copy** | `Ctrl+Shift+C` or Right-Click **Copy** |
+| Paste text or screenshot | `Cmd+V`, `Ctrl+V` (images), or Right-Click **Paste** | `Ctrl+V`, `Ctrl+Shift+V`, or Right-Click **Paste** |
+| Multiline newline (`claude`, `codex`, `agy`) | `Shift+Enter` / `Option+Enter` | `Shift+Enter` / `Alt+Enter` |
+| Line start / end / delete to start | `Cmd+Left` / `Cmd+Right` / `Cmd+Backspace` | Shell default |
+| Word backward / forward / delete word | `Option+Left` / `Option+Right` / `Option+Backspace` | Shell default |
+| Clear scrollback | `Cmd+Shift+K` or Right-Click **Clear** | `Ctrl+Shift+L` or Right-Click **Clear** |
+| Zoom in / out / reset (`8`–`36` px) | `Cmd+=` / `Cmd+-` / `Cmd+0` | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` |
+| Context menu | Right-click terminal canvas | Right-click terminal canvas |
+
+- **`Ctrl+C`** always sends `SIGINT` (`0x03`) to the shell.
+- **macOS `Ctrl+V`** imports a clipboard image when one is available, and forwards `0x16` to the shell otherwise.
+- **`Shift+Enter`** uses native Kitty keyboard protocol (`\x1b[13;2u`) when enabled by the active CLI, falling back to `\x1b\r` in legacy mode.
+
+## Fonts & Clipboard Image Import
+
+### Automatic CJK / Latin Typography & Font Diagnostics
+
+- Works cleanly out of the box with zero manual adjustment: primary monospace + CJK fallback metrics are optically calibrated under `em` sizing, with 1:1 physical-pixel canvas snapping and DPR-adaptive hinting.
+- Supports local `.ttf`, `.otf`, and `.ttc` collections up to **256 MiB** on the daemon host (streaming only font headers during scans, extracting the exact Regular/Bold face, and transferring large fonts in 2 MiB chunks with SHA-256 verification).
+- Open **Settings > Plugins > Ghostty > Font Diagnostics** at any time to inspect the active family/face name, file path, TTC face index, file vs. delivered size, format, and status for every font slot.
+
+### Screenshot Paste & Drag-and-Drop
+
+- **Clipboard images**: Paste screenshots directly from Windows (`Win+V`, Snipaste, ShareX, Explorer) or macOS clipboard managers (Paste, Maccy, Raycast, CleanShot, PixPin, Finder) via keyboard shortcut or Right-Click **Paste** — even when clipboard tools also include a single-line filename or briefly steal window focus.
+- **Drag and drop**: Drop one or more files onto the terminal canvas. Local files are verified on the daemon and inserted with zero upload overhead; clipboard screenshots and remote-host files upload in 2 MiB chunks into a private daemon temp folder (`0o700`/`0o600`, max 24 MiB per file, 30-minute auto-expiry) and insert safely formatted paths matching the daemon's OS.
+
+## Settings Reference
+
+Stored at host scope (`ghostty_terminal_settings`) with field-level conflict detection:
+
+| Setting | Values | Default | Description |
 | --- | --- | --- | --- |
-| `renderer` | `"auto"` \| `"webgpu"` \| `"webgl2"` | `"auto"` | GPU backend selection (`auto` prefers WebGPU, falls back to WebGL2). Applies on new tabs or **Reload GPU**. |
-| `themeMode` | `"paseo"` \| `"builtin"` \| `"custom"` | `"paseo"` | Sync with Paseo's active theme, use a built-in Ghostty scheme, or apply custom Ghostty theme text. |
-| `builtinTheme` | `string` | `"TokyoNight"` | Built-in Ghostty color scheme used when `themeMode` is `"builtin"`. |
-| `customThemeText` | `string` (max 16 KiB) | `""` | Custom Ghostty palette syntax (`background = ...`, `palette = 0=...`) used when `themeMode` is `"custom"`. |
-| `fontFamily` | `string` | `"JetBrains Mono"` | Preferred monospace font family matched against daemon host fonts. |
-| `fontSize` | `integer` (`8`–`36`) | `14` | Terminal font size in pixels. |
-| `customFontPath` | `string` | `""` | Optional absolute path to a local `.ttf`, `.otf`, or `.ttc` font file on the daemon host (host settings only). |
-| `cjkFontFamily` | `string` (max 128) | `""` | Optional CJK fallback family override (empty = auto-discover `PingFang SC`, `Noto Sans CJK`, `Source Han Sans`, `WenQuanYi`, etc.). |
-| `cjkFontScale` | `number` (`0.75`–`1.35`) | `1.0` | Fine-tune multiplier applied on top of automatic optical CJK scaling (`1.0` = auto-calibrated). |
-| `lineHeight` | `number` (`0.9`–`1.8`) | `1.0` | Terminal row height multiplier calibrated via cloned primary SFNT `hhea` metrics under `fontSizeMode: "em"`. |
-| `cellWidth` | `number` (`0.85`–`1.25`) | `1.0` | Terminal cell width multiplier calibrated via cloned primary SFNT `hmtx` advance widths. |
-| `ligatures` | `boolean` | `true` | Enable programming ligatures in the GPU text shaper. |
-| `fontHinting` | `boolean` | `true` | Enable DPR-aware font hinting (`normal` below `1.75x`, `light` on Retina) for crisp glyph rasterization. |
-| `scrollbackMb` | `integer` (`1`–`100`) | `10` | Client-side Ghostty scrollback buffer cap in megabytes. Applies on new tabs or **Reload GPU**. |
-| `defaultShell` | `string` | `""` | Shell binary path override (empty defaults to `$SHELL` / daemon login shell). |
-| `tmuxAutoAttach` | `boolean` | `false` | Automatically attach to or create a collision-resistant workspace-scoped `tmux` session (migrating legacy sessions if present). |
-| `tmuxSessionPrefix` | `string` | `"paseo"` | Session name prefix when `tmuxAutoAttach` is enabled. |
-| `macOptionIsMeta` | `boolean` | `true` | Send `Esc` Meta sequences for macOS Option+Key directly to the active PTY. |
-| `showResizeOverlay` | `boolean` | `true` | Show column/row overlay briefly while resizing the terminal pane. Applies on new tabs or **Reload GPU**. |
-| `useGhosttyForPaseoTerminal` | `boolean` | `false` | Launch Paseo's built-in `Terminal`, `Cmd+Shift+T`/`Ctrl+Shift+T`, and `Terminal profiles` dropdown (`source === "client"`) inside Ghostty Terminal when a Paseo desktop/web renderer is connected. Agent, script, worktree, and `PASEO_GHOSTTY_BYPASS=1` CLI/SDK terminals are never intercepted. |
-| `showHeaderLauncher` | `boolean` | `true` | Show the one-click Ghostty Terminal action button in each workspace header. |
-| `minimalMode` | `boolean` | `true` | Hide the top status and action toolbar for a clean, edge-to-edge Ghostty terminal canvas (default on). Turn off to display the renderer badge, grid dimensions, theme indicator, Profiles, `tmux`, and session action buttons. |
+| `renderer` | `auto` \| `webgpu` \| `webgl2` | `auto` | GPU rendering backend (`auto` prefers WebGPU). |
+| `themeMode` | `paseo` \| `builtin` \| `custom` | `paseo` | Sync with Paseo theme, use a built-in Ghostty scheme, or apply custom palette text. |
+| `builtinTheme` | `string` | `TokyoNight` | Built-in scheme (TokyoNight, Catppuccin Mocha, Gruvbox Dark, Dracula, Nord, etc.). |
+| `customThemeText` | `string` (max 16 KiB) | `""` | Custom Ghostty theme syntax (`background = ...`, `palette = 0=...`). |
+| `fontFamily` | `string` | `JetBrains Mono` | Preferred monospace font family matched on the daemon host. |
+| `fontSize` | `8`–`36` | `14` | Terminal font size in pixels. |
+| `customFontPath` | `string` | `""` | Optional absolute path to a `.ttf`, `.otf`, or `.ttc` file on the daemon host. |
+| `cjkFontFamily` | `string` | `""` | Optional CJK fallback override (empty = auto-discover). |
+| `cjkFontScale` | `0.75`–`1.35` | `1.0` | Fine-tune multiplier on top of automatic optical CJK scaling. |
+| `lineHeight` | `0.9`–`1.8` | `1.0` | Row height multiplier (calibrated live without remounting GPU). |
+| `cellWidth` | `0.85`–`1.25` | `1.0` | Cell width multiplier (calibrated live without remounting GPU). |
+| `ligatures` | `boolean` | `true` | Enable programming ligatures. |
+| `fontHinting` | `boolean` | `true` | Enable DPR-adaptive font hinting (`normal` < 1.75x, `light` on Retina). |
+| `scrollbackMb` | `1`–`100` | `10` | Client-side Ghostty scrollback cap in megabytes. |
+| `defaultShell` | `string` | `""` | Optional shell binary path (empty = daemon login shell). |
+| `tmuxAutoAttach` | `boolean` | `false` | Automatically attach or create a workspace-scoped `tmux` session. |
+| `tmuxSessionPrefix` | `string` | `paseo` | Session name prefix when `tmuxAutoAttach` is enabled. |
+| `macOptionIsMeta` | `boolean` | `true` | Send `Esc` Meta sequences for macOS Option+Key combinations. |
+| `showResizeOverlay` | `boolean` | `true` | Briefly display terminal grid dimensions while resizing. |
+| `minimalMode` | `boolean` | `true` | Hide the top status/action toolbar for an edge-to-edge terminal canvas. |
+| `showHeaderLauncher` | `boolean` | `true` | Show the one-click **Ghostty** button in each workspace header. |
+| `useGhosttyForPaseoTerminal` | `boolean` | `false` | Route interactive Paseo `Terminal` and `Terminal profiles` launches into Ghostty (`PASEO_GHOSTTY_BYPASS=1` opts out; agent/script/worktree terminals untouched). |
 
-The settings screen also includes a live **Font Diagnostics** panel showing each resolved font slot's family/face name, file path, TTC face index, original vs. delivered size, source format (`sfnt`, `ttc-extracted`, `ttc-raw`, `woff2`, `bundled`), load status, and any skip/fallback reason, plus an on-demand refresh action.
+## Architecture & Verification
 
-## Keyboard shortcuts & media import
+- **Dual-bundle Paseo plugin**: Compiles into strict isolated `client/` (React Native Web + `restty` WASM) and `server/` (POSIX PTY + font discovery + attachment store) bundles sharing runtime-neutral Zod contracts and binary framing in `shared/`. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the technical overview.
+- **Automated CI/CD (`.github/workflows/ci.yml`)**: Every push and pull request runs on Ubuntu and macOS (Node 22): strict no-DOM `tsc`, PNG/SVG validation, real `@getpaseo/server` plugin compilation, Vitest unit & mounted DOM lifecycle suites, clean production-only fixture + 9-module client sandbox + real `plugin-process.js` worker IPC smoke, and real headless Chromium E2E over private `--remote-debugging-pipe`.
+- **Release history**: See [CHANGELOG.md](CHANGELOG.md).
 
-Paseo listens for keyboard shortcuts in the window capture phase and routes keys according to its active focus scope:
+## Requirements & License
 
-- **Terminal focus scope & CJK IME safety**: The Ghostty web host marks its container with `data-testid="terminal-surface"` and focuses `restty`'s hidden IME `<textarea>`. All capture-phase shortcuts bail out immediately when `event.isComposing || event.keyCode === 229` so CJK IME composition is never interrupted.
-- **Editing, navigation & AI CLI multiline shortcuts**:
-  - **macOS line/word editing**: `Cmd+Left` (`\x01`), `Cmd+Right` (`\x05`), `Cmd+Backspace` (`\x15`), `Option+Left` (`\x1bb`), `Option+Right` (`\x1bf`), `Option+Backspace` (`\x1b\x7f`), and `Option+Enter` (`\x1b\r`), plus optional `macOptionIsMeta` letter/digit/symbol Meta escape sequences scoped strictly to the terminal IME target.
-  - **`Shift+Enter` multiline newline (`claude` / `codex` / `agy`)**: Passes through native Kitty keyboard protocol (`\x1b[13;2u`) when active, and emits `\x1b\r` in legacy mode.
-  - **Smart clipboard & `Ctrl+V` handling**: On Windows/Linux, `Ctrl+V` and `Ctrl+Shift+V` paste clipboard images (uploading to the daemon temp store) or text; on macOS, `Cmd+V` handles paste + image import and `Ctrl+V` imports a clipboard image if present (otherwise forwarding `0x16` straight to the PTY).
-  - **Custom right-click context menu**: Right-clicking the canvas opens a Paseo-themed, localized (`en` / `zh-CN`) floating menu with working **Copy**, **Paste** (image + text), **Find**, and **Clear** actions instead of Electron's disabled native Copy menu.
-  - **Search, scrollback, copy & live zoom**: `Cmd+F` (macOS, `!shiftKey`) / `Ctrl+Shift+F` (Linux/Windows) toggles whole-terminal WASM search without colliding with Paseo's `Cmd+Shift+F` Focus Mode; `Cmd+Shift+K` (macOS) / `Ctrl+Shift+L` (Linux/Windows) clears scrollback without stealing Paseo's `Cmd+K`; `Cmd+C` / `Ctrl+Shift+C` smart-copies selections (never stealing `Ctrl+C` SIGINT); `Cmd+A` guards macOS Select All (never stealing `Ctrl+A` `\x01`); and `Cmd`/`Ctrl` + `=`/`+`/`-`/`0` zooms live (`8`–`36` px) without restarting the PTY.
-- **Cross-OS screenshot / image paste & drag-and-drop file import**: Capture-phase `paste` prioritizes `image/*` items even when macOS or Windows clipboard tools also populate `text/plain` (filename/path/URL without multiline prose), with async `navigator.clipboard.read()` fallback (converting BMP/TIFF to PNG via offscreen canvas when needed), and `dragover`/`dragleave`/`drop` accepts files or `file://` URIs. Local paths are verified on the daemon (`ghostty.attachment.verify-local`) for zero-upload insertion; clipboard screenshots and remote-host files upload in 2 MiB binary `GAF\x01` chunks (`ghostty.attachment.upload-chunk`, up to 24 MiB/file, `0o700` dir / `0o600` files, 30 min TTL) and are formatted using daemon-OS-aware path quoting (so Windows Desktop -> remote macOS/Linux hosts receive clean unquoted POSIX paths) and bracketed paste (`\x1b[200~...\x1b[201~`) when active.
-- **Paseo tab ownership & host-owned shortcuts**: `restty`'s internal split-pane shortcuts, default context menu, and built-in search hotkey are disabled (`surface.shortcuts: false`, `defaultContextMenu: false`, `contextMenu: null`, `searchUi: { enabled: true, shortcut: false }`) so global Paseo Desktop / Electron bindings (`Cmd+K`, `Cmd+W`, `Cmd+Shift+W`, `Cmd+T`, `Cmd+Shift+T`, `Cmd+Shift+F`, `Cmd+1`–`Cmd+9`, `Cmd+,`, `Cmd+B`, `Cmd+E`, `Cmd+[`/`]`, `Cmd+\`, `Cmd+R`) remain controlled by Paseo.
-- **Built-in terminal coexistence & optional Ghostty takeover**: By default (`useGhosttyForPaseoTerminal: false`), Ghostty Terminal registers as a single workspace panel entry without altering Paseo's built-in `Ctrl+Shift+T` / `Cmd+Shift+T` xterm panel. When **Launch Paseo Terminals in Ghostty** (`useGhosttyForPaseoTerminal`) is enabled in plugin settings or the in-panel **Profiles** bar, interactive client terminal launches (`source === "client"`, including `Ctrl+Shift+T` / `Cmd+Shift+T` and Paseo's `Terminal profiles` menu) always open in Ghostty Terminal via Paseo's official `terminal.create.before` hook whenever a GPU-capable desktop/web renderer is connected (waking and focusing the Ghostty panel cleanly even if a Ghostty tab is already active), while leaving agent, script, and worktree terminals untouched.
-
-## Architecture overview
-
-The plugin compiles into two strict Paseo runtime bundles (`index.client.tsx` and `index.server.ts`) sharing typed contracts and binary stream framing in `shared/`:
-
-- **`client/`**: React Native / React Native Web workspace panel (`client/terminal-panel.tsx`), reactive panel occupancy registry (`client/panel-registry.ts`), field-conflict-safe settings & live Font Diagnostics UI (`client/settings-screen.tsx`), inline SVG icon (`client/icon.ts`), client i18n helper (`client/i18n.ts`), and strictly isolated DOM/WebGPU/shortcut/SFNT-calibration bridge (`client/web.ts`) gated behind `Platform.OS === "web"`.
-- **`server/`**: Dynamic `node-pty` / hardened isolated `python3` PTY adapter & `tmux` integration (`server/pty-adapter.ts`), offset-indexed `GTF\x01` framed session & detach-lease manager (`server/session-manager.ts`), zero-dependency streaming SFNT/TTC header parser & single-face SFNT extractor (`server/ttf-ttc.ts`), canonical `O_NONBLOCK` fd-validated local font discovery up to 128 MiB with chunked transfer & diagnostics (`server/font-discovery.ts`), private temp attachment store (`server/attachment-store.ts`), and server-only Brotli-compressed bundled fonts (`server/bundled-nerd-symbols-font.ts` for MIT `Symbols Nerd Font` and `server/bundled-emoji-symbols-fonts.ts` for SIL OFL 1.1 `Noto Emoji` + `Noto Sans Symbols 2`).
-- **`shared/`**: Runtime-neutral Zod RPC/subscription/settings contracts (`shared/contracts.ts`), 24-byte `GTF\x01` binary PTY stream frame encoder/decoder & byte-offset reconciler (`shared/stream-frame.ts`), `GAF\x01` binary attachment chunk frame encoder/decoder (`shared/attachment-frame.ts`), Paseo-to-Ghostty theme generator (`shared/themes.ts`), and `en`/`zh-CN` translation resources (`shared/i18n.ts`).
-
-Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full technical deep dive and [CHANGELOG.md](CHANGELOG.md) for release notes.
-
-## CI/CD verification workflow
-
-All compilation, typechecking, asset validation, and tests execute in GitHub Actions (`.github/workflows/ci.yml`) on `ubuntu-latest` for every `push` to `main`, `pull_request`, and `workflow_dispatch`, plus `macos-latest` automatically on both `pull_request` and `push` touching macOS-relevant paths (`detect-macos-changes` covering `client/**`, `server/**`, `shared/**`, `scripts/**`, `tests/**`, `index.client.tsx`, `index.server.ts`, `paseo-plugin.json`, `package.json`, `package-lock.json`, `tsconfig.json`, `tsup.config.*`, `vitest.config.*`, and `.github/workflows/ci.yml`, comparing direct `${before}..${sha}` push endpoints and failing open when history is missing) or on-demand via `run_macos: true`:
-
-1. **Lockfile enforcement**: Requires committed `package-lock.json` and installs with `npm ci --ignore-scripts`.
-2. `node scripts/patch-restty-types.mjs --strict`: Applies and strictly verifies idempotent declaration import fixes for upstream `restty` and `text-shaper` `.d.ts` files (also invoked by `paseo-plugin.json#build`).
-3. `npm run typecheck`: Runs `tsc --noEmit` with Paseo's strict no-DOM `tsconfig.json`.
-4. `npm run verify:assets`: Validates `IHDR` dimensions and hard 64 MiB decoded byte cap before decompression, enforces strict raw ASCII-letter chunk type bytes and PNG critical-chunk bit-5 rules (rejecting unknown critical chunks alongside IEEE CRC32, `PLTE`, and consecutive `IDAT` checks), runs bounded `zlib.inflateSync` (`maxOutputLength`), scanline filter byte (`0..4`) checks, and full indexed PNG (`colorType === 3`) scanline unfiltering + MSB-first pixel palette bounds validation across non-interlaced and Adam7 passes, validates dimensions/aspect ratios, and checks `client/icon.ts` against Paseo's `findSvgIconProblem`. Its exported `validatePngBuffer` is also tested directly by `tests/manifest.test.ts`.
-5. `npm run verify:paseo`: Compiles the repository with `@getpaseo/server`'s real `compileDirectoryPlugin(cwd, "0.18.2")`, smoke-evaluates `serverBundle` with `evaluateBundle()`, enforces client bundle size under Paseo's 32 MiB Relay cap, audits DOM isolation outside `client/web.ts`, and validates `OVERVIEW.md` and `OVERVIEW.zh-CN.md` against Paseo's overview policy.
-6. `npm test`: Runs the Vitest unit, integration, and mounted React/DOM (`happy-dom` + `react-dom`) client lifecycle test suite (`tests/`).
-7. **Clean production-only fixture, compiled `clientBundle` sandbox, real Paseo worker IPC smoke & real Chromium + Paseo `0.18.2` WS browser E2E**: Builds an isolated `/tmp/paseo-prod-fixture` containing only `package.json#files` + `package.json` + `package-lock.json` (zero `devDependencies`), runs the exact `paseo-plugin.json#build` commands (`npm ci --omit=dev --ignore-scripts` and `node scripts/patch-restty-types.mjs --strict`), compiles `/tmp/paseo-prod-fixture` via `compileDirectoryPlugin()`, evaluates the compiled `clientBundle` in a strict 9-module Paseo sandbox (verifying direct `behavior.kind: "action"` header buttons, sanitized Command Center profile launchers `^[a-z][a-z0-9-]*$`, GPU capability probe + per-workspace `launchEventsSub` scoping, authoritative `settingsRpc` conflict-retry on Command Center toggle, `launchEventsSub` auto-open, and full cleanup), runs empty-host `FontDiscoveryService` verification proving ALL 3 exact bundled server font IDs (`0000...0001`, `0000...0002`, `0000...0003`) + host-only `NotoSansSymbols2` name normalization, verifies `@getpaseo/protocol` binary `Output`/`Event` frames + multi-viewer overflow isolation and overflow-triggered primary promotion + compiled 2-phase `terminal.create.before` wrapper `0x06` ACK & `claimId` settlement, forks Paseo's actual `plugin-process.js` worker subprocess over Node `advanced` IPC (verifying `ghostty.profiles.list`, honest read-only `ghostty.launcher.patch-settings` `{ ok: false }`, `ghostty.launch.claim`/`ack` with `claimId`, `ghostty.sessions.cleanup-detached` watcher-pinned & 15s reservation protection, `ghostty.sessions.watch`, `ghostty.fonts.list`/`read` for `"Symbols Nerd Font"`, `"Noto Color Emoji"`, and `"Noto Sans Symbols 2"`, `replyId` write dedup, structured `resize` results, unacked `STREAM_FLAG_STARTUP_PROBE` secondary promotion, pre-ack `mode: "initial"` retry + `ghostty.session.confirm-handover` + `ghostty.session.ack-initial` + post-ack downgrade, `GTF\x01` reconnect dedup, split UTF-8 `STREAM_FLAG_CATCHUP`, natural & shared-PTY explicit `close` `STREAM_FLAG_SESSION_EXITED` + automatic `ghostty.session.status` exit & `subscription.closed`, and graceful `shutdown`), and runs `scripts/verify-browser-e2e.mjs` in **real headless Chromium** over private anonymous `--remote-debugging-pipe` (fds 3/4, zero DevTools TCP port, per-run 256-bit `localCredential` token injected via CDP, WS `hello.rejected` `4001`, disallowed RPC `access_denied`, `>512 KiB` WS `1009`, WebGL2 SwiftShader, localhost-only DNS blocking all external CDNs) mounting the compiled production `clientBundle` and real `restty@0.3.0` WASM inside Paseo `0.18.2`'s real `PluginRpcProvider`, `PluginTranslationProvider`, `PluginClientStateProvider`, and `DaemonClient` (real binary `0x20`/`0x21` WebSocket frames) against the forked `plugin-process.js` worker to verify:
-   - **Step A**: Default **Minimal Mode** (`minimalMode: true` hides the top toolbar so `<canvas>` fills 100% of the viewport edge-to-edge from `top <= 2` to `bottom = viewportHeight`), live daemon font loading over binary `0x21` WS frames, `ack-initial`, `navigator.maxTouchPoints = 1` 4-edge full-bleed geometry, bidirectional `1x -> 2x -> 1x -> 2x` DPR backing scaling, themed right/bottom edge pixel sampling (not `#000`), and real `restty` keyboard-shortcut WASM Find (`1/1`) + composited WebGL2 pixel output.
-   - **Step A2**: Exact `requestId`-correlated binary `0x21` WS delivery (zero CDN) of exact bundled IDs `0000...0001` (`"Symbols Nerd Font"`, `2,440,316` B) and `0000...0003` (`"Noto Sans Symbols 2"`, `656,828` B) plus Emoji (`"Noto Color Emoji"` `1,982,596` B bundled / host `NotoColorEmoji`), rendering ALL 13 individual codepoints (`U+E0B6`, `U+E0B4`, `U+E0B0`, `U+E0B2`, `U+F09B`, `U+E725`, `U+F024B`, `U+1F916` 🤖, `U+1F525` 🔥, `U+1F4CA` 📊, `U+23F3` ⏳, `U+2728` ✨, `U+23F1` ⏱) verified inside each codepoint's exact cell-row vertical window (`rows 2, 4, ..., 26` + combined `row 28`) via WASM Find (`1/1`) and pairwise distinct non-blank/non-tofu RGB+silhouette glyph bitmaps across all 78 pairs.
-   - **Step A3**: Live reactive toggle to `minimalMode: false` (preserving exact `<canvas>` & PTY identity), verifying the top toolbar renders cleanly above the full-bleed canvas and all narrow desktop split (`540x800`) toolbar buttons remain unclipped and clickable.
-   - **Step B**: Exact `<canvas>` & output subscription identity survival across failed handover rollback.
-   - **Step C**: Wrapped-ring (>2 MiB) real server-side WS disconnect -> `DaemonClient` reconnect & `OwnedSubscriptions.restore()` continuity without emulator reset.
-   - **Step C2 / C3 / C4**: Paseo `<RetainedPanel display: none>` hide -> background output -> visible restore (0 collapsed `<=10x4` resizes), `webglcontextlost` automatic GPU recovery on the same PTY, and WebGPU adapter probe + stalled WebGL2 draw-loop watchdog auto-recovery on the same PTY.
-   - **Step D**: Clean `DaemonClient`, Chromium pipe, and `plugin-process.js` shutdown (`exit code 0`).
-
-Maintenance workflows (manual `workflow_dispatch`, never running toolchains locally):
-- **Sync Lockfile** (`.github/workflows/sync-lockfile.yml`): Regenerates `package-lock.json` and runs the entire CI verification suite — including the isolated `/tmp/paseo-prod-fixture` `--runtime-smoke` and real Chromium E2E checks — before committing.
-- **Sync Bundled Fonts** (`.github/workflows/sync-nerd-symbols-font.yml`): Least-privilege two-job workflow (`prepare-and-verify` with `contents: read` + minimal `publish` job with `contents: write` verifying artifact SHA-256 digests of all 3 generated files, all GitHub Actions pinned to 40-char commit SHAs) that stream-caps (`4 MiB`) and cryptographically verifies (exact byte length, git blob SHA-1, SHA-256, and TrueType `00 01 00 00` magic) MIT `SymbolsNerdFont-Regular.ttf` (`ryanoasis/nerd-fonts@v3.4.0`), SIL OFL 1.1 `NotoEmoji[wght].ttf` (`google/fonts@v3.002`), and SIL OFL 1.1 `NotoSansSymbols2-Regular.ttf` (`notofonts/noto-fonts@2021-11-02`) plus their upstream licenses, Brotli-compresses (`quality=11`) into `server/bundled-nerd-symbols-font.ts` and `server/bundled-emoji-symbols-fonts.ts`, writes `THIRD_PARTY_LICENSES.md` (included in `package.json#files`), and runs the full CI + Chromium E2E suite before committing.
-
-## Requirements & limitations
-
-- **Paseo version**: `>= 0.18.0`
-- **Client**: Desktop or web host supporting WebGPU or WebGL2. Mobile clients (iOS / Android) show a fallback notice.
-- **Daemon**: macOS or Linux POSIX host (native Windows ConPTY is not currently supported).
-
-## License
-
-MIT License. See [LICENSE](LICENSE).
+- **Paseo**: `>= 0.18.0`
+- **Client**: Desktop or web host with WebGPU or WebGL2 (mobile displays an informational fallback)
+- **Daemon**: macOS or Linux POSIX host (native Windows ConPTY is not currently supported)
+- **License**: MIT ([LICENSE](LICENSE)) · Bundled font licenses in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)

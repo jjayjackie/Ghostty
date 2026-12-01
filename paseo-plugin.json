@@ -1,10 +1,10 @@
 {
   "id": "ghostty-terminal",
-  "name": "Ghostty Terminal",
+  "name": "Ghostty",
   "description": "GPU-accelerated Ghostty WASM terminal pane for Paseo workspaces.",
   "translations": {
     "zh-CN": {
-      "name": "Ghostty 终端",
+      "name": "Ghostty",
       "description": "基于 Ghostty WASM 的 GPU 加速 Paseo 工作区终端面板。"
     }
   },

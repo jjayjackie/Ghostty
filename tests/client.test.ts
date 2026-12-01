@@ -61,6 +61,7 @@ vi.mock("restty/internal/runtime", () => {
 });
 
 import contribute, { sanitizeButtonMenuId } from "../index.client";
+import { ghosttyMessages } from "../client/i18n";
 import { GHOSTTY_PLUGIN_ICON, GHOSTTY_SVG } from "../client/icon";
 import {
   clearPanelSlotReservationForPanel,
@@ -146,7 +147,9 @@ import {
   hasValidFontMagicBytes,
   INITIAL_SYNC_OUTPUT_STATE,
   INITIAL_TERMINAL_MODE_STATE,
+  isExternalEditableTarget,
   isKittyKeyboardProtocolActive,
+  isSingleLineImageFilenameOrUrl,
   isTerminalAutoReply,
   isTerminalKeyTarget,
   isWebHost,
@@ -4535,5 +4538,105 @@ describe("Terminal mode state, complete keyboard shortcut matrix, and screenshot
     expect(
       encodePasteTextForTerminal("safe\x1b[201~evil\x1b[200~text", true),
     ).toBe("\x1b[200~safeeviltext\x1b[201~");
+
+    // 4 (#351). isSingleLineImageFilenameOrUrl detects clipboard-tool image filenames/URLs without false-positiving prose
+    expect(isSingleLineImageFilenameOrUrl("Screenshot 2026-04-01.png")).toBe(true);
+    expect(isSingleLineImageFilenameOrUrl("/tmp/shot.webp")).toBe(true);
+    expect(isSingleLineImageFilenameOrUrl("https://cdn.example.com/a.jpg?w=100")).toBe(true);
+    expect(isSingleLineImageFilenameOrUrl("echo hello")).toBe(false);
+    expect(isSingleLineImageFilenameOrUrl("a.png\nb.png")).toBe(false);
+    expect(isSingleLineImageFilenameOrUrl("")).toBe(false);
+
+    // 5 (#351). isExternalEditableTarget allows document.body & own IME textarea while rejecting external inputs/textareas/contenteditable
+    const mockIme: WebEventTargetLike = {
+      tagName: "TEXTAREA",
+      className: "pane-ime-input ghostty-ime-input",
+      closest: () => null,
+    };
+    const mockContainer: WebElementLike = {
+      tagName: "DIV",
+      className: "ghostty-terminal-surface",
+      contains: (node) => node === mockIme,
+    };
+    expect(
+      isExternalEditableTarget(
+        { tagName: "BODY", className: "", closest: () => null },
+        mockContainer,
+        mockIme,
+      ),
+    ).toBe(false);
+    expect(isExternalEditableTarget(mockIme, mockContainer, mockIme)).toBe(false);
+    expect(
+      isExternalEditableTarget(
+        { tagName: "INPUT", className: "cmd-search", closest: () => null },
+        mockContainer,
+        mockIme,
+      ),
+    ).toBe(true);
+    expect(
+      isExternalEditableTarget(
+        { tagName: "TEXTAREA", className: "composer", closest: () => null },
+        mockContainer,
+        mockIme,
+      ),
+    ).toBe(true);
+    expect(
+      isExternalEditableTarget(
+        { tagName: "DIV", className: "editor", isContentEditable: true, closest: () => null },
+        mockContainer,
+        mockIme,
+      ),
+    ).toBe(true);
+
+    // 6 (#351). extractClipboardFilesFromDataTransfer eagerly snapshots clipboard File bytes synchronously
+    let fileHandleAlive = true;
+    let eagerReads = 0;
+    const expiringFile: WebFileLike = {
+      name: "clip.png",
+      size: pngBytes.byteLength,
+      type: "image/png",
+      arrayBuffer: async () => {
+        eagerReads += 1;
+        if (!fileHandleAlive) {
+          throw new Error("clipboard File handle expired");
+        }
+        return pngBytes.slice().buffer;
+      },
+    };
+    const eagerExtracted = extractClipboardFilesFromDataTransfer({
+      getData: () => "",
+      items: [{ kind: "file", type: "image/png", getAsFile: () => expiringFile }],
+    });
+    expect(eagerReads).toBe(1);
+    fileHandleAlive = false;
+    expect(await eagerExtracted.files[0]!.readSlice(0, pngBytes.byteLength)).toEqual(
+      pngBytes,
+    );
+
+    // 7 (#351). Plugin display titles use crisp "Ghostty" (en & zh-CN)
+    const resources = (
+      ghosttyMessages as unknown as {
+        readonly resources?: Record<
+          string,
+          {
+            readonly panel?: Record<string, string>;
+            readonly header?: Record<string, string>;
+            readonly mobile?: Record<string, string>;
+          }
+        >;
+      }
+    ).resources;
+    if (resources?.en && resources?.["zh-CN"]) {
+      expect(resources.en.panel?.title).toBe("Ghostty");
+      expect(resources["zh-CN"].panel?.title).toBe("Ghostty");
+      expect(resources.en.header?.launchGhostty).toBe("Ghostty");
+      expect(resources["zh-CN"].header?.launchGhostty).toBe("Ghostty");
+      expect(resources.en.panel?.openCommand).toBe("Open Ghostty");
+      expect(resources["zh-CN"].panel?.openCommand).toBe("打开 Ghostty");
+      expect(resources.en.panel?.settingsTitle).toBe("Ghostty Settings");
+      expect(resources["zh-CN"].panel?.settingsTitle).toBe("Ghostty 设置");
+      expect(resources.en.mobile?.title).toBe("Ghostty");
+      expect(resources["zh-CN"].mobile?.title).toBe("Ghostty");
+    }
   });
 });

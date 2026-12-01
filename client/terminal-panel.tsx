@@ -3814,6 +3814,10 @@ export function GhosttyTerminalPanel({
             handleSendInput(encoded, { isEmulatorReply: false });
             terminalRef.current?.focus();
           }
+        } else if (totalCount > 0 && !lastErrorMessage) {
+          lastErrorMessage = t("status.importFailed", {
+            message: "No file or image data could be imported",
+          });
         }
 
         if (lastErrorMessage) {

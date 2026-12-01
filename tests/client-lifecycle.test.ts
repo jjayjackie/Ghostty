@@ -1197,6 +1197,7 @@ import {
 import {
   clearLegacyOverflowPanels,
   invalidateManagedWebGpuSession,
+  resetActiveVisiblePaneForTests,
   resetGpuSupportProbeCache,
 } from "../client/web";
 
@@ -1576,6 +1577,7 @@ function createPanelHarness(
 beforeEach(() => {
   installDefaultMockGeometry();
   invalidateManagedWebGpuSession();
+  resetActiveVisiblePaneForTests();
   resetGpuSupportProbeCache();
   resetPanelRegistryForTests();
   clearPendingLaunchErrorsForTests();
@@ -8414,7 +8416,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     }
   });
 
-  it("Issue 5: imports screenshots when clipboard carries single-line text/plain, handles Windows bare Ctrl+V (image & text), and handles macOS Ctrl+V (image-first then \\x16)", async () => {
+  it("Issue 5 & #351: Windows Ctrl+V preserves native paste (CF_HDROP) + 60ms fallback, handles document.body clipboard-tool focus loss, isolates external inputs, eagerly snapshots clipboard bytes, and handles macOS filename fallback + non-silent errors", async () => {
     const prevNavDesc = Object.getOwnPropertyDescriptor(
       globalThis,
       "navigator",
@@ -8460,16 +8462,8 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     };
 
     try {
-      // 1. Windows: bare Ctrl+V imports screenshot first (NEVER sends \x16), then falls back to text paste
-      setPlatform("Win32", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
-      const winPanel = createPanelHarness(null, { minimalMode: false });
-      await winPanel.mount();
-      const winSurface = winPanel.container.querySelector?.(
-        '[data-testid="terminal-surface"]',
-      );
-      expect(winSurface).toBeTruthy();
-
-      const EventCtor = getTestGlobals().Event!;
+      const globals = getTestGlobals();
+      const EventCtor = globals.Event!;
       const dispatchCtrlV = (el: DomElementLike) => {
         const evt = new EventCtor("keydown", { bubbles: true, cancelable: true });
         Object.defineProperty(evt, "key", { configurable: true, value: "v" });
@@ -8483,9 +8477,43 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
         return evt;
       };
 
+      // 1. Windows: Ctrl+V does NOT preventDefault() so Chromium fires zero-permission native paste
+      // (including CF_HDROP clipboardData.files), and cancels the 60ms async clipboard fallback!
+      setPlatform("Win32", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
+      const winPanel = createPanelHarness(null, { minimalMode: false });
+      await winPanel.mount();
+      const winSurface = winPanel.container.querySelector?.(
+        '[data-testid="terminal-surface"]',
+      );
+      expect(winSurface).toBeTruthy();
+
       harness.rpcCalls.length = 0;
-      const winImgEvt = dispatchCtrlV(winSurface!);
-      expect(winImgEvt.defaultPrevented).toBe(true);
+      mockClipboard.read.mockClear();
+      const winNativeKeyEvt = dispatchCtrlV(winSurface!);
+      expect(winNativeKeyEvt.defaultPrevented).toBe(false);
+
+      const cfHdropPasteEvt = new EventCtor("paste", {
+        bubbles: true,
+        cancelable: true,
+      });
+      Object.defineProperty(cfHdropPasteEvt, "clipboardData", {
+        configurable: true,
+        value: {
+          getData: () => "",
+          items: [],
+          files: [
+            {
+              name: "explorer-shot.png",
+              size: pngBytes.byteLength,
+              type: "image/png",
+              arrayBuffer: async () => pngBytes.slice().buffer,
+            },
+          ],
+        },
+      });
+      await act(async () => {
+        winSurface!.dispatchEvent(cfHdropPasteEvt);
+      });
       await flushAsync(16);
       expect(
         harness.rpcCalls.some(
@@ -8496,23 +8524,124 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
         harness.rpcCalls
           .filter((c) => c.method === "ghostty.session.write")
           .map((c) => c.input.data),
-      ).toEqual(["/tmp/ghostty-attachments/screenshot.png "]);
+      ).toEqual(["/tmp/ghostty-attachments/explorer-shot.png "]);
+      // Wait past 60ms to confirm native paste cancelled the fallback timer cleanly!
+      await act(async () => {
+        await new Promise<void>((r) => setTimeout(r, 90));
+      });
+      expect(mockClipboard.read).not.toHaveBeenCalled();
 
-      // Windows bare Ctrl+V with plain text only -> writes clipboard text
-      clipboardHasImage = false;
-      clipboardPlainText = "echo from windows";
+      // 2. Windows: when Chromium suppresses native paste on Ctrl+V, the 60ms fallback
+      // reads navigator.clipboard.read() (image) or readText() (plain text)!
       harness.rpcCalls.length = 0;
+      clipboardHasImage = true;
       dispatchCtrlV(winSurface!);
-      await flushAsync(12);
+      await waitForCondition(
+        () =>
+          harness.rpcCalls.some(
+            (c) => c.method === "ghostty.attachment.upload-chunk",
+          ),
+        1500,
+      );
       expect(
         harness.rpcCalls
           .filter((c) => c.method === "ghostty.session.write")
           .map((c) => c.input.data),
-      ).toEqual(["echo from windows"]);
+      ).toEqual(["/tmp/ghostty-attachments/screenshot.png "]);
+
+      clipboardHasImage = false;
+      clipboardPlainText = "echo from windows";
+      harness.rpcCalls.length = 0;
+      dispatchCtrlV(winSurface!);
+      await waitForCondition(
+        () =>
+          harness.rpcCalls.some(
+            (c) =>
+              c.method === "ghostty.session.write" &&
+              c.input.data === "echo from windows",
+          ),
+        1500,
+      );
+
+      // 3. Clipboard-tool focus loss (document.body paste target) imports image while active Ghostty pane is visible,
+      // AND strictly rejects paste when an external <input> is focused!
+      harness.rpcCalls.length = 0;
+      const bodyPasteEvt = new EventCtor("paste", {
+        bubbles: true,
+        cancelable: true,
+      });
+      Object.defineProperty(bodyPasteEvt, "clipboardData", {
+        configurable: true,
+        value: {
+          getData: () => "",
+          items: [
+            {
+              kind: "file",
+              type: "image/png",
+              getAsFile: () => ({
+                name: "winv-tool.png",
+                size: pngBytes.byteLength,
+                type: "image/png",
+                arrayBuffer: async () => pngBytes.slice().buffer,
+              }),
+            },
+          ],
+        },
+      });
+      await act(async () => {
+        globals.document.body.dispatchEvent(bodyPasteEvt);
+      });
+      await flushAsync(16);
+      expect(
+        harness.rpcCalls
+          .filter((c) => c.method === "ghostty.session.write")
+          .map((c) => c.input.data),
+      ).toEqual(["/tmp/ghostty-attachments/winv-tool.png "]);
+
+      // External <input> MUST NOT have its paste stolen!
+      const externalInput = globals.document.createElement("input");
+      globals.document.body.appendChild(externalInput);
+      try {
+        harness.rpcCalls.length = 0;
+        const extPasteEvt = new EventCtor("paste", {
+          bubbles: true,
+          cancelable: true,
+        });
+        Object.defineProperty(extPasteEvt, "clipboardData", {
+          configurable: true,
+          value: {
+            getData: () => "",
+            items: [
+              {
+                kind: "file",
+                type: "image/png",
+                getAsFile: () => ({
+                  name: "should-not-steal.png",
+                  size: pngBytes.byteLength,
+                  type: "image/png",
+                  arrayBuffer: async () => pngBytes.slice().buffer,
+                }),
+              },
+            ],
+          },
+        });
+        await act(async () => {
+          externalInput.dispatchEvent(extPasteEvt);
+        });
+        await flushAsync(12);
+        expect(
+          harness.rpcCalls.filter(
+            (c) => c.method === "ghostty.attachment.upload-chunk",
+          ),
+        ).toEqual([]);
+      } finally {
+        externalInput.remove();
+      }
       await winPanel.unmount();
 
-      // 2. macOS: paste event with image/png + single-line text/plain imports screenshot;
-      // Ctrl+V imports image when present, else forwards \x16!
+      // 4. macOS: eager clipboard File snapshot survives async verifyLocalFile RPC even if File handle expires after paste tick;
+      // single-line filename text/plain with 0 items falls back to navigator.clipboard.read() image (or pastes literal text if no image);
+      // Ctrl+V is image-first then \x16; failed import shows inline error notice (never silent!).
       setPlatform("MacIntel", "Mozilla/5.0 Macintosh");
       const macPanel = createPanelHarness(null, { minimalMode: false });
       await macPanel.mount();
@@ -8522,11 +8651,16 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       expect(macSurface).toBeTruthy();
 
       harness.rpcCalls.length = 0;
-      const pasteWithFilenameEvt = new EventCtor("paste", {
+      harness.customRpcHandlers.set("ghostty.attachment.verify-local", async () => {
+        await Promise.resolve();
+        return { exists: false, normalizedPath: null };
+      });
+      let clipHandleValid = true;
+      const expiringPasteEvt = new EventCtor("paste", {
         bubbles: true,
         cancelable: true,
       });
-      Object.defineProperty(pasteWithFilenameEvt, "clipboardData", {
+      Object.defineProperty(expiringPasteEvt, "clipboardData", {
         configurable: true,
         value: {
           getData: (fmt: string) =>
@@ -8539,16 +8673,54 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
                 name: "Screenshot 2026-04-01.png",
                 size: pngBytes.byteLength,
                 type: "image/png",
-                slice: (start = 0, end = pngBytes.byteLength) => ({
-                  arrayBuffer: async () => pngBytes.slice(start, end).buffer,
-                }),
+                path: "/nonexistent/expired-clip.png",
+                arrayBuffer: async () => {
+                  if (!clipHandleValid) {
+                    throw new Error("expired clipboard file handle");
+                  }
+                  return pngBytes.slice().buffer;
+                },
               }),
             },
           ],
         },
       });
       await act(async () => {
-        macSurface!.dispatchEvent(pasteWithFilenameEvt);
+        macSurface!.dispatchEvent(expiringPasteEvt);
+        // Expire handle right after the synchronous paste event tick!
+        clipHandleValid = false;
+      });
+      await flushAsync(20);
+      expect(
+        harness.rpcCalls.some(
+          (c) => c.method === "ghostty.attachment.upload-chunk",
+        ),
+      ).toBe(true);
+      expect(
+        harness.rpcCalls
+          .filter((c) => c.method === "ghostty.session.write")
+          .map((c) => c.input.data),
+      ).toContain("'/tmp/ghostty-attachments/Screenshot 2026-04-01.png' ");
+      harness.customRpcHandlers.delete("ghostty.attachment.verify-local");
+
+      // macOS clipboard manager putting ONLY single-line image filename in text/plain (0 items) -> async image read!
+      clipboardHasImage = true;
+      harness.rpcCalls.length = 0;
+      const filenameOnlyPasteEvt = new EventCtor("paste", {
+        bubbles: true,
+        cancelable: true,
+      });
+      Object.defineProperty(filenameOnlyPasteEvt, "clipboardData", {
+        configurable: true,
+        value: {
+          getData: (fmt: string) =>
+            fmt === "text/plain" ? "CleanShot 2026.png" : "",
+          items: [],
+          files: [],
+        },
+      });
+      await act(async () => {
+        macSurface!.dispatchEvent(filenameOnlyPasteEvt);
       });
       await flushAsync(16);
       expect(
@@ -8557,7 +8729,33 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
         ),
       ).toBe(true);
 
-      // macOS Ctrl+V with image in clipboard -> imports screenshot
+      // Same filename-only paste when async clipboard has NO image -> pastes literal text "CleanShot 2026.png"!
+      clipboardHasImage = false;
+      harness.rpcCalls.length = 0;
+      const literalFilenameEvt = new EventCtor("paste", {
+        bubbles: true,
+        cancelable: true,
+      });
+      Object.defineProperty(literalFilenameEvt, "clipboardData", {
+        configurable: true,
+        value: {
+          getData: (fmt: string) =>
+            fmt === "text/plain" ? "CleanShot 2026.png" : "",
+          items: [],
+          files: [],
+        },
+      });
+      await act(async () => {
+        macSurface!.dispatchEvent(literalFilenameEvt);
+      });
+      await flushAsync(12);
+      expect(
+        harness.rpcCalls
+          .filter((c) => c.method === "ghostty.session.write")
+          .map((c) => c.input.data),
+      ).toEqual(["CleanShot 2026.png"]);
+
+      // macOS Ctrl+V with image in clipboard -> imports screenshot; without image -> forwards \x16!
       clipboardHasImage = true;
       harness.rpcCalls.length = 0;
       dispatchCtrlV(macSurface!);
@@ -8568,7 +8766,6 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
         ),
       ).toBe(true);
 
-      // macOS Ctrl+V without image in clipboard -> forwards \x16 to PTY!
       clipboardHasImage = false;
       harness.rpcCalls.length = 0;
       dispatchCtrlV(macSurface!);
@@ -8578,6 +8775,45 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
           .filter((c) => c.method === "ghostty.session.write")
           .map((c) => c.input.data),
       ).toEqual(["\x16"]);
+
+      // Non-silent error notice when upload returns ok:true, completed:false, path:null
+      harness.customRpcHandlers.set("ghostty.attachment.upload-chunk", () => ({
+        ok: true,
+        completed: false,
+        path: null,
+        sizeBytes: 0,
+        error: null,
+      }));
+      const silentFailEvt = new EventCtor("paste", {
+        bubbles: true,
+        cancelable: true,
+      });
+      Object.defineProperty(silentFailEvt, "clipboardData", {
+        configurable: true,
+        value: {
+          getData: () => "",
+          items: [
+            {
+              kind: "file",
+              type: "image/png",
+              getAsFile: () => ({
+                name: "incomplete.png",
+                size: pngBytes.byteLength,
+                type: "image/png",
+                arrayBuffer: async () => pngBytes.slice().buffer,
+              }),
+            },
+          ],
+        },
+      });
+      await act(async () => {
+        macSurface!.dispatchEvent(silentFailEvt);
+      });
+      await flushAsync(16);
+      expect(macPanel.container.textContent ?? "").toContain(
+        "Failed to import file",
+      );
+      expect(harness.toastError).not.toHaveBeenCalled();
 
       await macPanel.unmount();
     } finally {

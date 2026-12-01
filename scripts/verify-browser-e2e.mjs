@@ -3724,6 +3724,66 @@ async function main() {
     if (stepA4ImportState.toastCount !== 0) {
       throw new Error(`Step A4.3: expected zero host toasts on screenshot paste, got ${stepA4ImportState.toastCount}`);
     }
+
+    // Step A4.4 (#351): Clipboard-tool focus-loss paste (document.body target when clipboard manager steals focus!)
+    const uploadsBeforeBodyPaste = uploadedAttachments.length;
+    const writesBeforeBodyPaste = writeSessionIds.length;
+    const bodyPasteResult = await cdp.evaluate(`(() => {
+      if (document.activeElement && typeof document.activeElement.blur === "function") {
+        document.activeElement.blur();
+      }
+      const pngBytes = new Uint8Array([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+        0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+        0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41,
+        0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+        0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+        0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+        0x42, 0x60, 0x82,
+      ]);
+      const dt = new DataTransfer();
+      dt.items.add(new File([pngBytes], "body-paste.png", { type: "image/png" }));
+      let pasteEvt;
+      try {
+        pasteEvt = new ClipboardEvent("paste", {
+          bubbles: true,
+          cancelable: true,
+          clipboardData: dt,
+        });
+      } catch {
+        pasteEvt = new Event("paste", { bubbles: true, cancelable: true });
+      }
+      if (pasteEvt.clipboardData !== dt) {
+        Object.defineProperty(pasteEvt, "clipboardData", { value: dt, configurable: true });
+      }
+      document.body.dispatchEvent(pasteEvt);
+      return {
+        pastePrevented: pasteEvt.defaultPrevented,
+        activeTag: document.activeElement?.tagName || "",
+      };
+    })()`);
+    if (!bodyPasteResult?.pastePrevented) {
+      throw new Error(`Step A4.4: document.body focus-loss PNG paste was not handled (${JSON.stringify(bodyPasteResult)})`);
+    }
+    await waitFor(
+      "Step A4.4 (#351): document.body clipboard-tool PNG paste uploads over binary 0x22 WS and injects path into live PTY",
+      STEP_TIMEOUT_MS,
+      async () => {
+        const uploaded = uploadedAttachments[uploadsBeforeBodyPaste] || null;
+        const recentWrites = writeSessionIds.slice(writesBeforeBodyPaste);
+        const hasPath = Boolean(
+          uploaded?.path &&
+            recentWrites.some(
+              (w) => w.sessionId === initialSessionId && typeof w.data === "string" && w.data.includes(uploaded.path),
+            ),
+        );
+        return uploaded && hasPath ? uploaded : null;
+      },
+      getDiagnostics,
+    );
+
     // Clear the injected line on the shell prompt so Step B starts cleanly.
     await invokeWorkerRpc("ghostty.session.write", {
       sessionId: initialSessionId,

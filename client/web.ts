@@ -2000,7 +2000,10 @@ function inferDefaultFileNameForMime(mimeType: string, index: number): string {
 }
 
 const IMAGE_FILE_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp|tiff?|avif|heic|heif)$/i;
+const SINGLE_LINE_IMAGE_PATH_OR_URL_RE =
+  /\.(?:png|jpe?g|webp|gif|bmp|tiff?|avif|heic|heif)(?:[?#][^\s]*)?["'`)\]]*$/i;
 const CONVERTIBLE_RASTER_IMAGE_MIME_RE = /^image\/(?:bmp|x-ms-bmp|tiff|x-tiff)$/i;
+const MAX_EAGER_CLIPBOARD_BYTES = 24 * 1024 * 1024;
 const CLIPBOARD_IMAGE_MIME_PRIORITY: readonly string[] = [
   "image/png",
   "image/webp",
@@ -2011,6 +2014,20 @@ const CLIPBOARD_IMAGE_MIME_PRIORITY: readonly string[] = [
   "image/tiff",
   "image/x-tiff",
 ];
+
+/**
+ * Returns true when `text` is a single-line filename, path, or URL ending in a
+ * known raster image extension (e.g. macOS Paste / Maccy / Raycast / CleanShot
+ * putting `"Screenshot 2026.png"` in `text/plain` while holding the image in
+ * the async clipboard).
+ */
+export function isSingleLineImageFilenameOrUrl(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || /\r?\n/.test(trimmed)) {
+    return false;
+  }
+  return SINGLE_LINE_IMAGE_PATH_OR_URL_RE.test(trimmed);
+}
 
 function isImageFileLike(file: WebFileLike, itemType?: string): boolean {
   const fType = typeof file.type === "string" ? file.type.trim().toLowerCase() : "";
@@ -2100,10 +2117,41 @@ function resolveElectronLocalFilePath(file: WebFileLike): string | null {
   return null;
 }
 
+function startEagerClipboardFileRead(
+  file: WebFileLike,
+  size: number,
+): Promise<Uint8Array | null> | null {
+  if (size > MAX_EAGER_CLIPBOARD_BYTES) {
+    return null;
+  }
+  try {
+    if (typeof file.arrayBuffer === "function") {
+      return file.arrayBuffer().then(
+        (ab) => new Uint8Array(ab),
+        () => null,
+      );
+    }
+    if (typeof file.slice === "function") {
+      const sliceEnd = size > 0 ? size : MAX_EAGER_CLIPBOARD_BYTES + 1;
+      const sliced = file.slice(0, sliceEnd);
+      if (sliced && typeof sliced.arrayBuffer === "function") {
+        return sliced.arrayBuffer().then(
+          (ab) => new Uint8Array(ab),
+          () => null,
+        );
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 function wrapWebFileForImport(
   file: WebFileLike,
   index: number,
   fallbackMimeType?: string,
+  options?: { readonly eagerRead?: boolean },
 ): ImportedTerminalFile {
   const mimeType =
     typeof file.type === "string" && file.type.trim().length > 0
@@ -2120,6 +2168,11 @@ function wrapWebFileForImport(
       ? Math.floor(file.size)
       : 0;
   const localPath = resolveElectronLocalFilePath(file);
+  // Start reading clipboard File bytes synchronously inside the paste event tick
+  // so Electron/Chromium clipboard File handles cannot expire across async RPCs!
+  const eagerBytesPromise = options?.eagerRead
+    ? startEagerClipboardFileRead(file, size)
+    : null;
 
   return {
     name: rawName,
@@ -2129,6 +2182,15 @@ function wrapWebFileForImport(
     readSlice: async (offset: number, length: number): Promise<Uint8Array> => {
       const start = Math.max(0, Math.floor(offset));
       const end = Math.max(start, start + Math.max(0, Math.floor(length)));
+      if (eagerBytesPromise) {
+        const snapshot = await eagerBytesPromise;
+        if (snapshot) {
+          return snapshot.subarray(
+            Math.min(start, snapshot.byteLength),
+            Math.min(end, snapshot.byteLength),
+          );
+        }
+      }
       if (typeof file.slice === "function") {
         const sliced = file.slice(start, end);
         const ab = await sliced.arrayBuffer();
@@ -2362,7 +2424,10 @@ export function encodePasteTextForTerminal(
  */
 export function extractImportedFilesFromDataTransfer(
   dataTransfer: WebDataTransferLike | null | undefined,
-  options?: { readonly ignoreWhenPlainTextPresent?: boolean },
+  options?: {
+    readonly ignoreWhenPlainTextPresent?: boolean;
+    readonly eagerRead?: boolean;
+  },
 ): {
   readonly files: ImportedTerminalFile[];
   readonly uriPaths: string[];
@@ -2370,6 +2435,7 @@ export function extractImportedFilesFromDataTransfer(
   if (!dataTransfer) {
     return { files: [], uriPaths: [] };
   }
+  const wrapOpts = options?.eagerRead ? { eagerRead: true } : undefined;
 
   interface CollectedRawFile {
     readonly file: WebFileLike;
@@ -2417,7 +2483,7 @@ export function extractImportedFilesFromDataTransfer(
       }
       return {
         files: imageEntries.map((entry, idx) =>
-          wrapWebFileForImport(entry.file, idx, entry.itemType),
+          wrapWebFileForImport(entry.file, idx, entry.itemType, wrapOpts),
         ),
         uriPaths: [],
       };
@@ -2434,14 +2500,14 @@ export function extractImportedFilesFromDataTransfer(
     }
     return {
       files: collected.map((entry, idx) =>
-        wrapWebFileForImport(entry.file, idx, entry.itemType),
+        wrapWebFileForImport(entry.file, idx, entry.itemType, wrapOpts),
       ),
       uriPaths: [],
     };
   }
 
   const files = collected.map((entry, idx) =>
-    wrapWebFileForImport(entry.file, idx, entry.itemType),
+    wrapWebFileForImport(entry.file, idx, entry.itemType, wrapOpts),
   );
   const uriText = dataTransfer.getData?.("text/uri-list") ?? "";
   const uriPaths = uriText ? extractFilePathsFromUriList(uriText) : [];
@@ -2456,6 +2522,7 @@ export function extractClipboardFilesFromDataTransfer(
 } {
   return extractImportedFilesFromDataTransfer(clipboardData, {
     ignoreWhenPlainTextPresent: true,
+    eagerRead: true,
   });
 }
 
@@ -2715,6 +2782,79 @@ export function isTerminalKeyTarget(
     hasClassToken(className, "ghostty-pane") ||
     hasClassToken(className, "ghostty-terminal-surface")
   );
+}
+
+/**
+ * Returns true when `target` is another editable input/textarea/contenteditable,
+ * search bar, or modal dialog outside this terminal's own IME input — so
+ * document-level clipboard-tool paste capture NEVER steals paste from Paseo's
+ * command palette, search bar, settings inputs, or prompt composers.
+ */
+export function isExternalEditableTarget(
+  target: WebEventTargetLike | null | undefined,
+  container: WebElementLike | null | undefined,
+  knownImeTarget?: WebEventTargetLike | null,
+  paneContainer?: WebElementLike | null,
+): boolean {
+  if (!target) {
+    return false;
+  }
+  if (knownImeTarget && target === knownImeTarget) {
+    return false;
+  }
+  if (
+    isInsideExcludedControl(
+      target,
+      container,
+      "[class*='search'], [data-restty-search], [role='dialog'], [role='menu']",
+      paneContainer,
+    )
+  ) {
+    return true;
+  }
+  const tagName = target.tagName?.toUpperCase() ?? "";
+  if (tagName === "INPUT" || tagName === "SELECT") {
+    return true;
+  }
+  const className =
+    typeof target.className === "string" ? target.className : "";
+  if (tagName === "TEXTAREA") {
+    const insideOwnContainer = Boolean(container?.contains?.(target));
+    const isTerminalIme =
+      insideOwnContainer &&
+      (hasClassToken(className, "ghostty-ime-input") ||
+        hasClassToken(className, "restty-pane-ime-input") ||
+        hasClassToken(className, "pane-ime-input") ||
+        hasClassToken(className, "restty-ime-input") ||
+        hasClassToken(className, "ime-input"));
+    return !isTerminalIme;
+  }
+  if (target.isContentEditable) {
+    return true;
+  }
+  if (
+    typeof target.closest === "function" &&
+    target.closest(
+      '[contenteditable="true"], [contenteditable=""], [role="textbox"]',
+    )
+  ) {
+    return !isTerminalKeyTarget(
+      target,
+      container,
+      knownImeTarget,
+      paneContainer,
+    );
+  }
+  return false;
+}
+
+let activeVisiblePaneId: number | null = null;
+let nextVisiblePaneSeq = 1;
+const mountedVisiblePaneIds = new Set<number>();
+
+export function resetActiveVisiblePaneForTests(): void {
+  activeVisiblePaneId = null;
+  mountedVisiblePaneIds.clear();
 }
 
 export function mapMacOptionKeyToMetaSequence(
@@ -4086,8 +4226,63 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       probePaneLiveness("visibility");
     };
 
+    const paneInstanceId = nextVisiblePaneSeq++;
+    mountedVisiblePaneIds.add(paneInstanceId);
+    if (autoFocusRef.current || activeVisiblePaneId === null) {
+      activeVisiblePaneId = paneInstanceId;
+    }
+
+    const markPaneActive = () => {
+      if (!disposed) {
+        activeVisiblePaneId = paneInstanceId;
+      }
+    };
+
+    const isThisActiveVisiblePane = (): boolean => {
+      if (disposed || !resttyRef.current) {
+        return false;
+      }
+      if (
+        activeVisiblePaneId !== null &&
+        activeVisiblePaneId !== paneInstanceId
+      ) {
+        return false;
+      }
+      return evaluateCurrentVisibility().result.visible;
+    };
+
+    const focusImeInputIfUnfocused = () => {
+      const imeEl = resolvePaneImeTarget(activePaneRef, container);
+      if (imeEl && typeof imeEl.focus === "function") {
+        try {
+          if (globals.document?.activeElement !== imeEl) {
+            imeEl.focus();
+          }
+        } catch {
+          // Ignore focus errors in headless mocks.
+        }
+      }
+    };
+
     const handleWindowFocus = () => {
       probePaneLiveness("focus");
+      if (!isThisActiveVisiblePane()) {
+        return;
+      }
+      const activeEl = globals.document?.activeElement;
+      const knownImeTarget = resolvePaneImeTarget(activePaneRef, container);
+      if (
+        !activeEl ||
+        activeEl === globals.document?.body ||
+        !isExternalEditableTarget(
+          activeEl,
+          container,
+          knownImeTarget,
+          activePaneRef?.container,
+        )
+      ) {
+        focusImeInputIfUnfocused();
+      }
     };
 
     const handleWindowPageShow = () => {
@@ -4179,7 +4374,15 @@ export const GhosttyWebTerminalCanvas = forwardRef<
     let dragDepth = 0;
     let activeContextMenuEl: WebElementLike | null = null;
     let detachContextMenuDismissListeners: (() => void) | null = null;
+    let pendingPasteFallbackTimer: ReturnType<typeof setTimeout> | null = null;
     const handledPasteEvents = new WeakSet<object>();
+
+    const clearPendingPasteFallback = () => {
+      if (pendingPasteFallbackTimer !== null) {
+        clearTimeout(pendingPasteFallbackTimer);
+        pendingPasteFallbackTimer = null;
+      }
+    };
 
     const closeContextMenu = () => {
       if (detachContextMenuDismissListeners) {
@@ -4200,7 +4403,9 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       }
     };
 
-    const pasteFromClipboardWithImageSupport = async (): Promise<boolean> => {
+    const pasteFromClipboardWithImageSupport = async (
+      fallbackPlainText?: string,
+    ): Promise<boolean> => {
       if (disposed) {
         return false;
       }
@@ -4222,6 +4427,17 @@ export const GhosttyWebTerminalCanvas = forwardRef<
           });
           return true;
         }
+      }
+      if (
+        typeof fallbackPlainText === "string" &&
+        fallbackPlainText.length > 0 &&
+        ptyConnectedRef.current
+      ) {
+        const encoded = encodePasteTextForTerminal(
+          fallbackPlainText,
+          terminalModeStateRef.current.bracketedPaste,
+        );
+        return onSendInputRef.current(encoded, { isEmulatorReply: false });
       }
       if (clipboard && typeof clipboard.readText === "function") {
         try {
@@ -4251,6 +4467,16 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       }
     };
     pasteWithImageSupportRef.current = pasteFromClipboardWithImageSupport;
+
+    const armPasteFallbackTimer = () => {
+      clearPendingPasteFallback();
+      pendingPasteFallbackTimer = setTimeout(() => {
+        pendingPasteFallbackTimer = null;
+        if (!disposed) {
+          void pasteFromClipboardWithImageSupport();
+        }
+      }, 60);
+    };
 
     const openContextMenu = (clientX: number, clientY: number) => {
       closeContextMenu();
@@ -4511,7 +4737,12 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       }
       event.preventDefault();
       event.stopPropagation();
+      markPaneActive();
       openContextMenu(event.clientX ?? 0, event.clientY ?? 0);
+    };
+
+    const handleContainerFocusIn = () => {
+      markPaneActive();
     };
 
     const handleContainerPointerDown = (rawEvent: unknown) => {
@@ -4519,6 +4750,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       if (!event || disposed || !resttyRef.current) {
         return;
       }
+      markPaneActive();
       // Do not disturb right-click selection or interactive controls / search input.
       if (event.button === 2) {
         return;
@@ -4660,16 +4892,15 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       }
 
       if (action.kind === "paste") {
-        const clipboard = globals.navigator?.clipboard;
-        if (
-          clipboard &&
-          (typeof clipboard.read === "function" ||
-            typeof clipboard.readText === "function")
-        ) {
-          event.preventDefault();
-          event.stopPropagation();
-          void pasteFromClipboardWithImageSupport();
-        }
+        // #349/#351 Smoking Gun #1: On Windows/Linux Ctrl+V & Ctrl+Shift+V,
+        // stopPropagation() prevents restty's bubble keydown listener from
+        // hijacking Ctrl+V into text-only pasteFromClipboard(), while NOT
+        // calling preventDefault() lets Chromium fire the genuine zero-permission
+        // native `paste` event (with full clipboardData.items + CF_HDROP files!).
+        // Arm a 60ms single-shot fallback in case Chromium suppresses `paste`.
+        event.stopPropagation();
+        focusImeInputIfUnfocused();
+        armPasteFallbackTimer();
         return;
       }
 
@@ -4763,6 +4994,107 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       }
     };
 
+    const handleDocumentKeyDown = (rawEvent: unknown) => {
+      const event = rawEvent as WebKeyboardEventLike | null | undefined;
+      const instance = resttyRef.current;
+      if (!event || !instance || disposed || event.isComposing) {
+        return;
+      }
+      if (event.target != null && container.contains?.(event.target)) {
+        return;
+      }
+      if (!isThisActiveVisiblePane()) {
+        return;
+      }
+      const knownImeTarget = resolvePaneImeTarget(activePaneRef, container);
+      if (
+        isExternalEditableTarget(
+          event.target,
+          container,
+          knownImeTarget,
+          activePaneRef?.container,
+        ) ||
+        isExternalEditableTarget(
+          globals.document?.activeElement,
+          container,
+          knownImeTarget,
+          activePaneRef?.container,
+        )
+      ) {
+        return;
+      }
+      const code = event.code ?? "";
+      const keyLower = (event.key ?? "").toLowerCase();
+      if (code !== "KeyV" && keyLower !== "v") {
+        return;
+      }
+      // Windows/Linux Ctrl+V / Ctrl+Shift+V when focus fell back to document.body
+      // (e.g. right after Win+V / Ditto / Snipaste / PixPin closes): focus IME
+      // synchronously without preventDefault() so native paste fires, plus 60ms fallback.
+      if (!macHost && event.ctrlKey && !event.metaKey && !event.altKey) {
+        focusImeInputIfUnfocused();
+        armPasteFallbackTimer();
+        return;
+      }
+      // macOS Cmd+V after Paste/Maccy/Raycast closes with focus on document.body:
+      if (
+        macHost &&
+        event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !event.shiftKey
+      ) {
+        focusImeInputIfUnfocused();
+        armPasteFallbackTimer();
+        return;
+      }
+      // macOS Ctrl+V image-first or \x16 when focus fell back to document.body:
+      if (
+        macHost &&
+        event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey &&
+        !event.shiftKey
+      ) {
+        const clipboard = globals.navigator?.clipboard;
+        if (
+          clipboard &&
+          typeof clipboard.read === "function" &&
+          onImportFilesRef.current
+        ) {
+          event.preventDefault();
+          event.stopPropagation();
+          void (async () => {
+            const imageFiles = await readClipboardImagesFromNavigator(clipboard);
+            if (disposed) {
+              return;
+            }
+            if (imageFiles.length > 0 && onImportFilesRef.current) {
+              onImportFilesRef.current({
+                files: imageFiles,
+                uriPaths: [],
+                bracketedPaste: terminalModeStateRef.current.bracketedPaste,
+              });
+              return;
+            }
+            if (ptyConnectedRef.current) {
+              onSendInputRef.current("\x16", { isEmulatorReply: false });
+            }
+          })();
+          return;
+        }
+        if (ptyConnectedRef.current) {
+          const sent = onSendInputRef.current("\x16", {
+            isEmulatorReply: false,
+          });
+          if (sent) {
+            event.preventDefault();
+            event.stopPropagation();
+          }
+        }
+      }
+    };
+
     const handlePasteCore = (rawEvent: unknown, fromDocument: boolean) => {
       const event = rawEvent as WebClipboardEventLike | null | undefined;
       if (
@@ -4774,36 +5106,45 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         return;
       }
       const knownImeTarget = resolvePaneImeTarget(activePaneRef, container);
+      const targetInTerminal =
+        event.target != null &&
+        isTerminalKeyTarget(
+          event.target,
+          container,
+          knownImeTarget,
+          activePaneRef?.container,
+        );
       if (fromDocument) {
-        const targetMatches =
-          event.target != null &&
-          isTerminalKeyTarget(
-            event.target,
-            container,
-            knownImeTarget,
-            activePaneRef?.container,
-          );
         const activeMatches = isTerminalKeyTarget(
           globals.document?.activeElement,
           container,
           knownImeTarget,
           activePaneRef?.container,
         );
-        if (!targetMatches && !activeMatches) {
+        const bodyFallbackMatches =
+          !targetInTerminal &&
+          !activeMatches &&
+          isThisActiveVisiblePane() &&
+          !isExternalEditableTarget(
+            event.target,
+            container,
+            knownImeTarget,
+            activePaneRef?.container,
+          ) &&
+          !isExternalEditableTarget(
+            globals.document?.activeElement,
+            container,
+            knownImeTarget,
+            activePaneRef?.container,
+          );
+        if (!targetInTerminal && !activeMatches && !bodyFallbackMatches) {
           return;
         }
-      } else if (
-        event.target != null &&
-        !isTerminalKeyTarget(
-          event.target,
-          container,
-          knownImeTarget,
-          activePaneRef?.container,
-        )
-      ) {
+      } else if (event.target != null && !targetInTerminal) {
         return;
       }
 
+      clearPendingPasteFallback();
       handledPasteEvents.add(event);
 
       const extracted = extractClipboardFilesFromDataTransfer(
@@ -4820,19 +5161,41 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         return;
       }
 
-      // macOS clipboard tools (Paste / Maccy / Raycast / CleanShot) may leave
-      // synthetic `clipboardData` empty while Electron's async Clipboard API
-      // still holds the copied image; fall back asynchronously when empty!
+      // macOS / Windows clipboard tools (Paste / Maccy / Raycast / CleanShot /
+      // Snipaste) may leave synthetic `clipboardData.items` empty (or put only
+      // a single-line image filename/URL in `text/plain`) while the async
+      // Clipboard API still holds the copied image; try image read FIRST and
+      // fall back to pasting `plainText` if no image is present!
       const plainText = event.clipboardData?.getData?.("text/plain") ?? "";
       const clipboard = globals.navigator?.clipboard;
       if (
-        plainText.length === 0 &&
+        (plainText.length === 0 || isSingleLineImageFilenameOrUrl(plainText)) &&
         clipboard &&
         typeof clipboard.read === "function"
       ) {
         event.preventDefault();
         event.stopPropagation();
-        void pasteFromClipboardWithImageSupport();
+        void pasteFromClipboardWithImageSupport(plainText);
+        return;
+      }
+
+      // If a clipboard manager stole focus to document.body and pasted plain text
+      // outside our container, deliver it directly to the active PTY so plain-text
+      // pastes from Win+V / Ditto / Paste / Maccy also never drop!
+      if (
+        fromDocument &&
+        !targetInTerminal &&
+        plainText.length > 0 &&
+        ptyConnectedRef.current
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        const encoded = encodePasteTextForTerminal(
+          plainText,
+          terminalModeStateRef.current.bracketedPaste,
+        );
+        onSendInputRef.current(encoded, { isEmulatorReply: false });
+        focusImeInputIfUnfocused();
       }
     };
 
@@ -4908,11 +5271,15 @@ export const GhosttyWebTerminalCanvas = forwardRef<
     container.addEventListener?.("contextmenu", handleContextMenu, {
       capture: true,
     });
+    container.addEventListener?.("focusin", handleContainerFocusIn);
     container.addEventListener?.("pointerdown", handleContainerPointerDown);
     container.addEventListener?.("dragenter", handleDragEnter);
     container.addEventListener?.("dragover", handleDragOver);
     container.addEventListener?.("dragleave", handleDragLeave);
     container.addEventListener?.("drop", handleDrop);
+    globals.document?.addEventListener?.("keydown", handleDocumentKeyDown, {
+      capture: true,
+    });
     globals.document?.addEventListener?.("paste", handleDocumentPaste, {
       capture: true,
     });
@@ -5510,6 +5877,15 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       pendingConnectDeferralRef.current = false;
       syncOutputStateRef.current = INITIAL_SYNC_OUTPUT_STATE;
       terminalModeStateRef.current = INITIAL_TERMINAL_MODE_STATE;
+      mountedVisiblePaneIds.delete(paneInstanceId);
+      if (activeVisiblePaneId === paneInstanceId) {
+        let fallbackPaneId: number | null = null;
+        for (const id of mountedVisiblePaneIds) {
+          fallbackPaneId = id;
+        }
+        activeVisiblePaneId = fallbackPaneId;
+      }
+      clearPendingPasteFallback();
       dragDepth = 0;
       closeContextMenu();
       setDropHighlight(false);
@@ -5573,6 +5949,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       container.removeEventListener?.("contextmenu", handleContextMenu, {
         capture: true,
       });
+      container.removeEventListener?.("focusin", handleContainerFocusIn);
       container.removeEventListener?.(
         "pointerdown",
         handleContainerPointerDown,
@@ -5581,6 +5958,11 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       container.removeEventListener?.("dragover", handleDragOver);
       container.removeEventListener?.("dragleave", handleDragLeave);
       container.removeEventListener?.("drop", handleDrop);
+      globals.document?.removeEventListener?.(
+        "keydown",
+        handleDocumentKeyDown,
+        { capture: true },
+      );
       globals.document?.removeEventListener?.("paste", handleDocumentPaste, {
         capture: true,
       });
