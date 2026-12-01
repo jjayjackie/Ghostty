@@ -611,10 +611,6 @@ export function invalidateManagedWebGpuSession(
   managedWebGpuSession = null;
   managedWebGpuCorePromise = null;
   activeCoreGeneration = 0;
-  if (expectedGeneration === undefined) {
-    lostCoreGenerations.clear();
-    webGpuGenerationListeners.clear();
-  }
 }
 
 function recordLostCoreGeneration(generation: number, reason: string): void {
