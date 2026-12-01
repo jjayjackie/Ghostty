@@ -31,6 +31,7 @@ const EXPECTED_RPC_METHODS = [
   "ghostty.session.write",
   "ghostty.session.resize",
   "ghostty.session.close",
+  "ghostty.session.ack-initial",
   "ghostty.fonts.list",
   "ghostty.fonts.read",
   "ghostty.tmux.list",
@@ -974,9 +975,110 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
     }
     subSecondary.unsubscribe();
 
-    // 2a. Second "initial" attach must downgrade safely to STREAM_FLAG_REPLAY (R5-M1)
-    //     while deduplicating every already-applied byte against preReconnectOffset.
-    let reconnectOffset = preReconnectOffset;
+    // 2a-pre (R7-M1): Before calling ghostty.session.ack-initial, a retry with mode: "initial"
+    //                 MUST still receive STREAM_FLAG_INITIAL (post-IPC-send pre-ack disconnect safety!).
+    let preAckOffset = preReconnectOffset;
+    let preAckDroppedOverlapBytes = 0;
+    let sawPreAckInitialFlag = false;
+    let sawPreAckReplayFlag = false;
+    let preAckBoundary = null;
+    let preAckBoundaryStreamGen = 0;
+    let preAckBoundaryOffset = 0;
+    let resolvePreAckDone;
+    let rejectPreAckDone;
+    const preAckDone = new Promise((resolve, reject) => {
+      resolvePreAckDone = resolve;
+      rejectPreAckDone = reject;
+    });
+
+    const subPreAck = await openSubscription(
+      "ghostty.session.output",
+      { sessionId: created.sessionId, fromOffset: 0, mode: "initial" },
+      {
+        onEvent(event) {
+          try {
+            const gtf = decodeStreamFrame(event);
+            if (!gtf) throw new Error("Worker pre-ack initial retry event failed GTF\\x01 decoding");
+            if (gtf.isInitial) sawPreAckInitialFlag = true;
+            if (gtf.isReplay) sawPreAckReplayFlag = true;
+            const before = preAckOffset;
+            const reconciled = reconcileStreamFrame(before, gtf);
+            if (reconciled.kind === "gap") {
+              throw new Error(`Unexpected gap on worker pre-ack retry: expected=${reconciled.expectedOffset}, actual=${reconciled.actualOffset}`);
+            }
+            if (reconciled.kind === "duplicate") {
+              preAckDroppedOverlapBytes += gtf.payload.byteLength;
+              return;
+            }
+            if (gtf.offset < before && gtf.payload.byteLength > 0) {
+              preAckDroppedOverlapBytes += gtf.payload.byteLength - reconciled.bytes.byteLength;
+            }
+            preAckOffset = reconciled.nextOffset;
+            if (reconciled.isReplayEnd) {
+              preAckBoundaryStreamGen = gtf.streamGeneration;
+              preAckBoundaryOffset = reconciled.nextOffset;
+              preAckBoundary = {
+                isInitial: reconciled.isInitial,
+                isReplay: reconciled.isReplay,
+                isReplayEnd: reconciled.isReplayEnd,
+                isSessionAlive: reconciled.isSessionAlive,
+                isSessionExited: reconciled.isSessionExited,
+                isPrimaryViewer: reconciled.isPrimaryViewer,
+              };
+              resolvePreAckDone();
+            }
+          } catch (err) {
+            rejectPreAckDone(err);
+          }
+        },
+        onClosed(error) {
+          if (error) rejectPreAckDone(new Error(`Worker subPreAck closed with error: ${error}`));
+        },
+      },
+    );
+    await withTimeout(preAckDone, RUNTIME_SMOKE_TIMEOUT_MS, "worker IPC pre-ack initial retry boundary");
+
+    if (
+      preAckDroppedOverlapBytes !== preReconnectOffset ||
+      !sawPreAckInitialFlag ||
+      sawPreAckReplayFlag ||
+      !preAckBoundary?.isInitial ||
+      preAckBoundary.isReplay ||
+      !preAckBoundary.isSessionAlive ||
+      preAckBoundary.isSessionExited ||
+      !preAckBoundary.isPrimaryViewer ||
+      preAckBoundaryStreamGen < 1
+    ) {
+      subPreAck.unsubscribe();
+      throw new Error(
+        `Worker pre-ack initial retry failed (dropped=${preAckDroppedOverlapBytes}/${preReconnectOffset}, isInitial=${sawPreAckInitialFlag}, isReplay=${sawPreAckReplayFlag}, gen=${preAckBoundaryStreamGen}, boundary=${JSON.stringify(preAckBoundary)})`,
+      );
+    }
+
+    // Reject bogus generation ack, then send valid client-confirmed ack-initial before unsubscribing.
+    const badAck = await invokeRpc("ghostty.session.ack-initial", {
+      sessionId: created.sessionId,
+      streamGeneration: preAckBoundaryStreamGen + 9999,
+      appliedOffset: preAckBoundaryOffset,
+    });
+    if (badAck?.ok !== false) {
+      subPreAck.unsubscribe();
+      throw new Error(`Expected ghostty.session.ack-initial with bogus streamGeneration to return ok=false, got ${JSON.stringify(badAck)}`);
+    }
+    const validAck = await invokeRpc("ghostty.session.ack-initial", {
+      sessionId: created.sessionId,
+      streamGeneration: preAckBoundaryStreamGen,
+      appliedOffset: preAckBoundaryOffset,
+    });
+    subPreAck.unsubscribe();
+    if (validAck?.ok !== true) {
+      throw new Error(`Expected valid ghostty.session.ack-initial to return ok=true, got ${JSON.stringify(validAck)}`);
+    }
+
+    // 2a-post (R7-M1): AFTER ghostty.session.ack-initial, a subsequent mode: "initial" attach
+    //                  MUST downgrade safely to STREAM_FLAG_REPLAY while deduplicating overlaps.
+    const postAckBaseOffset = preAckOffset;
+    let reconnectOffset = postAckBaseOffset;
     let droppedOverlapBytes = 0;
     let sawReconnectReplayFlag = false;
     let sawReconnectInitialFlag = false;
@@ -1033,11 +1135,11 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
         },
       },
     );
-    await withTimeout(reconnectDone, RUNTIME_SMOKE_TIMEOUT_MS, "worker IPC reconnect replay boundary");
+    await withTimeout(reconnectDone, RUNTIME_SMOKE_TIMEOUT_MS, "worker IPC post-ack reconnect replay boundary");
     sub2.unsubscribe();
 
     if (
-      droppedOverlapBytes !== preReconnectOffset ||
+      droppedOverlapBytes !== postAckBaseOffset ||
       !sawReconnectReplayFlag ||
       sawReconnectInitialFlag ||
       sawReconnectCatchupFlag ||
@@ -1048,7 +1150,7 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
       !reconnectBoundary.isPrimaryViewer
     ) {
       throw new Error(
-        `Worker second-initial downgrade & reconnect dedup failed (droppedOverlapBytes=${droppedOverlapBytes}/${preReconnectOffset}, isReplay=${sawReconnectReplayFlag}, isInitial=${sawReconnectInitialFlag}, isCatchup=${sawReconnectCatchupFlag}, boundary=${JSON.stringify(reconnectBoundary)})`,
+        `Worker post-ack initial downgrade & reconnect dedup failed (droppedOverlapBytes=${droppedOverlapBytes}/${postAckBaseOffset}, isReplay=${sawReconnectReplayFlag}, isInitial=${sawReconnectInitialFlag}, isCatchup=${sawReconnectCatchupFlag}, boundary=${JSON.stringify(reconnectBoundary)})`,
       );
     }
 
@@ -1527,7 +1629,7 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
     }
 
     pass(
-      `Real Paseo plugin-process.js worker IPC smoke passed (${created.backend}, ${ipcFrames} frames, mode="initial" STREAM_FLAG_INITIAL + downgrade ok, primary promotion ok, ${droppedOverlapBytes}/${preReconnectOffset} reconnect bytes deduplicated, split UTF-8 "中文🚀-utf8-ok" STREAM_FLAG_CATCHUP ok, natural & shared-PTY explicit close STREAM_FLAG_SESSION_EXITED + status exit/auto-closed ok, idempotent close ok, exit code 0)`,
+      `Real Paseo plugin-process.js worker IPC smoke passed (${created.backend}, ${ipcFrames} frames, pre-ack initial retry + ack-initial + post-ack downgrade ok, primary promotion ok, ${droppedOverlapBytes}/${postAckBaseOffset} reconnect bytes deduplicated, split UTF-8 "中文🚀-utf8-ok" STREAM_FLAG_CATCHUP ok, natural & shared-PTY explicit close STREAM_FLAG_SESSION_EXITED + status exit/auto-closed ok, idempotent close ok, exit code 0)`,
     );
   } finally {
     if (child.exitCode === null && child.signalCode === null) {

@@ -56,6 +56,7 @@ import {
   computeSuppressReplies,
   createResyncTracker,
   createStagedHandoverBuffer,
+  decideGapRecovery,
   mapWithConcurrencyLimit,
   MAX_CONCURRENT_FONT_FETCHES,
   MAX_STAGED_HANDOVER_BYTES,
@@ -813,7 +814,7 @@ describe("client/web.ts pure helpers", () => {
   });
 });
 
-describe("client/terminal-panel.tsx Round 3/4/5/6 coordinators and UTF-8 reconnect dedup", () => {
+describe("client/terminal-panel.tsx Round 3/4/5/6/7 coordinators and UTF-8 reconnect dedup", () => {
   it("computes reply suppression from reconstruction state, primary-viewer ownership, and initial-attach flag, and exports VT_FULL_RESET_SEQUENCE", () => {
     // Default (isInitial = false): historical reconstruction suppresses replies even on primary viewer
     expect(computeSuppressReplies(true, true)).toBe(true);
@@ -846,6 +847,46 @@ describe("client/terminal-panel.tsx Round 3/4/5/6 coordinators and UTF-8 reconne
     expect(resolveRecoverySubscribeMode(true, false)).toBe("initial");
     expect(resolveRecoverySubscribeMode(false, true)).toBe("reconstruct");
     expect(resolveRecoverySubscribeMode(false, false)).toBe("continue");
+  });
+
+  it("distinguishes wrapped-ring stale reconnects from genuine gaps via decideGapRecovery (R7-H1)", () => {
+    // Live mounted renderer at appliedOffset >= ringStartOffset resumes without resetting emulator
+    expect(decideGapRecovery(2000, 500, false)).toEqual({
+      action: "resume_from_applied",
+      nextOffset: 2000,
+    });
+    expect(decideGapRecovery(500, 500, false)).toEqual({
+      action: "resume_from_applied",
+      nextOffset: 500,
+    });
+    expect(decideGapRecovery(0, 0, false)).toEqual({
+      action: "resume_from_applied",
+      nextOffset: 0,
+    });
+
+    // Genuine gap (appliedOffset < ringStartOffset) or active reconstruction requires reset to ringStartOffset
+    expect(decideGapRecovery(200, 500, false)).toEqual({
+      action: "reset_to_ring_start",
+      nextOffset: 500,
+    });
+    expect(decideGapRecovery(2000, 500, true)).toEqual({
+      action: "reset_to_ring_start",
+      nextOffset: 500,
+    });
+    expect(decideGapRecovery(0, 0, true)).toEqual({
+      action: "reset_to_ring_start",
+      nextOffset: 0,
+    });
+
+    // Negative / non-integer inputs clamp defensively to 0
+    expect(decideGapRecovery(-10, 500, false)).toEqual({
+      action: "reset_to_ring_start",
+      nextOffset: 500,
+    });
+    expect(decideGapRecovery(100, -1, false)).toEqual({
+      action: "resume_from_applied",
+      nextOffset: 100,
+    });
   });
 
   it("bounds concurrent font fetches in mapWithConcurrencyLimit to <= 2 while preserving input order and isolating failures", async () => {
@@ -979,21 +1020,34 @@ describe("client/terminal-panel.tsx Round 3/4/5/6 coordinators and UTF-8 reconne
       overflowed: false,
     });
 
-    // Zero-byte STREAM_FLAG_REPLAY_END | STREAM_FLAG_SESSION_ALIVE unlocks commit once live
+    // Zero-byte STREAM_FLAG_REPLAY_END | STREAM_FLAG_SESSION_ALIVE | INITIAL | PRIMARY_VIEWER records
+    // pending initial ack, but canCommit() STILL requires markStatusLive() (R7-M1 + R7-M2)
+    expect(buf.consumePendingInitialAck()).toBeNull();
     expect(
       buf.pushRawFrame(
         encodeStreamFrame({
           flags:
             STREAM_FLAG_REPLAY |
+            STREAM_FLAG_INITIAL |
             STREAM_FLAG_REPLAY_END |
             STREAM_FLAG_SESSION_ALIVE |
             STREAM_FLAG_PRIMARY_VIEWER,
           offset: 8,
-          streamGeneration: 1,
+          streamGeneration: 3,
           payload: new Uint8Array(0),
         }),
       ),
-    ).toEqual({ kind: "staged", canCommit: true, overflowed: false });
+    ).toEqual({ kind: "staged", canCommit: false, overflowed: false });
+    expect(buf.canCommit()).toBe(false);
+    expect(buf.consumePendingInitialAck()).toEqual({
+      streamGeneration: 3,
+      appliedOffset: 8,
+    });
+    expect(buf.consumePendingInitialAck()).toBeNull();
+
+    // Once status subscription ALSO reaches live, canCommit() unlocks to true
+    expect(buf.markStatusLive()).toBe(true);
+    expect(buf.canCommit()).toBe(true);
 
     // Live frame staged before commit drains in exact order
     expect(
@@ -1001,7 +1055,7 @@ describe("client/terminal-panel.tsx Round 3/4/5/6 coordinators and UTF-8 reconne
         encodeStreamFrame({
           flags: STREAM_FLAG_PRIMARY_VIEWER,
           offset: 8,
-          streamGeneration: 1,
+          streamGeneration: 3,
           payload: enc.encode("ok\n"),
         }),
       ),
@@ -1019,9 +1073,30 @@ describe("client/terminal-panel.tsx Round 3/4/5/6 coordinators and UTF-8 reconne
     expect(drained.frames.map((f) => f.isInitial)).toEqual([true, false]);
     expect(buf.drain().frames).toEqual([]);
 
+    // Non-primary or non-initial REPLAY_END does NOT record a pending initial ack
+    const secondaryStaging = createStagedHandoverBuffer(1024, 0);
+    secondaryStaging.markLive();
+    secondaryStaging.markStatusLive();
+    expect(
+      secondaryStaging.pushRawFrame(
+        encodeStreamFrame({
+          flags:
+            STREAM_FLAG_REPLAY |
+            STREAM_FLAG_INITIAL |
+            STREAM_FLAG_REPLAY_END |
+            STREAM_FLAG_SESSION_ALIVE,
+          offset: 0,
+          streamGeneration: 2,
+          payload: new Uint8Array(0),
+        }),
+      ),
+    ).toEqual({ kind: "staged", canCommit: true, overflowed: false });
+    expect(secondaryStaging.consumePendingInitialAck()).toBeNull();
+
     // REPLAY_END without SESSION_ALIVE (or explicit SESSION_EXITED) returns kind="exited" and blocks commit
     const exitedBuf = createStagedHandoverBuffer(1024, 0);
     exitedBuf.markLive();
+    exitedBuf.markStatusLive();
     expect(
       exitedBuf.pushRawFrame(
         encodeStreamFrame({
@@ -1036,6 +1111,7 @@ describe("client/terminal-panel.tsx Round 3/4/5/6 coordinators and UTF-8 reconne
 
     const explicitExitBuf = createStagedHandoverBuffer(1024, 0);
     explicitExitBuf.markLive();
+    explicitExitBuf.markStatusLive();
     expect(
       explicitExitBuf.pushRawFrame(
         encodeStreamFrame({
@@ -1076,8 +1152,9 @@ describe("client/terminal-panel.tsx Round 3/4/5/6 coordinators and UTF-8 reconne
       ),
     ).toEqual({ kind: "staged", canCommit: false, overflowed: true });
     expect(bounded.isOverflowed()).toBe(true);
-    // Even after live + REPLAY_END | SESSION_ALIVE, overflowed staging buffer MUST block commit
+    // Even after BOTH output & status live + REPLAY_END | SESSION_ALIVE, overflowed staging buffer MUST block commit
     expect(bounded.markLive()).toBe(false);
+    expect(bounded.markStatusLive()).toBe(false);
     expect(
       bounded.pushRawFrame(
         encodeStreamFrame({

@@ -20,6 +20,7 @@ import {
   DEFAULT_GHOSTTY_SETTINGS,
   STREAM_ERROR_OFFSET_GAP_PREFIX,
   STREAM_ERROR_OVERFLOW_PREFIX,
+  ackInitialAttachRpc,
   closeSessionRpc,
   createSessionRpc,
   getSessionRpc,
@@ -1439,10 +1440,11 @@ describe("SessionManager", () => {
       { initial: false, replay: true, end: true, alive: true, primary: false, len: 0 },
     ]);
 
-    // R6-M2: Brand-new session (initialAttachCompleted === false) requesting mode="initial"
+    // R7-M1: Brand-new session (initialAttachCompleted === false) requesting mode="initial"
     // with fromOffset > 0 (e.g. resuming after partial startup delivery) MUST STILL receive
-    // STREAM_FLAG_INITIAL on remaining startup chunks + boundary, and ONLY after boundary
-    // drains does a subsequent mode="initial" downgrade to STREAM_FLAG_REPLAY!
+    // STREAM_FLAG_INITIAL on remaining startup chunks + boundary while primary, and ONLY
+    // after ackInitialAttach() succeeds does a subsequent primary mode="initial" downgrade
+    // to STREAM_FLAG_REPLAY!
     const created2 = await manager.createSession({
       workspaceId: "ws-init-2",
       cwd: "/tmp",
@@ -1465,10 +1467,18 @@ describe("SessionManager", () => {
 
     expect(nonzeroFrames[0].isInitial).toBe(true);
     expect(nonzeroFrames[0].isReplay).toBe(false);
+    expect(nonzeroFrames[0].isPrimaryViewer).toBe(true);
     expect(textDecoder.decode(nonzeroFrames[0].payload)).toBe("def");
     expect(nonzeroFrames[1].isInitial).toBe(true);
     expect(nonzeroFrames[1].isReplay).toBe(false);
     expect(nonzeroFrames[1].isReplayEnd).toBe(true);
+
+    // Acknowledge primary initial attach boundary at offset 6, then disconnect primary
+    expect(
+      manager.ackInitialAttach(created2.sessionId, nonzeroFrames[1].streamGeneration, 6),
+    ).toBe(true);
+    ctrl3.abort();
+    await expect(done3).resolves.toBeUndefined();
 
     const afterDoneFrames: DecodedStreamFrame[] = [];
     const ctrl4 = new AbortController();
@@ -1484,17 +1494,16 @@ describe("SessionManager", () => {
 
     expect(afterDoneFrames[0].isInitial).toBe(false);
     expect(afterDoneFrames[0].isReplay).toBe(true);
+    expect(afterDoneFrames[0].isPrimaryViewer).toBe(true);
     expect(afterDoneFrames[1].isInitial).toBe(false);
     expect(afterDoneFrames[1].isReplay).toBe(true);
     expect(afterDoneFrames[1].isReplayEnd).toBe(true);
 
     ctrl1.abort();
     ctrl2.abort();
-    ctrl3.abort();
     ctrl4.abort();
     await expect(done1).resolves.toBeUndefined();
     await expect(done2).resolves.toBeUndefined();
-    await expect(done3).resolves.toBeUndefined();
     await expect(done4).resolves.toBeUndefined();
     await manager.disposeAll();
   });
@@ -1610,7 +1619,7 @@ describe("SessionManager", () => {
     await manager.disposeAll();
   });
 
-  it("preserves STREAM_FLAG_INITIAL across failed/interrupted initial attaches and ignores reconstruct/continue until boundary push resolves (R6-M2)", async () => {
+  it("preserves STREAM_FLAG_INITIAL across failed, pre-ack, and concurrent secondary attaches until primary ackInitialAttach succeeds (R6-M2 / R7-M1)", async () => {
     const harness = createMockPtyHarness({ autoExitOnKill: true });
     const manager = new SessionManager({
       spawner: harness.spawner,
@@ -1618,7 +1627,7 @@ describe("SessionManager", () => {
     });
 
     const created = await manager.createSession({
-      workspaceId: "ws-r6-m2",
+      workspaceId: "ws-r7-m1",
       cwd: "/tmp",
       shell: "/bin/sh",
       cols: 80,
@@ -1654,6 +1663,13 @@ describe("SessionManager", () => {
     expect(reconFrames.every((f) => f.isReplay)).toBe(true);
     expect(contFrames.some((f) => f.isInitial)).toBe(false);
     expect(contFrames.every((f) => f.isCatchup)).toBe(true);
+    // Non-initial generations MUST be rejected by ackInitialAttach
+    expect(
+      manager.ackInitialAttach(created.sessionId, reconFrames[0].streamGeneration, 8),
+    ).toBe(false);
+    expect(
+      manager.ackInitialAttach(created.sessionId, contFrames[0].streamGeneration, 8),
+    ).toBe(false);
     reconCtrl.abort();
     contCtrl.abort();
     await expect(reconDone).resolves.toBeUndefined();
@@ -1690,65 +1706,101 @@ describe("SessionManager", () => {
     expect(partialFrames[0].isReplayEnd).toBe(false);
     expect(textDecoder.decode(partialFrames[0].payload)).toBe("hello");
 
-    // 4. Third "initial" attempt resumes at fromOffset=5, receives chunk 1 ("\x1b[c") with STREAM_FLAG_INITIAL,
-    //    and aborts WHILE the boundary frame's push() is still pending -> STILL does NOT flip initialAttachCompleted!
-    let releaseStalledBoundary!: () => void;
-    const stalledBoundaryGate = new Promise<void>((resolve) => {
-      releaseStalledBoundary = resolve;
-    });
-    const interruptedFrames: DecodedStreamFrame[] = [];
-    const interruptedCtrl = new AbortController();
-    const interruptedDone = manager.subscribeOutput(created.sessionId, {
+    // 4. R7-M1: Worker push() completes for boundary, THEN downstream disconnects BEFORE
+    //    ackInitialAttach() is called -> initialAttachCompleted MUST remain false!
+    const preAckFrames: DecodedStreamFrame[] = [];
+    const preAckCtrl = new AbortController();
+    const preAckDone = manager.subscribeOutput(created.sessionId, {
       fromOffset: 5,
       mode: "initial",
-      signal: interruptedCtrl.signal,
+      signal: preAckCtrl.signal,
       push: async (raw) => {
-        const decoded = decodeStreamFrame(raw)!;
-        interruptedFrames.push(decoded);
-        if (decoded.isReplayEnd) {
-          await stalledBoundaryGate;
-        }
+        preAckFrames.push(decodeStreamFrame(raw)!);
       },
     });
     await flushMicrotasks();
 
-    expect(interruptedFrames.map((f) => ({
-      initial: f.isInitial,
-      replay: f.isReplay,
-      end: f.isReplayEnd,
-      text: textDecoder.decode(f.payload),
-    }))).toEqual([
-      { initial: true, replay: false, end: false, text: "\x1b[c" },
-      { initial: true, replay: false, end: true, text: "" },
+    expect(
+      preAckFrames.map((f) => ({
+        initial: f.isInitial,
+        replay: f.isReplay,
+        end: f.isReplayEnd,
+        primary: f.isPrimaryViewer,
+        text: textDecoder.decode(f.payload),
+      })),
+    ).toEqual([
+      { initial: true, replay: false, end: false, primary: true, text: "\x1b[c" },
+      { initial: true, replay: false, end: true, primary: true, text: "" },
     ]);
 
-    // Abort BEFORE boundary push resolves!
-    interruptedCtrl.abort();
-    await expect(interruptedDone).resolves.toBeUndefined();
-    releaseStalledBoundary();
-    await flushMicrotasks();
+    // Disconnect BEFORE calling ackInitialAttach!
+    preAckCtrl.abort();
+    await expect(preAckDone).resolves.toBeUndefined();
 
-    // 5. Fourth "initial" attempt resumes at fromOffset=8 -> boundary STILL carries STREAM_FLAG_INITIAL
-    //    and completes cleanly, flipping initialAttachCompleted = true!
-    const completedFrames: DecodedStreamFrame[] = [];
-    const completedCtrl = new AbortController();
-    const completedDone = manager.subscribeOutput(created.sessionId, {
-      fromOffset: 8,
+    // 5. Retry after pre-ack disconnect STILL receives STREAM_FLAG_INITIAL as primary, AND a
+    //    concurrent secondary mode="initial" viewer MUST get STREAM_FLAG_REPLAY (NOT INITIAL)
+    //    and its streamGeneration MUST NOT be accepted by ackInitialAttach!
+    const primaryFrames: DecodedStreamFrame[] = [];
+    const primaryCtrl = new AbortController();
+    const primaryDone = manager.subscribeOutput(created.sessionId, {
+      fromOffset: 5,
       mode: "initial",
-      signal: completedCtrl.signal,
+      signal: primaryCtrl.signal,
       push: async (raw) => {
-        completedFrames.push(decodeStreamFrame(raw)!);
+        primaryFrames.push(decodeStreamFrame(raw)!);
+      },
+    });
+
+    const secondaryFrames: DecodedStreamFrame[] = [];
+    const secondaryCtrl = new AbortController();
+    const secondaryDone = manager.subscribeOutput(created.sessionId, {
+      fromOffset: 0,
+      mode: "initial",
+      signal: secondaryCtrl.signal,
+      push: async (raw) => {
+        secondaryFrames.push(decodeStreamFrame(raw)!);
       },
     });
     await flushMicrotasks();
 
-    expect(completedFrames).toHaveLength(1);
-    expect(completedFrames[0].isInitial).toBe(true);
-    expect(completedFrames[0].isReplay).toBe(false);
-    expect(completedFrames[0].isReplayEnd).toBe(true);
-    expect(completedFrames[0].isSessionAlive).toBe(true);
+    const primaryBoundary = primaryFrames.find((f) => f.isReplayEnd)!;
+    const secondaryBoundary = secondaryFrames.find((f) => f.isReplayEnd)!;
+    expect(primaryBoundary.isInitial).toBe(true);
+    expect(primaryBoundary.isPrimaryViewer).toBe(true);
+    expect(primaryBoundary.offset).toBe(8);
 
-    // 6. Fifth "initial" attempt AFTER confirmed completion MUST downgrade to STREAM_FLAG_REPLAY!
+    expect(secondaryFrames.some((f) => f.isInitial)).toBe(false);
+    expect(secondaryFrames.every((f) => f.isReplay)).toBe(true);
+    expect(secondaryBoundary.isPrimaryViewer).toBe(false);
+
+    // Secondary generation MUST return false and MUST NOT flip initialAttachCompleted
+    expect(
+      manager.ackInitialAttach(created.sessionId, secondaryBoundary.streamGeneration, 8),
+    ).toBe(false);
+    // Primary generation with appliedOffset < boundaryOffset (7 < 8) MUST return false
+    expect(
+      manager.ackInitialAttach(created.sessionId, primaryBoundary.streamGeneration, 7),
+    ).toBe(false);
+    // Missing session MUST return false
+    expect(manager.ackInitialAttach("nonexistent", primaryBoundary.streamGeneration, 8)).toBe(
+      false,
+    );
+
+    // Primary generation with appliedOffset >= boundaryOffset (8 >= 8) succeeds and is idempotent!
+    expect(
+      manager.ackInitialAttach(created.sessionId, primaryBoundary.streamGeneration, 8),
+    ).toBe(true);
+    expect(
+      manager.ackInitialAttach(created.sessionId, primaryBoundary.streamGeneration, 8),
+    ).toBe(true);
+
+    // 6. Disconnect primary + secondary, then attach a NEW primary with mode="initial":
+    //    MUST downgrade to STREAM_FLAG_REPLAY now that initialAttachCompleted === true!
+    primaryCtrl.abort();
+    secondaryCtrl.abort();
+    await expect(primaryDone).resolves.toBeUndefined();
+    await expect(secondaryDone).resolves.toBeUndefined();
+
     const downgradedFrames: DecodedStreamFrame[] = [];
     const downgradedCtrl = new AbortController();
     const downgradedDone = manager.subscribeOutput(created.sessionId, {
@@ -1765,10 +1817,9 @@ describe("SessionManager", () => {
     expect(downgradedFrames.some((f) => f.isInitial)).toBe(false);
     expect(downgradedFrames.every((f) => f.isReplay)).toBe(true);
     expect(downgradedFrames[downgradedFrames.length - 1].isReplayEnd).toBe(true);
+    expect(downgradedFrames[downgradedFrames.length - 1].isPrimaryViewer).toBe(true);
 
-    completedCtrl.abort();
     downgradedCtrl.abort();
-    await expect(completedDone).resolves.toBeUndefined();
     await expect(downgradedDone).resolves.toBeUndefined();
     await manager.disposeAll();
   });
@@ -2640,6 +2691,215 @@ describe("FontDiscoveryService", () => {
     },
     15000,
   );
+
+  it.skipIf(process.platform === "win32")(
+    "holds helper semaphore slot until timed-out SIGTERM-ignoring process group reaches ESRCH and permanently reduces capacity if cleanup fails (R7-M4)",
+    async () => {
+      const customPath = path.join(outsideDir, "R7M4Custom.ttf");
+      await fs.writeFile(customPath, makeFakeFontBytes("ttf", "r7-m4-custom-font"));
+
+      const waitForCondition = async (
+        predicate: () => Promise<boolean> | boolean,
+        timeoutMs = 5000,
+      ): Promise<void> => {
+        const deadline = Date.now() + timeoutMs;
+        while (!(await predicate())) {
+          if (Date.now() > deadline) {
+            throw new Error("Timed out waiting for R7-M4 condition");
+          }
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+      };
+
+      const probePidCode = (pid: number): string | null => {
+        try {
+          process.kill(pid, 0);
+          return null;
+        } catch (err) {
+          return (err as NodeJS.ErrnoException).code ?? "UNKNOWN";
+        }
+      };
+
+      // Part A: With maxConcurrentHelpers=1, queue Helper 2 behind a timed-out Helper 1 whose
+      // leader + grandchild BOTH ignore SIGTERM. Helper 2 MUST NOT acquire the slot until
+      // Helper 1's entire process group is confirmed dead (ESRCH after SIGKILL)!
+      const pidFile = path.join(tmpRoot, "r7-m4-group.pid");
+      const launcherPath = path.join(tmpRoot, "r7-m4-helper.sh");
+      const escapedPidFile = pidFile.replace(/'/g, "'\\''");
+      const escapedTmpPidFile = `${pidFile}.tmp`.replace(/'/g, "'\\''");
+      const launcherScript = [
+        "#!/bin/sh",
+        `if [ ! -f '${escapedPidFile}' ]; then`,
+        "  trap '' TERM",
+        "  sleep 30 </dev/null >/dev/null 2>&1 &",
+        `  printf '%s %s\\n' "$$" "$!" > '${escapedTmpPidFile}'`,
+        `  mv '${escapedTmpPidFile}' '${escapedPidFile}'`,
+        "  wait",
+        "  exit 0",
+        "fi",
+        'printf \'{"ok":false}\'',
+        "exit 0",
+        "",
+      ].join("\n");
+      await fs.writeFile(launcherPath, launcherScript, { mode: 0o755 });
+      await fs.chmod(launcherPath, 0o755);
+
+      const obs = {
+        helper1SpawnedAt: 0,
+        helper2StartedAt: 0,
+        helper2Started: false,
+        leaderPid: -1,
+        grandchildPid: -1,
+        leaderCodeAtH2Start: null as string | null,
+        grandchildCodeAtH2Start: null as string | null,
+        groupCodeAtH2Start: null as string | null,
+        activeGroupsAtH2Start: -1,
+      };
+
+      const service = new FontDiscoveryService({
+        fontDirs: [fontsDir],
+        homeDir,
+        scanCacheTtlMs: 0,
+        usePosixDirFdHelper: true,
+        pythonBinary: launcherPath,
+        maxConcurrentHelpers: 1,
+        helperTimeoutMs: 200,
+        helperCleanupGraceMs: 250,
+        helperCleanupTimeoutMs: 1500,
+        onBeforeHelperSpawn: (kind) => {
+          if (kind === "scan") {
+            obs.helper1SpawnedAt = Date.now();
+          } else if (kind === "inspect") {
+            obs.helper2Started = true;
+            obs.helper2StartedAt = Date.now();
+            obs.activeGroupsAtH2Start = service.activeHelperGroupCount;
+            if (obs.leaderPid > 0) {
+              obs.leaderCodeAtH2Start = probePidCode(obs.leaderPid);
+              obs.groupCodeAtH2Start = probePidCode(-obs.leaderPid);
+            }
+            if (obs.grandchildPid > 0) {
+              obs.grandchildCodeAtH2Start = probePidCode(obs.grandchildPid);
+            }
+          }
+        },
+      });
+
+      try {
+        const scanPromise = service.discoverFonts();
+
+        await waitForCondition(async () => {
+          try {
+            const raw = (await fs.readFile(pidFile, "utf8")).trim();
+            const parts = raw.split(/\s+/);
+            if (parts.length === 2) {
+              obs.leaderPid = Number.parseInt(parts[0], 10);
+              obs.grandchildPid = Number.parseInt(parts[1], 10);
+              return obs.leaderPid > 0 && obs.grandchildPid > 0;
+            }
+            return false;
+          } catch {
+            return false;
+          }
+        });
+
+        expect(probePidCode(obs.leaderPid)).toBeNull();
+        expect(probePidCode(obs.grandchildPid)).toBeNull();
+        expect(service.activeHelperSlotCount).toBe(1);
+
+        // Queue Helper 2 while Helper 1 is still running
+        const inspectPromise = service.validateCustomFontPath(customPath);
+        await waitForCondition(() => service.queuedHelperSlotCount === 1);
+        expect(obs.helper2Started).toBe(false);
+
+        const [scanRes, inspectRes] = await Promise.all([scanPromise, inspectPromise]);
+        expect(scanRes).toEqual([]);
+        expect(inspectRes).toBeNull();
+
+        // Helper 2 MUST have started ONLY AFTER Helper 1's entire process group hit ESRCH (post-SIGKILL)!
+        expect(obs.helper2Started).toBe(true);
+        expect(obs.leaderCodeAtH2Start).toBe("ESRCH");
+        expect(obs.grandchildCodeAtH2Start).toBe("ESRCH");
+        expect(obs.groupCodeAtH2Start).toBe("ESRCH");
+        expect(obs.activeGroupsAtH2Start).toBe(0);
+        expect(obs.helper2StartedAt - obs.helper1SpawnedAt).toBeGreaterThanOrEqual(380);
+        expect(service.activeHelperSlotCount).toBe(0);
+        expect(service.stuckHelperSlotCount).toBe(0);
+        expect(service.activeHelperGroupCount).toBe(0);
+      } finally {
+        for (const pid of [obs.leaderPid, obs.grandchildPid]) {
+          if (pid > 0) {
+            try {
+              process.kill(pid, "SIGKILL");
+            } catch {
+              // Already dead
+            }
+          }
+        }
+        await service.dispose(1000);
+      }
+
+      // Part B: When cleanup deadline expires (terminated === false), slot stays permanently held
+      // and queued/subsequent helper work rejects once stuckHelperSlots >= maxConcurrentHelpers!
+      const stuckHelperPath = path.join(tmpRoot, "r7-m4-stuck.sh");
+      await fs.writeFile(stuckHelperPath, "#!/bin/sh\nsleep 30\n", { mode: 0o755 });
+      await fs.chmod(stuckHelperPath, 0o755);
+
+      const stuckSpawnKinds: FontHelperOperationKind[] = [];
+      const stuckService = new FontDiscoveryService({
+        fontDirs: [fontsDir],
+        homeDir,
+        scanCacheTtlMs: 0,
+        usePosixDirFdHelper: true,
+        pythonBinary: stuckHelperPath,
+        maxConcurrentHelpers: 1,
+        helperTimeoutMs: 250,
+        onBeforeHelperSpawn: (kind) => {
+          stuckSpawnKinds.push(kind);
+        },
+        terminateHelperGroupOverride: async (pgid) => {
+          // Reap the real temp process so CI has zero leaked processes, while returning false
+          // to simulate a stuck process group that survived past the cleanup deadline.
+          try {
+            process.kill(-pgid, "SIGKILL");
+          } catch {
+            // Ignore
+          }
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          return false;
+        },
+      });
+
+      try {
+        const op1 = stuckService.discoverFonts().then(
+          () => ({ rejected: false as const, message: "" }),
+          (err: Error) => ({ rejected: true as const, message: err.message }),
+        );
+        await waitForCondition(() => stuckService.activeHelperCount === 1);
+
+        const op2 = stuckService.validateCustomFontPath(customPath).then(
+          () => ({ rejected: false as const, message: "" }),
+          (err: Error) => ({ rejected: true as const, message: err.message }),
+        );
+        await waitForCondition(() => stuckService.queuedHelperSlotCount === 1);
+
+        const [out1, out2] = await Promise.all([op1, op2]);
+        expect(out1.rejected).toBe(true);
+        expect(out1.message).toMatch(/timed out/i);
+        expect(out2.rejected).toBe(true);
+        expect(out2.message).toMatch(/helper slots are exhausted/i);
+        expect(stuckSpawnKinds).toEqual(["scan"]);
+        expect(stuckService.stuckHelperSlotCount).toBe(1);
+        expect(stuckService.activeHelperSlotCount).toBe(1);
+        expect(stuckService.queuedHelperSlotCount).toBe(0);
+
+        await expect(stuckService.discoverFonts()).rejects.toThrow(/helper slots are exhausted/i);
+        expect(stuckSpawnKinds).toEqual(["scan"]);
+      } finally {
+        await stuckService.dispose(1000);
+      }
+    },
+    15000,
+  );
 });
 
 describe("pty-adapter", () => {
@@ -3394,7 +3654,7 @@ describe("index.server.ts contribute()", () => {
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
-  it("registers all 11 handlers, reads customFontPath strictly from host settings (M3), and validates tmuxAttachTarget (M8)", async () => {
+  it("registers all 12 handlers, reads customFontPath strictly from host settings (M3), and validates tmuxAttachTarget (M8)", async () => {
     const customFont = path.join(tmpDir, "HostOnlyMono.ttf");
     const fontBytes = makeFakeFontBytes("ttf", "host-only-font-data");
     await fs.writeFile(customFont, fontBytes);
@@ -3417,6 +3677,7 @@ describe("index.server.ts contribute()", () => {
           writeInputRpc.name,
           resizeSessionRpc.name,
           closeSessionRpc.name,
+          ackInitialAttachRpc.name,
           listFontsRpc.name,
           readFontFileRpc.name,
           listTmuxSessionsRpc.name,
@@ -3428,6 +3689,13 @@ describe("index.server.ts contribute()", () => {
       );
 
       const paseo = createMockPaseo({});
+      const ackInitialHandler = mock.rpcHandlers.get(ackInitialAttachRpc.name)!;
+      expect(
+        await ackInitialHandler(
+          { sessionId: "nonexistent", streamGeneration: 1, appliedOffset: 0 },
+          { paseo },
+        ),
+      ).toEqual({ ok: false });
       const listFontsHandler = mock.rpcHandlers.get(listFontsRpc.name)!;
       const readFontHandler = mock.rpcHandlers.get(readFontFileRpc.name)!;
 

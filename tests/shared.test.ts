@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  ackInitialAttachRpc,
   closeSessionRpc,
   createSessionRpc,
   DEFAULT_GHOSTTY_SETTINGS,
@@ -181,6 +182,7 @@ describe("shared/contracts", () => {
       writeInputRpc,
       resizeSessionRpc,
       closeSessionRpc,
+      ackInitialAttachRpc,
       sessionOutputSub,
       sessionStatusSub,
       listFontsRpc,
@@ -360,6 +362,74 @@ describe("shared/contracts", () => {
     expect(
       closeSessionRpc.input.safeParse({ sessionId: "s-1" }).success,
     ).toBe(true);
+
+    expect(ackInitialAttachRpc.name).toBe("ghostty.session.ack-initial");
+    expect(
+      ackInitialAttachRpc.input.parse({
+        sessionId: "s-1",
+        streamGeneration: 1,
+        appliedOffset: 0,
+      }),
+    ).toEqual({
+      sessionId: "s-1",
+      streamGeneration: 1,
+      appliedOffset: 0,
+    });
+    expect(
+      ackInitialAttachRpc.input.safeParse({
+        sessionId: "s-1",
+        streamGeneration: 3,
+        appliedOffset: 4096,
+      }).success,
+    ).toBe(true);
+    expect(
+      ackInitialAttachRpc.input.safeParse({
+        sessionId: "",
+        streamGeneration: 1,
+        appliedOffset: 0,
+      }).success,
+    ).toBe(false);
+    expect(
+      ackInitialAttachRpc.input.safeParse({
+        sessionId: "s-1",
+        streamGeneration: 0,
+        appliedOffset: 0,
+      }).success,
+    ).toBe(false);
+    expect(
+      ackInitialAttachRpc.input.safeParse({
+        sessionId: "s-1",
+        streamGeneration: -1,
+        appliedOffset: 0,
+      }).success,
+    ).toBe(false);
+    expect(
+      ackInitialAttachRpc.input.safeParse({
+        sessionId: "s-1",
+        streamGeneration: 1.5,
+        appliedOffset: 0,
+      }).success,
+    ).toBe(false);
+    expect(
+      ackInitialAttachRpc.input.safeParse({
+        sessionId: "s-1",
+        streamGeneration: 1,
+        appliedOffset: -1,
+      }).success,
+    ).toBe(false);
+    expect(
+      ackInitialAttachRpc.input.safeParse({
+        sessionId: "s-1",
+        streamGeneration: 1,
+        appliedOffset: 12.5,
+      }).success,
+    ).toBe(false);
+    expect(ackInitialAttachRpc.output.parse({ ok: true })).toEqual({
+      ok: true,
+    });
+    expect(ackInitialAttachRpc.output.safeParse({ ok: "yes" }).success).toBe(
+      false,
+    );
     expect(
       listTmuxSessionsRpc.output.safeParse({
         available: true,

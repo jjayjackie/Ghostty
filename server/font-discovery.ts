@@ -112,6 +112,26 @@ export interface FontDiscoveryOptions {
    * immediately before spawning a Python helper process.
    */
   onBeforeHelperSpawn?: (kind: FontHelperOperationKind) => Promise<void> | void;
+  /**
+   * Optional override for Python helper execution timeout (primarily for tests).
+   */
+  helperTimeoutMs?: number;
+  /**
+   * Optional override for process-group SIGTERM grace period before SIGKILL.
+   */
+  helperCleanupGraceMs?: number;
+  /**
+   * Optional override for process-group cleanup hard deadline after timeout/cap kills.
+   */
+  helperCleanupTimeoutMs?: number;
+  /**
+   * Optional test hook replacing `terminateHelperGroup` for deterministic stuck-slot tests.
+   */
+  terminateHelperGroupOverride?: (
+    pgid: number,
+    graceMs: number,
+    maxWaitMs: number,
+  ) => Promise<boolean>;
 }
 
 export interface ListFontsOptions {
@@ -952,6 +972,12 @@ export class FontDiscoveryService {
   private readonly onBeforeHelperSpawn:
     | ((kind: FontHelperOperationKind) => Promise<void> | void)
     | undefined;
+  private readonly helperTimeoutMsOverride: number | undefined;
+  private readonly helperCleanupGraceMs: number;
+  private readonly helperCleanupTimeoutMs: number;
+  private readonly terminateHelperGroupOverride:
+    | ((pgid: number, graceMs: number, maxWaitMs: number) => Promise<boolean>)
+    | undefined;
   private readonly allowlist = new Map<string, RegisteredFont>();
   private readonly inFlightReads = new Map<string, Promise<Uint8Array>>();
   private readonly inFlightCustomInspections = new Map<string, Promise<ValidatedFontFile | null>>();
@@ -965,6 +991,7 @@ export class FontDiscoveryService {
     null;
   private inFlightReadBytes = 0;
   private activeHelperSlots = 0;
+  private stuckHelperSlots = 0;
   private completedScans = 0;
   private completedReads = 0;
   private completedCustomInspections = 0;
@@ -1014,6 +1041,20 @@ export class FontDiscoveryService {
     this.onBeforeFileRead = options?.onBeforeFileRead;
     this.onBeforeCustomInspect = options?.onBeforeCustomInspect;
     this.onBeforeHelperSpawn = options?.onBeforeHelperSpawn;
+    this.helperTimeoutMsOverride =
+      options?.helperTimeoutMs !== undefined && Number.isFinite(options.helperTimeoutMs)
+        ? Math.max(50, Math.floor(options.helperTimeoutMs))
+        : undefined;
+    this.helperCleanupGraceMs =
+      options?.helperCleanupGraceMs !== undefined && Number.isFinite(options.helperCleanupGraceMs)
+        ? Math.max(0, Math.floor(options.helperCleanupGraceMs))
+        : HELPER_GROUP_SIGTERM_GRACE_MS;
+    this.helperCleanupTimeoutMs =
+      options?.helperCleanupTimeoutMs !== undefined &&
+      Number.isFinite(options.helperCleanupTimeoutMs)
+        ? Math.max(50, Math.floor(options.helperCleanupTimeoutMs))
+        : 1000;
+    this.terminateHelperGroupOverride = options?.terminateHelperGroupOverride;
   }
 
   get isDisposed(): boolean {
@@ -1046,6 +1087,10 @@ export class FontDiscoveryService {
 
   get activeHelperSlotCount(): number {
     return this.activeHelperSlots;
+  }
+
+  get stuckHelperSlotCount(): number {
+    return this.stuckHelperSlots;
   }
 
   get queuedHelperSlotCount(): number {
@@ -1081,18 +1126,29 @@ export class FontDiscoveryService {
   }
 
   /**
-   * R6-L1: Supervises a POSIX helper process group through SIGTERM -> 25ms poll
-   * up to `graceMs` -> SIGKILL -> poll until `ESRCH` even if the group leader
-   * exited early while a SIGTERM-ignoring grandchild remained alive.
+   * R6-L1 & R7-M4: Supervises a POSIX helper process group through SIGTERM -> 25ms poll
+   * up to `graceMs` -> SIGKILL -> poll until `ESRCH` even if the group leader exited
+   * early while a SIGTERM-ignoring grandchild remained alive.
+   *
+   * Returns `true` when `ESRCH` confirms the entire process group is dead, or `false`
+   * if the cleanup deadline expired with processes still alive.
    */
   private async terminateHelperGroup(
     pgid: number,
     graceMs: number = HELPER_GROUP_SIGTERM_GRACE_MS,
     maxWaitMs: number = DEFAULT_FONT_DISPOSE_TIMEOUT_MS,
-  ): Promise<void> {
+  ): Promise<boolean> {
     if (process.platform === "win32" || !Number.isInteger(pgid) || pgid <= 0) {
       this.activeHelperGroups.delete(pgid);
-      return;
+      return true;
+    }
+
+    if (this.terminateHelperGroupOverride) {
+      const ok = await this.terminateHelperGroupOverride(pgid, graceMs, maxWaitMs);
+      if (ok) {
+        this.activeHelperGroups.delete(pgid);
+      }
+      return ok;
     }
 
     const start = Date.now();
@@ -1107,7 +1163,7 @@ export class FontDiscoveryService {
 
     if (!isProcessGroupAlive(pgid)) {
       this.activeHelperGroups.delete(pgid);
-      return;
+      return true;
     }
 
     try {
@@ -1115,7 +1171,7 @@ export class FontDiscoveryService {
     } catch {
       if (!isProcessGroupAlive(pgid)) {
         this.activeHelperGroups.delete(pgid);
-        return;
+        return true;
       }
     }
 
@@ -1123,7 +1179,7 @@ export class FontDiscoveryService {
     while (Date.now() < graceDeadline) {
       if (!isProcessGroupAlive(pgid)) {
         this.activeHelperGroups.delete(pgid);
-        return;
+        return true;
       }
       await sleepPoll(
         Math.min(HELPER_GROUP_POLL_INTERVAL_MS, Math.max(1, graceDeadline - Date.now())),
@@ -1132,7 +1188,7 @@ export class FontDiscoveryService {
 
     if (!isProcessGroupAlive(pgid)) {
       this.activeHelperGroups.delete(pgid);
-      return;
+      return true;
     }
 
     try {
@@ -1144,7 +1200,7 @@ export class FontDiscoveryService {
     while (Date.now() < hardDeadline) {
       if (!isProcessGroupAlive(pgid)) {
         this.activeHelperGroups.delete(pgid);
-        return;
+        return true;
       }
       await sleepPoll(
         Math.min(HELPER_GROUP_POLL_INTERVAL_MS, Math.max(1, hardDeadline - Date.now())),
@@ -1153,7 +1209,10 @@ export class FontDiscoveryService {
 
     if (!isProcessGroupAlive(pgid)) {
       this.activeHelperGroups.delete(pgid);
+      return true;
     }
+
+    return false;
   }
 
   /**
@@ -1194,7 +1253,7 @@ export class FontDiscoveryService {
     const boundedMs = Math.max(0, Math.floor(timeoutMs));
     const graceMs = Math.min(HELPER_GROUP_SIGTERM_GRACE_MS, Math.max(50, Math.floor(boundedMs / 2)));
 
-    const groupPromises: Promise<void>[] = [];
+    const groupPromises: Promise<boolean>[] = [];
     for (const pgid of pgids) {
       groupPromises.push(this.terminateHelperGroup(pgid, graceMs, boundedMs));
     }
@@ -1230,7 +1289,7 @@ export class FontDiscoveryService {
       hardTimer = setTimeout(finish, boundedMs);
       hardTimer.unref?.();
 
-      void Promise.all([...groupPromises, ...exitPromises]).then(finish, finish);
+      void Promise.all<unknown>([...groupPromises, ...exitPromises]).then(finish, finish);
     });
   }
 
@@ -1271,6 +1330,11 @@ export class FontDiscoveryService {
     if (this.disposed) {
       return Promise.reject(new Error("Font discovery service is disposed"));
     }
+    if (this.stuckHelperSlots >= this.maxConcurrentHelpers) {
+      return Promise.reject(
+        new Error("All font discovery helper slots are exhausted by unresponsive process groups"),
+      );
+    }
     if (this.helperSlotQueue.length === 0 && this.activeHelperSlots < this.maxConcurrentHelpers) {
       this.activeHelperSlots++;
       return Promise.resolve();
@@ -1281,9 +1345,15 @@ export class FontDiscoveryService {
   }
 
   private releaseHelperSlot(): void {
-    this.activeHelperSlots = Math.max(0, this.activeHelperSlots - 1);
+    this.activeHelperSlots = Math.max(this.stuckHelperSlots, this.activeHelperSlots - 1);
     if (this.disposed) {
       this.rejectAllQueuedHelperSlots(new Error("Font discovery service is disposed"));
+      return;
+    }
+    if (this.stuckHelperSlots >= this.maxConcurrentHelpers) {
+      this.rejectAllQueuedHelperSlots(
+        new Error("All font discovery helper slots are exhausted by unresponsive process groups"),
+      );
       return;
     }
     while (
@@ -1294,6 +1364,15 @@ export class FontDiscoveryService {
       if (!next) break;
       this.activeHelperSlots++;
       next.resolve();
+    }
+  }
+
+  private markHelperSlotStuck(): void {
+    this.stuckHelperSlots++;
+    if (this.stuckHelperSlots >= this.maxConcurrentHelpers) {
+      this.rejectAllQueuedHelperSlots(
+        new Error("All font discovery helper slots are exhausted by unresponsive process groups"),
+      );
     }
   }
 
@@ -1368,6 +1447,17 @@ export class FontDiscoveryService {
     }
 
     await this.acquireHelperSlot();
+    const runState: {
+      child: ChildProcess | null;
+      pgid: number | null;
+      requiresGroupTermination: boolean;
+    } = {
+      child: null,
+      pgid: null,
+      requiresGroupTermination: false,
+    };
+    let slotStuck = false;
+
     try {
       if (this.disposed) {
         throw new Error("Font discovery service is disposed");
@@ -1380,6 +1470,11 @@ export class FontDiscoveryService {
       if (this.disposed) {
         throw new Error("Font discovery service is disposed");
       }
+
+      const effectiveTimeoutMs =
+        this.helperTimeoutMsOverride !== undefined
+          ? this.helperTimeoutMsOverride
+          : Math.max(250, options.timeoutMs);
 
       return await new Promise((resolve, reject) => {
         const child = spawn(
@@ -1398,6 +1493,7 @@ export class FontDiscoveryService {
             stdio: ["ignore", "pipe", "pipe"],
           },
         );
+        runState.child = child;
         child.stdout?.on("error", () => {});
         child.stderr?.on("error", () => {});
 
@@ -1405,6 +1501,7 @@ export class FontDiscoveryService {
           process.platform !== "win32" && typeof child.pid === "number" && child.pid > 0
             ? child.pid
             : null;
+        runState.pgid = pgid;
         if (pgid !== null) {
           if (this.activeHelperGroups.size > 0) {
             for (const existingPgid of [...this.activeHelperGroups]) {
@@ -1461,14 +1558,10 @@ export class FontDiscoveryService {
         };
 
         const timer = setTimeout(() => {
+          runState.requiresGroupTermination = true;
           terminateHelperChild(child, "SIGTERM", true);
-          if (pgid !== null) {
-            void this.terminateHelperGroup(pgid, HELPER_GROUP_SIGTERM_GRACE_MS, 1000);
-          } else {
-            terminateHelperChild(child, "SIGKILL", true);
-          }
           finishReject(new Error("Font discovery helper timed out"));
-        }, Math.max(250, options.timeoutMs));
+        }, effectiveTimeoutMs);
         timer.unref?.();
 
         child.stdout?.on("data", (chunk: Buffer) => {
@@ -1476,12 +1569,8 @@ export class FontDiscoveryService {
           stdoutBytes += chunk.byteLength;
           if (stdoutBytes > options.maxStdoutBytes) {
             exceededCap = true;
+            runState.requiresGroupTermination = true;
             terminateHelperChild(child, "SIGTERM", true);
-            if (pgid !== null) {
-              void this.terminateHelperGroup(pgid, HELPER_GROUP_SIGTERM_GRACE_MS, 1000);
-            } else {
-              terminateHelperChild(child, "SIGKILL", true);
-            }
             finishReject(new Error("Font discovery helper output exceeded maximum size cap"));
             return;
           }
@@ -1524,8 +1613,31 @@ export class FontDiscoveryService {
           finishResolve(typeof code === "number" ? code : 1);
         });
       });
+    } catch (err) {
+      // R7-M4: Hold the helper semaphore slot until process-group termination is
+      // actually confirmed via ESRCH; if the cleanup deadline expires with the group
+      // still alive, permanently hold this slot (reducing capacity) instead of releasing it.
+      if (runState.requiresGroupTermination) {
+        let terminated = true;
+        if (runState.pgid !== null) {
+          terminated = await this.terminateHelperGroup(
+            runState.pgid,
+            this.helperCleanupGraceMs,
+            this.helperCleanupTimeoutMs,
+          );
+        } else if (runState.child !== null) {
+          terminateHelperChild(runState.child, "SIGKILL", true);
+        }
+        if (!terminated) {
+          slotStuck = true;
+          this.markHelperSlotStuck();
+        }
+      }
+      throw err;
     } finally {
-      this.releaseHelperSlot();
+      if (!slotStuck) {
+        this.releaseHelperSlot();
+      }
     }
   }
 
@@ -1915,7 +2027,7 @@ export class FontDiscoveryService {
         this.lastMode = "posix-python-dirfd";
         return result;
       } catch (err) {
-        if (this.disposed) {
+        if (this.disposed || this.stuckHelperSlots >= this.maxConcurrentHelpers) {
           throw err;
         }
         this.lastMode = "unavailable";
@@ -1946,7 +2058,7 @@ export class FontDiscoveryService {
         this.lastMode = "posix-python-dirfd";
         return result;
       } catch (err) {
-        if (this.disposed) {
+        if (this.disposed || this.stuckHelperSlots >= this.maxConcurrentHelpers) {
           throw err;
         }
         this.lastMode = "unavailable";
@@ -2126,7 +2238,10 @@ export class FontDiscoveryService {
         rootInoStr: null,
         relativeSegments: [...parsed.relativeSegments],
       };
-    } catch {
+    } catch (err) {
+      if (!this.disposed && this.stuckHelperSlots >= this.maxConcurrentHelpers) {
+        throw err;
+      }
       return null;
     }
   }

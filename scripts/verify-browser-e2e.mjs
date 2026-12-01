@@ -1,19 +1,39 @@
 #!/usr/bin/env node
 
 import { fork, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import zlib from "node:zlib";
 
 const PASEO_VERSION = "0.18.2";
 const EXPECTED_PLUGIN_ID = "ghostty-terminal";
 const STEP_TIMEOUT_MS = 25_000;
 const WORKER_TIMEOUT_MS = 15_000;
+const MAX_HTTP_BODY_BYTES = 512 * 1024;
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+const ALLOWED_RPC_METHODS = new Set([
+  "ghostty.session.create",
+  "ghostty.session.get",
+  "ghostty.session.list",
+  "ghostty.session.write",
+  "ghostty.session.resize",
+  "ghostty.session.close",
+  "ghostty.session.ack-initial",
+  "ghostty.fonts.list",
+  "ghostty.fonts.read",
+  "ghostty.tmux.list",
+]);
+
+const ALLOWED_SUB_METHODS = new Set([
+  "ghostty.session.output",
+  "ghostty.session.status",
+]);
 
 function parseCliArgs(argv) {
   let targetDir = process.cwd();
@@ -78,31 +98,215 @@ function findChromeBinary() {
   );
 }
 
-function readRequestBody(req) {
+class PayloadTooLargeError extends Error {
+  constructor(limitBytes) {
+    super(`HTTP request body exceeds maximum ${limitBytes} bytes`);
+    this.code = "PAYLOAD_TOO_LARGE";
+  }
+}
+
+function readRequestBody(req, maxBytes = MAX_HTTP_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     const chunks = [];
-    req.on("data", (chunk) => chunks.push(chunk));
-    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
-    req.on("error", reject);
+    let totalBytes = 0;
+    let settled = false;
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
+    req.on("data", (chunk) => {
+      if (settled) return;
+      totalBytes += chunk.length;
+      if (totalBytes > maxBytes) {
+        fail(new PayloadTooLargeError(maxBytes));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks).toString("utf8"));
+    });
+    req.on("error", fail);
   });
+}
+
+function paethPredictor(a, b, c) {
+  const p = a + b - c;
+  const pa = Math.abs(p - a);
+  const pb = Math.abs(p - b);
+  const pc = Math.abs(p - c);
+  if (pa <= pb && pa <= pc) return a;
+  if (pb <= pc) return b;
+  return c;
+}
+
+/**
+ * Decodes an 8-bit RGB/RGBA PNG screenshot returned by CDP Page.captureScreenshot
+ * and counts distinct rendered RGB colors (capped at 64) to prove non-blank WebGL2 output.
+ */
+function countDistinctPngRgbColors(pngBuf) {
+  if (pngBuf.length < 33 || pngBuf.readUInt32BE(0) !== 0x89504e47) {
+    throw new Error("Screenshot buffer is not a valid PNG");
+  }
+  let offset = 8;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  const idatChunks = [];
+  while (offset + 12 <= pngBuf.length) {
+    const length = pngBuf.readUInt32BE(offset);
+    const type = pngBuf.toString("ascii", offset + 4, offset + 8);
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + length;
+    if (dataEnd + 4 > pngBuf.length) break;
+    if (type === "IHDR") {
+      width = pngBuf.readUInt32BE(dataStart);
+      height = pngBuf.readUInt32BE(dataStart + 4);
+      bitDepth = pngBuf[dataStart + 8];
+      colorType = pngBuf[dataStart + 9];
+    } else if (type === "IDAT") {
+      idatChunks.push(pngBuf.subarray(dataStart, dataEnd));
+    } else if (type === "IEND") {
+      break;
+    }
+    offset = dataEnd + 4;
+  }
+  if (width <= 0 || height <= 0 || bitDepth !== 8 || (colorType !== 2 && colorType !== 6)) {
+    throw new Error(
+      `Unexpected screenshot PNG format (${width}x${height}, bitDepth=${bitDepth}, colorType=${colorType})`,
+    );
+  }
+  const bpp = colorType === 6 ? 4 : 3;
+  const rowBytes = width * bpp;
+  const inflated = zlib.inflateSync(Buffer.concat(idatChunks), {
+    maxOutputLength: height * (1 + rowBytes) + 16,
+  });
+  let prevRow = new Uint8Array(rowBytes);
+  let currRow = new Uint8Array(rowBytes);
+  const distinctColors = new Set();
+
+  for (let y = 0; y < height; y += 1) {
+    const rowStart = y * (1 + rowBytes);
+    const filter = inflated[rowStart];
+    for (let x = 0; x < rowBytes; x += 1) {
+      const raw = inflated[rowStart + 1 + x];
+      const a = x >= bpp ? currRow[x - bpp] : 0;
+      const b = prevRow[x];
+      const c = x >= bpp ? prevRow[x - bpp] : 0;
+      let val = raw;
+      if (filter === 1) val = (raw + a) & 0xff;
+      else if (filter === 2) val = (raw + b) & 0xff;
+      else if (filter === 3) val = (raw + ((a + b) >> 1)) & 0xff;
+      else if (filter === 4) val = (raw + paethPredictor(a, b, c)) & 0xff;
+      currRow[x] = val;
+    }
+    for (let px = 0; px < width; px += 1) {
+      const idx = px * bpp;
+      const rgb = (currRow[idx] << 16) | (currRow[idx + 1] << 8) | currRow[idx + 2];
+      distinctColors.add(rgb);
+      if (distinctColors.size >= 64) {
+        return { width, height, distinctColors: distinctColors.size };
+      }
+    }
+    const tmp = prevRow;
+    prevRow = currRow;
+    currRow = tmp;
+  }
+  return { width, height, distinctColors: distinctColors.size };
 }
 
 function buildBrowserBootstrapScript(workspaceDir) {
   return `
 (async () => {
+  const activeSubEntries = new Set();
+  let nextSubEntryId = 1;
+
+  function findVisibleTerminalSurface() {
+    const surfaces = Array.from(document.querySelectorAll('[data-testid="terminal-surface"]'));
+    return (
+      surfaces.find((el) => {
+        let cur = el;
+        while (cur && cur !== document.body) {
+          const cs = window.getComputedStyle(cur);
+          if (cs.opacity === "0" || cs.pointerEvents === "none" || cs.display === "none") return false;
+          cur = cur.parentElement;
+        }
+        const rect = el.getBoundingClientRect();
+        return rect.width > 10 && rect.height > 10;
+      }) || null
+    );
+  }
+
   const E2E = {
     mounted: false,
     mountError: null,
     tabState: { sessionId: null, title: null, themeOverride: null },
-    rpcLog: [],
     toasts: [],
-    decodedOutputBySession: Object.create(null),
-    replayEndAliveBySession: Object.create(null),
     activeSubStates: Object.create(null),
+    captureOriginalCanvas() {
+      const surface = findVisibleTerminalSurface();
+      const canvas = surface ? surface.querySelector("canvas") : null;
+      if (!canvas) return null;
+      window.__e2eOrigCanvas = canvas;
+      const rect = canvas.getBoundingClientRect();
+      return {
+        width: canvas.width,
+        height: canvas.height,
+        rect: { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
+      };
+    },
+    isSameCanvasAsOriginal() {
+      const surface = findVisibleTerminalSurface();
+      const canvas = surface ? surface.querySelector("canvas") : null;
+      return Boolean(window.__e2eOrigCanvas && canvas && canvas === window.__e2eOrigCanvas);
+    },
+    getActiveOutputSubInfo() {
+      const sessionId = E2E.tabState?.sessionId || null;
+      for (const entry of activeSubEntries) {
+        if (entry.method === "ghostty.session.output" && (!sessionId || entry.originalInput.sessionId === sessionId)) {
+          return {
+            entryId: entry.id,
+            workerSubId: entry.workerSubId,
+            sessionId: entry.originalInput.sessionId || null,
+            fromOffset: entry.originalInput.fromOffset ?? null,
+            mode: entry.originalInput.mode ?? null,
+            status: entry.status,
+            reconnectCount: entry.reconnectCount,
+          };
+        }
+      }
+      return null;
+    },
+    simulatePaseoReconnect() {
+      const sessionId = E2E.tabState?.sessionId || null;
+      for (const entry of activeSubEntries) {
+        if (entry.method === "ghostty.session.output" && (!sessionId || entry.originalInput.sessionId === sessionId)) {
+          entry.simulateReconnect();
+          return {
+            ok: true,
+            entryId: entry.id,
+            originalInput: entry.originalInput,
+            reconnectCount: entry.reconnectCount,
+          };
+        }
+      }
+      return { ok: false, error: "No active ghostty.session.output subscription found" };
+    },
   };
-  window.__E2E__ = E2E;
+  window.__paseoE2E = E2E;
 
   try {
+    const token = window.__PASEO_E2E_TOKEN__;
+    if (typeof token !== "string" || token.length < 32) {
+      throw new Error("Missing private capability token window.__PASEO_E2E_TOKEN__");
+    }
+
     const deps = window.__PASEO_HOST_DEPS__;
     if (!deps || !deps.React || !deps.ReactDOMClient || !deps.ReactJsxRuntime || !deps.zod || !deps.pluginShared) {
       throw new Error("Missing window.__PASEO_HOST_DEPS__");
@@ -121,30 +325,6 @@ function buildBrowserBootstrapScript(workspaceDir) {
         out[i] = bin.charCodeAt(i);
       }
       return out;
-    }
-
-    const decodersBySession = new Map();
-    function recordStreamFrameForE2E(sessionId, bytes) {
-      if (!(bytes instanceof Uint8Array) || bytes.byteLength < 24) return;
-      if (bytes[0] !== 0x47 || bytes[1] !== 0x54 || bytes[2] !== 0x46 || bytes[3] !== 0x01) return;
-      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-      const flags = view.getUint32(4, false);
-      const payloadLength = view.getUint32(20, false);
-      const isReplayEnd = (flags & 2) !== 0;
-      const isSessionAlive = (flags & 16) !== 0;
-      const isSessionExited = (flags & 32) !== 0;
-      if (isReplayEnd && isSessionAlive && !isSessionExited) {
-        E2E.replayEndAliveBySession[sessionId] = true;
-      }
-      if (payloadLength > 0 && 24 + payloadLength === bytes.byteLength) {
-        let dec = decodersBySession.get(sessionId);
-        if (!dec) {
-          dec = new TextDecoder("utf-8", { fatal: false });
-          decodersBySession.set(sessionId, dec);
-        }
-        const chunkText = dec.decode(bytes.subarray(24), { stream: true });
-        E2E.decodedOutputBySession[sessionId] = (E2E.decodedOutputBySession[sessionId] || "") + chunkText;
-      }
     }
 
     function flattenRnStyle(input, base) {
@@ -325,24 +505,19 @@ function buildBrowserBootstrapScript(workspaceDir) {
           fn = async (input) => {
             const res = await fetch("/rpc", {
               method: "POST",
-              headers: { "Content-Type": "application/json" },
+              headers: {
+                "Content-Type": "application/json",
+                "X-Bridge-Token": token,
+              },
               body: JSON.stringify({ method, input }),
             });
             const data = await res.json();
-            if (!data.ok) {
-              E2E.rpcLog.push({ method, ok: false, error: data.error });
-              throw new Error(data.error || ("RPC failed: " + method));
+            if (!res.ok || !data.ok) {
+              throw new Error(data.error || ("RPC failed: " + method + " (" + res.status + ")"));
             }
-            const output =
-              typeof data.binaryBase64 === "string"
-                ? base64ToUint8Array(data.binaryBase64)
-                : data.output;
-            E2E.rpcLog.push({
-              method,
-              ok: true,
-              bytes: output instanceof Uint8Array ? output.byteLength : null,
-            });
-            return output;
+            return typeof data.binaryBase64 === "string"
+              ? base64ToUint8Array(data.binaryBase64)
+              : data.output;
           };
           rpcFnCache.set(method, fn);
         }
@@ -371,90 +546,128 @@ function buildBrowserBootstrapScript(workspaceDir) {
         latestInputRef.current = input;
 
         React.useEffect(() => {
-          let cancelled = false;
-          const abortController = new AbortController();
+          let unmounted = false;
+          let streamGen = 0;
+          let currentAbort = null;
           const capturedInput = { ...latestInputRef.current };
           const subKey = contract.name + ":" + (capturedInput.sessionId || "");
-          setSubState({ status: "connecting" });
-          E2E.activeSubStates[subKey] = "connecting";
 
-          (async () => {
-            try {
-              const response = await fetch("/subscribe", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ method: contract.name, input: capturedInput }),
-                signal: abortController.signal,
-              });
-              if (!response.ok || !response.body) {
-                throw new Error("Subscribe HTTP error " + response.status);
+          const entry = {
+            id: nextSubEntryId++,
+            method: contract.name,
+            originalInput: capturedInput,
+            workerSubId: null,
+            status: "connecting",
+            reconnectCount: 0,
+            simulateReconnect() {
+              if (unmounted) return;
+              entry.reconnectCount += 1;
+              if (currentAbort) {
+                currentAbort.abort();
+                currentAbort = null;
               }
-              const reader = response.body.getReader();
-              const decoder = new TextDecoder("utf-8");
-              let buffer = "";
+              // Faithfully mirrors Paseo 0.18.2 OwnedSubscription reconnect:
+              // transparently resubscribes using the ORIGINAL mounted input.
+              startStream(entry.originalInput);
+            },
+          };
+          activeSubEntries.add(entry);
 
-              while (!cancelled) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                buffer += decoder.decode(value, { stream: true });
+          function updateState(next) {
+            entry.status = next.status === "error" ? "error:" + next.error.message : next.status;
+            E2E.activeSubStates[subKey] = entry.status;
+            setSubState(next);
+          }
 
-                let sepIndex;
-                while ((sepIndex = buffer.indexOf("\\n\\n")) !== -1) {
-                  const block = buffer.slice(0, sepIndex);
-                  buffer = buffer.slice(sepIndex + 2);
-                  if (!block.trim()) continue;
+          function startStream(subInput) {
+            const myGen = ++streamGen;
+            const abortController = new AbortController();
+            currentAbort = abortController;
+            updateState({ status: "connecting" });
 
-                  let eventName = "message";
-                  const dataLines = [];
-                  for (const line of block.split("\\n")) {
-                    if (line.startsWith("event:")) {
-                      eventName = line.slice(6).trim();
-                    } else if (line.startsWith("data:")) {
-                      dataLines.push(line.slice(5).trimStart());
+            (async () => {
+              try {
+                const response = await fetch("/subscribe", {
+                  method: "POST",
+                  headers: {
+                    "Content-Type": "application/json",
+                    "X-Bridge-Token": token,
+                  },
+                  body: JSON.stringify({ method: contract.name, input: subInput }),
+                  signal: abortController.signal,
+                });
+                if (!response.ok || !response.body) {
+                  throw new Error("Subscribe HTTP error " + response.status);
+                }
+                const reader = response.body.getReader();
+                const decoder = new TextDecoder("utf-8");
+                let buffer = "";
+
+                while (!unmounted && myGen === streamGen) {
+                  const { done, value } = await reader.read();
+                  if (done) break;
+                  buffer += decoder.decode(value, { stream: true });
+
+                  let sepIndex;
+                  while ((sepIndex = buffer.indexOf("\\n\\n")) !== -1) {
+                    const block = buffer.slice(0, sepIndex);
+                    buffer = buffer.slice(sepIndex + 2);
+                    if (!block.trim()) continue;
+
+                    let eventName = "message";
+                    const dataLines = [];
+                    for (const line of block.split("\\n")) {
+                      if (line.startsWith("event:")) {
+                        eventName = line.slice(6).trim();
+                      } else if (line.startsWith("data:")) {
+                        dataLines.push(line.slice(5).trimStart());
+                      }
                     }
-                  }
-                  const dataStr = dataLines.join("\\n");
-                  if (cancelled) break;
+                    const dataStr = dataLines.join("\\n");
+                    if (unmounted || myGen !== streamGen) break;
 
-                  if (eventName === "live") {
-                    E2E.activeSubStates[subKey] = "live";
-                    setSubState({ status: "live" });
-                  } else if (eventName === "bin") {
-                    const bytes = base64ToUint8Array(dataStr);
-                    if (contract.name === "ghostty.session.output" && typeof capturedInput.sessionId === "string") {
-                      recordStreamFrameForE2E(capturedInput.sessionId, bytes);
+                    if (eventName === "live") {
+                      const liveInfo = dataStr ? JSON.parse(dataStr) : {};
+                      entry.workerSubId = liveInfo.subscriptionId || null;
+                      updateState({ status: "live" });
+                    } else if (eventName === "bin") {
+                      // Deliver bytes directly to the compiled clientBundle without pre-callback spying!
+                      const bytes = base64ToUint8Array(dataStr);
+                      onEventRef.current(bytes);
+                    } else if (eventName === "json") {
+                      onEventRef.current(JSON.parse(dataStr));
+                    } else if (eventName === "closed") {
+                      const info = dataStr ? JSON.parse(dataStr) : {};
+                      if (info.error) {
+                        updateState({ status: "error", error: new Error(info.error) });
+                      } else {
+                        updateState({ status: "closed" });
+                      }
+                      return;
                     }
-                    onEventRef.current(bytes);
-                  } else if (eventName === "json") {
-                    onEventRef.current(JSON.parse(dataStr));
-                  } else if (eventName === "closed") {
-                    const info = dataStr ? JSON.parse(dataStr) : {};
-                    if (info.error) {
-                      E2E.activeSubStates[subKey] = "error:" + info.error;
-                      setSubState({ status: "error", error: new Error(info.error) });
-                    } else {
-                      E2E.activeSubStates[subKey] = "closed";
-                      setSubState({ status: "closed" });
-                    }
-                    return;
                   }
                 }
+                if (!unmounted && myGen === streamGen) {
+                  updateState({ status: "closed" });
+                }
+              } catch (err) {
+                if (unmounted || myGen !== streamGen || abortController.signal.aborted) return;
+                const errorObj = err instanceof Error ? err : new Error(String(err));
+                updateState({ status: "error", error: errorObj });
               }
-              if (!cancelled) {
-                E2E.activeSubStates[subKey] = "closed";
-                setSubState({ status: "closed" });
-              }
-            } catch (err) {
-              if (cancelled || abortController.signal.aborted) return;
-              const errorObj = err instanceof Error ? err : new Error(String(err));
-              E2E.activeSubStates[subKey] = "error:" + errorObj.message;
-              setSubState({ status: "error", error: errorObj });
-            }
-          })();
+            })();
+          }
+
+          startStream(entry.originalInput);
 
           return () => {
-            cancelled = true;
-            abortController.abort();
+            unmounted = true;
+            streamGen += 1;
+            activeSubEntries.delete(entry);
+            if (currentAbort) {
+              currentAbort.abort();
+              currentAbort = null;
+            }
           };
         }, [contract.name, serializedInput]);
 
@@ -587,35 +800,28 @@ function buildBrowserBootstrapScript(workspaceDir) {
 `;
 }
 
-async function createCdpConnection(wsUrl) {
-  const ws = new WebSocket(wsUrl);
-  await withTimeout(
-    new Promise((resolve, reject) => {
-      ws.addEventListener("open", () => resolve(), { once: true });
-      ws.addEventListener("error", (ev) => reject(new Error(`CDP WebSocket error: ${ev?.message || "connect failed"}`)), { once: true });
-    }),
-    10_000,
-    "CDP WebSocket open",
-  );
-
+/**
+ * Private CDP client communicating over Chromium's anonymous --remote-debugging-pipe
+ * (NUL-delimited JSON-RPC on fd 3 write / fd 4 read — zero localhost TCP port!).
+ */
+function createCdpPipeClient(pipeWrite, pipeRead) {
   let nextId = 1;
+  let pageSessionId = null;
+  let closed = false;
+  let rxBuf = Buffer.alloc(0);
   const pending = new Map();
   const consoleLogs = [];
   const pageExceptions = [];
 
-  ws.addEventListener("message", (event) => {
-    let msg;
-    try {
-      msg = JSON.parse(String(event.data));
-    } catch {
-      return;
-    }
+  function handleMessage(msg) {
     if (typeof msg.id === "number") {
       const req = pending.get(msg.id);
       if (req) {
         pending.delete(msg.id);
         if (msg.error) {
-          req.reject(new Error(`CDP ${req.method} error: ${msg.error.message || JSON.stringify(msg.error)}`));
+          req.reject(
+            new Error(`CDP ${req.method} error: ${msg.error.message || JSON.stringify(msg.error)}`),
+          );
         } else {
           req.resolve(msg.result);
         }
@@ -631,31 +837,86 @@ async function createCdpConnection(wsUrl) {
     } else if (msg.method === "Runtime.exceptionThrown") {
       const details = msg.params?.exceptionDetails;
       const desc =
-        details?.exception?.description ||
-        details?.text ||
-        JSON.stringify(details);
+        details?.exception?.description || details?.text || JSON.stringify(details);
       pageExceptions.push(desc);
     }
+  }
+
+  pipeRead.on("data", (chunk) => {
+    const bufChunk = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    rxBuf = rxBuf.length > 0 ? Buffer.concat([rxBuf, bufChunk]) : bufChunk;
+    let nulIdx;
+    while ((nulIdx = rxBuf.indexOf(0)) !== -1) {
+      const raw = rxBuf.subarray(0, nulIdx).toString("utf8");
+      rxBuf = rxBuf.subarray(nulIdx + 1);
+      if (!raw) continue;
+      try {
+        handleMessage(JSON.parse(raw));
+      } catch {
+        // ignore malformed partial frame
+      }
+    }
   });
 
-  ws.addEventListener("close", () => {
+  const failPending = (reason) => {
+    closed = true;
     for (const req of pending.values()) {
-      req.reject(new Error(`CDP WebSocket closed while awaiting ${req.method}`));
+      req.reject(new Error(`CDP pipe closed while awaiting ${req.method}: ${reason}`));
     }
     pending.clear();
-  });
+  };
 
-  function send(method, params = {}) {
+  pipeRead.on("close", () => failPending("fd 4 EOF"));
+  pipeRead.on("error", (err) => failPending(err.message));
+  pipeWrite.on("error", (err) => failPending(err.message));
+
+  function sendRaw(method, params = {}, sessionId = undefined) {
+    if (closed) {
+      return Promise.reject(new Error(`CDP pipe is closed (cannot send ${method})`));
+    }
     const id = nextId++;
+    const payload = sessionId
+      ? { id, sessionId, method, params }
+      : { id, method, params };
     const promise = new Promise((resolve, reject) => {
       pending.set(id, { method, resolve, reject });
     });
-    ws.send(JSON.stringify({ id, method, params }));
+    const framed = Buffer.concat([
+      Buffer.from(JSON.stringify(payload), "utf8"),
+      Buffer.from([0]),
+    ]);
+    pipeWrite.write(framed);
     return withTimeout(promise, 15_000, `CDP ${method}`);
   }
 
+  function sendBrowser(method, params = {}) {
+    return sendRaw(method, params, undefined);
+  }
+
+  function sendPage(method, params = {}) {
+    if (!pageSessionId) {
+      return Promise.reject(new Error(`CDP page session not attached before ${method}`));
+    }
+    return sendRaw(method, params, pageSessionId);
+  }
+
+  async function attachToPageTarget() {
+    const { targetInfos } = await sendBrowser("Target.getTargets");
+    let pageTarget = (targetInfos || []).find((t) => t.type === "page");
+    if (!pageTarget) {
+      const created = await sendBrowser("Target.createTarget", { url: "about:blank" });
+      pageTarget = { targetId: created.targetId };
+    }
+    const attached = await sendBrowser("Target.attachToTarget", {
+      targetId: pageTarget.targetId,
+      flatten: true,
+    });
+    pageSessionId = attached.sessionId;
+    return pageSessionId;
+  }
+
   async function evaluate(expression) {
-    const res = await send("Runtime.evaluate", {
+    const res = await sendPage("Runtime.evaluate", {
       expression,
       awaitPromise: true,
       returnByValue: true,
@@ -671,19 +932,44 @@ async function createCdpConnection(wsUrl) {
   }
 
   return {
-    ws,
-    send,
+    sendBrowser,
+    sendPage,
+    attachToPageTarget,
     evaluate,
     consoleLogs,
     pageExceptions,
     close() {
+      closed = true;
       try {
-        ws.close();
+        pipeWrite.end();
+      } catch {
+        // ignore
+      }
+      try {
+        pipeRead.destroy();
       } catch {
         // ignore
       }
     },
   };
+}
+
+async function waitFor(label, timeoutMs, predicate, describeOnTimeout) {
+  const deadline = Date.now() + timeoutMs;
+  let lastError = null;
+  while (Date.now() < deadline) {
+    try {
+      const value = await predicate();
+      if (value) return value;
+    } catch (err) {
+      lastError = err;
+    }
+    await sleep(100);
+  }
+  const extra = describeOnTimeout ? await describeOnTimeout().catch(() => "") : "";
+  throw new Error(
+    `Timed out after ${timeoutMs}ms waiting for ${label}${lastError ? ` (lastError=${lastError.message})` : ""}${extra ? `\nDiagnostics: ${extra}` : ""}`,
+  );
 }
 
 async function typeTerminalCommandViaCdp(cdp, command) {
@@ -713,27 +999,27 @@ async function typeTerminalCommandViaCdp(cdp, command) {
   })()`);
 
   if (!target || !target.hasCanvas) {
-    throw new Error(`Could not locate visible terminal surface canvas before typing (got ${JSON.stringify(target)})`);
+    throw new Error(
+      `Could not locate visible terminal surface canvas before typing (got ${JSON.stringify(target)})`,
+    );
   }
 
-  // Real mouse click on the terminal canvas so restty activates & focuses its pane natively.
-  await cdp.send("Input.dispatchMouseEvent", {
+  await cdp.sendPage("Input.dispatchMouseEvent", {
     type: "mousePressed",
     x: target.cx,
     y: target.cy,
     button: "left",
     clickCount: 1,
   });
-  await cdp.send("Input.dispatchMouseEvent", {
+  await cdp.sendPage("Input.dispatchMouseEvent", {
     type: "mouseReleased",
     x: target.cx,
     y: target.cy,
     button: "left",
     clickCount: 1,
   });
-  await sleep(60);
+  await sleep(50);
 
-  // Ensure the visible terminal's IME textarea has DOM focus before dispatching key events.
   await cdp.evaluate(`(() => {
     const surfaces = Array.from(document.querySelectorAll('[data-testid="terminal-surface"]'));
     const visibleSurface = surfaces.find((el) => {
@@ -752,7 +1038,7 @@ async function typeTerminalCommandViaCdp(cdp, command) {
 
   for (const ch of command) {
     if (ch === "\n") {
-      await cdp.send("Input.dispatchKeyEvent", {
+      await cdp.sendPage("Input.dispatchKeyEvent", {
         type: "keyDown",
         key: "Enter",
         code: "Enter",
@@ -761,7 +1047,7 @@ async function typeTerminalCommandViaCdp(cdp, command) {
         text: "\r",
         unmodifiedText: "\r",
       });
-      await cdp.send("Input.dispatchKeyEvent", {
+      await cdp.sendPage("Input.dispatchKeyEvent", {
         type: "keyUp",
         key: "Enter",
         code: "Enter",
@@ -786,8 +1072,14 @@ async function typeTerminalCommandViaCdp(cdp, command) {
       } else if (ch === "-") {
         code = "Minus";
         vk = 189;
+      } else if (ch === ".") {
+        code = "Period";
+        vk = 190;
+      } else if (ch === ";") {
+        code = "Semicolon";
+        vk = 186;
       }
-      await cdp.send("Input.dispatchKeyEvent", {
+      await cdp.sendPage("Input.dispatchKeyEvent", {
         type: "keyDown",
         key: ch,
         ...(code ? { code } : {}),
@@ -795,7 +1087,7 @@ async function typeTerminalCommandViaCdp(cdp, command) {
         text: ch,
         unmodifiedText: ch,
       });
-      await cdp.send("Input.dispatchKeyEvent", {
+      await cdp.sendPage("Input.dispatchKeyEvent", {
         type: "keyUp",
         key: ch,
         ...(code ? { code } : {}),
@@ -805,22 +1097,189 @@ async function typeTerminalCommandViaCdp(cdp, command) {
   }
 }
 
-async function waitFor(label, timeoutMs, predicate, describeOnTimeout) {
-  const deadline = Date.now() + timeoutMs;
-  let lastError = null;
-  while (Date.now() < deadline) {
-    try {
-      const value = await predicate();
-      if (value) return value;
-    } catch (err) {
-      lastError = err;
+/**
+ * Verifies that each marker exists in REAL restty@0.3.0's libghostty-vt WASM terminal grid
+ * using the compiled panel's real Find button and restty's real built-in WASM search bar
+ * (.restty-pane-search / .restty-pane-search-input / .restty-pane-search-status)
+ * with zero pre-callback payload spying.
+ */
+async function assertMarkersInResttyWasmFind(cdp, markers, getDiagnostics) {
+  const findVisibleSearchExpr = `(() => {
+    const surfaces = Array.from(document.querySelectorAll('[data-testid="terminal-surface"]'));
+    const vis = surfaces.find((el) => {
+      let cur = el;
+      while (cur && cur !== document.body) {
+        const cs = window.getComputedStyle(cur);
+        if (cs.opacity === "0" || cs.pointerEvents === "none" || cs.display === "none") return false;
+        cur = cur.parentElement;
+      }
+      const rect = el.getBoundingClientRect();
+      return rect.width > 10 && rect.height > 10;
+    });
+    if (!vis) return null;
+    const root = vis.querySelector(".restty-pane-search");
+    const input = root?.querySelector("input.restty-pane-search-input") || vis.querySelector('input:not([type="hidden"])');
+    const status = root?.querySelector(".restty-pane-search-status") || null;
+    if (!root || !input) return null;
+    return {
+      open: root.dataset.open === "1",
+      inputValue: input.value,
+      statusText: (status?.textContent || "").trim(),
+      statusActive: status?.dataset.active || "",
+      statusComplete: status?.dataset.complete || "",
+    };
+  })()`;
+
+  const openFindBar = async () => {
+    const existing = await cdp.evaluate(findVisibleSearchExpr);
+    if (existing?.open) return;
+
+    const clicked = await cdp.evaluate(`(() => {
+      const buttons = Array.from(document.querySelectorAll("button"));
+      const btn = buttons.find((b) => {
+        const aria = (b.getAttribute("aria-label") || "").trim();
+        const txt = (b.textContent || "").trim();
+        return aria === "Find" || txt === "Find";
+      });
+      if (!btn || btn.disabled) return false;
+      btn.click();
+      return true;
+    })()`);
+    if (!clicked) {
+      throw new Error(`Could not click Find button in toolbar\nDiagnostics: ${await getDiagnostics()}`);
     }
-    await sleep(100);
+
+    await waitFor(
+      "restty WASM Find search bar (.restty-pane-search[data-open='1']) to open",
+      5_000,
+      async () => {
+        const state = await cdp.evaluate(findVisibleSearchExpr);
+        return state?.open ? state : null;
+      },
+      getDiagnostics,
+    );
+  };
+
+  const dispatchSearchKey = async (key, code, vk) => {
+    await cdp.sendPage("Input.dispatchKeyEvent", {
+      type: "keyDown",
+      key,
+      code,
+      windowsVirtualKeyCode: vk,
+      nativeVirtualKeyCode: vk,
+    });
+    await cdp.sendPage("Input.dispatchKeyEvent", {
+      type: "keyUp",
+      key,
+      code,
+      windowsVirtualKeyCode: vk,
+      nativeVirtualKeyCode: vk,
+    });
+  };
+
+  const closeFindBar = async () => {
+    await cdp.evaluate(`(() => {
+      const surfaces = Array.from(document.querySelectorAll('[data-testid="terminal-surface"]'));
+      const vis = surfaces.find((el) => {
+        let cur = el;
+        while (cur && cur !== document.body) {
+          const cs = window.getComputedStyle(cur);
+          if (cs.opacity === "0" || cs.pointerEvents === "none" || cs.display === "none") return false;
+          cur = cur.parentElement;
+        }
+        return true;
+      });
+      const root = vis?.querySelector(".restty-pane-search");
+      const clearBtn = Array.from(root?.querySelectorAll("button.restty-pane-search-button") || []).find(
+        (b) => (b.textContent || "").trim() === "Clear",
+      );
+      if (clearBtn && !clearBtn.disabled) clearBtn.click();
+      const input = root?.querySelector("input.restty-pane-search-input");
+      if (input) input.focus();
+    })()`);
+    await dispatchSearchKey("Escape", "Escape", 27);
+    await sleep(50);
+  };
+
+  await openFindBar();
+  try {
+    for (const marker of markers) {
+      const setQueryViaInput = async (useInsertText) => {
+        await cdp.evaluate(`(() => {
+          const surfaces = Array.from(document.querySelectorAll('[data-testid="terminal-surface"]'));
+          const vis = surfaces.find((el) => {
+            let cur = el;
+            while (cur && cur !== document.body) {
+              const cs = window.getComputedStyle(cur);
+              if (cs.opacity === "0" || cs.pointerEvents === "none" || cs.display === "none") return false;
+              cur = cur.parentElement;
+            }
+            return true;
+          });
+          const input = vis?.querySelector("input.restty-pane-search-input");
+          if (!input) throw new Error("restty search input (.restty-pane-search-input) disappeared");
+          input.focus();
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+          if (setter) setter.call(input, "");
+          else input.value = "";
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+        })()`);
+        if (useInsertText) {
+          await cdp.sendPage("Input.insertText", { text: marker });
+        }
+      };
+
+      await setQueryViaInput(true);
+      let lastRescanAt = Date.now();
+      let enterPressedForSelection = false;
+
+      await waitFor(
+        `restty WASM Find UI match "1/1" for marker ${JSON.stringify(marker)}`,
+        STEP_TIMEOUT_MS,
+        async () => {
+          const state = await cdp.evaluate(findVisibleSearchExpr);
+          if (!state || !state.open) return null;
+          // Exact 1/1 match confirmed by restty's WASM search status formatter.
+          if (state.statusComplete === "1" && state.statusText === "1/1") {
+            return state;
+          }
+          // restty's defaultStatusFormatter shows "${total}" ("1") until a match is selected via Enter.
+          if (state.statusComplete === "1" && state.statusText === "1" && !enterPressedForSelection) {
+            enterPressedForSelection = true;
+            await cdp.evaluate(`(() => {
+              const surfaces = Array.from(document.querySelectorAll('[data-testid="terminal-surface"]'));
+              const vis = surfaces.find((el) => {
+                let cur = el;
+                while (cur && cur !== document.body) {
+                  const cs = window.getComputedStyle(cur);
+                  if (cs.opacity === "0" || cs.pointerEvents === "none" || cs.display === "none") return false;
+                  cur = cur.parentElement;
+                }
+                return true;
+              });
+              const input = vis?.querySelector("input.restty-pane-search-input");
+              if (input) input.focus();
+            })()`);
+            await dispatchSearchKey("Enter", "Enter", 13);
+            return null;
+          }
+          // If PTY output is still draining and search completed with "0", periodically rescan.
+          if (state.statusComplete === "1" && state.statusText === "0" && Date.now() - lastRescanAt >= 250) {
+            lastRescanAt = Date.now();
+            enterPressedForSelection = false;
+            await setQueryViaInput(true);
+          }
+          return null;
+        },
+        async () => {
+          const searchState = await cdp.evaluate(findVisibleSearchExpr).catch(() => null);
+          return `searchState=${JSON.stringify(searchState)}\n${await getDiagnostics()}`;
+        },
+      );
+    }
+  } finally {
+    await closeFindBar();
   }
-  const extra = describeOnTimeout ? await describeOnTimeout().catch(() => "") : "";
-  throw new Error(
-    `Timed out after ${timeoutMs}ms waiting for ${label}${lastError ? ` (lastError=${lastError.message})` : ""}${extra ? `\nDiagnostics: ${extra}` : ""}`,
-  );
 }
 
 async function main() {
@@ -1051,11 +1510,25 @@ async function main() {
   let chromeProc = null;
   let cdp = null;
 
-  const nodeRpcLog = [];
+  // R7-M3: Per-run random 256-bit capability token injected privately via CDP (never in HTML/URLs).
+  const bridgeToken = randomBytes(32).toString("hex");
+  const expectedTokenBuf = Buffer.from(bridgeToken, "utf8");
+
+  function isAuthorizedRequest(req) {
+    const providedHeader = req.headers["x-bridge-token"];
+    if (typeof providedHeader !== "string") return false;
+    const providedBuf = Buffer.from(providedHeader, "utf8");
+    if (providedBuf.length !== expectedTokenBuf.length) return false;
+    return timingSafeEqual(providedBuf, expectedTokenBuf);
+  }
+
   const createdSessionIds = [];
   const closedSessionIds = [];
   const writeSessionIds = [];
+  const ackInitialCalls = [];
   const loadedFonts = [];
+  const offsetGapEvents = [];
+  const continueSubEvents = [];
   const faultState = {
     rejectNextOutputSub: false,
     excludeSessionId: null,
@@ -1073,7 +1546,7 @@ async function main() {
     });
     await withTimeout(workerReadyPromise, WORKER_TIMEOUT_MS, "plugin-process ready");
 
-    // 4. Start lightweight local HTTP + SSE bridge wired directly to the real plugin-process.js worker.
+    // 4. Start authenticated local HTTP + SSE bridge wired to the real plugin-process.js worker.
     const bootstrapJs = buildBrowserBootstrapScript(tmpWorkspaceDir);
     const indexHtml = `<!DOCTYPE html>
 <html lang="en">
@@ -1129,30 +1602,66 @@ async function main() {
           return;
         }
 
+        // All mutating / daemon-bridging endpoints require the per-run X-Bridge-Token (timingSafeEqual).
+        if (
+          req.method === "POST" &&
+          (reqUrl.pathname === "/rpc" ||
+            reqUrl.pathname === "/subscribe" ||
+            reqUrl.pathname.startsWith("/fault/"))
+        ) {
+          if (!isAuthorizedRequest(req)) {
+            res.writeHead(403, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: false, error: "Forbidden: missing or invalid X-Bridge-Token" }));
+            return;
+          }
+        }
+
         if (req.method === "POST" && reqUrl.pathname === "/rpc") {
-          const bodyText = await readRequestBody(req);
+          let bodyText;
+          try {
+            bodyText = await readRequestBody(req, MAX_HTTP_BODY_BYTES);
+          } catch (err) {
+            if (err?.code === "PAYLOAD_TOO_LARGE") {
+              res.writeHead(413, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ ok: false, error: err.message }));
+              return;
+            }
+            throw err;
+          }
           const { method, input } = JSON.parse(bodyText);
+          if (typeof method !== "string" || !ALLOWED_RPC_METHODS.has(method)) {
+            res.writeHead(403, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: false, error: `Disallowed RPC method: ${String(method)}` }));
+            return;
+          }
           try {
             const output = await invokeWorkerRpc(method, input);
-            nodeRpcLog.push({ method, ok: true });
             if (method === "ghostty.session.create" && output?.sessionId) {
               createdSessionIds.push(output.sessionId);
             } else if (method === "ghostty.session.close" && input?.sessionId) {
               closedSessionIds.push(input.sessionId);
             } else if (method === "ghostty.session.write" && input?.sessionId) {
               writeSessionIds.push({ sessionId: input.sessionId, data: input.data });
+            } else if (method === "ghostty.session.ack-initial" && input?.sessionId) {
+              ackInitialCalls.push({
+                sessionId: input.sessionId,
+                streamGeneration: input.streamGeneration,
+                appliedOffset: input.appliedOffset,
+                ok: Boolean(output?.ok),
+              });
             } else if (method === "ghostty.fonts.read" && output instanceof Uint8Array) {
               loadedFonts.push({ id: input?.id, bytes: output.byteLength });
             }
             res.writeHead(200, { "Content-Type": "application/json" });
             if (output instanceof Uint8Array) {
-              res.end(JSON.stringify({ ok: true, binaryBase64: Buffer.from(output).toString("base64") }));
+              res.end(
+                JSON.stringify({ ok: true, binaryBase64: Buffer.from(output).toString("base64") }),
+              );
             } else {
               res.end(JSON.stringify({ ok: true, output }));
             }
           } catch (err) {
             const message = err instanceof Error ? err.message : String(err);
-            nodeRpcLog.push({ method, ok: false, error: message });
             res.writeHead(200, { "Content-Type": "application/json" });
             res.end(JSON.stringify({ ok: false, error: message }));
           }
@@ -1160,8 +1669,23 @@ async function main() {
         }
 
         if (req.method === "POST" && reqUrl.pathname === "/subscribe") {
-          const bodyText = await readRequestBody(req);
+          let bodyText;
+          try {
+            bodyText = await readRequestBody(req, MAX_HTTP_BODY_BYTES);
+          } catch (err) {
+            if (err?.code === "PAYLOAD_TOO_LARGE") {
+              res.writeHead(413, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ ok: false, error: err.message }));
+              return;
+            }
+            throw err;
+          }
           const { method, input } = JSON.parse(bodyText);
+          if (typeof method !== "string" || !ALLOWED_SUB_METHODS.has(method)) {
+            res.writeHead(403, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: false, error: `Disallowed subscription method: ${String(method)}` }));
+            return;
+          }
 
           req.socket?.setNoDelay?.(true);
           res.writeHead(200, {
@@ -1241,6 +1765,14 @@ async function main() {
               return;
             }
 
+            if (method === "ghostty.session.output" && input?.mode === "continue") {
+              continueSubEvents.push({
+                sessionId: input.sessionId,
+                fromOffset: input.fromOffset,
+                subscriptionId: workerSub.subscriptionId,
+              });
+            }
+
             liveSent = true;
             res.write(`event: live\ndata: ${JSON.stringify({ subscriptionId: workerSub.subscriptionId })}\n\n`);
             for (const pendingEvt of bufferedEvents) {
@@ -1249,6 +1781,14 @@ async function main() {
             bufferedEvents.length = 0;
           } catch (err) {
             const message = err instanceof Error ? err.message : String(err);
+            if (method === "ghostty.session.output" && message.includes("ERR_OFFSET_GAP:")) {
+              offsetGapEvents.push({
+                sessionId: input?.sessionId,
+                fromOffset: input?.fromOffset,
+                mode: input?.mode,
+                error: message,
+              });
+            }
             if (!res.destroyed && !res.writableEnded) {
               res.write(`event: closed\ndata: ${JSON.stringify({ error: message })}\n\n`);
               res.end();
@@ -1277,7 +1817,53 @@ async function main() {
     const addr = httpServer.address();
     const baseUrl = `http://127.0.0.1:${addr.port}`;
 
-    // 5. Launch pre-installed Headless Chrome with WebGL2 SwiftShader + strict localhost-only DNS (zero CDN!).
+    // === Security Self-Test (R7-M3): verify unauthenticated / wrong-token / disallowed-method / >512 KiB gates ===
+    const unauthRes = await fetch(`${baseUrl}/rpc`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ method: "ghostty.session.list", input: {} }),
+    });
+    if (unauthRes.status !== 403) {
+      throw new Error(`Expected unauthenticated POST /rpc to return 403, got ${unauthRes.status}`);
+    }
+    const wrongTokRes = await fetch(`${baseUrl}/rpc`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Bridge-Token": "0".repeat(bridgeToken.length),
+      },
+      body: JSON.stringify({ method: "ghostty.session.list", input: {} }),
+    });
+    if (wrongTokRes.status !== 403) {
+      throw new Error(`Expected wrong-token POST /rpc to return 403, got ${wrongTokRes.status}`);
+    }
+    const disallowedRes = await fetch(`${baseUrl}/rpc`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Bridge-Token": bridgeToken,
+      },
+      body: JSON.stringify({ method: "paseo.settings.write", input: {} }),
+    });
+    if (disallowedRes.status !== 403) {
+      throw new Error(`Expected disallowed RPC method to return 403, got ${disallowedRes.status}`);
+    }
+    const oversizedRes = await fetch(`${baseUrl}/rpc`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Bridge-Token": bridgeToken,
+      },
+      body: JSON.stringify({
+        method: "ghostty.session.write",
+        input: { sessionId: "x", data: "A".repeat(MAX_HTTP_BODY_BYTES + 1024) },
+      }),
+    });
+    if (oversizedRes.status !== 413) {
+      throw new Error(`Expected oversized >512 KiB POST /rpc to return 413, got ${oversizedRes.status}`);
+    }
+
+    // 5. Launch Headless Chrome strictly over private anonymous --remote-debugging-pipe (fds 3 & 4, ZERO TCP port!).
     const chromeArgs = [
       "--headless=new",
       "--no-sandbox",
@@ -1299,91 +1885,56 @@ async function main() {
       "--disable-renderer-backgrounding",
       "--window-size=1280,720",
       "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost",
-      "--remote-allow-origins=*",
-      "--remote-debugging-address=127.0.0.1",
-      "--remote-debugging-port=0",
+      "--remote-debugging-pipe",
       `--user-data-dir=${chromeProfileDir}`,
       "about:blank",
     ];
-    console.log(`Launching headless browser: ${chromePath}`);
+    console.log(`Launching headless browser via private --remote-debugging-pipe: ${chromePath}`);
     chromeProc = spawn(chromePath, chromeArgs, {
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"],
     });
 
-    let chromeStdout = "";
     let chromeStderr = "";
-    let chromeExited = null;
-    chromeProc.stdout?.on("data", (chunk) => {
-      chromeStdout = (chromeStdout + chunk.toString("utf8")).slice(-2048);
-    });
     chromeProc.stderr?.on("data", (chunk) => {
       chromeStderr = (chromeStderr + chunk.toString("utf8")).slice(-4096);
     });
-    chromeProc.once("exit", (code, signal) => {
-      chromeExited = { code, signal };
-    });
 
-    const devToolsPortFile = path.join(chromeProfileDir, "DevToolsActivePort");
-    const devtoolsPort = await waitFor(
-      "Chrome DevTools listening port",
-      15_000,
-      async () => {
-        if (chromeExited) {
-          throw new Error(
-            `Chrome exited before DevTools ready (code=${chromeExited.code}, signal=${chromeExited.signal}, stderr=${chromeStderr.trim()})`,
-          );
-        }
-        const stderrMatch = /DevTools listening on ws:\/\/[^/\s]+:(\d+)\//.exec(chromeStderr);
-        if (stderrMatch) return Number(stderrMatch[1]);
-        if (fs.existsSync(devToolsPortFile)) {
-          const lines = fs.readFileSync(devToolsPortFile, "utf8").trim().split(/\r?\n/);
-          const parsed = Number(lines[0]);
-          if (Number.isInteger(parsed) && parsed > 0) return parsed;
-        }
-        return null;
-      },
-      async () =>
-        JSON.stringify({
-          chromePath,
-          chromeExited,
-          portFileExists: fs.existsSync(devToolsPortFile),
-          chromeStderr: chromeStderr.slice(-1500),
-          chromeStdout: chromeStdout.slice(-500),
-        }),
-    );
-
-    const targetsRes = await fetch(`http://127.0.0.1:${devtoolsPort}/json/list`);
-    const targets = await targetsRes.json();
-    let pageTarget = targets.find((t) => t.type === "page" && t.webSocketDebuggerUrl);
-    if (!pageTarget) {
-      const createdTargetRes = await fetch(`http://127.0.0.1:${devtoolsPort}/json/new?about:blank`, {
-        method: "PUT",
-      });
-      pageTarget = await createdTargetRes.json();
+    cdp = createCdpPipeClient(chromeProc.stdio[3], chromeProc.stdio[4]);
+    try {
+      await cdp.attachToPageTarget();
+    } catch (err) {
+      throw new Error(
+        `Failed to attach to Chromium over --remote-debugging-pipe: ${err instanceof Error ? err.message : String(err)} (chromeStderr=${chromeStderr.trim()})`,
+      );
     }
-    if (!pageTarget?.webSocketDebuggerUrl) {
-      throw new Error(`Could not obtain Chrome CDP page target (targets=${JSON.stringify(targets)})`);
-    }
-
-    cdp = await createCdpConnection(pageTarget.webSocketDebuggerUrl);
-    await cdp.send("Runtime.enable");
-    await cdp.send("Page.enable");
-    await cdp.send("Emulation.setDeviceMetricsOverride", {
+    await cdp.sendPage("Runtime.enable");
+    await cdp.sendPage("Page.enable");
+    await cdp.sendPage("Emulation.setDeviceMetricsOverride", {
       width: 1280,
       height: 720,
       deviceScaleFactor: 1,
       mobile: false,
     });
 
+    // Inject the 256-bit capability token PRIVATELY into Chromium before navigation (never in HTML/URLs!).
+    await cdp.sendPage("Page.addScriptToEvaluateOnNewDocument", {
+      source: `Object.defineProperty(window, "__PASEO_E2E_TOKEN__", { value: ${JSON.stringify(bridgeToken)}, writable: false, configurable: false, enumerable: false });`,
+    });
+
+    pass(
+      "Browser E2E security gates verified (private --remote-debugging-pipe fds 3/4, 256-bit capability token via Page.addScriptToEvaluateOnNewDocument, unauth/wrong-token/disallowed-method -> 403, >512 KiB -> 413)",
+    );
+
     const getDiagnostics = async () => {
       const pageState = await cdp
         .evaluate(`(() => ({
-          mounted: window.__E2E__?.mounted,
-          mountError: window.__E2E__?.mountError,
-          tabState: window.__E2E__?.tabState,
-          toasts: window.__E2E__?.toasts,
-          activeSubStates: window.__E2E__?.activeSubStates,
-          replayEndAlive: window.__E2E__?.replayEndAliveBySession,
+          mounted: window.__paseoE2E?.mounted,
+          mountError: window.__paseoE2E?.mountError,
+          tabState: window.__paseoE2E?.tabState,
+          toasts: window.__paseoE2E?.toasts,
+          activeSubStates: window.__paseoE2E?.activeSubStates,
+          activeOutputSub: window.__paseoE2E?.getActiveOutputSubInfo?.(),
+          sameCanvas: window.__paseoE2E?.isSameCanvasAsOriginal?.(),
           bodyText: (document.body?.innerText || "").slice(0, 600),
           canvases: Array.from(document.querySelectorAll("canvas")).map((c) => ({
             w: c.width,
@@ -1396,23 +1947,27 @@ async function main() {
         pageState,
         createdSessionIds,
         closedSessionIds,
+        ackInitialCalls,
+        offsetGapEvents,
+        continueSubEvents,
         loadedFontsCount: loadedFonts.length,
         faultState,
         pageExceptions: cdp.pageExceptions,
         consoleTail: cdp.consoleLogs.slice(-15),
         workerStderr: workerStderr.slice(-500),
+        chromeStderr: chromeStderr.slice(-500),
       });
     };
 
-    await cdp.send("Page.navigate", { url: `${baseUrl}/` });
+    await cdp.sendPage("Page.navigate", { url: `${baseUrl}/` });
 
-    // === Step A: Compiled clientBundle + REAL restty@0.3.0 (WebGL2 SwiftShader) + real Linux host font + real PTY ===
+    // === Step A: Compiled clientBundle + REAL restty@0.3.0 (WebGL2 SwiftShader) + real host fonts + ack-initial + WASM Find + pixel check ===
     const stepAReady = await waitFor(
-      "Step A: mounted GhosttyTerminalPanel with WebGL2/WebGPU canvas, loaded host font, and live PTY session",
+      "Step A: mounted GhosttyTerminalPanel with WebGL2/WebGPU canvas, loaded host font, live PTY, and ack-initial",
       STEP_TIMEOUT_MS,
       async () => {
         const snap = await cdp.evaluate(`(() => {
-          const e2e = window.__E2E__;
+          const e2e = window.__paseoE2E;
           if (!e2e) return null;
           if (e2e.mountError) throw new Error("Browser mountError: " + e2e.mountError);
           const bodyText = document.body?.innerText || "";
@@ -1423,13 +1978,13 @@ async function main() {
           const sessionId = e2e.tabState?.sessionId || null;
           const backendMatch = /(WebGPU|WebGL2)/.exec(bodyText);
           const unavailable = bodyText.includes("GPU renderer unavailable");
-          const connected = Boolean(sessionId && e2e.replayEndAliveBySession?.[sessionId]);
+          const outSub = e2e.getActiveOutputSubInfo();
           return {
             mounted: e2e.mounted,
             sessionId,
             backend: backendMatch ? backendMatch[1] : null,
             unavailable,
-            connected,
+            outputLive: outSub?.status === "live",
             canvasWidth: visibleCanvas?.width || 0,
             canvasHeight: visibleCanvas?.height || 0,
           };
@@ -1437,15 +1992,19 @@ async function main() {
         if (snap?.unavailable) {
           throw new Error("Real restty@0.3.0 reported GPU renderer unavailable in headless Chrome");
         }
+        const ackOk =
+          snap?.sessionId &&
+          ackInitialCalls.some((a) => a.sessionId === snap.sessionId && a.ok === true);
         if (
           snap &&
           snap.mounted &&
           snap.sessionId &&
           snap.backend &&
-          snap.connected &&
+          snap.outputLive &&
           snap.canvasWidth > 0 &&
           snap.canvasHeight > 0 &&
-          loadedFonts.length >= 1
+          loadedFonts.length >= 1 &&
+          ackOk
         ) {
           return snap;
         }
@@ -1457,31 +2016,47 @@ async function main() {
     const initialSessionId = stepAReady.sessionId;
     const totalFontBytes = loadedFonts.reduce((acc, f) => acc + f.bytes, 0);
 
-    // Type a real shell command via Chrome CDP keyboard events into restty's focused IME input!
-    await typeTerminalCommandViaCdp(cdp, "printf %s-%s browser e2e-ok\n");
+    // Record exact original <canvas> DOM node identity & active output subscription ID!
+    const origCanvasInfo = await cdp.evaluate("window.__paseoE2E.captureOriginalCanvas()");
+    const origSubInfo = await cdp.evaluate("window.__paseoE2E.getActiveOutputSubInfo()");
+    if (!origCanvasInfo || !origSubInfo?.workerSubId) {
+      throw new Error(
+        `Failed to capture original canvas/sub identity (canvas=${JSON.stringify(origCanvasInfo)}, sub=${JSON.stringify(origSubInfo)})`,
+      );
+    }
 
-    await waitFor(
-      'Step A: real PTY output containing "browser-e2e-ok"',
-      STEP_TIMEOUT_MS,
-      async () => {
-        const out = await cdp.evaluate(
-          `window.__E2E__?.decodedOutputBySession?.[${JSON.stringify(initialSessionId)}] || ""`,
-        );
-        return typeof out === "string" && out.includes("browser-e2e-ok") ? out : null;
+    // Type a real shell command via Chrome CDP keyboard events and verify via REAL restty@0.3.0 WASM Find UI (1/1)!
+    await typeTerminalCommandViaCdp(cdp, "printf %s-%s browser e2e-ok\n");
+    await assertMarkersInResttyWasmFind(cdp, ["browser-e2e-ok"], getDiagnostics);
+
+    // Verify composited WebGL2 <canvas> screenshot contains non-blank rendered pixels (multiple RGB colors).
+    const shot = await cdp.sendPage("Page.captureScreenshot", {
+      format: "png",
+      clip: {
+        x: Math.max(0, Math.floor(origCanvasInfo.rect.x)),
+        y: Math.max(0, Math.floor(origCanvasInfo.rect.y)),
+        width: Math.min(Math.floor(origCanvasInfo.rect.width), 640),
+        height: Math.min(Math.floor(origCanvasInfo.rect.height), 360),
+        scale: 1,
       },
-      getDiagnostics,
-    );
+    });
+    const pixelStats = countDistinctPngRgbColors(Buffer.from(shot.data, "base64"));
+    if (pixelStats.distinctColors < 4) {
+      throw new Error(
+        `Rendered terminal canvas appears blank/solid (${pixelStats.distinctColors} distinct RGB color(s) across ${pixelStats.width}x${pixelStats.height})`,
+      );
+    }
 
     const stepAWrites = writeSessionIds.filter((w) => w.sessionId === initialSessionId);
     if (stepAWrites.length === 0) {
-      throw new Error(`Expected ghostty.session.write RPC calls for ${initialSessionId} via Chrome keyboard input`);
+      throw new Error(`Expected ghostty.session.write RPC calls for ${initialSessionId}`);
     }
 
     pass(
-      `Browser E2E Step A passed (Chrome headless WebGL2/WASM restty@0.3.0 backend=${stepAReady.backend}, canvas=${stepAReady.canvasWidth}x${stepAReady.canvasHeight}, ${loadedFonts.length} daemon local font(s) / ${totalFontBytes} bytes, real PTY marker "browser-e2e-ok" via CDP keyboard input, zero external CDN requests)`,
+      `Browser E2E Step A passed (backend=${stepAReady.backend}, canvas=${stepAReady.canvasWidth}x${stepAReady.canvasHeight}, ${pixelStats.distinctColors}+ distinct composited RGB colors, ${loadedFonts.length} daemon font(s) / ${totalFontBytes} B, ack-initial ok, real restty WASM Find verified "browser-e2e-ok" 1/1, zero CDN)`,
     );
 
-    // === Step B: Atomic handover rollback on staging output subscription failure ===
+    // === Step B: Atomic handover rollback on staging output subscription failure + canvas/subscription identity survival ===
     faultState.excludeSessionId = initialSessionId;
     faultState.rejectNextOutputSub = true;
     const writesBeforeRestart = writeSessionIds.length;
@@ -1498,11 +2073,11 @@ async function main() {
       return true;
     })()`);
     if (!clickedRestart) {
-      throw new Error(`Could not click Restart button in rendered panel\nDiagnostics: ${await getDiagnostics()}`);
+      throw new Error(`Could not click Restart button\nDiagnostics: ${await getDiagnostics()}`);
     }
 
     const rollbackState = await waitFor(
-      "Step B: provisional session rejected, closed, and original active session kept mounted & connected",
+      "Step B: provisional session rejected, closed, and original canvas + subscription kept intact",
       STEP_TIMEOUT_MS,
       async () => {
         if (faultState.triggeredCount < 1) return null;
@@ -1511,7 +2086,7 @@ async function main() {
         if (!closedSessionIds.includes(provisionalId)) return null;
 
         const snap = await cdp.evaluate(`(() => {
-          const e2e = window.__E2E__;
+          const e2e = window.__paseoE2E;
           const toasts = e2e?.toasts || [];
           const hasSwitchFailedToast = toasts.some((t) =>
             String(t.message || "").includes("Could not start new session"),
@@ -1519,15 +2094,15 @@ async function main() {
           const surfaces = Array.from(document.querySelectorAll('[data-testid="terminal-surface"]'));
           const bodyText = document.body?.innerText || "";
           const activeSessionId = e2e?.tabState?.sessionId || null;
-          const outputLive =
-            Boolean(activeSessionId) &&
-            e2e?.activeSubStates?.["ghostty.session.output:" + activeSessionId] === "live";
+          const outSub = e2e?.getActiveOutputSubInfo?.() || null;
           return {
             sessionId: activeSessionId,
             hasSwitchFailedToast,
             surfaceCount: surfaces.length,
-            stillConnected:
-              outputLive &&
+            sameCanvas: e2e?.isSameCanvasAsOriginal?.() || false,
+            outSub,
+            healthy:
+              outSub?.status === "live" &&
               /(WebGPU|WebGL2)/.test(bodyText) &&
               !bodyText.includes("Session ended") &&
               !bodyText.includes("Process exited") &&
@@ -1540,7 +2115,8 @@ async function main() {
           snap.sessionId === initialSessionId &&
           snap.hasSwitchFailedToast &&
           snap.surfaceCount === 1 &&
-          snap.stillConnected
+          snap.sameCanvas &&
+          snap.healthy
         ) {
           return { provisionalId, ...snap };
         }
@@ -1551,24 +2127,20 @@ async function main() {
 
     if (closedSessionIds.includes(initialSessionId)) {
       throw new Error(
-        `Original session ${initialSessionId} was closed during failed handover rollback! closedSessionIds=${JSON.stringify(closedSessionIds)}`,
+        `Original session ${initialSessionId} was closed during failed handover rollback!`,
+      );
+    }
+    if (
+      rollbackState.outSub?.workerSubId !== origSubInfo.workerSubId ||
+      rollbackState.outSub?.entryId !== origSubInfo.entryId
+    ) {
+      throw new Error(
+        `Original active output subscription changed across failed handover rollback (before=${JSON.stringify(origSubInfo)}, after=${JSON.stringify(rollbackState.outSub)})`,
       );
     }
 
-    // Type a second real shell command and confirm it executes on the ORIGINAL intact PTY!
     await typeTerminalCommandViaCdp(cdp, "printf %s-%s still alive\n");
-
-    await waitFor(
-      'Step B: original PTY output containing "still-alive" after handover rollback',
-      STEP_TIMEOUT_MS,
-      async () => {
-        const out = await cdp.evaluate(
-          `window.__E2E__?.decodedOutputBySession?.[${JSON.stringify(initialSessionId)}] || ""`,
-        );
-        return typeof out === "string" && out.includes("still-alive") ? out : null;
-      },
-      getDiagnostics,
-    );
+    await assertMarkersInResttyWasmFind(cdp, ["still-alive"], getDiagnostics);
 
     const postRollbackWrites = writeSessionIds.slice(writesBeforeRestart);
     if (
@@ -1576,21 +2148,113 @@ async function main() {
       postRollbackWrites.some((w) => w.sessionId !== initialSessionId)
     ) {
       throw new Error(
-        `Expected all post-rollback input writes to route to original session ${initialSessionId}, got ${JSON.stringify(postRollbackWrites)}`,
+        `Expected post-rollback writes to target original session ${initialSessionId}, got ${JSON.stringify(postRollbackWrites)}`,
       );
     }
+
+    pass(
+      `Browser E2E Step B passed (handover rollback closed provisional ${rollbackState.provisionalId}, preserved exact original <canvas> DOM identity & output sub ${origSubInfo.workerSubId}, real restty WASM Find verified "still-alive" 1/1)`,
+    );
+
+    // === Step C (R7-L1 + R7-H1): Wrapped-ring (>1 MiB) transparent Paseo original-input reconnect continuity ===
+    // Emit ~1.21 MiB across 6 paced batches (~206 KiB each) so the 1 MiB server replay ring wraps cleanly
+    // without bursting >512 subscriber queue chunks before the browser drains.
+    await typeTerminalCommandViaCdp(
+      cdp,
+      "for k in 1 2 3 4 5 6; do seq -f wrap-%04.0f-0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghij 1 3200; sleep 0.15; done\n",
+    );
+
+    const wrappedInfo = await waitFor(
+      "Step C: server 1 MiB replay ring to wrap (replayStartOffset > 0)",
+      STEP_TIMEOUT_MS,
+      async () => {
+        const info = await invokeWorkerRpc("ghostty.session.get", { sessionId: initialSessionId });
+        return info?.exists && typeof info.replayStartOffset === "number" && info.replayStartOffset > 0
+          ? info
+          : null;
+      },
+      getDiagnostics,
+    );
+
+    await typeTerminalCommandViaCdp(cdp, "printf %s-%s pre-wrap marker\n");
+    await assertMarkersInResttyWasmFind(cdp, ["pre-wrap-marker"], getDiagnostics);
+
+    const preReconnectSub = await cdp.evaluate("window.__paseoE2E.getActiveOutputSubInfo()");
+    if (
+      !preReconnectSub ||
+      typeof preReconnectSub.fromOffset !== "number" ||
+      preReconnectSub.fromOffset >= wrappedInfo.replayStartOffset
+    ) {
+      throw new Error(
+        `Expected active subscription original fromOffset to be stale (< replayStartOffset=${wrappedInfo.replayStartOffset}) before simulating Paseo reconnect, got ${JSON.stringify(preReconnectSub)}`,
+      );
+    }
+
+    const gapCountBefore = offsetGapEvents.length;
+    const continueCountBefore = continueSubEvents.length;
+
+    const reconnTrigger = await cdp.evaluate("window.__paseoE2E.simulatePaseoReconnect()");
+    if (!reconnTrigger?.ok) {
+      throw new Error(`simulatePaseoReconnect failed: ${JSON.stringify(reconnTrigger)}`);
+    }
+
+    const resumedState = await waitFor(
+      "Step C: wrapped-ring ERR_OFFSET_GAP rejected stale fromOffset:0 and panel resumed seamlessly with mode='continue'",
+      STEP_TIMEOUT_MS,
+      async () => {
+        const newGap = offsetGapEvents
+          .slice(gapCountBefore)
+          .find((g) => g.sessionId === initialSessionId);
+        const newContinue = continueSubEvents
+          .slice(continueCountBefore)
+          .find(
+            (c) =>
+              c.sessionId === initialSessionId &&
+              typeof c.fromOffset === "number" &&
+              c.fromOffset >= wrappedInfo.replayStartOffset,
+          );
+        if (!newGap || !newContinue) return null;
+
+        const subSnap = await cdp.evaluate(`(() => {
+          const e2e = window.__paseoE2E;
+          const outSub = e2e?.getActiveOutputSubInfo?.() || null;
+          const bodyText = document.body?.innerText || "";
+          return {
+            sameCanvas: e2e?.isSameCanvasAsOriginal?.() || false,
+            outSub,
+            hasHistoryGapBanner: bodyText.includes("Some terminal output was dropped"),
+          };
+        })()`);
+        if (subSnap?.outSub?.status === "live" && subSnap.outSub.mode === "continue") {
+          return { newGap, newContinue, ...subSnap };
+        }
+        return null;
+      },
+      getDiagnostics,
+    );
+
+    if (!resumedState.sameCanvas) {
+      throw new Error("Expected exact same <canvas> DOM element to survive wrapped-ring reconnect without reset");
+    }
+    if (resumedState.hasHistoryGapBanner) {
+      throw new Error("Unexpected historyGap banner appeared during gap-free R7-H1 wrapped-ring resume");
+    }
+
+    await typeTerminalCommandViaCdp(cdp, "printf %s-%s after wrap-ok\n");
+    // Prove BOTH post-reconnect output AND pre-reconnect scrollback survived intact in restty's live WASM grid!
+    await assertMarkersInResttyWasmFind(cdp, ["after-wrap-ok", "pre-wrap-marker"], getDiagnostics);
 
     if (cdp.pageExceptions.length > 0) {
       throw new Error(`Uncaught browser page exception(s): ${JSON.stringify(cdp.pageExceptions)}`);
     }
 
     pass(
-      `Browser E2E Step B passed (handover rollback closed provisional ${rollbackState.provisionalId}, preserved original ${initialSessionId} mounted & connected, executed "still-alive" on original PTY, 0 uncaught page exceptions)`,
+      `Browser E2E Step C passed (wrapped ring replayStartOffset=${wrappedInfo.replayStartOffset}, stale fromOffset=0 triggered "${resumedState.newGap.error}", resumed seamlessly at mode="continue" fromOffset=${resumedState.newContinue.fromOffset} with same <canvas> & zero historyGap banner, real restty WASM Find verified BOTH "after-wrap-ok" 1/1 AND pre-reconnect "pre-wrap-marker" 1/1, 0 uncaught page exceptions)`,
     );
 
-    // === Step C: Clean Chrome close + graceful plugin-process.js shutdown (exit code 0) ===
+    // === Step D: Clean Chrome close + graceful plugin-process.js shutdown (exit code 0) ===
     try {
-      await cdp.send("Browser.close");
+      await cdp.sendBrowser("Browser.close");
     } catch {
       // ignore
     }
@@ -1606,12 +2270,12 @@ async function main() {
       );
     }
 
-    pass("Browser E2E Step C passed (Chrome closed, Paseo plugin-process.js shut down cleanly with exit code 0)");
+    pass("Browser E2E Step D passed (Chrome closed via pipe, Paseo plugin-process.js shut down cleanly with exit code 0)");
     console.log("\nAll real headless browser E2E checks passed.");
   } finally {
     if (cdp) {
       try {
-        await cdp.send("Browser.close");
+        await cdp.sendBrowser("Browser.close");
       } catch {
         // ignore
       }

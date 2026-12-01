@@ -227,6 +227,8 @@ const { harness } = vi.hoisted(() => {
               return { ok: true };
             case "ghostty.session.close":
               return { ok: true };
+            case "ghostty.session.ack-initial":
+              return { ok: true };
             case "ghostty.tmux.list":
               return { available: false, sessions: [] };
             default:
@@ -590,6 +592,24 @@ function requireActiveOutputSub(sessionId: string): ActiveSubscriptionEntry {
   expect(
     subs.length,
     `expected active output subscription for ${sessionId}`,
+  ).toBeGreaterThanOrEqual(1);
+  return subs[subs.length - 1];
+}
+
+function getActiveStatusSubs(sessionId: string): ActiveSubscriptionEntry[] {
+  return harness.activeSubscriptions.filter(
+    (s) =>
+      !s.unmounted &&
+      s.name === "ghostty.session.status" &&
+      s.input.sessionId === sessionId,
+  );
+}
+
+function requireActiveStatusSub(sessionId: string): ActiveSubscriptionEntry {
+  const subs = getActiveStatusSubs(sessionId);
+  expect(
+    subs.length,
+    `expected active status subscription for ${sessionId}`,
   ).toBeGreaterThanOrEqual(1);
   return subs[subs.length - 1];
 }
@@ -976,7 +996,8 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     expect(inst1.screen).toBe("old-shell$ ");
     expect(inst2.screen).toBe("new-shell$ ");
 
-    // Commit provisional handover with live + REPLAY_END | SESSION_ALIVE | PRIMARY_VIEWER
+    // Commit requires BOTH staging output (live + REPLAY_END | SESSION_ALIVE) AND staging status live (R7-M2)
+    const statusSub2 = requireActiveStatusSub("sess-2");
     await act(async () => {
       sub2.setState({ status: "live" });
       sub2.onEventRef.current(
@@ -992,9 +1013,21 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
         ),
       );
     });
+    await flushAsync(8);
+
+    // Output boundary alone must NOT commit before staging status subscription reaches "live"
+    expect(inst1.destroyed).toBe(false);
+    expect(
+      harness.rpcCalls.filter((c) => c.method === "ghostty.session.close"),
+    ).toEqual([]);
+
+    // Once staging status subscription ALSO reaches "live", atomic promotion commits seamlessly
+    await act(async () => {
+      statusSub2.setState({ status: "live" });
+    });
     await flushAsync(20);
 
-    // Off-screen staging slot AND its live subscription promoted in place with the SAME React keys
+    // Off-screen staging slot AND its live output+status subscriptions promoted in place with the SAME React keys
     // (zero 3rd Restty, zero resubscription gap), old slot destroyed, old PTY closed after commit
     expect(harness.resttyInstances.length).toBe(2);
     expect(inst1.destroyed).toBe(true);
@@ -1013,6 +1046,12 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     );
     expect(allSess2OutputSubs.length).toBe(1);
 
+    const allSess2StatusSubs = harness.allSubscriptions.filter(
+      (s) =>
+        s.name === "ghostty.session.status" && s.input.sessionId === "sess-2",
+    );
+    expect(allSess2StatusSubs.length).toBe(1);
+
     const promotedSub = requireActiveOutputSub("sess-2");
     expect(promotedSub.id).toBe(sub2.id);
     expect(sub2.unmounted).toBe(false);
@@ -1021,6 +1060,10 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       fromOffset: 0,
       mode: "initial",
     });
+
+    const promotedStatusSub = requireActiveStatusSub("sess-2");
+    expect(promotedStatusSub.id).toBe(statusSub2.id);
+    expect(statusSub2.unmounted).toBe(false);
 
     // Subsequent live output on the SAME continuous subscription renders into promoted inst2
     await act(async () => {
@@ -1966,5 +2009,381 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       fromOffset: 14,
       mode: "continue",
     });
+  });
+
+  it("R7-H1: resumes wrapped-ring stale reconnects in continue mode from appliedOffset without resetting emulator or showing historyGap", async () => {
+    const panel = createPanelHarness();
+    await panel.mount();
+
+    const inst1 = harness.resttyInstances[0];
+    const sub1 = requireActiveOutputSub("sess-1");
+
+    // Complete initial startup and advance live appliedOffset to 2000 (past wrapped ringStartOffset=500)
+    const body1992 = "X".repeat(1992);
+    await act(async () => {
+      sub1.setState({ status: "live" });
+      sub1.onEventRef.current(
+        makeFrame(
+          0,
+          "prompt$ ",
+          STREAM_FLAG_REPLAY |
+            STREAM_FLAG_INITIAL |
+            STREAM_FLAG_REPLAY_END |
+            STREAM_FLAG_SESSION_ALIVE |
+            STREAM_FLAG_PRIMARY_VIEWER,
+          1,
+        ),
+      );
+      sub1.onEventRef.current(
+        makeFrame(8, body1992, STREAM_FLAG_PRIMARY_VIEWER, 1),
+      );
+    });
+    await flushAsync(4);
+
+    const screenBeforeReconnect = inst1.screen;
+    expect(screenBeforeReconnect.length).toBe(2000);
+    expect(inst1.clearedCount).toBe(0);
+
+    // Paseo reconnect re-sends stale initial input (fromOffset: 0) after ring wrapped to 500 -> ERR_OFFSET_GAP:500
+    await act(async () => {
+      sub1.setState({
+        status: "error",
+        error: new Error("ERR_OFFSET_GAP:500"),
+      });
+    });
+    await flushAsync();
+
+    // Must NOT reset/clear emulator or surface historyGap; must resume seamlessly at appliedOffset=2000 in "continue" mode
+    const subResumed = requireActiveOutputSub("sess-1");
+    expect(subResumed.id).not.toBe(sub1.id);
+    expect(subResumed.input).toEqual({
+      sessionId: "sess-1",
+      fromOffset: 2000,
+      mode: "continue",
+    });
+    expect(inst1.clearedCount).toBe(0);
+    expect(inst1.screen).toBe(screenBeforeReconnect);
+    expect(panel.container.textContent ?? "").not.toContain(
+      "Some terminal output was dropped",
+    );
+
+    // Post-reconnect live output appends cleanly right after offset 2000
+    await act(async () => {
+      subResumed.setState({ status: "live" });
+      subResumed.onEventRef.current(
+        makeFrame(2000, "-post-reconnect\n", STREAM_FLAG_PRIMARY_VIEWER, 2),
+      );
+    });
+    await flushAsync(4);
+
+    expect(inst1.clearedCount).toBe(0);
+    expect(inst1.screen).toBe(`${screenBeforeReconnect}-post-reconnect\n`);
+  });
+
+  it("R7-M1: sends ghostty.session.ack-initial ONLY after primary processes startup boundary and DA1 replies, never on secondary or aborted staging slots", async () => {
+    const primary = createPanelHarness();
+    await primary.mount();
+
+    const subPrimary = requireActiveOutputSub("sess-1");
+    harness.rpcCalls.length = 0;
+
+    // Buffered startup DA1 query BEFORE REPLAY_END -> answers DA1 immediately, does NOT ack initial yet
+    await act(async () => {
+      subPrimary.setState({ status: "live" });
+      subPrimary.onEventRef.current(
+        makeFrame(
+          0,
+          "boot\x1b[c",
+          STREAM_FLAG_REPLAY |
+            STREAM_FLAG_INITIAL |
+            STREAM_FLAG_PRIMARY_VIEWER,
+          3,
+        ),
+      );
+    });
+    await flushAsync(4);
+
+    expect(
+      harness.rpcCalls.filter((c) => c.method === "ghostty.session.write"),
+    ).toEqual([
+      {
+        method: "ghostty.session.write",
+        input: { sessionId: "sess-1", data: "\x1b[?62;1;2;6c" },
+      },
+    ]);
+    expect(
+      harness.rpcCalls.filter(
+        (c) => c.method === "ghostty.session.ack-initial",
+      ),
+    ).toEqual([]);
+
+    // Final startup frame carrying another DA1 query + REPLAY_END -> DA1 writeInput MUST precede ack-initial
+    harness.rpcCalls.length = 0;
+    await act(async () => {
+      subPrimary.onEventRef.current(
+        makeFrame(
+          7,
+          "end\x1b[c",
+          STREAM_FLAG_REPLAY |
+            STREAM_FLAG_INITIAL |
+            STREAM_FLAG_REPLAY_END |
+            STREAM_FLAG_SESSION_ALIVE |
+            STREAM_FLAG_PRIMARY_VIEWER,
+          3,
+        ),
+      );
+    });
+    await flushAsync(4);
+
+    const writeIdx = harness.rpcCalls.findIndex(
+      (c) =>
+        c.method === "ghostty.session.write" &&
+        c.input.sessionId === "sess-1" &&
+        c.input.data === "\x1b[?62;1;2;6c",
+    );
+    const ackIdx = harness.rpcCalls.findIndex(
+      (c) => c.method === "ghostty.session.ack-initial",
+    );
+    expect(writeIdx).toBeGreaterThanOrEqual(0);
+    expect(ackIdx).toBeGreaterThan(writeIdx);
+    expect(
+      harness.rpcCalls.filter(
+        (c) => c.method === "ghostty.session.ack-initial",
+      ),
+    ).toEqual([
+      {
+        method: "ghostty.session.ack-initial",
+        input: {
+          sessionId: "sess-1",
+          streamGeneration: 3,
+          appliedOffset: 13,
+        },
+      },
+    ]);
+
+    // Secondary viewer receiving REPLAY_END | INITIAL without PRIMARY_VIEWER MUST NOT ack initial
+    const secondary = createPanelHarness("sess-1");
+    await secondary.mount();
+    const sharedSubs = getActiveOutputSubs("sess-1");
+    expect(sharedSubs.length).toBe(2);
+    const subSecondary = sharedSubs[1];
+
+    harness.rpcCalls.length = 0;
+    await act(async () => {
+      subSecondary.setState({ status: "live" });
+      subSecondary.onEventRef.current(
+        makeFrame(
+          0,
+          "boot",
+          STREAM_FLAG_REPLAY |
+            STREAM_FLAG_INITIAL |
+            STREAM_FLAG_REPLAY_END |
+            STREAM_FLAG_SESSION_ALIVE,
+          4,
+        ),
+      );
+    });
+    await flushAsync(4);
+
+    expect(
+      harness.rpcCalls.filter(
+        (c) => c.method === "ghostty.session.ack-initial",
+      ),
+    ).toEqual([]);
+
+    // Aborted pre-ready staging slot MUST NEVER send ack-initial even if boundary arrived before abort
+    let releaseStagingInit!: () => void;
+    const stagingGate = new Promise<void>((resolve) => {
+      releaseStagingInit = resolve;
+    });
+    harness.nextResttyInitGate = stagingGate;
+
+    await act(async () => {
+      findButton(primary.container, "Restart").click();
+    });
+    await flushAsync();
+
+    const subStaging = requireActiveOutputSub("sess-2");
+    harness.rpcCalls.length = 0;
+    await act(async () => {
+      subStaging.setState({ status: "live" });
+      subStaging.onEventRef.current(
+        makeFrame(
+          0,
+          "provisional\x1b[c",
+          STREAM_FLAG_REPLAY |
+            STREAM_FLAG_INITIAL |
+            STREAM_FLAG_REPLAY_END |
+            STREAM_FLAG_SESSION_ALIVE |
+            STREAM_FLAG_PRIMARY_VIEWER,
+          1,
+        ),
+      );
+      subStaging.setState({
+        status: "error",
+        error: new Error("ERR_STAGING_ABORTED"),
+      });
+    });
+    await flushAsync();
+
+    releaseStagingInit();
+    await flushAsync(4);
+
+    expect(
+      harness.rpcCalls.filter(
+        (c) => c.method === "ghostty.session.ack-initial",
+      ),
+    ).toEqual([]);
+  });
+
+  it("R7-M2: aborts staging handover on status error after output boundary, and isolates active status errors without disrupting live output", async () => {
+    const panel = createPanelHarness();
+    await panel.mount();
+
+    const inst1 = harness.resttyInstances[0];
+    const sub1 = requireActiveOutputSub("sess-1");
+    const statusSub1 = requireActiveStatusSub("sess-1");
+
+    await act(async () => {
+      sub1.setState({ status: "live" });
+      statusSub1.setState({ status: "live" });
+      sub1.onEventRef.current(
+        makeFrame(
+          0,
+          "active-r7m2$ ",
+          STREAM_FLAG_REPLAY |
+            STREAM_FLAG_INITIAL |
+            STREAM_FLAG_REPLAY_END |
+            STREAM_FLAG_SESSION_ALIVE |
+            STREAM_FLAG_PRIMARY_VIEWER,
+          1,
+        ),
+      );
+    });
+    await flushAsync(4);
+    expect(inst1.screen).toBe("active-r7m2$ ");
+
+    // Part A (Staging): staging renderer ready + staging output delivers REPLAY_END | SESSION_ALIVE,
+    // THEN staging status subscription rejects -> MUST abort handover and keep sess-1 live
+    await act(async () => {
+      findButton(panel.container, "Restart").click();
+    });
+    await flushAsync();
+
+    expect(harness.resttyInstances.length).toBe(2);
+    const inst2 = harness.resttyInstances[1];
+    expect(inst2.transport.isConnected()).toBe(true);
+
+    const sub2 = requireActiveOutputSub("sess-2");
+    const statusSub2 = requireActiveStatusSub("sess-2");
+
+    harness.rpcCalls.length = 0;
+    harness.toastError.mockClear();
+
+    await act(async () => {
+      sub2.setState({ status: "live" });
+      sub2.onEventRef.current(
+        makeFrame(
+          0,
+          "staged$ ",
+          STREAM_FLAG_REPLAY |
+            STREAM_FLAG_INITIAL |
+            STREAM_FLAG_REPLAY_END |
+            STREAM_FLAG_SESSION_ALIVE |
+            STREAM_FLAG_PRIMARY_VIEWER,
+          1,
+        ),
+      );
+    });
+    await flushAsync(8);
+
+    // Still gated on statusSub2 -> original sess-1 untouched
+    expect(inst1.destroyed).toBe(false);
+    expect(
+      harness.rpcCalls.filter((c) => c.method === "ghostty.session.close"),
+    ).toEqual([]);
+
+    // Reject staging status subscription
+    await act(async () => {
+      statusSub2.setState({
+        status: "error",
+        error: new Error("ERR_STATUS_SUB_REJECTED"),
+      });
+    });
+    await flushAsync();
+
+    expect(inst2.destroyed).toBe(true);
+    expect(sub2.unmounted).toBe(true);
+    expect(statusSub2.unmounted).toBe(true);
+    expect(inst1.destroyed).toBe(false);
+    expect(inst1.screen).toBe("active-r7m2$ ");
+    expect(getActiveOutputSubs("sess-1").length).toBe(1);
+    expect(getActiveOutputSubs("sess-2").length).toBe(0);
+    expect(panel.getTabState().sessionId).toBe("sess-1");
+    expect(harness.toastError).toHaveBeenCalledTimes(1);
+
+    const closedIds = harness.rpcCalls
+      .filter((c) => c.method === "ghostty.session.close")
+      .map((c) => c.input.sessionId);
+    expect(closedIds).toEqual(["sess-2"]);
+
+    // User typing still routes cleanly to sess-1
+    harness.rpcCalls.length = 0;
+    await act(async () => {
+      expect(inst1.simulateUserInput("after-staging-status-fail\n")).toBe(true);
+    });
+    await flushAsync(4);
+    expect(
+      harness.rpcCalls.filter((c) => c.method === "ghostty.session.write"),
+    ).toEqual([
+      {
+        method: "ghostty.session.write",
+        input: { sessionId: "sess-1", data: "after-staging-status-fail\n" },
+      },
+    ]);
+
+    // Part B (Active): status subscription errors while output subscription stays "live" ->
+    // panel stays connected, retries ONLY status subscription, and keeps output + input uninterrupted
+    const activeOutputIdBefore = sub1.id;
+    const activeStatusBefore = requireActiveStatusSub("sess-1");
+    expect(activeStatusBefore.id).toBe(statusSub1.id);
+
+    await act(async () => {
+      activeStatusBefore.setState({
+        status: "error",
+        error: new Error("transient status channel failure"),
+      });
+    });
+    await flushAsync();
+
+    const activeOutputAfter = requireActiveOutputSub("sess-1");
+    expect(activeOutputAfter.id).toBe(activeOutputIdBefore);
+    expect(sub1.unmounted).toBe(false);
+
+    const retriedStatusSub = requireActiveStatusSub("sess-1");
+    expect(retriedStatusSub.id).not.toBe(activeStatusBefore.id);
+    expect(activeStatusBefore.unmounted).toBe(true);
+    expect(panel.container.textContent ?? "").not.toContain("Terminal error:");
+
+    // Live output rendering AND user input continue uninterrupted on sess-1
+    harness.rpcCalls.length = 0;
+    await act(async () => {
+      sub1.onEventRef.current(
+        makeFrame(13, "still-streaming\n", STREAM_FLAG_PRIMARY_VIEWER, 1),
+      );
+      expect(inst1.simulateUserInput("echo healthy\n")).toBe(true);
+      retriedStatusSub.setState({ status: "live" });
+    });
+    await flushAsync(4);
+
+    expect(inst1.screen).toBe("active-r7m2$ still-streaming\n");
+    expect(
+      harness.rpcCalls.filter((c) => c.method === "ghostty.session.write"),
+    ).toEqual([
+      {
+        method: "ghostty.session.write",
+        input: { sessionId: "sess-1", data: "echo healthy\n" },
+      },
+    ]);
   });
 });

@@ -5,6 +5,7 @@ import type { PluginCleanup } from "@getpaseo/plugin";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import {
   DEFAULT_GHOSTTY_SETTINGS,
+  ackInitialAttachRpc,
   closeSessionRpc,
   createSessionRpc,
   getSessionRpc,
@@ -269,6 +270,17 @@ export function createServerPlugin(
     const alreadyAbsent = !sessionManager.getSession(input.sessionId).exists;
     return {
       ok: closed || alreadyAbsent,
+    };
+  });
+
+  // R7-M1: Client-acknowledged primary initial-attach completion.
+  server.handle(ackInitialAttachRpc, (input) => {
+    return {
+      ok: sessionManager.ackInitialAttach(
+        input.sessionId,
+        input.streamGeneration,
+        input.appliedOffset,
+      ),
     };
   });
 

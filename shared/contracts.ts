@@ -281,6 +281,18 @@ export const closeSessionRpc = defineRpc({
   }),
 });
 
+export const ackInitialAttachRpc = defineRpc({
+  name: "ghostty.session.ack-initial",
+  input: z.object({
+    sessionId: z.string().min(1),
+    streamGeneration: z.number().int().min(1),
+    appliedOffset: z.number().int().min(0),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+  }),
+});
+
 export const sessionOutputSub = defineSubscription({
   name: "ghostty.session.output",
   input: z.object({
@@ -341,6 +353,8 @@ export type ResizeSessionInput = RpcInput<typeof resizeSessionRpc>;
 export type ResizeSessionOutput = RpcOutput<typeof resizeSessionRpc>;
 export type CloseSessionInput = RpcInput<typeof closeSessionRpc>;
 export type CloseSessionOutput = RpcOutput<typeof closeSessionRpc>;
+export type AckInitialAttachInput = RpcInput<typeof ackInitialAttachRpc>;
+export type AckInitialAttachOutput = RpcOutput<typeof ackInitialAttachRpc>;
 export type SessionOutputInput = SubscriptionInput<typeof sessionOutputSub>;
 export type SessionOutputEvent = SubscriptionEvent<typeof sessionOutputSub>;
 export type SessionStatusInput = SubscriptionInput<typeof sessionStatusSub>;

@@ -44,6 +44,7 @@ const DISPOSE_SIGKILL_DELAY_MS = 1000;
 const CLOSE_SUBSCRIBER_FLUSH_TIMEOUT_MS = 1000;
 const REPLAY_COALESCE_THRESHOLD = 64;
 const REPLAY_COALESCE_CHUNK_BYTES = 32 * 1024;
+const MAX_PENDING_INITIAL_ACKS = 16;
 const earlyExitTextDecoder = new TextDecoder("utf-8", { fatal: false });
 
 export interface DisposeAllResult {
@@ -114,7 +115,6 @@ interface QueuedStreamFrame {
   readonly frame: Uint8Array;
   readonly payloadBytes: number;
   readonly endOffset: number;
-  readonly completesInitialAttach?: boolean;
 }
 
 interface OutputSubscriber {
@@ -174,6 +174,7 @@ interface ManagedSession {
   readonly statusSubscribers: Set<StatusSubscriber>;
   primarySubscriberId: number | null;
   initialAttachCompleted: boolean;
+  readonly pendingInitialAcks: Map<number, number>;
   cols: number;
   rows: number;
   alive: boolean;
@@ -637,6 +638,7 @@ export class SessionManager {
       statusSubscribers: new Set(),
       primarySubscriberId: null,
       initialAttachCompleted: false,
+      pendingInitialAcks: new Map(),
       cols,
       rows,
       alive: true,
@@ -898,12 +900,14 @@ export class SessionManager {
    *   of `[startOffset, endOffset]` (`ERR_OFFSET_GAP:<startOffset>`), refusing
    *   the subscription immediately.
    * - Honors explicit `mode`:
-   *   - `"initial"` while `!session.initialAttachCompleted`: marks buffered
-   *     startup chunks `[fromOffset, endOffset)` and boundary with
-   *     `STREAM_FLAG_INITIAL`, flipping `initialAttachCompleted = true` ONLY
-   *     after the boundary frame's `await push(...)` resolves cleanly (R6-M2);
-   *     once `initialAttachCompleted === true`, later `"initial"` attaches
-   *     safely downgrade to `STREAM_FLAG_REPLAY`.
+   *   - `"initial"` while `!session.initialAttachCompleted && isPrimarySubscriber`:
+   *     marks buffered startup chunks `[fromOffset, endOffset)` and boundary with
+   *     `STREAM_FLAG_INITIAL`, recording `(streamGeneration -> boundaryOffset)` in
+   *     `pendingInitialAcks` until the browser explicitly acknowledges via
+   *     `ackInitialAttach(sessionId, streamGeneration, appliedOffset)` (R7-M1);
+   *     secondary concurrent `"initial"` viewers receive `STREAM_FLAG_REPLAY` and
+   *     never consume startup ownership; once acknowledged, later `"initial"`
+   *     attaches safely downgrade to `STREAM_FLAG_REPLAY`.
    *   - `"reconstruct"` -> `STREAM_FLAG_REPLAY` (never flips `initialAttachCompleted`).
    *   - `"continue"` -> `STREAM_FLAG_CATCHUP` (never flips `initialAttachCompleted`).
    * - Emits a deterministic 0-byte `STREAM_FLAG_REPLAY_END` boundary frame
@@ -972,10 +976,12 @@ export class SessionManager {
     }
     options.signal.addEventListener("abort", subscriber.onAbort, { once: true });
 
-    // R6-M2 & R4-M1: Grant STREAM_FLAG_INITIAL for mode === "initial" until a
-    // boundary frame's await push(...) actually succeeds; never let "reconstruct"
-    // or "continue" consume initialAttachCompleted.
-    const isInitialHandshake = mode === "initial" && !session.initialAttachCompleted;
+    // R7-M1 & R4-M1: Grant STREAM_FLAG_INITIAL ONLY to the primary reply-owning
+    // subscriber while `!session.initialAttachCompleted`. Secondary concurrent
+    // "initial" viewers get STREAM_FLAG_REPLAY and NEVER consume startup ownership.
+    const isPrimarySubscriber = session.primarySubscriberId === subscriber.id;
+    const isInitialHandshake =
+      mode === "initial" && !session.initialAttachCompleted && isPrimarySubscriber;
     const bufferedFlag = isInitialHandshake
       ? STREAM_FLAG_INITIAL
       : mode === "continue"
@@ -1017,18 +1023,62 @@ export class SessionManager {
         streamGeneration,
         payload: new Uint8Array(0),
       });
+      if (isInitialHandshake) {
+        if (session.pendingInitialAcks.size >= MAX_PENDING_INITIAL_ACKS) {
+          const oldestGeneration = session.pendingInitialAcks.keys().next().value;
+          if (oldestGeneration !== undefined) {
+            session.pendingInitialAcks.delete(oldestGeneration);
+          }
+        }
+        session.pendingInitialAcks.set(streamGeneration, cursor);
+      }
       subscriber.initializing = false;
       this.enqueueOutputFrame(session, subscriber, {
         frame: boundaryFrame,
         payloadBytes: 0,
         endOffset: cursor,
-        completesInitialAttach: isInitialHandshake,
       });
     } else {
       subscriber.initializing = false;
     }
 
     return lifecyclePromise;
+  }
+
+  /**
+   * R7-M1: Acknowledges that the browser's primary renderer processed the
+   * `STREAM_FLAG_INITIAL | STREAM_FLAG_REPLAY_END` boundary frame (and emitted
+   * any generated startup replies). Only flips `initialAttachCompleted = true`
+   * when `streamGeneration` matches an eligible primary initial attach and
+   * `appliedOffset >= boundaryOffset`.
+   */
+  ackInitialAttach(
+    sessionId: string,
+    streamGeneration: number,
+    appliedOffset: number,
+  ): boolean {
+    const session = this.sessions.get(sessionId);
+    if (!session) {
+      return false;
+    }
+    if (session.initialAttachCompleted) {
+      return true;
+    }
+    if (
+      !Number.isSafeInteger(streamGeneration) ||
+      streamGeneration < 1 ||
+      !Number.isSafeInteger(appliedOffset) ||
+      appliedOffset < 0
+    ) {
+      return false;
+    }
+    const requiredOffset = session.pendingInitialAcks.get(streamGeneration);
+    if (requiredOffset === undefined || appliedOffset < requiredOffset) {
+      return false;
+    }
+    session.initialAttachCompleted = true;
+    session.pendingInitialAcks.clear();
+    return true;
   }
 
   /**
@@ -1588,13 +1638,6 @@ export class SessionManager {
         try {
           await subscriber.push(next.frame);
           subscriber.lastDeliveredOffset = next.endOffset;
-          if (
-            next.completesInitialAttach &&
-            !subscriber.closed &&
-            !subscriber.signal.aborted
-          ) {
-            session.initialAttachCompleted = true;
-          }
         } catch {
           this.detachOutputSubscriber(session, subscriber, null);
           return;
