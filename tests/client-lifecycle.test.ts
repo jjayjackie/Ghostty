@@ -5328,8 +5328,8 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       harness.rpcCalls.filter((c) => c.method === "ghostty.session.close"),
     ).toEqual([]);
     // ZERO inner sub-tab buttons rendered in either tab!
-    expect(panel1.container.querySelectorAll("button").length).toBe(0);
-    expect(panel2.container.querySelectorAll("button").length).toBe(0);
+    expect([...panel1.container.querySelectorAll("button")].length).toBe(0);
+    expect([...panel2.container.querySelectorAll("button")].length).toBe(0);
   });
 
   it("launches a Paseo Terminal profile from the Profiles bar without closing existing sessions and toggles Paseo takeover inline", async () => {
@@ -7002,8 +7002,8 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     expect(requireActiveOutputSub(sidA!).input.sessionId).toBe(sidA);
     expect(requireActiveOutputSub(sidB!).input.sessionId).toBe(sidB);
     // ZERO inner sub-tabs on either concurrent tab
-    expect(panelA.container.querySelectorAll("button").length).toBe(0);
-    expect(panelB.container.querySelectorAll("button").length).toBe(0);
+    expect([...panelA.container.querySelectorAll("button")].length).toBe(0);
+    expect([...panelB.container.querySelectorAll("button")].length).toBe(0);
 
     // Firing an incoming launch event MUST NOT be stolen by either busy panel
     harness.rpcCalls.length = 0;
