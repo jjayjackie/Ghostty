@@ -4,7 +4,7 @@ import type { FontMetrics } from "../shared/contracts";
 export const MAX_TTC_FACES = 64;
 export const MAX_SFNT_TABLES = 256;
 export const MAX_NAME_TABLE_BYTES = 256 * 1024;
-export const DEFAULT_MAX_EXTRACTED_FACE_BYTES = 128 * 1024 * 1024;
+export const DEFAULT_MAX_EXTRACTED_FACE_BYTES = 256 * 1024 * 1024;
 
 const SFNT_TRUE_TYPE_MAGIC = 0x00010000;
 const SFNT_OTTO_MAGIC = 0x4f54544f; // "OTTO"

@@ -2073,6 +2073,8 @@ async function main() {
   let binaryOutputFrameCount = 0;
   let binaryEventFrameCount = 0;
   let binaryInputFrameCount = 0;
+  let rawBinaryInboundCount = 0;
+  const rawBinaryInboundDetails = [];
   let chunkedFontReadCount = 0;
   const binaryOutputFrames = [];
   const createdSessionIds = [];
@@ -2372,10 +2374,26 @@ async function main() {
                 : Array.isArray(rawData)
                   ? Buffer.concat(rawData)
                   : new Uint8Array(rawData);
+            rawBinaryInboundCount += 1;
             const frame = decodePluginFrame(bytes);
+            if (rawBinaryInboundDetails.length < 8) {
+              rawBinaryInboundDetails.push({
+                byteLen: bytes.byteLength,
+                firstByte: bytes[0] ?? null,
+                opcode: frame?.opcode ?? null,
+                method: frame?.method ?? null,
+                payloadLen: frame?.payload?.byteLength ?? null,
+              });
+            }
             if (frame?.opcode === PluginFrameOpcode.Input) {
               binaryInputFrameCount += 1;
-              await handlePluginInvoke(ws, frame.requestId, frame.pluginId, frame.method, frame.payload);
+              await handlePluginInvoke(
+                ws,
+                frame.requestId,
+                frame.pluginId,
+                frame.method,
+                new Uint8Array(frame.payload),
+              );
             }
             return;
           }
@@ -2708,8 +2726,11 @@ async function main() {
         binaryOutputFrameCount,
         binaryEventFrameCount,
         binaryInputFrameCount,
+        rawBinaryInboundCount,
+        rawBinaryInboundDetails,
         chunkedFontReadCount,
         uploadedAttachments,
+        recentWrites: writeSessionIds.slice(-10),
         createdSessionIds,
         closedSessionIds,
         resizeRpcCalls,
@@ -3557,7 +3578,7 @@ async function main() {
       sfntMetricDetail = `SFNT live ${beforeMetricSession.cols}x${beforeMetricSession.rows} -> ${calibratedGrid.cols}x${calibratedGrid.rows} -> ${restoredGrid.cols}x${restoredGrid.rows} (sameCanvas=true)`;
     }
 
-    // Step A4.3: Real Shift+Enter shortcut + Real Screenshot PNG Paste via Paseo Binary 0x22 Input WS -> Daemon AttachmentStore -> Live PTY!
+    // Step A4.3: Real Shift+Enter shortcut + Real Screenshot PNG Paste (with single-line text/plain clipboard tool metadata) via Paseo Binary 0x22 Input WS + Custom Right-Click Context Menu!
     const writesBeforeA4Keys = writeSessionIds.length;
     const binaryInBeforeA4 = binaryInputFrameCount;
     const uploadsBeforeA4 = uploadedAttachments.length;
@@ -3577,6 +3598,30 @@ async function main() {
       if (!surface) return { ok: false, reason: "no visible surface" };
       const ime = surface.querySelector("textarea.ghostty-ime-input, textarea") || surface;
       if (typeof ime.focus === "function") ime.focus();
+
+      // Issue 2: Verify custom right-click context menu opens with Copy/Paste/Find/Clear and dismisses on Escape!
+      const ctxEvt = new MouseEvent("contextmenu", {
+        bubbles: true,
+        cancelable: true,
+        clientX: 200,
+        clientY: 200,
+      });
+      surface.dispatchEvent(ctxEvt);
+      const ctxMenu = document.querySelector('[data-testid="ghostty-context-menu"]');
+      const ctxActions = ctxMenu
+        ? Array.from(ctxMenu.querySelectorAll('[role="menuitem"]')).map((el) =>
+            el.getAttribute("data-action"),
+          )
+        : [];
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          code: "Escape",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      const ctxDismissed = !document.querySelector('[data-testid="ghostty-context-menu"]');
 
       const shiftEnterEvt = new KeyboardEvent("keydown", {
         key: "Enter",
@@ -3599,19 +3644,49 @@ async function main() {
         0x42, 0x60, 0x82,
       ]);
       const dt = new DataTransfer();
-      dt.items.add(new File([pngBytes], "", { type: "image/png" }));
-      const pasteEvt = new Event("paste", { bubbles: true, cancelable: true });
-      Object.defineProperty(pasteEvt, "clipboardData", { value: dt, configurable: true });
+      dt.items.add(new File([pngBytes], "screenshot.png", { type: "image/png" }));
+      dt.setData("text/plain", "screenshot.png");
+      let pasteEvt;
+      try {
+        pasteEvt = new ClipboardEvent("paste", {
+          bubbles: true,
+          cancelable: true,
+          clipboardData: dt,
+        });
+      } catch {
+        pasteEvt = new Event("paste", { bubbles: true, cancelable: true });
+      }
+      if (pasteEvt.clipboardData !== dt) {
+        Object.defineProperty(pasteEvt, "clipboardData", { value: dt, configurable: true });
+      }
+      const firstFile = dt.items?.[0]?.getAsFile?.() || dt.files?.[0] || null;
       ime.dispatchEvent(pasteEvt);
       return {
         ok: true,
+        imeTag: ime.tagName || "",
+        imeClass: ime.className || "",
+        ctxPrevented: ctxEvt.defaultPrevented,
+        ctxActions,
+        ctxDismissed,
         shiftEnterPrevented: shiftEnterEvt.defaultPrevented,
         pastePrevented: pasteEvt.defaultPrevented,
+        itemsLen: dt.items?.length ?? 0,
+        filesLen: dt.files?.length ?? 0,
+        firstFileSize: firstFile?.size ?? 0,
         pngSize: pngBytes.byteLength,
       };
     })()`);
-    if (!a4DispatchResult?.ok || !a4DispatchResult.shiftEnterPrevented || !a4DispatchResult.pastePrevented) {
-      throw new Error(`Step A4.3: Shift+Enter or PNG paste dispatch was not handled (${JSON.stringify(a4DispatchResult)})`);
+    if (
+      !a4DispatchResult?.ok ||
+      !a4DispatchResult.ctxPrevented ||
+      JSON.stringify(a4DispatchResult.ctxActions) !== JSON.stringify(["copy", "paste", "find", "clear"]) ||
+      !a4DispatchResult.ctxDismissed ||
+      !a4DispatchResult.shiftEnterPrevented ||
+      !a4DispatchResult.pastePrevented ||
+      a4DispatchResult.itemsLen < 1 ||
+      a4DispatchResult.firstFileSize !== a4DispatchResult.pngSize
+    ) {
+      throw new Error(`Step A4.3: Context menu, Shift+Enter, or PNG paste dispatch failed (${JSON.stringify(a4DispatchResult)})`);
     }
 
     const stepA4ImportState = await waitFor(

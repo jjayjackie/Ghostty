@@ -14,6 +14,12 @@ const CLIENT_TRANSLATION_RESOURCES = {
       ...TRANSLATION_RESOURCES.en.toolbar,
       retryProfile: "Retry Profile",
     },
+    contextMenu: {
+      copy: "Copy",
+      paste: "Paste",
+      find: "Find",
+      clear: "Clear",
+    },
     settings: {
       ...TRANSLATION_RESOURCES.en.settings,
       cjkFontFamily: "CJK Font Family",
@@ -57,6 +63,12 @@ const CLIENT_TRANSLATION_RESOURCES = {
     toolbar: {
       ...TRANSLATION_RESOURCES["zh-CN"].toolbar,
       retryProfile: "重试配置",
+    },
+    contextMenu: {
+      copy: "复制",
+      paste: "粘贴",
+      find: "搜索",
+      clear: "清屏",
     },
     settings: {
       ...TRANSLATION_RESOURCES["zh-CN"].settings,

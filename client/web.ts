@@ -59,12 +59,38 @@ interface WebRectLike {
 
 interface WebStyleLike {
   display?: string;
+  flexDirection?: string;
+  alignItems?: string;
+  justifyContent?: string;
+  gap?: string;
+  position?: string;
+  left?: string;
+  top?: string;
+  zIndex?: string;
   width?: string;
   height?: string;
-  flex?: string;
   minWidth?: string;
   minHeight?: string;
+  flex?: string;
+  padding?: string;
+  margin?: string;
+  borderRadius?: string;
+  border?: string;
+  boxShadow?: string;
+  boxSizing?: string;
+  background?: string;
   backgroundColor?: string;
+  color?: string;
+  fontSize?: string;
+  fontFamily?: string;
+  fontWeight?: string;
+  lineHeight?: string;
+  letterSpacing?: string;
+  textAlign?: string;
+  whiteSpace?: string;
+  userSelect?: string;
+  cursor?: string;
+  opacity?: string;
   outline?: string;
   outlineOffset?: string;
 }
@@ -195,14 +221,56 @@ export interface TerminalImportPayload {
   readonly bracketedPaste: boolean;
 }
 
+export interface WebMouseEventLike {
+  readonly clientX?: number;
+  readonly clientY?: number;
+  readonly button?: number;
+  readonly target?: WebEventTargetLike | null;
+  preventDefault(): void;
+  stopPropagation(): void;
+}
+
+export interface WebBlobLike {
+  readonly size?: number;
+  readonly type?: string;
+  arrayBuffer(): Promise<ArrayBuffer>;
+  slice?(start?: number, end?: number): WebFileSliceLike;
+}
+
+export interface WebClipboardItemLike {
+  readonly types: readonly string[];
+  getType(type: string): Promise<WebBlobLike>;
+}
+
+export interface WebClipboardLike {
+  read?(): Promise<readonly WebClipboardItemLike[]>;
+  readText?(): Promise<string>;
+}
+
+interface WebImageBitmapLike {
+  readonly width: number;
+  readonly height: number;
+  close?(): void;
+}
+
+interface WebCanvas2dContextLike {
+  drawImage?(image: unknown, dx: number, dy: number): void;
+}
+
 export interface WebElementLike extends WebEventTargetLike {
   readonly parentElement?: WebElementLike | null;
   readonly offsetWidth?: number;
   readonly offsetHeight?: number;
   readonly style?: WebStyleLike;
+  textContent?: string | null;
+  type?: string;
   getBoundingClientRect?(): WebRectLike;
   querySelector?(selector: string): WebElementLike | null;
   contains?(node: WebEventTargetLike | null | undefined): boolean;
+  setAttribute?(name: string, value: string): void;
+  appendChild?(child: WebElementLike): WebElementLike;
+  remove?(): void;
+  focus?(): void;
   addEventListener?(
     type: string,
     listener: (event: unknown) => void,
@@ -216,9 +284,10 @@ export interface WebElementLike extends WebEventTargetLike {
 }
 
 interface WebCanvasLike extends WebElementLike {
-  readonly width?: number;
-  readonly height?: number;
+  width?: number;
+  height?: number;
   getContext?(contextId: string, options?: unknown): unknown;
+  toBlob?(callback: (blob: WebBlobLike | null) => void, type?: string): void;
 }
 
 interface WebDomListenerTargetLike {
@@ -235,6 +304,7 @@ interface WebDomListenerTargetLike {
 interface ResttyPaneDomLike {
   readonly container?: WebElementLike | null;
   readonly canvas?: WebCanvasLike | null;
+  readonly imeInput?: WebElementLike | null;
   readonly focusTarget?: WebElementLike | null;
 }
 
@@ -246,14 +316,24 @@ interface WebNavigatorLike {
   readonly platform?: string;
   readonly userAgent?: string;
   readonly gpu?: WebGpuLike | null;
+  readonly clipboard?: WebClipboardLike;
 }
 
 interface WebDocumentLike {
   readonly activeElement?: WebEventTargetLike | null;
+  readonly body?: WebElementLike | null;
   readonly visibilityState?: string;
-  createElement?(tagName: string): WebCanvasLike | null;
-  addEventListener?(type: string, listener: () => void): void;
-  removeEventListener?(type: string, listener: () => void): void;
+  createElement?(tagName: string): WebElementLike | null;
+  addEventListener?(
+    type: string,
+    listener: (event?: unknown) => void,
+    options?: boolean | { capture?: boolean },
+  ): void;
+  removeEventListener?(
+    type: string,
+    listener: (event?: unknown) => void,
+    options?: boolean | { capture?: boolean },
+  ): void;
 }
 
 interface WebStorageLike {
@@ -286,10 +366,15 @@ interface WebGlobalScope {
   readonly electron?: WebElectronHostLike;
   readonly desktopHost?: WebElectronHostLike;
   readonly devicePixelRatio?: number;
+  readonly innerWidth?: number;
+  readonly innerHeight?: number;
   readonly visualViewport?: WebVisualViewportLike;
   readonly ResizeObserver?: WebResizeObserverConstructorLike;
   readonly IntersectionObserver?: WebIntersectionObserverConstructorLike;
   readonly TextDecoder?: WebTextDecoderConstructorLike;
+  readonly createImageBitmap?: (
+    image: WebBlobLike,
+  ) => Promise<WebImageBitmapLike>;
   readonly getComputedStyle?: (
     element: WebElementLike,
   ) => { readonly display?: string } | null;
@@ -384,12 +469,29 @@ export type ContainerVisibilityResult =
       readonly reason: "document-hidden" | "display-none" | "collapsed";
     };
 
+export type GhosttyFontHintTarget = "auto" | "light" | "normal";
+
+export interface TerminalContextMenuLabels {
+  readonly copy: string;
+  readonly paste: string;
+  readonly find: string;
+  readonly clear: string;
+}
+
+const DEFAULT_CONTEXT_MENU_LABELS: TerminalContextMenuLabels = {
+  copy: "Copy",
+  paste: "Paste",
+  find: "Find",
+  clear: "Clear",
+};
+
 export interface GhosttyWebTerminalCanvasProps {
   readonly autoFocus?: boolean;
   readonly settings: GhosttySettings;
   readonly paseoThemeColors: PaseoThemePaletteInput;
   readonly themeOverride?: string | null;
   readonly fontReloadKey: string;
+  readonly contextMenuLabels?: TerminalContextMenuLabels;
   readonly loadFonts: () => Promise<LocalFontBuffer[]>;
   readonly onConnect: (info: TerminalConnectInfo) => void;
   readonly onSendInput: (data: string, meta?: TerminalInputMeta) => boolean;
@@ -504,16 +606,17 @@ export function resetGpuSupportProbeCache(): void {
 }
 
 /**
- * R3-M4: Synchronously probes whether a real WebGL2 canvas context can be
- * acquired (and immediately releases the temporary probe context via
- * `WEBGL_lose_context`).
+ * R3-M4 & Issue 1: Synchronously probes whether a real WebGL2 canvas context
+ * can be acquired (and immediately releases the temporary probe context via
+ * `WEBGL_lose_context`). Only caches `true` so a transient cold-start ANGLE /
+ * Electron GPU probe failure never locks `gpuSupported` to `false` forever.
  */
 export function probeWebGl2Support(): boolean {
   if (!isWebHost()) {
     return false;
   }
-  if (cachedWebGl2Support !== null) {
-    return cachedWebGl2Support;
+  if (cachedWebGl2Support === true) {
+    return true;
   }
   const globals = getWebGlobals();
   let supported = false;
@@ -537,7 +640,9 @@ export function probeWebGl2Support(): boolean {
   } catch {
     supported = false;
   }
-  cachedWebGl2Support = supported;
+  if (supported) {
+    cachedWebGl2Support = true;
+  }
   return supported;
 }
 
@@ -826,10 +931,102 @@ function resolvePaneCanvas(
   return null;
 }
 
+/**
+ * Issue 4: Selects the sharpest FreeType/text-shaper hinting target for the
+ * active display DPR — `"normal"` on 1x/1.25x/1.5x non-Retina/Windows displays
+ * (maximizing stem alignment) and `"light"` on >= 1.75x Retina/HiDPI displays.
+ */
+export function resolveFontHintTarget(dpr: number): "normal" | "light" {
+  const safeDpr =
+    typeof dpr === "number" && Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+  return safeDpr < 1.75 ? "normal" : "light";
+}
+
+/**
+ * Issue 4: Computes exact 1:1 physical-pixel CSS dimensions (`canvas.width / dpr`
+ * and `canvas.height / dpr`) to prevent Chromium compositor bilinear stretching
+ * on fractional-DPR displays (e.g. Windows 125%/150%) or odd pixel widths.
+ * When `rectWidth`/`rectHeight` are supplied, snaps ONLY when the canvas backing
+ * store actually corresponds to that container rect (within <= 2 physical px) so
+ * an uninitialized 300x150 default canvas never collapses the surface.
+ */
+export function computeSnappedCanvasCssSize(
+  backingWidth: number,
+  backingHeight: number,
+  dpr: number,
+  rectWidth?: number,
+  rectHeight?: number,
+): { readonly widthPx: string; readonly heightPx: string } | null {
+  if (
+    typeof backingWidth !== "number" ||
+    typeof backingHeight !== "number" ||
+    typeof dpr !== "number" ||
+    !Number.isFinite(backingWidth) ||
+    !Number.isFinite(backingHeight) ||
+    !Number.isFinite(dpr) ||
+    backingWidth <= 0 ||
+    backingHeight <= 0 ||
+    dpr <= 0
+  ) {
+    return null;
+  }
+  if (
+    typeof rectWidth === "number" &&
+    typeof rectHeight === "number" &&
+    Number.isFinite(rectWidth) &&
+    Number.isFinite(rectHeight) &&
+    rectWidth > 0 &&
+    rectHeight > 0
+  ) {
+    if (
+      Math.abs(backingWidth - rectWidth * dpr) > 2 ||
+      Math.abs(backingHeight - rectHeight * dpr) > 2
+    ) {
+      return null;
+    }
+  }
+  return {
+    widthPx: `${backingWidth / dpr}px`,
+    heightPx: `${backingHeight / dpr}px`,
+  };
+}
+
+function snapPaneCanvasToPhysicalPixels(
+  container: WebElementLike | null,
+  pane: ResttyPaneDomLike | null | undefined,
+  dpr: number,
+  rect?: WebRectLike,
+): void {
+  const canvas = resolvePaneCanvas(pane);
+  if (!canvas?.style) {
+    return;
+  }
+  const effectiveRect = rect ?? readElementRect(container);
+  const snapped = computeSnappedCanvasCssSize(
+    canvas.width ?? 0,
+    canvas.height ?? 0,
+    dpr,
+    effectiveRect.width,
+    effectiveRect.height,
+  );
+  if (snapped) {
+    canvas.style.width = snapped.widthPx;
+    canvas.style.height = snapped.heightPx;
+  } else {
+    canvas.style.width = "100%";
+    canvas.style.height = "100%";
+  }
+  canvas.style.display = "block";
+}
+
 function enforceFullBleedPaneStyles(
   container: WebElementLike | null,
   pane: ResttyPaneDomLike | null | undefined,
   bgHex?: string,
+  options?: {
+    readonly snapToDpr?: number;
+    readonly rect?: WebRectLike;
+  },
 ): void {
   if (bgHex && container?.style) {
     container.style.backgroundColor = bgHex;
@@ -841,6 +1038,18 @@ function enforceFullBleedPaneStyles(
     paneContainer.style.flex = "1 1 0%";
     paneContainer.style.minWidth = "0";
     paneContainer.style.minHeight = "0";
+    if (bgHex) {
+      paneContainer.style.backgroundColor = bgHex;
+    }
+  }
+  if (options?.snapToDpr !== undefined) {
+    snapPaneCanvasToPhysicalPixels(
+      container,
+      pane,
+      options.snapToDpr,
+      options.rect,
+    );
+    return;
   }
   const canvas = resolvePaneCanvas(pane);
   if (canvas?.style) {
@@ -1514,6 +1723,8 @@ export type TerminalShortcutAction =
   | { readonly kind: "send"; readonly data: string }
   | { readonly kind: "toggle_search" }
   | { readonly kind: "copy" }
+  | { readonly kind: "paste" }
+  | { readonly kind: "ctrl_v_image_or_send" }
   | { readonly kind: "clear_screen" }
   | { readonly kind: "select_all" }
   | { readonly kind: "zoom"; readonly delta: 1 | -1 | 0 };
@@ -1679,17 +1890,30 @@ export function resolveTerminalShortcutAction(
     return { kind: "select_all" };
   }
 
-  // 7. Non-mac bare Ctrl+V passes 0x16 straight to PTY (Claude Code / Codex / agy)
-  // while Ctrl+Shift+V flows through native paste / screenshot import!
+  // 7 (Issue 5): Unified clipboard paste with screenshot/image support:
+  // - Non-mac (Windows/Linux): BOTH Ctrl+V and Ctrl+Shift+V trigger image-first
+  //   clipboard paste (NEVER hijacking bare Ctrl+V into \x16!).
+  // - macOS: Cmd+V flows to the capture-phase paste listener; bare Ctrl+V
+  //   checks navigator.clipboard.read() for image/* first (importing screenshots
+  //   for Claude Code / Codex / agy) and falls back to forwarding \x16!
   if (
     !ctx.isMac &&
+    event.ctrlKey &&
+    !event.metaKey &&
+    !event.altKey &&
+    (code === "KeyV" || keyLower === "v")
+  ) {
+    return { kind: "paste" };
+  }
+  if (
+    ctx.isMac &&
     event.ctrlKey &&
     !event.shiftKey &&
     !event.metaKey &&
     !event.altKey &&
     (code === "KeyV" || keyLower === "v")
   ) {
-    return { kind: "send", data: "\x16" };
+    return { kind: "ctrl_v_image_or_send" };
   }
 
   // 8. Shift+Enter multiline newline in legacy mode (kittyFlags === 0 -> \x1b\r;
@@ -1766,7 +1990,90 @@ function inferDefaultFileNameForMime(mimeType: string, index: number): string {
   if (lower.includes("gif")) {
     return `screenshot${suffix}.gif`;
   }
+  if (lower.includes("bmp")) {
+    return `screenshot${suffix}.bmp`;
+  }
+  if (lower.includes("tif")) {
+    return `screenshot${suffix}.tiff`;
+  }
   return `attachment${suffix}.bin`;
+}
+
+const IMAGE_FILE_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp|tiff?|avif|heic|heif)$/i;
+const CONVERTIBLE_RASTER_IMAGE_MIME_RE = /^image\/(?:bmp|x-ms-bmp|tiff|x-tiff)$/i;
+const CLIPBOARD_IMAGE_MIME_PRIORITY: readonly string[] = [
+  "image/png",
+  "image/webp",
+  "image/jpeg",
+  "image/gif",
+  "image/bmp",
+  "image/x-ms-bmp",
+  "image/tiff",
+  "image/x-tiff",
+];
+
+function isImageFileLike(file: WebFileLike, itemType?: string): boolean {
+  const fType = typeof file.type === "string" ? file.type.trim().toLowerCase() : "";
+  if (fType.startsWith("image/")) {
+    return true;
+  }
+  const iType = typeof itemType === "string" ? itemType.trim().toLowerCase() : "";
+  if (iType.startsWith("image/")) {
+    return true;
+  }
+  const fName = typeof file.name === "string" ? file.name.trim() : "";
+  return fName.length > 0 && IMAGE_FILE_EXT_RE.test(fName);
+}
+
+function isMultiLineProse(text: string): boolean {
+  return /\r?\n/.test(text.trim());
+}
+
+function doesPlainTextMatchFileNames(
+  trimmedPlain: string,
+  files: readonly WebFileLike[],
+): boolean {
+  if (!trimmedPlain) {
+    return true;
+  }
+  const nameSet = new Set<string>();
+  for (const file of files) {
+    const rawName = typeof file.name === "string" ? file.name.trim() : "";
+    if (rawName) {
+      nameSet.add(rawName.toLowerCase());
+    }
+    const rawPath = typeof file.path === "string" ? file.path.trim() : "";
+    if (rawPath) {
+      nameSet.add(rawPath.toLowerCase());
+      const normalized = rawPath.replace(/\\+/g, "/");
+      const slash = normalized.lastIndexOf("/");
+      if (slash >= 0 && slash + 1 < normalized.length) {
+        nameSet.add(normalized.slice(slash + 1).toLowerCase());
+      }
+    }
+  }
+  if (nameSet.size === 0) {
+    return false;
+  }
+  const lines = trimmedPlain
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (lines.length === 0) {
+    return true;
+  }
+  return lines.every((line) => {
+    const lower = line.toLowerCase();
+    if (nameSet.has(lower)) {
+      return true;
+    }
+    const normalized = line.replace(/\\+/g, "/");
+    const slash = normalized.lastIndexOf("/");
+    if (slash >= 0 && slash + 1 < normalized.length) {
+      return nameSet.has(normalized.slice(slash + 1).toLowerCase());
+    }
+    return false;
+  });
 }
 
 function resolveElectronLocalFilePath(file: WebFileLike): string | null {
@@ -1796,11 +2103,14 @@ function resolveElectronLocalFilePath(file: WebFileLike): string | null {
 function wrapWebFileForImport(
   file: WebFileLike,
   index: number,
+  fallbackMimeType?: string,
 ): ImportedTerminalFile {
   const mimeType =
     typeof file.type === "string" && file.type.trim().length > 0
       ? file.type.trim()
-      : "application/octet-stream";
+      : fallbackMimeType && fallbackMimeType.trim().length > 0
+        ? fallbackMimeType.trim()
+        : "application/octet-stream";
   const rawName =
     typeof file.name === "string" && file.name.trim().length > 0
       ? file.name.trim()
@@ -1833,6 +2143,223 @@ function wrapWebFileForImport(
   };
 }
 
+function wrapBlobForImport(
+  blob: WebBlobLike,
+  mimeType: string,
+  index: number,
+): ImportedTerminalFile {
+  const effectiveMime =
+    (typeof blob.type === "string" && blob.type.trim()) ||
+    mimeType.trim() ||
+    "image/png";
+  const name = inferDefaultFileNameForMime(effectiveMime, index);
+  const size =
+    typeof blob.size === "number" && Number.isFinite(blob.size) && blob.size >= 0
+      ? Math.floor(blob.size)
+      : 0;
+  return {
+    name,
+    size,
+    mimeType: effectiveMime,
+    localPath: null,
+    readSlice: async (offset: number, length: number): Promise<Uint8Array> => {
+      const start = Math.max(0, Math.floor(offset));
+      const end = Math.max(start, start + Math.max(0, Math.floor(length)));
+      if (typeof blob.slice === "function") {
+        const sliced = blob.slice(start, end);
+        const ab = await sliced.arrayBuffer();
+        return new Uint8Array(ab);
+      }
+      const ab = await blob.arrayBuffer();
+      return new Uint8Array(ab).subarray(start, end);
+    },
+  };
+}
+
+/**
+ * Issue 5: Converts Windows/macOS clipboard `image/bmp` or `image/tiff` blobs
+ * to lossless `image/png` via an offscreen `<canvas>` when supported so CLI
+ * agents (`codex`, `claude`, `agy`) always receive standard PNG attachments.
+ */
+export async function convertImageBlobToPngIfNeeded(
+  blob: WebBlobLike,
+  mimeType: string,
+): Promise<{ readonly blob: WebBlobLike; readonly mimeType: string }> {
+  const normalizedMime = mimeType.trim().toLowerCase();
+  if (!CONVERTIBLE_RASTER_IMAGE_MIME_RE.test(normalizedMime)) {
+    return { blob, mimeType: normalizedMime || "image/png" };
+  }
+  const globals = getWebGlobals();
+  if (
+    typeof globals.createImageBitmap !== "function" ||
+    typeof globals.document?.createElement !== "function"
+  ) {
+    return { blob, mimeType: normalizedMime };
+  }
+  let bitmap: WebImageBitmapLike | null = null;
+  try {
+    bitmap = await globals.createImageBitmap(blob);
+    if (!bitmap || bitmap.width <= 0 || bitmap.height <= 0) {
+      return { blob, mimeType: normalizedMime };
+    }
+    const canvas = globals.document.createElement("canvas") as
+      | WebCanvasLike
+      | null
+      | undefined;
+    if (!canvas || typeof canvas.getContext !== "function") {
+      return { blob, mimeType: normalizedMime };
+    }
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    const ctx2d = canvas.getContext("2d") as WebCanvas2dContextLike | null;
+    if (!ctx2d || typeof ctx2d.drawImage !== "function") {
+      return { blob, mimeType: normalizedMime };
+    }
+    ctx2d.drawImage(bitmap, 0, 0);
+    if (typeof canvas.toBlob !== "function") {
+      return { blob, mimeType: normalizedMime };
+    }
+    const pngBlob = await new Promise<WebBlobLike | null>((resolve) => {
+      try {
+        canvas.toBlob!((result) => resolve(result), "image/png");
+      } catch {
+        resolve(null);
+      }
+    });
+    if (pngBlob && (pngBlob.size ?? 0) > 0) {
+      return { blob: pngBlob, mimeType: "image/png" };
+    }
+  } catch {
+    // Graceful fallback to original bytes when bitmap decoding is unavailable.
+  } finally {
+    try {
+      bitmap?.close?.();
+    } catch {
+      // Ignore bitmap close errors.
+    }
+  }
+  return { blob, mimeType: normalizedMime };
+}
+
+/**
+ * Issue 5: Reads `image/*` items from `navigator.clipboard.read()` (used by
+ * Windows `Ctrl+V` / `Ctrl+Shift+V`, macOS `Ctrl+V`, empty-`clipboardData`
+ * `Cmd+V` clipboard-manager fallbacks, and right-click Paste). Skips images
+ * only when the same `ClipboardItem` also holds multi-line prose `text/plain`.
+ */
+export async function readClipboardImagesFromNavigator(
+  clipboard: WebClipboardLike | null | undefined = getWebGlobals().navigator
+    ?.clipboard,
+): Promise<ImportedTerminalFile[]> {
+  if (!clipboard || typeof clipboard.read !== "function") {
+    return [];
+  }
+  let items: readonly WebClipboardItemLike[];
+  try {
+    items = await clipboard.read();
+  } catch {
+    return [];
+  }
+  if (!items || items.length === 0) {
+    return [];
+  }
+
+  const imported: ImportedTerminalFile[] = [];
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    if (!item || !Array.isArray(item.types) || typeof item.getType !== "function") {
+      continue;
+    }
+    const lowerMap = new Map<string, string>();
+    for (const rawType of item.types) {
+      if (typeof rawType === "string" && rawType.trim().length > 0) {
+        const lower = rawType.trim().toLowerCase();
+        if (!lowerMap.has(lower)) {
+          lowerMap.set(lower, rawType);
+        }
+      }
+    }
+    let chosenType: string | null = null;
+    for (const preferred of CLIPBOARD_IMAGE_MIME_PRIORITY) {
+      const exact = lowerMap.get(preferred);
+      if (exact) {
+        chosenType = exact;
+        break;
+      }
+    }
+    if (!chosenType) {
+      for (const [lower, original] of lowerMap) {
+        if (lower.startsWith("image/")) {
+          chosenType = original;
+          break;
+        }
+      }
+    }
+    if (!chosenType) {
+      continue;
+    }
+
+    // If the same clipboard item ALSO carries multi-line plain-text prose
+    // (e.g. rich document copy), defer to text paste rather than importing a thumbnail.
+    const plainType = lowerMap.get("text/plain");
+    if (plainType) {
+      try {
+        const textBlob = await item.getType(plainType);
+        const textAb = await textBlob.arrayBuffer();
+        const plainText = createUtf8StreamDecoder().decode(new Uint8Array(textAb));
+        if (isMultiLineProse(plainText)) {
+          continue;
+        }
+      } catch {
+        // Proceed with image extraction when text/plain cannot be read.
+      }
+    }
+
+    try {
+      const rawBlob = await item.getType(chosenType);
+      const converted = await convertImageBlobToPngIfNeeded(
+        rawBlob,
+        chosenType,
+      );
+      imported.push(
+        wrapBlobForImport(converted.blob, converted.mimeType, imported.length),
+      );
+    } catch {
+      // Skip unreadable clipboard item.
+    }
+  }
+  return imported;
+}
+
+/**
+ * Encodes plain clipboard text for PTY injection, wrapping in bracketed paste
+ * sequences (`ESC[200~...ESC[201~`) when active and stripping embedded
+ * bracketed-paste control terminators to prevent paste-escape injection.
+ */
+export function encodePasteTextForTerminal(
+  text: string,
+  bracketedPasteEnabled: boolean = false,
+): string {
+  if (!text) {
+    return "";
+  }
+  if (bracketedPasteEnabled) {
+    const safe = text.replace(/\x1b\[20[01]~/g, "");
+    return `\x1b[200~${safe}\x1b[201~`;
+  }
+  return text.replace(/\r\n/g, "\r").replace(/\n/g, "\r");
+}
+
+/**
+ * Issue 5: Extracts clipboard or drag-and-drop files from `DataTransfer`.
+ * In clipboard mode (`ignoreWhenPlainTextPresent: true`):
+ * - Checks `image/*` items FIRST even when single-line `text/plain` (filename,
+ *   path, or URL from macOS Paste/Maccy/Raycast/CleanShot/Snipaste/Finder or
+ *   Windows Explorer/Snipaste/ShareX/Chrome Copy Image) is present — only
+ *   deferring to text paste when `text/plain` is multi-line prose (`\n`)!
+ * - For non-image files (e.g. `.pdf`/`.txt` copied in Finder/Explorer), imports
+ *   when `text/plain` is empty or matches the copied filename(s).
+ */
 export function extractImportedFilesFromDataTransfer(
   dataTransfer: WebDataTransferLike | null | undefined,
   options?: { readonly ignoreWhenPlainTextPresent?: boolean },
@@ -1843,14 +2370,13 @@ export function extractImportedFilesFromDataTransfer(
   if (!dataTransfer) {
     return { files: [], uriPaths: [] };
   }
-  if (options?.ignoreWhenPlainTextPresent) {
-    const plainText = dataTransfer.getData?.("text/plain") ?? "";
-    if (plainText.length > 0) {
-      return { files: [], uriPaths: [] };
-    }
+
+  interface CollectedRawFile {
+    readonly file: WebFileLike;
+    readonly itemType?: string;
   }
 
-  const rawFiles: WebFileLike[] = [];
+  const collected: CollectedRawFile[] = [];
   const seenFiles = new Set<WebFileLike>();
   const items = dataTransfer.items;
   if (items && items.length > 0) {
@@ -1860,27 +2386,77 @@ export function extractImportedFilesFromDataTransfer(
         const file = item.getAsFile();
         if (file && !seenFiles.has(file)) {
           seenFiles.add(file);
-          rawFiles.push(file);
+          collected.push({ file, itemType: item.type });
         }
       }
     }
   }
-  if (rawFiles.length === 0 && dataTransfer.files && dataTransfer.files.length > 0) {
+  if (
+    collected.length === 0 &&
+    dataTransfer.files &&
+    dataTransfer.files.length > 0
+  ) {
     for (let i = 0; i < dataTransfer.files.length; i += 1) {
       const file = dataTransfer.files[i];
       if (file && !seenFiles.has(file)) {
         seenFiles.add(file);
-        rawFiles.push(file);
+        collected.push({ file });
       }
     }
   }
 
-  const files = rawFiles.map((file, idx) => wrapWebFileForImport(file, idx));
-  const uriText = options?.ignoreWhenPlainTextPresent
-    ? ""
-    : (dataTransfer.getData?.("text/uri-list") ?? "");
+  if (options?.ignoreWhenPlainTextPresent) {
+    const plainText = dataTransfer.getData?.("text/plain") ?? "";
+    const trimmedPlain = plainText.trim();
+    const imageEntries = collected.filter((entry) =>
+      isImageFileLike(entry.file, entry.itemType),
+    );
+    if (imageEntries.length > 0) {
+      if (isMultiLineProse(trimmedPlain)) {
+        return { files: [], uriPaths: [] };
+      }
+      return {
+        files: imageEntries.map((entry, idx) =>
+          wrapWebFileForImport(entry.file, idx, entry.itemType),
+        ),
+        uriPaths: [],
+      };
+    }
+
+    if (
+      collected.length === 0 ||
+      !doesPlainTextMatchFileNames(
+        trimmedPlain,
+        collected.map((entry) => entry.file),
+      )
+    ) {
+      return { files: [], uriPaths: [] };
+    }
+    return {
+      files: collected.map((entry, idx) =>
+        wrapWebFileForImport(entry.file, idx, entry.itemType),
+      ),
+      uriPaths: [],
+    };
+  }
+
+  const files = collected.map((entry, idx) =>
+    wrapWebFileForImport(entry.file, idx, entry.itemType),
+  );
+  const uriText = dataTransfer.getData?.("text/uri-list") ?? "";
   const uriPaths = uriText ? extractFilePathsFromUriList(uriText) : [];
   return { files, uriPaths };
+}
+
+export function extractClipboardFilesFromDataTransfer(
+  clipboardData: WebDataTransferLike | null | undefined,
+): {
+  readonly files: ImportedTerminalFile[];
+  readonly uriPaths: string[];
+} {
+  return extractImportedFilesFromDataTransfer(clipboardData, {
+    ignoreWhenPlainTextPresent: true,
+  });
 }
 
 /**
@@ -1997,6 +2573,48 @@ function hasClassToken(className: string | undefined, token: string): boolean {
   return className.split(/\s+/).includes(token);
 }
 
+function resolvePaneImeTarget(
+  pane: ResttyPaneDomLike | null | undefined,
+  container: WebElementLike | null | undefined,
+): WebElementLike | null {
+  const isAllowed = (el: WebElementLike | null | undefined): el is WebElementLike => {
+    if (!el) {
+      return false;
+    }
+    if (container?.contains && !container.contains(el)) {
+      return false;
+    }
+    if (
+      el.closest?.(
+        "[class*='search'], [data-restty-search], [role='dialog'], [role='menu']",
+      )
+    ) {
+      return false;
+    }
+    return true;
+  };
+  if (isAllowed(pane?.imeInput)) {
+    return pane.imeInput;
+  }
+  if (
+    isAllowed(pane?.focusTarget) &&
+    pane.focusTarget.tagName?.toUpperCase() !== "CANVAS"
+  ) {
+    return pane.focusTarget;
+  }
+  const fromPane = pane?.container?.querySelector?.("textarea");
+  if (isAllowed(fromPane)) {
+    return fromPane;
+  }
+  const fromContainer = container?.querySelector?.(
+    "textarea.ghostty-ime-input, textarea.restty-pane-ime-input, textarea.pane-ime-input, textarea.restty-ime-input, textarea",
+  );
+  if (isAllowed(fromContainer)) {
+    return fromContainer;
+  }
+  return null;
+}
+
 /**
  * Returns true only when the keyboard event target belongs to this terminal's
  * IME input or pane canvas, and explicitly excludes search inputs and non-terminal controls.
@@ -2004,21 +2622,12 @@ function hasClassToken(className: string | undefined, token: string): boolean {
 export function isTerminalKeyTarget(
   target: WebEventTargetLike | null | undefined,
   container: WebElementLike | null | undefined,
+  knownImeTarget?: WebEventTargetLike | null,
 ): boolean {
   if (!target) {
     return false;
   }
   if (container?.contains && !container.contains(target)) {
-    return false;
-  }
-
-  const tagName = target.tagName?.toUpperCase() ?? "";
-  if (
-    tagName === "INPUT" ||
-    tagName === "SELECT" ||
-    tagName === "BUTTON" ||
-    tagName === "A"
-  ) {
     return false;
   }
 
@@ -2030,9 +2639,28 @@ export function isTerminalKeyTarget(
     return false;
   }
 
+  const tagName = target.tagName?.toUpperCase() ?? "";
+  if (tagName === "SELECT" || tagName === "BUTTON" || tagName === "A") {
+    return false;
+  }
+
+  if (knownImeTarget && target === knownImeTarget) {
+    return true;
+  }
+
+  if (tagName === "INPUT") {
+    return false;
+  }
+
   const className =
     typeof target.className === "string" ? target.className : "";
-  if (hasClassToken(className, "ghostty-ime-input")) {
+  if (
+    hasClassToken(className, "ghostty-ime-input") ||
+    hasClassToken(className, "restty-pane-ime-input") ||
+    hasClassToken(className, "pane-ime-input") ||
+    hasClassToken(className, "restty-ime-input") ||
+    hasClassToken(className, "ime-input")
+  ) {
     return true;
   }
 
@@ -2167,6 +2795,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
     paseoThemeColors,
     themeOverride,
     fontReloadKey,
+    contextMenuLabels,
     loadFonts,
     onConnect,
     onSendInput,
@@ -2187,6 +2816,9 @@ export const GhosttyWebTerminalCanvas = forwardRef<
   const resttyRef = useRef<Restty | null>(null);
   const activePaneDomRef = useRef<ResttyPaneDomLike | null>(null);
   const safeUpdateSizeRef = useRef<(force: boolean) => boolean>(() => false);
+  const pasteWithImageSupportRef = useRef<() => Promise<boolean>>(
+    async () => false,
+  );
   const lastReportedGridRef = useRef<TerminalConnectInfo | null>(null);
   const observedTermSizeRef = useRef<TerminalConnectInfo | null>(null);
   const pendingRejectedGridRef = useRef<TerminalConnectInfo | null>(null);
@@ -2224,6 +2856,12 @@ export const GhosttyWebTerminalCanvas = forwardRef<
 
   const themeOverrideRef = useRef<string | null | undefined>(themeOverride);
   themeOverrideRef.current = themeOverride;
+
+  const contextMenuLabelsRef = useRef<TerminalContextMenuLabels>(
+    contextMenuLabels ?? DEFAULT_CONTEXT_MENU_LABELS,
+  );
+  contextMenuLabelsRef.current =
+    contextMenuLabels ?? DEFAULT_CONTEXT_MENU_LABELS;
 
   const loadFontsRef = useRef(loadFonts);
   loadFontsRef.current = loadFonts;
@@ -2283,6 +2921,27 @@ export const GhosttyWebTerminalCanvas = forwardRef<
     return { theme, bgHex, label };
   };
 
+  const readGlobalDpr = (): number => {
+    const raw = getWebGlobals().devicePixelRatio;
+    return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? raw : 1;
+  };
+
+  const syncFontHintTarget = (instance: Restty | null, dpr: number) => {
+    if (!instance) {
+      return;
+    }
+    const target = resolveFontHintTarget(dpr);
+    try {
+      (
+        instance as unknown as {
+          setFontHintTarget?: (value: GhosttyFontHintTarget) => void;
+        }
+      ).setFontHintTarget?.(target);
+    } catch {
+      // Ignore setFontHintTarget errors during teardown.
+    }
+  };
+
   const applyCurrentTheme = (instance: Restty): string => {
     const { theme, bgHex, label } = resolveCurrentThemeAndBg();
     try {
@@ -2304,6 +2963,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       containerRef.current,
       activePaneDomRef.current,
       bgHex,
+      { snapToDpr: readGlobalDpr() },
     );
     return bgHex;
   };
@@ -2514,15 +3174,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         }
       },
       async pasteClipboard(): Promise<boolean> {
-        const instance = resttyRef.current;
-        if (!instance) {
-          return false;
-        }
-        try {
-          return await instance.pasteFromClipboard();
-        } catch {
-          return false;
-        }
+        return await pasteWithImageSupportRef.current();
       },
       isBracketedPasteEnabled(): boolean {
         return terminalModeStateRef.current.bracketedPaste;
@@ -2667,14 +3319,22 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       if (!result.visible) {
         return false;
       }
-      lastObservedDpr = readCurrentDpr();
+      const currentDpr = readCurrentDpr();
+      if (currentDpr !== lastObservedDpr) {
+        lastObservedDpr = currentDpr;
+        syncFontHintTarget(instance, currentDpr);
+      }
       reportSurfaceWidth(rect.width);
+      // Reset canvas CSS to 100% BEFORE updateSize() so restty measures the
+      // true full-bleed container rect on growth/shrink, then snap immediately
+      // AFTER updateSize() to exact 1:1 physical device pixels (Issue 4).
       enforceFullBleedPaneStyles(container, activePaneRef);
       try {
         instance.updateSize(force);
       } catch {
         return false;
       }
+      snapPaneCanvasToPhysicalPixels(container, activePaneRef, currentDpr, rect);
       return true;
     };
     safeUpdateSizeRef.current = safeUpdateSize;
@@ -3067,7 +3727,11 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       reportSurfaceWidth(rect.width);
       const wasHiddenOrPaused = isHiddenOrPaused;
       isHiddenOrPaused = false;
-      enforceFullBleedPaneStyles(container, activePaneRef);
+      const currentDpr = readCurrentDpr();
+      enforceFullBleedPaneStyles(container, activePaneRef, undefined, {
+        snapToDpr: currentDpr,
+        rect,
+      });
 
       if (pendingRecoveryReason !== null) {
         const deferredReason = pendingRecoveryReason;
@@ -3087,9 +3751,10 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         return;
       }
 
-      const dprChanged = readCurrentDpr() !== lastObservedDpr;
+      const dprChanged = currentDpr !== lastObservedDpr;
       if (dprChanged) {
-        lastObservedDpr = readCurrentDpr();
+        lastObservedDpr = currentDpr;
+        syncFontHintTarget(instance, currentDpr);
         armDprListener();
       }
       if (fitOnVisible || dprChanged) {
@@ -3121,7 +3786,9 @@ export const GhosttyWebTerminalCanvas = forwardRef<
           if (disposed) {
             return;
           }
-          lastObservedDpr = readCurrentDpr();
+          const nextDpr = readCurrentDpr();
+          lastObservedDpr = nextDpr;
+          syncFontHintTarget(resttyRef.current, nextDpr);
           armDprListener();
           scheduleSafeResize(false);
         };
@@ -3146,6 +3813,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         return false;
       }
       lastObservedDpr = currentDpr;
+      syncFontHintTarget(resttyRef.current, currentDpr);
       armDprListener();
       scheduleSafeResize(false);
       return true;
@@ -3469,6 +4137,373 @@ export const GhosttyWebTerminalCanvas = forwardRef<
     };
 
     let dragDepth = 0;
+    let activeContextMenuEl: WebElementLike | null = null;
+    let detachContextMenuDismissListeners: (() => void) | null = null;
+    const handledPasteEvents = new WeakSet<object>();
+
+    const closeContextMenu = () => {
+      if (detachContextMenuDismissListeners) {
+        try {
+          detachContextMenuDismissListeners();
+        } catch {
+          // Ignore dismiss listener cleanup errors.
+        }
+        detachContextMenuDismissListeners = null;
+      }
+      if (activeContextMenuEl) {
+        try {
+          activeContextMenuEl.remove?.();
+        } catch {
+          // Ignore menu removal errors.
+        }
+        activeContextMenuEl = null;
+      }
+    };
+
+    const pasteFromClipboardWithImageSupport = async (): Promise<boolean> => {
+      if (disposed) {
+        return false;
+      }
+      const clipboard = globals.navigator?.clipboard;
+      if (
+        clipboard &&
+        typeof clipboard.read === "function" &&
+        onImportFilesRef.current
+      ) {
+        const imageFiles = await readClipboardImagesFromNavigator(clipboard);
+        if (disposed) {
+          return false;
+        }
+        if (imageFiles.length > 0) {
+          onImportFilesRef.current({
+            files: imageFiles,
+            uriPaths: [],
+            bracketedPaste: terminalModeStateRef.current.bracketedPaste,
+          });
+          return true;
+        }
+      }
+      if (clipboard && typeof clipboard.readText === "function") {
+        try {
+          const text = await clipboard.readText();
+          if (disposed) {
+            return false;
+          }
+          if (text && text.length > 0 && ptyConnectedRef.current) {
+            const encoded = encodePasteTextForTerminal(
+              text,
+              terminalModeStateRef.current.bracketedPaste,
+            );
+            return onSendInputRef.current(encoded, { isEmulatorReply: false });
+          }
+        } catch {
+          // Fall through to restty.pasteFromClipboard() below.
+        }
+      }
+      const instance = resttyRef.current;
+      if (!instance) {
+        return false;
+      }
+      try {
+        return await instance.pasteFromClipboard();
+      } catch {
+        return false;
+      }
+    };
+    pasteWithImageSupportRef.current = pasteFromClipboardWithImageSupport;
+
+    const openContextMenu = (clientX: number, clientY: number) => {
+      closeContextMenu();
+      const instance = resttyRef.current;
+      const doc = globals.document;
+      if (disposed || !instance || !doc || typeof doc.createElement !== "function") {
+        return;
+      }
+      const menuEl = doc.createElement("div");
+      if (!menuEl) {
+        return;
+      }
+      const colors = paseoThemeColorsRef.current;
+      const labels = contextMenuLabelsRef.current;
+      menuEl.setAttribute?.("role", "menu");
+      menuEl.setAttribute?.("data-testid", "ghostty-context-menu");
+      if (menuEl.style) {
+        menuEl.style.position = "fixed";
+        menuEl.style.left = `${Math.max(8, Math.round(clientX))}px`;
+        menuEl.style.top = `${Math.max(8, Math.round(clientY))}px`;
+        menuEl.style.zIndex = "9999";
+        menuEl.style.minWidth = "188px";
+        menuEl.style.padding = "4px";
+        menuEl.style.borderRadius = "8px";
+        menuEl.style.border = `1px solid ${colors.border}`;
+        menuEl.style.backgroundColor = colors.surface1;
+        menuEl.style.color = colors.foreground;
+        menuEl.style.boxShadow = "0 10px 28px rgba(0, 0, 0, 0.38)";
+        menuEl.style.boxSizing = "border-box";
+        menuEl.style.display = "flex";
+        menuEl.style.flexDirection = "column";
+        menuEl.style.gap = "2px";
+        menuEl.style.fontFamily =
+          '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+        menuEl.style.fontSize = "12px";
+        menuEl.style.userSelect = "none";
+      }
+
+      const menuItems: ReadonlyArray<{
+        readonly action: "copy" | "paste" | "find" | "clear";
+        readonly label: string;
+        readonly shortcut: string;
+        readonly onSelect: () => void;
+      }> = [
+        {
+          action: "copy",
+          label: labels.copy,
+          shortcut: macHost ? "⌘C" : "Ctrl+Shift+C",
+          onSelect: () => {
+            closeContextMenu();
+            void instance.copySelectionToClipboard().catch(() => false);
+            try {
+              instance.focus();
+            } catch {
+              // Ignore focus errors during teardown.
+            }
+          },
+        },
+        {
+          action: "paste",
+          label: labels.paste,
+          shortcut: macHost ? "⌘V" : "Ctrl+V",
+          onSelect: () => {
+            closeContextMenu();
+            void pasteFromClipboardWithImageSupport();
+            try {
+              instance.focus();
+            } catch {
+              // Ignore focus errors during teardown.
+            }
+          },
+        },
+        {
+          action: "find",
+          label: labels.find,
+          shortcut: macHost ? "⌘F" : "Ctrl+Shift+F",
+          onSelect: () => {
+            closeContextMenu();
+            try {
+              instance.toggleSearch();
+            } catch {
+              // Ignore search toggle errors during teardown.
+            }
+          },
+        },
+        {
+          action: "clear",
+          label: labels.clear,
+          shortcut: macHost ? "⌘⇧K" : "Ctrl+Shift+L",
+          onSelect: () => {
+            closeContextMenu();
+            try {
+              instance.clearScreen();
+              instance.focus();
+            } catch {
+              // Ignore clear errors during teardown.
+            }
+          },
+        },
+      ];
+
+      for (const item of menuItems) {
+        const btn = doc.createElement("button");
+        if (!btn) {
+          continue;
+        }
+        btn.type = "button";
+        btn.setAttribute?.("role", "menuitem");
+        btn.setAttribute?.("data-action", item.action);
+        if (btn.style) {
+          btn.style.display = "flex";
+          btn.style.alignItems = "center";
+          btn.style.justifyContent = "space-between";
+          btn.style.gap = "16px";
+          btn.style.width = "100%";
+          btn.style.padding = "6px 10px";
+          btn.style.margin = "0";
+          btn.style.border = "none";
+          btn.style.borderRadius = "5px";
+          btn.style.backgroundColor = "transparent";
+          btn.style.color = colors.foreground;
+          btn.style.fontSize = "12px";
+          btn.style.fontFamily = "inherit";
+          btn.style.lineHeight = "1.35";
+          btn.style.textAlign = "left";
+          btn.style.whiteSpace = "nowrap";
+          btn.style.cursor = "pointer";
+          btn.style.boxSizing = "border-box";
+        }
+        const labelSpan = doc.createElement("span");
+        if (labelSpan) {
+          labelSpan.textContent = item.label;
+          btn.appendChild?.(labelSpan);
+        } else {
+          btn.textContent = item.label;
+        }
+        const shortcutSpan = doc.createElement("span");
+        if (shortcutSpan) {
+          shortcutSpan.textContent = item.shortcut;
+          if (shortcutSpan.style) {
+            shortcutSpan.style.color = colors.foregroundMuted;
+            shortcutSpan.style.fontSize = "11px";
+            shortcutSpan.style.opacity = "0.85";
+          }
+          btn.appendChild?.(shortcutSpan);
+        }
+        btn.addEventListener?.("mouseenter", () => {
+          if (btn.style) {
+            btn.style.backgroundColor = colors.surface2;
+          }
+        });
+        btn.addEventListener?.("mouseleave", () => {
+          if (btn.style) {
+            btn.style.backgroundColor = "transparent";
+          }
+        });
+        btn.addEventListener?.("mousedown", (rawEvt: unknown) => {
+          const evt = rawEvt as WebMouseEventLike | null | undefined;
+          // Preserve terminal selection until click executes Copy!
+          evt?.preventDefault?.();
+        });
+        btn.addEventListener?.("click", (rawEvt: unknown) => {
+          const evt = rawEvt as WebMouseEventLike | null | undefined;
+          evt?.preventDefault?.();
+          evt?.stopPropagation?.();
+          item.onSelect();
+        });
+        menuEl.appendChild?.(btn);
+      }
+
+      const mountHost = doc.body ?? container;
+      mountHost.appendChild?.(menuEl);
+      activeContextMenuEl = menuEl;
+
+      // Clamp floating menu inside viewport bounds cleanly.
+      const viewportW =
+        typeof globals.innerWidth === "number" && globals.innerWidth > 0
+          ? globals.innerWidth
+          : 1280;
+      const viewportH =
+        typeof globals.innerHeight === "number" && globals.innerHeight > 0
+          ? globals.innerHeight
+          : 800;
+      const measuredRect = readElementRect(menuEl);
+      const menuW = Math.max(188, Math.round(measuredRect.width || 196));
+      const menuH = Math.max(120, Math.round(measuredRect.height || 148));
+      const clampedLeft = Math.max(
+        8,
+        Math.min(Math.round(clientX), Math.max(8, viewportW - menuW - 8)),
+      );
+      const clampedTop = Math.max(
+        8,
+        Math.min(Math.round(clientY), Math.max(8, viewportH - menuH - 8)),
+      );
+      if (menuEl.style) {
+        menuEl.style.left = `${clampedLeft}px`;
+        menuEl.style.top = `${clampedTop}px`;
+      }
+
+      const onOutsidePointer = (rawEvt: unknown) => {
+        const evt = rawEvt as { readonly target?: WebEventTargetLike | null } | null;
+        if (evt?.target && menuEl.contains?.(evt.target)) {
+          return;
+        }
+        closeContextMenu();
+      };
+      const onMenuKeyDown = (rawEvt: unknown) => {
+        const evt = rawEvt as WebKeyboardEventLike | null | undefined;
+        if (evt?.key === "Escape" || evt?.code === "Escape") {
+          evt.preventDefault();
+          evt.stopPropagation();
+          closeContextMenu();
+          try {
+            resttyRef.current?.focus();
+          } catch {
+            // Ignore focus errors during teardown.
+          }
+        }
+      };
+
+      doc.addEventListener?.("pointerdown", onOutsidePointer, { capture: true });
+      doc.addEventListener?.("mousedown", onOutsidePointer, { capture: true });
+      doc.addEventListener?.("keydown", onMenuKeyDown, { capture: true });
+      globals.addEventListener?.("blur", closeContextMenu);
+      globals.addEventListener?.("resize", closeContextMenu);
+      detachContextMenuDismissListeners = () => {
+        doc.removeEventListener?.("pointerdown", onOutsidePointer, {
+          capture: true,
+        });
+        doc.removeEventListener?.("mousedown", onOutsidePointer, {
+          capture: true,
+        });
+        doc.removeEventListener?.("keydown", onMenuKeyDown, { capture: true });
+        globals.removeEventListener?.("blur", closeContextMenu);
+        globals.removeEventListener?.("resize", closeContextMenu);
+      };
+    };
+
+    const handleContextMenu = (rawEvent: unknown) => {
+      const event = rawEvent as WebMouseEventLike | null | undefined;
+      if (!event || disposed || !resttyRef.current) {
+        return;
+      }
+      const target = event.target;
+      if (target) {
+        const tag = target.tagName?.toUpperCase() ?? "";
+        if (
+          tag === "INPUT" ||
+          target.closest?.("[class*='search'], [data-restty-search], [role='menu']")
+        ) {
+          return;
+        }
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      openContextMenu(event.clientX ?? 0, event.clientY ?? 0);
+    };
+
+    const handleContainerPointerDown = (rawEvent: unknown) => {
+      const event = rawEvent as WebMouseEventLike | null | undefined;
+      if (!event || disposed || !resttyRef.current) {
+        return;
+      }
+      // Do not disturb right-click selection or interactive controls / search input.
+      if (event.button === 2) {
+        return;
+      }
+      const target = event.target;
+      if (target) {
+        const tag = target.tagName?.toUpperCase() ?? "";
+        if (
+          tag === "INPUT" ||
+          tag === "BUTTON" ||
+          tag === "A" ||
+          tag === "SELECT" ||
+          target.closest?.(
+            "[class*='search'], [data-restty-search], [role='dialog'], [role='menu']",
+          )
+        ) {
+          return;
+        }
+      }
+      const imeEl = resolvePaneImeTarget(activePaneRef, container);
+      if (imeEl && typeof imeEl.focus === "function") {
+        try {
+          if (globals.document?.activeElement !== imeEl) {
+            imeEl.focus();
+          }
+        } catch {
+          // Ignore focus errors in headless mocks.
+        }
+      }
+    };
 
     const setDropHighlight = (active: boolean) => {
       if (container.style) {
@@ -3516,7 +4551,12 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       if (!event || !instance) {
         return;
       }
-      const inTerminalTarget = isTerminalKeyTarget(event.target, container);
+      const knownImeTarget = resolvePaneImeTarget(activePaneRef, container);
+      const inTerminalTarget = isTerminalKeyTarget(
+        event.target,
+        container,
+        knownImeTarget,
+      );
       const inContainer =
         inTerminalTarget ||
         (event.target != null && Boolean(container.contains?.(event.target)));
@@ -3567,6 +4607,59 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         event.preventDefault();
         event.stopPropagation();
         void instance.copySelectionToClipboard().catch(() => false);
+        return;
+      }
+
+      if (action.kind === "paste") {
+        const clipboard = globals.navigator?.clipboard;
+        if (
+          clipboard &&
+          (typeof clipboard.read === "function" ||
+            typeof clipboard.readText === "function")
+        ) {
+          event.preventDefault();
+          event.stopPropagation();
+          void pasteFromClipboardWithImageSupport();
+        }
+        return;
+      }
+
+      if (action.kind === "ctrl_v_image_or_send") {
+        const clipboard = globals.navigator?.clipboard;
+        if (
+          clipboard &&
+          typeof clipboard.read === "function" &&
+          onImportFilesRef.current
+        ) {
+          event.preventDefault();
+          event.stopPropagation();
+          void (async () => {
+            const imageFiles = await readClipboardImagesFromNavigator(clipboard);
+            if (disposed) {
+              return;
+            }
+            if (imageFiles.length > 0 && onImportFilesRef.current) {
+              onImportFilesRef.current({
+                files: imageFiles,
+                uriPaths: [],
+                bracketedPaste: terminalModeStateRef.current.bracketedPaste,
+              });
+              return;
+            }
+            if (ptyConnectedRef.current) {
+              onSendInputRef.current("\x16", { isEmulatorReply: false });
+            }
+          })();
+          return;
+        }
+        if (!ptyConnectedRef.current) {
+          return;
+        }
+        const sent = onSendInputRef.current("\x16", { isEmulatorReply: false });
+        if (sent) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
         return;
       }
 
@@ -3621,31 +4714,74 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       }
     };
 
-    const handlePaste = (rawEvent: unknown) => {
+    const handlePasteCore = (rawEvent: unknown, fromDocument: boolean) => {
       const event = rawEvent as WebClipboardEventLike | null | undefined;
-      if (!event || !onImportFilesRef.current) {
-        return;
-      }
       if (
-        event.target != null &&
-        !isTerminalKeyTarget(event.target, container)
+        !event ||
+        typeof event !== "object" ||
+        handledPasteEvents.has(event) ||
+        !onImportFilesRef.current
       ) {
         return;
       }
-      const extracted = extractImportedFilesFromDataTransfer(
-        event.clipboardData,
-        { ignoreWhenPlainTextPresent: true },
-      );
-      if (extracted.files.length === 0) {
+      const knownImeTarget = resolvePaneImeTarget(activePaneRef, container);
+      if (fromDocument) {
+        const targetMatches =
+          event.target != null &&
+          isTerminalKeyTarget(event.target, container, knownImeTarget);
+        const activeMatches = isTerminalKeyTarget(
+          globals.document?.activeElement,
+          container,
+          knownImeTarget,
+        );
+        if (!targetMatches && !activeMatches) {
+          return;
+        }
+      } else if (
+        event.target != null &&
+        !isTerminalKeyTarget(event.target, container, knownImeTarget)
+      ) {
         return;
       }
-      event.preventDefault();
-      event.stopPropagation();
-      onImportFilesRef.current({
-        files: extracted.files,
-        uriPaths: [],
-        bracketedPaste: terminalModeStateRef.current.bracketedPaste,
-      });
+
+      handledPasteEvents.add(event);
+
+      const extracted = extractClipboardFilesFromDataTransfer(
+        event.clipboardData,
+      );
+      if (extracted.files.length > 0) {
+        event.preventDefault();
+        event.stopPropagation();
+        onImportFilesRef.current({
+          files: extracted.files,
+          uriPaths: [],
+          bracketedPaste: terminalModeStateRef.current.bracketedPaste,
+        });
+        return;
+      }
+
+      // macOS clipboard tools (Paste / Maccy / Raycast / CleanShot) may leave
+      // synthetic `clipboardData` empty while Electron's async Clipboard API
+      // still holds the copied image; fall back asynchronously when empty!
+      const plainText = event.clipboardData?.getData?.("text/plain") ?? "";
+      const clipboard = globals.navigator?.clipboard;
+      if (
+        plainText.length === 0 &&
+        clipboard &&
+        typeof clipboard.read === "function"
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        void pasteFromClipboardWithImageSupport();
+      }
+    };
+
+    const handlePaste = (rawEvent: unknown) => {
+      handlePasteCore(rawEvent, false);
+    };
+
+    const handleDocumentPaste = (rawEvent: unknown) => {
+      handlePasteCore(rawEvent, true);
     };
 
     const handleDragEnter = (rawEvent: unknown) => {
@@ -3929,6 +5065,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
             : {}),
           ligatures: initialSettings.ligatures,
           fontHinting: initialSettings.fontHinting,
+          fontHintTarget: resolveFontHintTarget(readCurrentDpr()),
           fonts: resolvedFonts,
           theme: initialTheme,
           autoResize: false,
@@ -4173,10 +5310,15 @@ export const GhosttyWebTerminalCanvas = forwardRef<
 
       container.addEventListener?.("keydown", handleKeyDown, { capture: true });
       container.addEventListener?.("paste", handlePaste, { capture: true });
+      container.addEventListener?.("contextmenu", handleContextMenu);
+      container.addEventListener?.("pointerdown", handleContainerPointerDown);
       container.addEventListener?.("dragenter", handleDragEnter);
       container.addEventListener?.("dragover", handleDragOver);
       container.addEventListener?.("dragleave", handleDragLeave);
       container.addEventListener?.("drop", handleDrop);
+      globals.document?.addEventListener?.("paste", handleDocumentPaste, {
+        capture: true,
+      });
 
       const ResizeObserverCtor = globals.ResizeObserver;
       if (typeof ResizeObserverCtor === "function") {
@@ -4195,7 +5337,9 @@ export const GhosttyWebTerminalCanvas = forwardRef<
             if (disposed || !mountInitialized) {
               return;
             }
-            lastObservedDpr = readCurrentDpr();
+            const nextDpr = readCurrentDpr();
+            lastObservedDpr = nextDpr;
+            syncFontHintTarget(resttyRef.current, nextDpr);
             armDprListener();
             syncVisibilityAndSize(true);
           });
@@ -4302,8 +5446,10 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       syncOutputStateRef.current = INITIAL_SYNC_OUTPUT_STATE;
       terminalModeStateRef.current = INITIAL_TERMINAL_MODE_STATE;
       dragDepth = 0;
+      closeContextMenu();
       setDropHighlight(false);
       safeUpdateSizeRef.current = () => false;
+      pasteWithImageSupportRef.current = async () => false;
       stopFrameProbe();
       cancelVisibilityWait?.();
       cancelVisibilityWait = null;
@@ -4359,10 +5505,18 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       container.removeEventListener?.("paste", handlePaste, {
         capture: true,
       });
+      container.removeEventListener?.("contextmenu", handleContextMenu);
+      container.removeEventListener?.(
+        "pointerdown",
+        handleContainerPointerDown,
+      );
       container.removeEventListener?.("dragenter", handleDragEnter);
       container.removeEventListener?.("dragover", handleDragOver);
       container.removeEventListener?.("dragleave", handleDragLeave);
       container.removeEventListener?.("drop", handleDrop);
+      globals.document?.removeEventListener?.("paste", handleDocumentPaste, {
+        capture: true,
+      });
 
       const activeInstance = resttyRef.current;
       resttyRef.current = null;
@@ -4417,6 +5571,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       return;
     }
     instance.setFontHinting(settings.fontHinting);
+    syncFontHintTarget(instance, readGlobalDpr());
   }, [settings.fontHinting]);
 
   useEffect(() => {
@@ -4842,18 +5997,32 @@ export function buildCjkFontScaleOverrides(
 }
 
 /**
- * Safely quotes a file path for injection into a POSIX shell (default) or
- * Windows shell, neutralizing spaces, quotes, metacharacters, and control chars.
+ * Issue 5: Infers whether a daemon-returned path uses Windows syntax (drive
+ * letter `C:\...` / `C:/...` or UNC `\\server\...`) directly from the path
+ * itself rather than client browser `navigator.platform`, keeping remote
+ * Windows-to-macOS/Linux sessions 100% POSIX-safe!
+ */
+export function isWindowsTerminalPath(filePath: string): boolean {
+  const trimmed = filePath.trim();
+  return /^[a-zA-Z]:[\\/]/.test(trimmed) || trimmed.startsWith("\\\\");
+}
+
+/**
+ * Safely quotes a file path for injection into a POSIX or Windows shell,
+ * inferring Windows vs POSIX from the path itself unless explicitly overridden,
+ * neutralizing spaces, quotes, metacharacters, and control chars.
  */
 export function shellQuoteTerminalPath(
   filePath: string,
-  isWindows: boolean = false,
+  isWindows?: boolean,
 ): string {
   const cleaned = filePath.replace(/[\r\n\0]+/g, "").trim();
   if (!cleaned) {
     return "";
   }
-  if (isWindows) {
+  const useWindowsQuoting =
+    isWindows !== undefined ? isWindows : isWindowsTerminalPath(cleaned);
+  if (useWindowsQuoting) {
     if (!/[\s"&|<>^()%!]/.test(cleaned)) {
       return cleaned;
     }
@@ -4873,7 +6042,7 @@ export function shellQuoteTerminalPath(
 export function encodeImportedPathsForTerminal(
   paths: readonly string[],
   bracketedPasteEnabled: boolean = false,
-  isWindows: boolean = false,
+  isWindows?: boolean,
 ): string {
   const quoted = paths
     .map((p) => shellQuoteTerminalPath(p, isWindows))

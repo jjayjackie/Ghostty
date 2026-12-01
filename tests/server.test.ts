@@ -2961,11 +2961,14 @@ describe("FontDiscoveryService", () => {
     expect(ALLOWED_FONT_EXTENSIONS.has(".otf")).toBe(true);
     expect(ALLOWED_FONT_EXTENSIONS.has(".ttc")).toBe(true);
     expect(ALLOWED_FONT_EXTENSIONS.has(".woff2")).toBe(false);
-    expect(MAX_FONT_FILE_BYTES).toBe(128 * 1024 * 1024);
+    expect(MAX_FONT_FILE_BYTES).toBe(256 * 1024 * 1024);
     expect(MAX_SINGLE_SHOT_FONT_BYTES).toBe(24 * 1024 * 1024);
-    expect(MAX_EXTRACTED_CACHE_BYTES).toBe(64 * 1024 * 1024);
+    expect(MAX_EXTRACTED_CACHE_BYTES).toBe(96 * 1024 * 1024);
     expect(normalizeFontToken("JetBrains Mono")).toBe("jetbrainsmono");
     expect(getDefaultFontDirectories("darwin", "/Users/dev")).toContain("/Users/dev/Library/Fonts");
+    expect(getDefaultFontDirectories("darwin", "/Users/dev")).toContain(
+      "/System/Applications/Utilities/Terminal.app/Contents/Resources/Fonts",
+    );
     expect(getDefaultFontDirectories("linux", "/home/dev")).toContain("/home/dev/.local/share/fonts");
   });
 
@@ -3239,7 +3242,7 @@ describe("FontDiscoveryService", () => {
 
       // 2. R5-M5: Coalescing concurrent reads for identical (id, revision) performs 1 underlying read
       //    and returns independent .slice() buffers to every caller.
-      expect(MAX_INFLIGHT_FONT_BYTES).toBe(160 * 1024 * 1024);
+      expect(MAX_INFLIGHT_FONT_BYTES).toBe(320 * 1024 * 1024);
       let releaseCoalesceGate!: () => void;
       const coalesceGate = new Promise<void>((resolve) => {
         releaseCoalesceGate = resolve;

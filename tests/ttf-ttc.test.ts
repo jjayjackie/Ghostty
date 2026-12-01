@@ -5,8 +5,17 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { FontDescriptorSchema, listFontsRpc } from "../shared/contracts";
 import {
+  BUNDLED_EMOJI_FONT_ID,
+  BUNDLED_EMOJI_FONT_NAME,
+} from "../server/bundled-emoji-symbols-fonts";
+import {
   FontDiscoveryService,
+  MAX_EXTRACTED_CACHE_BYTES,
+  MAX_FONT_FILE_BYTES,
+  MAX_INFLIGHT_FONT_BYTES,
+  MAX_SINGLE_SHOT_FONT_BYTES,
   WIDE_FONT_HINTS_PATTERN,
+  getDefaultFontDirectories,
   normalizeCjkFontLabel,
 } from "../server/font-discovery";
 import {
@@ -995,4 +1004,80 @@ describe("FontDiscoveryService Feature A (TTC extraction, CJK labels, chunked re
     },
     15_000,
   );
+
+  it("enforces 256 MiB limits, includes Terminal.app SF-Mono root on darwin, prefers SF-Mono-Regular over Menlo, and skips Apple Color Emoji.ttc in favor of bundled Noto Color Emoji", async () => {
+    expect(MAX_FONT_FILE_BYTES).toBe(256 * 1024 * 1024);
+    expect(MAX_SINGLE_SHOT_FONT_BYTES).toBe(24 * 1024 * 1024);
+    expect(MAX_INFLIGHT_FONT_BYTES).toBe(320 * 1024 * 1024);
+    expect(MAX_EXTRACTED_CACHE_BYTES).toBe(96 * 1024 * 1024);
+    expect(getDefaultFontDirectories("darwin", "/Users/dev")).toContain(
+      "/System/Applications/Utilities/Terminal.app/Contents/Resources/Fonts",
+    );
+
+    const sfMonoReg = buildSyntheticSfnt({
+      sfntVersion: 0x4f54544f,
+      familyName: "SF Mono",
+      subfamilyName: "Regular",
+      postScriptName: "SFMono-Regular",
+      weightClass: 400,
+      unitsPerEm: 2048,
+      ascent: 1950,
+      descent: -494,
+    });
+    const sfMonoBold = buildSyntheticSfnt({
+      sfntVersion: 0x4f54544f,
+      familyName: "SF Mono",
+      subfamilyName: "Bold",
+      postScriptName: "SFMono-Bold",
+      weightClass: 700,
+    });
+    const menloTtc = buildSyntheticTtc([
+      { familyName: "Menlo", subfamilyName: "Regular", postScriptName: "Menlo-Regular", weightClass: 400 },
+    ]);
+    const appleEmojiTtc = buildSyntheticTtc([
+      { familyName: "Apple Color Emoji", subfamilyName: "Regular", postScriptName: "AppleColorEmoji", weightClass: 400 },
+    ]);
+    const bundledEmojiMock = buildSyntheticSfnt({
+      familyName: "Noto Color Emoji",
+      subfamilyName: "Regular",
+      postScriptName: "NotoColorEmoji",
+      weightClass: 400,
+    });
+
+    await fs.writeFile(path.join(fontsDir, "SF-Mono-Regular.otf"), sfMonoReg);
+    await fs.writeFile(path.join(fontsDir, "SF-Mono-Bold.otf"), sfMonoBold);
+    await fs.writeFile(path.join(fontsDir, "Menlo.ttc"), menloTtc);
+    await fs.writeFile(path.join(fontsDir, "Apple Color Emoji.ttc"), appleEmojiTtc);
+
+    const service = new FontDiscoveryService({
+      fontDirs: [fontsDir],
+      homeDir: tmpDir,
+      scanCacheTtlMs: 0,
+      bundledEmoji: {
+        available: true,
+        id: BUNDLED_EMOJI_FONT_ID,
+        name: BUNDLED_EMOJI_FONT_NAME,
+        bytes: bundledEmojiMock.byteLength,
+        revision: "0123456789abcdef",
+        load: () => bundledEmojiMock.slice(),
+      },
+    });
+
+    try {
+      const res = await service.listFontsWithDiagnostics({
+        preferredFamily: "JetBrains Mono", // absent -> built-in ranking picks SF-Mono-Regular first!
+      });
+      const primary = res.fonts.find((f) => f.kind === "primary");
+      expect(primary?.name).toBe("SF-Mono-Regular");
+      expect(primary?.weight).toBe(400);
+
+      // Apple Color Emoji.ttc MUST NOT displace bundled Noto Color Emoji!
+      const emoji = res.fonts.find((f) => f.kind === "emoji");
+      expect(emoji?.id).toBe(BUNDLED_EMOJI_FONT_ID);
+      expect(emoji?.name).toBe(BUNDLED_EMOJI_FONT_NAME);
+      expect(res.fonts.some((f) => f.name.toLowerCase().includes("apple color emoji"))).toBe(false);
+    } finally {
+      await service.dispose();
+    }
+  });
 });

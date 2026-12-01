@@ -3451,7 +3451,7 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
             fontSize: 14,
             customFontPath: "",
             ligatures: true,
-            fontHinting: false,
+            fontHinting: true,
             scrollbackMb: 10,
             defaultShell: "",
             tmuxAutoAttach: false,
@@ -3675,8 +3675,8 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
     );
   }
 
-  // 2. Pressing ws-sandbox-2's header action button opens "terminal" directly for ws-sandbox-2
-  //    and reserves "terminal" -> ws-sandbox-2 is immediately excluded from eligible launchEventsSub workspaces!
+  // 2 (Issue 1). Pressing ws-sandbox-2's header action button opens "terminal" directly for ws-sandbox-2
+  //    while KEEPING ws-sandbox-2 subscribed in launchEventsSub so Paseo Terminal takeover stays active!
   const ws2Button = headerButtons.get("ghostty-terminal-launcher:ws-sandbox-2");
   ws2Button.button.behavior.onPress();
   if (
@@ -3685,10 +3685,10 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
     openedPanelsByClient[0].opts?.workspaceId !== "ws-sandbox-2" ||
     panels.size !== 1 ||
     !Array.isArray(launchSubInput?.workspaceIds) ||
-    launchSubInput.workspaceIds.includes("ws-sandbox-2")
+    !launchSubInput.workspaceIds.includes("ws-sandbox-2")
   ) {
     throw new Error(
-      `Single-Menu-Entry: header button did not open "terminal" and exclude busy ws-sandbox-2 (opened=${JSON.stringify(openedPanelsByClient)}, panels=${JSON.stringify([...panels.keys()])}, sub=${JSON.stringify(launchSubInput)})`,
+      `Single-Menu-Entry: header button did not open "terminal" while keeping ws-sandbox-2 subscribed (opened=${JSON.stringify(openedPanelsByClient)}, panels=${JSON.stringify([...panels.keys()])}, sub=${JSON.stringify(launchSubInput)})`,
     );
   }
 
@@ -3762,6 +3762,7 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
 
   let mountedBusy = true;
   let wokeLaunchReqId = null;
+  let wokeTakeoverReqId = null;
   let wokeNewShellCount = 0;
   const unregMounted = registerMountedPanelFn({
     instanceId: "sandbox-panel-ws2",
@@ -3771,24 +3772,54 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
     wakeForLaunch: (reqId) => {
       wokeLaunchReqId = reqId ?? "generic";
     },
+    wakeForTakeover: (reqId) => {
+      wokeTakeoverReqId = reqId;
+    },
     wakeForNewShell: () => {
       wokeNewShellCount += 1;
     },
   });
   try {
-    // While mounted & busy -> ws-sandbox-2 MUST be excluded from launchEventsSub!
-    if (launchSubInput?.workspaceIds?.includes("ws-sandbox-2")) {
+    // Issue 1: While mounted & busy -> ws-sandbox-2 STAYS subscribed in launchEventsSub,
+    // and a fresh user-initiated Paseo Terminal takeover routes cleanly to "terminal" via wakeForTakeover!
+    if (!launchSubInput?.workspaceIds?.includes("ws-sandbox-2")) {
       throw new Error(
-        `Single-Menu-Entry: busy ws-sandbox-2 was not excluded from launchEventsSub (sub=${JSON.stringify(launchSubInput)})`,
+        `Single-Menu-Entry: busy ws-sandbox-2 was unexpectedly dropped from launchEventsSub (sub=${JSON.stringify(launchSubInput)})`,
       );
     }
-    // Unmounting releases occupancy -> ws-sandbox-2 re-enters launchEventsSub immediately!
+    if (typeof launchSubCallback !== "function") {
+      throw new Error("Compiled clientBundle did not subscribe to ghostty.launch.events");
+    }
+    const openedBeforeBusyTakeover = openedPanelsByClient.length;
+    launchSubCallback({
+      requestId: "req-sandbox-busy-takeover",
+      workspaceId: "ws-sandbox-2",
+      sessionId: "sess-sandbox-busy-takeover",
+      title: "Busy Takeover Launch",
+      shell: "/bin/sh",
+      cwd: "/tmp",
+      backend: "node-pty",
+      createdAt: Date.now(),
+      source: "paseo-terminal",
+      reason: "launch",
+    });
+    if (
+      wokeTakeoverReqId !== "req-sandbox-busy-takeover" ||
+      wokeLaunchReqId !== null ||
+      openedPanelsByClient.length !== openedBeforeBusyTakeover + 1 ||
+      openedPanelsByClient[openedPanelsByClient.length - 1]?.panelId !== "terminal" ||
+      panels.size !== 1
+    ) {
+      throw new Error(
+        `Issue 1: busy takeover did not route to "terminal" via wakeForTakeover (wokeTakeover=${wokeTakeoverReqId}, wokeLaunch=${wokeLaunchReqId}, panels=${JSON.stringify([...panels.keys()])})`,
+      );
+    }
   } finally {
     unregMounted();
   }
   if (!launchSubInput?.workspaceIds?.includes("ws-sandbox-2")) {
     throw new Error(
-      `Single-Menu-Entry: ws-sandbox-2 did not re-enter launchEventsSub after panel unmount (sub=${JSON.stringify(launchSubInput)})`,
+      `Single-Menu-Entry: ws-sandbox-2 did not remain subscribed in launchEventsSub after panel unmount (sub=${JSON.stringify(launchSubInput)})`,
     );
   }
 

@@ -5,6 +5,7 @@ export interface MountedPanelRegistration {
   readonly isBusy: () => boolean;
   readonly getActiveSessionId?: () => string | null;
   readonly wakeForLaunch: (requestId?: string) => void;
+  readonly wakeForTakeover?: (requestId: string) => void;
   readonly wakeForNewShell?: () => void;
 }
 
@@ -37,6 +38,7 @@ interface TargetedLaunchEntry {
   readonly panelId: string;
   readonly workspaceId: string;
   readonly createdAt: number;
+  readonly takeover: boolean;
 }
 
 const PRIMARY_PANEL_ID = "terminal";
@@ -469,6 +471,56 @@ export function wakeMountedPanelForLaunch(
   return false;
 }
 
+/**
+ * Explicitly wakes a mounted Ghostty panel in `workspaceId` to attach a
+ * user-initiated Paseo Terminal takeover launch (`requestId`), preferring an
+ * idle slot when present and otherwise waking the mounted busy `"terminal"`
+ * panel via `wakeForTakeover` so takeover never silently falls back to built-in
+ * Paseo Terminal.
+ */
+export function wakeMountedPanelForTakeover(
+  workspaceId: string,
+  requestId: string,
+  panelId: string = PRIMARY_PANEL_ID,
+): boolean {
+  let busyCandidate: MountedPanelRegistration | null = null;
+  for (const entry of mountedPanels.values()) {
+    if (entry.workspaceId !== workspaceId || entry.panelId !== panelId) {
+      continue;
+    }
+    let busy = true;
+    try {
+      busy = entry.isBusy();
+    } catch {
+      busy = true;
+    }
+    if (!busy) {
+      try {
+        if (typeof entry.wakeForTakeover === "function") {
+          entry.wakeForTakeover(requestId);
+        } else {
+          entry.wakeForLaunch(requestId);
+        }
+      } catch {
+        // Isolate panel wake errors.
+      }
+      return true;
+    }
+    if (busyCandidate === null && typeof entry.wakeForTakeover === "function") {
+      busyCandidate = entry;
+    }
+  }
+  if (busyCandidate?.wakeForTakeover) {
+    try {
+      busyCandidate.wakeForTakeover(requestId);
+    } catch {
+      // Isolate panel wake errors.
+    }
+    return true;
+  }
+  return false;
+}
+
 export function wakeMountedPanelForNewShell(
   workspaceId: string,
   panelId: string,
@@ -499,19 +551,26 @@ export function setLaunchTargetPanel(
   requestId: string,
   panelId: string,
   workspaceId: string = "",
-  now: number = Date.now(),
+  nowOrOpts: number | { readonly now?: number; readonly takeover?: boolean } = Date.now(),
 ): void {
   const trimmedReqId = requestId.trim();
   const trimmedPanelId = panelId.trim();
   if (!trimmedReqId || !trimmedPanelId) {
     return;
   }
+  const now =
+    typeof nowOrOpts === "number" ? nowOrOpts : (nowOrOpts.now ?? Date.now());
+  const takeover =
+    typeof nowOrOpts === "object" && nowOrOpts !== null
+      ? Boolean(nowOrOpts.takeover)
+      : false;
   pruneExpiredLaunchTargets(now);
   launchTargetPanels.delete(trimmedReqId);
   launchTargetPanels.set(trimmedReqId, {
     panelId: trimmedPanelId,
     workspaceId: workspaceId.trim(),
     createdAt: now,
+    takeover,
   });
   while (launchTargetPanels.size > MAX_TARGETED_LAUNCHES) {
     const oldestKey = launchTargetPanels.keys().next().value;
@@ -520,6 +579,25 @@ export function setLaunchTargetPanel(
     }
     launchTargetPanels.delete(oldestKey);
   }
+}
+
+export function getTakeoverRequestIdsForPanel(
+  workspaceId: string,
+  panelId: string,
+  now: number = Date.now(),
+): string[] {
+  pruneExpiredLaunchTargets(now);
+  const out: string[] = [];
+  for (const [requestId, entry] of launchTargetPanels) {
+    if (
+      entry.takeover &&
+      entry.panelId === panelId &&
+      (entry.workspaceId === "" || entry.workspaceId === workspaceId)
+    ) {
+      out.push(requestId);
+    }
+  }
+  return out;
 }
 
 export function getLaunchTargetPanel(

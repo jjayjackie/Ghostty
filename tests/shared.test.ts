@@ -116,6 +116,8 @@ describe("shared/contracts", () => {
   it("parses default settings matching DEFAULT_GHOSTTY_SETTINGS", () => {
     const parsed = GhosttySettingsSchema.parse({});
     expect(parsed).toEqual(DEFAULT_GHOSTTY_SETTINGS);
+    expect(parsed.fontHinting).toBe(true);
+    expect(DEFAULT_GHOSTTY_SETTINGS.fontHinting).toBe(true);
     expect(ghosttySettings.id).toMatch(SETTINGS_ID_PATTERN);
     expect(ghosttySettings.scope).toBe("host");
     expect(ghosttySettings.version).toBe(1);
@@ -1288,7 +1290,14 @@ describe("shared/contracts", () => {
     expect(
       readFontChunkRpc.input.safeParse({
         id: "font-1",
-        offset: 128 * 1024 * 1024 + 1,
+        offset: 256 * 1024 * 1024,
+        length: 1024,
+      }).success,
+    ).toBe(true);
+    expect(
+      readFontChunkRpc.input.safeParse({
+        id: "font-1",
+        offset: 256 * 1024 * 1024 + 1,
         length: 1024,
       }).success,
     ).toBe(false);

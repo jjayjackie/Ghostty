@@ -16,15 +16,14 @@ import {
   findAvailablePanelForWorkspace,
   getLaunchTargetPanel,
   isPanelIdMountedInWorkspace,
-  isPrimaryPanelOccupiedInWorkspace,
   listEvictedPanelSessionsForWorkspace,
   markRevealOpen,
   releasePanelSlotReservation,
   reservePanelSlot,
   setLaunchTargetPanel,
-  subscribePanelOccupancyChange,
   wakeMountedPanelForLaunch,
   wakeMountedPanelForNewShell,
+  wakeMountedPanelForTakeover,
   type AvailablePanelResult,
 } from "./client/panel-registry";
 import {
@@ -825,13 +824,14 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
   };
 
   /**
-   * R3-M10 & R3-M4 & Single-Menu-Entry Architecture:
+   * R3-M10 & R3-M4 & Single-Menu-Entry Architecture (Issue 1 Fix):
    * Chunked (<= 128 workspaces per subscription) make-before-break
-   * `launchEventsSub` reconciliation. Only advertises workspaces whose primary
-   * `"terminal"` slot is free/idle (`!isPrimaryPanelOccupiedInWorkspace(wsId)`)
-   * so a 2nd Paseo Terminal launch never spawns an unattached zombie PTY or
-   * clobbers an active Ghostty tab, and re-enables immediately once the active
-   * Ghostty tab ends or closes.
+   * `launchEventsSub` reconciliation. Always advertises ALL active
+   * `knownWorkspaceIds` — never dropping a workspace just because `"terminal"`
+   * is open/busy — so `useGhosttyForPaseoTerminal` takeover continues routing
+   * user-initiated Paseo Terminal / Profile launches cleanly to the single
+   * `"terminal"` panel without falling back to built-in Paseo Terminal or
+   * adding overflow `+` menu entries.
    */
   const syncLaunchSubscription = () => {
     if (disposed || typeof client.subscribe !== "function") {
@@ -840,9 +840,7 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
     const desktopWeb = isWebHost();
     const gpuSupported = desktopWeb ? probeWebGpuOrWebGl2Support() : false;
     const canOpenPanel = typeof client.openPanel === "function";
-    const workspaceIds = [...knownWorkspaceIds]
-      .filter((wsId) => !isPrimaryPanelOccupiedInWorkspace(wsId))
-      .sort();
+    const workspaceIds = [...knownWorkspaceIds].sort();
     const nextKey = `${desktopWeb ? "web" : "native"}|${gpuSupported ? "1" : "0"}|${canOpenPanel ? "1" : "0"}|${workspaceIds.join(",")}`;
     if (launchSubHandles.length > 0 && nextKey === launchSubKey) {
       return;
@@ -902,11 +900,19 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
                   existingTargetPanel,
                 )
               ) {
-                wakeMountedPanelForLaunch(
-                  event.workspaceId,
-                  existingTargetPanel,
-                  event.requestId,
-                );
+                if (
+                  !wakeMountedPanelForLaunch(
+                    event.workspaceId,
+                    existingTargetPanel,
+                    event.requestId,
+                  )
+                ) {
+                  wakeMountedPanelForTakeover(
+                    event.workspaceId,
+                    event.requestId,
+                    existingTargetPanel,
+                  );
+                }
               }
               return;
             }
@@ -915,6 +921,7 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
                 event.requestId,
                 resolved.panelId,
                 event.workspaceId,
+                { takeover: true },
               );
               const opened = openWorkspaceGhosttyPanel(
                 event.workspaceId,
@@ -943,25 +950,29 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
               routeEventToResolvedSlot(resolved);
               return;
             }
-            if (
-              listEvictedPanelSessionsForWorkspace(event.workspaceId).length >
-                0 &&
-              typeof client.rpc === "function"
-            ) {
-              void pruneDeadEvictedSessionsForWorkspace(event.workspaceId).then(
-                () => {
-                  if (disposed) {
-                    return;
-                  }
-                  const retryResolved = resolvePrimaryTargetForLaunch(
-                    event.workspaceId,
-                  );
-                  if (retryResolved) {
-                    routeEventToResolvedSlot(retryResolved);
-                  }
-                },
-              );
+
+            // Issue 1: Primary "terminal" is already open & busy (or evicted-alive) —
+            // reveal "terminal" and explicitly wake it for takeover so the user's
+            // Paseo Terminal / Profile launch attaches in Ghostty immediately.
+            setLaunchTargetPanel(
+              event.requestId,
+              PANEL_ID,
+              event.workspaceId,
+              { takeover: true },
+            );
+            const opened = openWorkspaceGhosttyPanel(
+              event.workspaceId,
+              PANEL_ID,
+            );
+            if (!opened) {
+              clearLaunchTargetPanel(event.requestId);
+              return;
             }
+            wakeMountedPanelForTakeover(
+              event.workspaceId,
+              event.requestId,
+              PANEL_ID,
+            );
           },
         );
         nextHandles.push(handle);
@@ -978,12 +989,6 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
   };
 
   syncLaunchSubscription();
-
-  const unsubscribePanelOccupancy = subscribePanelOccupancyChange(() => {
-    if (!disposed) {
-      syncLaunchSubscription();
-    }
-  });
 
   const unsubscribeGpuSupport = subscribeGpuSupportChange(() => {
     if (!disposed) {
@@ -1069,7 +1074,6 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
   return () => {
     disposed = true;
     unsubscribeLauncherSettings();
-    unsubscribePanelOccupancy();
     unsubscribeGpuSupport();
     if (unsubscribeWorkspaces) {
       try {

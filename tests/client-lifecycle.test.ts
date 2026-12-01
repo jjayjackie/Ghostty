@@ -66,6 +66,8 @@ interface DomLayoutEventLike {
 interface DomElementLike {
   textContent: string | null;
   className: string;
+  width?: number;
+  height?: number;
   readonly parentElement?: DomElementLike | null;
   readonly style: {
     display: string;
@@ -152,6 +154,10 @@ interface MockResttyInstance {
   updateSizeCalls: number;
   readonly updateSizeHistory: boolean[];
   readonly fontSizeHistory: number[];
+  readonly fontHintTargetHistory: string[];
+  copyCalls: number;
+  pasteCalls: number;
+  toggleSearchCalls: number;
   readonly setFontsCalls: unknown[];
   readonly applyThemeCalls: Array<{
     readonly theme: unknown;
@@ -262,6 +268,9 @@ const { harness } = vi.hoisted(() => {
       | null,
     onMockSetFonts: null as
       | ((inst: MockResttyInstance, fonts: unknown) => void)
+      | null,
+    onMockUpdateSize: null as
+      | ((inst: MockResttyInstance, force: boolean) => void)
       | null,
     webGpuSessionCount: 0,
     webGpuLostResolvers: [] as Array<
@@ -509,6 +518,7 @@ const { harness } = vi.hoisted(() => {
       state.connectGridResolver = null;
       state.onMockSetFontSize = null;
       state.onMockSetFonts = null;
+      state.onMockUpdateSize = null;
       state.webGpuSessionCount = 0;
       state.webGpuLostResolvers = [];
       state.toastShow.mockReset();
@@ -929,6 +939,10 @@ vi.mock("restty", async (importOriginal) => {
     updateSizeCalls = 0;
     readonly updateSizeHistory: boolean[] = [];
     readonly fontSizeHistory: number[] = [];
+    readonly fontHintTargetHistory: string[] = [];
+    copyCalls = 0;
+    pasteCalls = 0;
+    toggleSearchCalls = 0;
     readonly setFontsCalls: unknown[] = [];
     readonly applyThemeCalls: Array<{
       readonly theme: unknown;
@@ -1103,6 +1117,7 @@ vi.mock("restty", async (importOriginal) => {
     updateSize(force = false): void {
       this.updateSizeCalls += 1;
       this.updateSizeHistory.push(Boolean(force));
+      harness.onMockUpdateSize?.(this, Boolean(force));
     }
     clearScreen(): void {
       this.screen = "";
@@ -1115,6 +1130,9 @@ vi.mock("restty", async (importOriginal) => {
     }
     setLigatures(): void {}
     setFontHinting(): void {}
+    setFontHintTarget(target: string): void {
+      this.fontHintTargetHistory.push(target);
+    }
     async setFonts(fonts: unknown): Promise<void> {
       this.setFontsCalls.push(fonts);
       harness.onMockSetFonts?.(this, fonts);
@@ -1123,12 +1141,16 @@ vi.mock("restty", async (importOriginal) => {
       this.applyThemeCalls.push({ theme, label });
     }
     focus(): void {}
-    toggleSearch(): void {}
+    toggleSearch(): void {
+      this.toggleSearchCalls += 1;
+    }
     async copySelectionToClipboard(): Promise<boolean> {
-      return false;
+      this.copyCalls += 1;
+      return true;
     }
     async pasteFromClipboard(): Promise<boolean> {
-      return false;
+      this.pasteCalls += 1;
+      return true;
     }
 
     destroy(): void {
@@ -7189,7 +7211,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     expect(panelB.getTabState().sessionId).toBe(sidB);
   });
 
-  it("Clean Single-Menu-Entry Architecture: registers ONLY 'terminal', excludes busy workspace from launchEventsSub so Paseo opens native tabs cleanly, and re-enables reuse on End", async () => {
+  it("Clean Single-Menu-Entry Architecture: registers ONLY 'terminal', keeps busy workspace subscribed for Paseo Terminal takeover, ignores unsolicited panel-sub broadcasts while busy, and switches cleanly on takeover + End reuse", async () => {
     const registeredPanels = new Map<
       string,
       { readonly id: string; readonly title: unknown }
@@ -7261,14 +7283,15 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       await tab1.mount();
       expect(tab1.getTabState().sessionId).toBe("sess-1");
 
-      // Busy Tab 1 immediately excludes ws-1 from launchEventsSub so additional profiles open native Paseo tabs cleanly!
+      // Issue 1: Busy Tab 1 KEEPS ws-1 subscribed in launchEventsSub so Paseo Terminal takeover continues working!
       expect(isPrimaryPanelOccupiedInWorkspace("ws-1")).toBe(true);
       expect(
         launchSubInputs[launchSubInputs.length - 1]?.workspaceIds,
-      ).toEqual(["ws-2"]);
+      ).toEqual(["ws-1", "ws-2"]);
       expect([...registeredPanels.keys()]).toEqual(["terminal"]);
 
-      // Even if a stale launch arrives while Tab 1 is busy, Tab 1 MUST NOT steal it or register terminal-2!
+      // 1. An unsolicited WorkspaceLaunchSubscriber broadcast alone (without app-level takeover routing)
+      // MUST NOT steal launches while Tab 1 is busy!
       const launch2: GhosttyLaunchEvent = {
         requestId: "req-antigravity-2",
         workspaceId: "ws-1",
@@ -7295,9 +7318,28 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
         }
         return { launch: null, claimId: null };
       });
+      harness.customRpcHandlers.set("ghostty.session.get", (input) => ({
+        exists: true,
+        alive: true,
+        exitCode: null,
+        cwd: "/workspace/demo",
+        shell:
+          input.sessionId === "sess-antigravity-2"
+            ? "/usr/local/bin/antigravity"
+            : "/bin/zsh",
+        cols: 120,
+        rows: 36,
+        backend: "node-pty",
+        title:
+          input.sessionId === "sess-antigravity-2"
+            ? "Antigravity Limited"
+            : "Idle Reuse Launch",
+        streamOffset: 0,
+        replayStartOffset: 0,
+        initialAttachCompleted: false,
+      }));
 
       await act(async () => {
-        appLaunchCallback!(launch2);
         for (const sub of getActiveLaunchSubs("ws-1")) {
           sub.onEventRef.current(launch2);
         }
@@ -7309,7 +7351,21 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       expect([...registeredPanels.keys()]).toEqual(["terminal"]);
       expect(openedPanels).toEqual([]);
 
-      // Now End Tab 1 -> ws-1 immediately re-enters launchEventsSub and idle Tab 1 reuses "terminal"!
+      // 2. Explicit user-initiated Paseo Terminal takeover via appLaunchCallback routes to "terminal",
+      // wakes busy Tab 1 via wakeForTakeover, claims launch2, and switches cleanly to sess-antigravity-2!
+      await act(async () => {
+        appLaunchCallback!(launch2);
+      });
+      await flushAsync(20);
+
+      expect(claimedLaunch2).toBe(true);
+      expect(openedPanels).toEqual([
+        { panelId: "terminal", opts: { workspaceId: "ws-1" } },
+      ]);
+      expect(tab1.getTabState().sessionId).toBe("sess-antigravity-2");
+      expect([...registeredPanels.keys()]).toEqual(["terminal"]);
+
+      // 3. Ending Tab 1 keeps ws-1 subscribed and idle Tab 1 reuses "terminal"!
       await act(async () => {
         findButton(tab1.container, "End").click();
       });
@@ -8140,6 +8196,390 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       ).toContain("\x1b[200~'/Users/dev/my diagram.png' \x1b[201~");
 
       await panel.unmount();
+    } finally {
+      if (prevNavDesc) {
+        Object.defineProperty(globalThis, "navigator", prevNavDesc);
+      } else {
+        Reflect.deleteProperty(globalThis, "navigator");
+      }
+    }
+  });
+
+  it("Issue 2: right-click contextmenu opens themed Copy/Paste/Find/Clear menu, triggers image-first Paste, and dismisses on Escape, outside click, and unmount", async () => {
+    const prevNavDesc = Object.getOwnPropertyDescriptor(
+      globalThis,
+      "navigator",
+    );
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const mockClipboard = {
+      read: vi.fn(async () => [
+        {
+          types: ["image/png"],
+          getType: async () => ({
+            size: pngBytes.byteLength,
+            type: "image/png",
+            arrayBuffer: async () => pngBytes.slice().buffer,
+            slice: (start = 0, end = pngBytes.byteLength) => ({
+              arrayBuffer: async () => pngBytes.slice(start, end).buffer,
+            }),
+          }),
+        },
+      ]),
+      readText: vi.fn(async () => ""),
+    };
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      writable: true,
+      value: {
+        platform: "MacIntel",
+        userAgent: "Mozilla/5.0 Macintosh",
+        clipboard: mockClipboard,
+      },
+    });
+
+    try {
+      const panel = createPanelHarness(null, { minimalMode: false });
+      await panel.mount();
+      const inst = harness.resttyInstances[0];
+      const surfaceEl = panel.container.querySelector?.(
+        '[data-testid="terminal-surface"]',
+      );
+      expect(surfaceEl).toBeTruthy();
+
+      const globals = getTestGlobals();
+      const EventCtor = globals.Event!;
+      const openMenu = () => {
+        const ctxEvt = new EventCtor("contextmenu", {
+          bubbles: true,
+          cancelable: true,
+        });
+        Object.defineProperty(ctxEvt, "clientX", { configurable: true, value: 180 });
+        Object.defineProperty(ctxEvt, "clientY", { configurable: true, value: 140 });
+        surfaceEl!.dispatchEvent(ctxEvt);
+        return ctxEvt;
+      };
+
+      // 1. Right-click opens menu with 4 items and prevents native browser menu
+      const ctx1 = openMenu();
+      expect(ctx1.defaultPrevented).toBe(true);
+      const menu1 = globals.document.body.querySelector?.(
+        '[data-testid="ghostty-context-menu"]',
+      );
+      expect(menu1).toBeTruthy();
+      const items1 = Array.from(menu1!.querySelectorAll('[role="menuitem"]'));
+      expect(items1.map((el) => el.getAttribute("data-action"))).toEqual([
+        "copy",
+        "paste",
+        "find",
+        "clear",
+      ]);
+
+      // 2. Copy item calls restty.copySelectionToClipboard() and closes menu
+      await act(async () => {
+        items1[0]!.click();
+      });
+      await flushAsync();
+      expect(inst.copyCalls).toBe(1);
+      expect(
+        globals.document.body.querySelector?.('[data-testid="ghostty-context-menu"]'),
+      ).toBeNull();
+
+      // 3. Paste item reads image/png from navigator.clipboard.read(), uploads via chunk RPC, injects path!
+      harness.rpcCalls.length = 0;
+      openMenu();
+      const pasteBtn = globals.document.body.querySelector?.(
+        '[data-testid="ghostty-context-menu"] [data-action="paste"]',
+      );
+      expect(pasteBtn).toBeTruthy();
+      await act(async () => {
+        pasteBtn!.click();
+      });
+      await flushAsync(16);
+      expect(mockClipboard.read).toHaveBeenCalled();
+      expect(
+        harness.rpcCalls.some(
+          (c) => c.method === "ghostty.attachment.upload-chunk",
+        ),
+      ).toBe(true);
+      expect(
+        harness.rpcCalls
+          .filter((c) => c.method === "ghostty.session.write")
+          .map((c) => c.input.data),
+      ).toContain("/tmp/ghostty-attachments/screenshot.png ");
+
+      // 4. Find & Clear items work
+      openMenu();
+      await act(async () => {
+        globals.document.body
+          .querySelector?.('[data-testid="ghostty-context-menu"] [data-action="find"]')!
+          .click();
+      });
+      expect(inst.toggleSearchCalls).toBe(1);
+
+      openMenu();
+      await act(async () => {
+        globals.document.body
+          .querySelector?.('[data-testid="ghostty-context-menu"] [data-action="clear"]')!
+          .click();
+      });
+      expect(inst.clearedCount).toBe(1);
+
+      // 5. Escape dismisses open menu cleanly
+      openMenu();
+      expect(
+        globals.document.body.querySelector?.('[data-testid="ghostty-context-menu"]'),
+      ).toBeTruthy();
+      const escEvt = new EventCtor("keydown", { bubbles: true, cancelable: true });
+      Object.defineProperty(escEvt, "key", { configurable: true, value: "Escape" });
+      Object.defineProperty(escEvt, "code", { configurable: true, value: "Escape" });
+      globals.document.dispatchEvent(escEvt);
+      expect(
+        globals.document.body.querySelector?.('[data-testid="ghostty-context-menu"]'),
+      ).toBeNull();
+
+      // 6. Unmount cleans up an open menu cleanly
+      openMenu();
+      expect(
+        globals.document.body.querySelector?.('[data-testid="ghostty-context-menu"]'),
+      ).toBeTruthy();
+      await panel.unmount();
+      expect(
+        globals.document.body.querySelector?.('[data-testid="ghostty-context-menu"]'),
+      ).toBeNull();
+    } finally {
+      if (prevNavDesc) {
+        Object.defineProperty(globalThis, "navigator", prevNavDesc);
+      } else {
+        Reflect.deleteProperty(globalThis, "navigator");
+      }
+    }
+  });
+
+  it("Issue 4: snaps canvas CSS dimensions 1:1 to physical pixels on fractional DPR (1.25x) and updates fontHintTarget normal->light on DPR change", async () => {
+    const globals = getTestGlobals();
+    const prevDpr = globals.devicePixelRatio;
+    globals.devicePixelRatio = 1.25;
+
+    harness.onMockUpdateSize = (inst) => {
+      const dpr = globals.devicePixelRatio ?? 1;
+      const rootEl = inst.config.root as unknown as DomElementLike | undefined;
+      const rect = rootEl?.getBoundingClientRect?.() ?? { width: 1001, height: 601 };
+      inst.canvas.width = Math.floor(rect.width * dpr);
+      inst.canvas.height = Math.floor(rect.height * dpr);
+    };
+
+    try {
+      const panel = createPanelHarness(null, { minimalMode: false });
+      await panel.mount();
+      const inst = harness.resttyInstances[0];
+      const surfaceEl = panel.container.querySelector?.(
+        '[data-testid="terminal-surface"]',
+      );
+      expect(surfaceEl).toBeTruthy();
+      surfaceEl!.__testRect = { width: 1001, height: 601 };
+
+      // Trigger resize at 1.25x DPR: backing = 1251x751 -> CSS snapped to 1000.8px x 600.8px!
+      const termCfg =
+        typeof inst.config.terminal === "function"
+          ? undefined
+          : inst.config.terminal;
+      expect(termCfg?.fontHinting).toBe(true);
+      expect(termCfg?.fontHintTarget).toBe("normal");
+
+      globals.dispatchEvent?.(new globals.Event!("resize"));
+      await flushAsync(16);
+      await waitForCondition(() => inst.canvas.style.width === "1000.8px", 1500);
+
+      expect(inst.canvas.style.width).toBe("1000.8px");
+      expect(inst.canvas.style.height).toBe("600.8px");
+      expect(inst.paneContainer.style.width).toBe("100%");
+      expect(inst.paneContainer.style.height).toBe("100%");
+
+      // Move window to Retina 2x display -> fontHintTarget switches to "light" and CSS snaps to 1001px x 601px!
+      globals.devicePixelRatio = 2;
+      globals.dispatchEvent?.(new globals.Event!("resize"));
+      await waitForCondition(
+        () =>
+          inst.fontHintTargetHistory.includes("light") &&
+          inst.canvas.style.width === "1001px",
+        1500,
+      );
+      expect(inst.fontHintTargetHistory).toContain("light");
+      expect(inst.canvas.style.width).toBe("1001px");
+      expect(inst.canvas.style.height).toBe("601px");
+
+      await panel.unmount();
+    } finally {
+      globals.devicePixelRatio = prevDpr;
+    }
+  });
+
+  it("Issue 5: imports screenshots when clipboard carries single-line text/plain, handles Windows bare Ctrl+V (image & text), and handles macOS Ctrl+V (image-first then \\x16)", async () => {
+    const prevNavDesc = Object.getOwnPropertyDescriptor(
+      globalThis,
+      "navigator",
+    );
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    let clipboardHasImage = true;
+    let clipboardPlainText = "echo from windows";
+    const mockClipboard = {
+      read: vi.fn(async () =>
+        clipboardHasImage
+          ? [
+              {
+                types: ["text/plain", "image/png"],
+                getType: async (t: string) =>
+                  t === "image/png"
+                    ? {
+                        size: pngBytes.byteLength,
+                        type: "image/png",
+                        arrayBuffer: async () => pngBytes.slice().buffer,
+                        slice: (start = 0, end = pngBytes.byteLength) => ({
+                          arrayBuffer: async () => pngBytes.slice(start, end).buffer,
+                        }),
+                      }
+                    : {
+                        size: 14,
+                        type: "text/plain",
+                        arrayBuffer: async () =>
+                          new TextEncoder().encode("Screenshot.png").buffer,
+                      },
+              },
+            ]
+          : [],
+      ),
+      readText: vi.fn(async () => clipboardPlainText),
+    };
+
+    const setPlatform = (platform: string, userAgent: string) => {
+      Object.defineProperty(globalThis, "navigator", {
+        configurable: true,
+        writable: true,
+        value: { platform, userAgent, clipboard: mockClipboard },
+      });
+    };
+
+    try {
+      // 1. Windows: bare Ctrl+V imports screenshot first (NEVER sends \x16), then falls back to text paste
+      setPlatform("Win32", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
+      const winPanel = createPanelHarness(null, { minimalMode: false });
+      await winPanel.mount();
+      const winSurface = winPanel.container.querySelector?.(
+        '[data-testid="terminal-surface"]',
+      );
+      expect(winSurface).toBeTruthy();
+
+      const EventCtor = getTestGlobals().Event!;
+      const dispatchCtrlV = (el: DomElementLike) => {
+        const evt = new EventCtor("keydown", { bubbles: true, cancelable: true });
+        Object.defineProperty(evt, "key", { configurable: true, value: "v" });
+        Object.defineProperty(evt, "code", { configurable: true, value: "KeyV" });
+        Object.defineProperty(evt, "ctrlKey", { configurable: true, value: true });
+        Object.defineProperty(evt, "shiftKey", { configurable: true, value: false });
+        Object.defineProperty(evt, "altKey", { configurable: true, value: false });
+        Object.defineProperty(evt, "metaKey", { configurable: true, value: false });
+        Object.defineProperty(evt, "isComposing", { configurable: true, value: false });
+        el.dispatchEvent(evt);
+        return evt;
+      };
+
+      harness.rpcCalls.length = 0;
+      const winImgEvt = dispatchCtrlV(winSurface!);
+      expect(winImgEvt.defaultPrevented).toBe(true);
+      await flushAsync(16);
+      expect(
+        harness.rpcCalls.some(
+          (c) => c.method === "ghostty.attachment.upload-chunk",
+        ),
+      ).toBe(true);
+      expect(
+        harness.rpcCalls
+          .filter((c) => c.method === "ghostty.session.write")
+          .map((c) => c.input.data),
+      ).toEqual(["/tmp/ghostty-attachments/screenshot.png "]);
+
+      // Windows bare Ctrl+V with plain text only -> writes clipboard text
+      clipboardHasImage = false;
+      clipboardPlainText = "echo from windows";
+      harness.rpcCalls.length = 0;
+      dispatchCtrlV(winSurface!);
+      await flushAsync(12);
+      expect(
+        harness.rpcCalls
+          .filter((c) => c.method === "ghostty.session.write")
+          .map((c) => c.input.data),
+      ).toEqual(["echo from windows"]);
+      await winPanel.unmount();
+
+      // 2. macOS: paste event with image/png + single-line text/plain imports screenshot;
+      // Ctrl+V imports image when present, else forwards \x16!
+      setPlatform("MacIntel", "Mozilla/5.0 Macintosh");
+      const macPanel = createPanelHarness(null, { minimalMode: false });
+      await macPanel.mount();
+      const macSurface = macPanel.container.querySelector?.(
+        '[data-testid="terminal-surface"]',
+      );
+      expect(macSurface).toBeTruthy();
+
+      harness.rpcCalls.length = 0;
+      const pasteWithFilenameEvt = new EventCtor("paste", {
+        bubbles: true,
+        cancelable: true,
+      });
+      Object.defineProperty(pasteWithFilenameEvt, "clipboardData", {
+        configurable: true,
+        value: {
+          getData: (fmt: string) =>
+            fmt === "text/plain" ? "Screenshot 2026-04-01.png" : "",
+          items: [
+            {
+              kind: "file",
+              type: "image/png",
+              getAsFile: () => ({
+                name: "Screenshot 2026-04-01.png",
+                size: pngBytes.byteLength,
+                type: "image/png",
+                slice: (start = 0, end = pngBytes.byteLength) => ({
+                  arrayBuffer: async () => pngBytes.slice(start, end).buffer,
+                }),
+              }),
+            },
+          ],
+        },
+      });
+      await act(async () => {
+        macSurface!.dispatchEvent(pasteWithFilenameEvt);
+      });
+      await flushAsync(16);
+      expect(
+        harness.rpcCalls.some(
+          (c) => c.method === "ghostty.attachment.upload-chunk",
+        ),
+      ).toBe(true);
+
+      // macOS Ctrl+V with image in clipboard -> imports screenshot
+      clipboardHasImage = true;
+      harness.rpcCalls.length = 0;
+      dispatchCtrlV(macSurface!);
+      await flushAsync(16);
+      expect(
+        harness.rpcCalls.some(
+          (c) => c.method === "ghostty.attachment.upload-chunk",
+        ),
+      ).toBe(true);
+
+      // macOS Ctrl+V without image in clipboard -> forwards \x16 to PTY!
+      clipboardHasImage = false;
+      harness.rpcCalls.length = 0;
+      dispatchCtrlV(macSurface!);
+      await flushAsync(12);
+      expect(
+        harness.rpcCalls
+          .filter((c) => c.method === "ghostty.session.write")
+          .map((c) => c.input.data),
+      ).toEqual(["\x16"]);
+
+      await macPanel.unmount();
     } finally {
       if (prevNavDesc) {
         Object.defineProperty(globalThis, "navigator", prevNavDesc);

@@ -66,6 +66,7 @@ import {
   clearPanelSlotReservationForPanel,
   getEvictedPanelSession,
   getLaunchTargetPanel,
+  getTakeoverRequestIdsForPanel,
   isPanelSlotReserved,
   isPrimaryPanelOccupiedInWorkspace,
   notifyPanelBusyStateChanged,
@@ -73,6 +74,7 @@ import {
   registerMountedPanel,
   resetPanelRegistryForTests,
   subscribePanelOccupancyChange,
+  wakeMountedPanelForTakeover,
 } from "../client/panel-registry";
 import {
   ackPendingClientLaunch,
@@ -126,11 +128,15 @@ import {
   computeEffectiveFontSize,
   computeMinRenderableSize,
   computeSha256Hex,
+  computeSnappedCanvasCssSize,
+  convertImageBlobToPngIfNeeded,
   createFontReconciler,
   createLatestOnlySerializer,
   encodeImportedPathsForTerminal,
+  encodePasteTextForTerminal,
   ensureLocalOnlyFonts,
   evaluateContainerVisibility,
+  extractClipboardFilesFromDataTransfer,
   extractFilePathsFromUriList,
   extractImportedFilesFromDataTransfer,
   filterValidLocalFonts,
@@ -144,15 +150,19 @@ import {
   isTerminalAutoReply,
   isTerminalKeyTarget,
   isWebHost,
+  isWindowsTerminalPath,
   mapMacOptionKeyToMetaSequence,
   MAX_PENDING_OUTPUT_BYTES,
   MIN_RENDERABLE_CONTAINER_PX,
   normalizeLocalFontName,
   patchPrimaryFontMetricsSfnt,
+  probeWebGl2Support,
   probeWebGpuAdapterAsync,
   probeWebGpuOrWebGl2Support,
+  readClipboardImagesFromNavigator,
   reportRendererBackendFailure,
   resetGpuSupportProbeCache,
+  resolveFontHintTarget,
   resolveGhosttyTheme,
   resolveTerminalShortcutAction,
   shellQuoteTerminalPath,
@@ -161,6 +171,8 @@ import {
   updateTerminalModeState,
   VT_FULL_RESET_SEQUENCE,
   type LocalFontBuffer,
+  type WebBlobLike,
+  type WebClipboardLike,
   type WebDataTransferLike,
   type WebElementLike,
   type WebEventTargetLike,
@@ -2896,7 +2908,7 @@ describe("index.client.tsx registration contract", () => {
     void cleanup();
   });
 
-  it("Clean Single-Menu-Entry Architecture: registers ONLY 'terminal' (zero terminal-2..9), clears legacy overflow keys, excludes busy workspaces from launchEventsSub, and focuses without clobbering or spawning orphans", async () => {
+  it("Clean Single-Menu-Entry Architecture: registers ONLY 'terminal' (zero terminal-2..9), clears legacy overflow keys, keeps busy workspaces subscribed for Paseo Terminal takeover, and focuses without spawning orphans", async () => {
     resetPanelRegistryForTests();
     clearPendingPanelNoticesForTests();
     mockPlatform.OS = "web";
@@ -3096,6 +3108,7 @@ describe("index.client.tsx registration contract", () => {
       // 2. Idle "terminal" reuses "terminal" and wakes for new shell on header button click
       let primaryBusy = false;
       const wakePrimary = vi.fn();
+      const wakePrimaryTakeover = vi.fn();
       const wakePrimaryNewShell = vi.fn();
       const unregPrimary = registerMountedPanel({
         instanceId: "inst-primary",
@@ -3103,6 +3116,7 @@ describe("index.client.tsx registration contract", () => {
         panelId: "terminal",
         isBusy: () => primaryBusy,
         wakeForLaunch: wakePrimary,
+        wakeForTakeover: wakePrimaryTakeover,
         wakeForNewShell: wakePrimaryNewShell,
       });
 
@@ -3131,14 +3145,41 @@ describe("index.client.tsx registration contract", () => {
       expect(wakePrimary).toHaveBeenCalledWith("req-idle-reuse");
       expect(getLaunchTargetPanel("req-idle-reuse")).toBe("terminal");
 
-      // 3. When "terminal" becomes BUSY -> ws-clean is excluded from launchEventsSub so Paseo opens native Terminal tabs cleanly!
+      // 3 (Issue 1). When "terminal" becomes BUSY -> ws-clean STAYS in launchEventsSub
+      // so user-initiated Paseo Terminal takeover routes cleanly to "terminal" via wakeForTakeover!
       clearPanelSlotReservationForPanel("ws-clean", "terminal");
       primaryBusy = true;
       notifyPanelBusyStateChanged();
       expect(isPrimaryPanelOccupiedInWorkspace("ws-clean")).toBe(true);
       expect(
         launchSubInputs[launchSubInputs.length - 1]?.workspaceIds,
-      ).toEqual(["ws-other"]);
+      ).toEqual(["ws-clean", "ws-other"]);
+
+      openedPanels.length = 0;
+      wakePrimary.mockClear();
+      wakePrimaryTakeover.mockClear();
+      launchCallback!({
+        requestId: "req-busy-takeover",
+        workspaceId: "ws-clean",
+        sessionId: "sess-busy-takeover",
+        title: "Codex Takeover",
+        shell: "/usr/local/bin/codex",
+        cwd: "/tmp",
+        backend: "node-pty",
+        createdAt: Date.now(),
+        source: "paseo-terminal",
+        reason: "launch",
+      });
+      expect(openedPanels).toEqual([
+        { panelId: "terminal", opts: { workspaceId: "ws-clean" } },
+      ]);
+      expect(getLaunchTargetPanel("req-busy-takeover")).toBe("terminal");
+      expect(getTakeoverRequestIdsForPanel("ws-clean", "terminal")).toContain(
+        "req-busy-takeover",
+      );
+      expect(wakePrimaryTakeover).toHaveBeenCalledWith("req-busy-takeover");
+      expect(wakePrimary).not.toHaveBeenCalled();
+      expect([...registeredPanels.keys()]).toEqual(["terminal"]);
 
       // Header [👻] and Command Center open focus existing "terminal" without creating terminal-2 or waking new shell
       openedPanels.length = 0;
@@ -3172,7 +3213,7 @@ describe("index.client.tsx registration contract", () => {
         variant: "info",
       });
 
-      // 4. Ending session / becoming idle re-includes ws-clean in launchEventsSub immediately!
+      // 4. Ending session / becoming idle keeps ws-clean subscribed cleanly!
       primaryBusy = false;
       notifyPanelBusyStateChanged();
       expect(isPrimaryPanelOccupiedInWorkspace("ws-clean")).toBe(false);
@@ -3817,8 +3858,8 @@ describe("CJK/English font calibration, SFNT metric patching, and chunked 2 MiB 
     expect(computeEffectiveFontSize(30, 20)).toBe(36);
   });
 
-  it("loadFontBytesChunked streams 2 MiB chunks when bytes > 4 MiB or chunkedRecommended, verifies SHA-256, rejects mismatches/truncation, and exposes 96 MiB cache / 24 MiB attachment limits", async () => {
-    expect(MAX_FONT_CACHE_BYTES).toBe(96 * 1024 * 1024);
+  it("loadFontBytesChunked streams 2 MiB chunks when bytes > 4 MiB or chunkedRecommended, verifies SHA-256, rejects mismatches/truncation, and exposes 160 MiB cache / 24 MiB attachment limits", async () => {
+    expect(MAX_FONT_CACHE_BYTES).toBe(160 * 1024 * 1024);
     expect(FONT_CHUNK_BYTES).toBe(2 * 1024 * 1024);
     expect(CHUNKED_FONT_THRESHOLD_BYTES).toBe(4 * 1024 * 1024);
     expect(MAX_ATTACHMENT_BYTES).toBe(24 * 1024 * 1024);
@@ -4081,17 +4122,29 @@ describe("Terminal mode state, complete keyboard shortcut matrix, and screenshot
       ),
     ).toBeNull();
 
-    // Non-mac bare Ctrl+V -> \x16 (Claude Code / Codex / agy); Ctrl+Shift+V -> null (native paste)
+    // Issue 5: Non-mac Ctrl+V & Ctrl+Shift+V -> unified image-first paste; macOS Ctrl+V -> ctrl_v_image_or_send; macOS Cmd+V -> null (capture-phase paste)
     expect(
       resolveTerminalShortcutAction(
         makeKeyEvent({ altKey: false, ctrlKey: true, key: "v", code: "KeyV" }),
         linuxCtx,
       ),
-    ).toEqual({ kind: "send", data: "\x16" });
+    ).toEqual({ kind: "paste" });
     expect(
       resolveTerminalShortcutAction(
         makeKeyEvent({ altKey: false, ctrlKey: true, shiftKey: true, key: "V", code: "KeyV" }),
         linuxCtx,
+      ),
+    ).toEqual({ kind: "paste" });
+    expect(
+      resolveTerminalShortcutAction(
+        makeKeyEvent({ altKey: false, ctrlKey: true, key: "v", code: "KeyV" }),
+        macCtx,
+      ),
+    ).toEqual({ kind: "ctrl_v_image_or_send" });
+    expect(
+      resolveTerminalShortcutAction(
+        makeKeyEvent({ altKey: false, metaKey: true, key: "v", code: "KeyV" }),
+        macCtx,
       ),
     ).toBeNull();
 
@@ -4163,8 +4216,16 @@ describe("Terminal mode state, complete keyboard shortcut matrix, and screenshot
     expect(shellQuoteTerminalPath("/Users/a b/it's $HOME;rm.png")).toBe(
       "'/Users/a b/it'\\''s $HOME;rm.png'",
     );
+    expect(shellQuoteTerminalPath("C:\\My Docs\\shot.png")).toBe(
+      '"C:\\My Docs\\shot.png"',
+    );
     expect(shellQuoteTerminalPath("C:\\My Docs\\shot.png", true)).toBe(
       '"C:\\My Docs\\shot.png"',
+    );
+    expect(isWindowsTerminalPath("C:\\My Docs\\shot.png")).toBe(true);
+    expect(isWindowsTerminalPath("\\\\server\\share\\shot.png")).toBe(true);
+    expect(isWindowsTerminalPath("/tmp/paseo-ghostty-attach-1/paste-1.png")).toBe(
+      false,
     );
     expect(shellQuoteTerminalPath("/tmp/line1\nline2\0.png")).toBe(
       "/tmp/line1line2.png",
@@ -4198,14 +4259,44 @@ describe("Terminal mode state, complete keyboard shortcut matrix, and screenshot
       }),
     };
 
-    // When clipboard ALSO carries text/plain, ignoreWhenPlainTextPresent=true lets normal text paste flow!
-    const textWithImageDt: WebDataTransferLike = {
-      getData: (fmt) => (fmt === "text/plain" ? "copied text" : ""),
+    // Issue 5: Clipboard tools (macOS Paste/Maccy/Raycast/CleanShot, Windows Snipaste/Chrome)
+    // often include a single-line filename/URL in text/plain alongside image/png — STILL extract the image!
+    const singleLineTextWithImageDt: WebDataTransferLike = {
+      getData: (fmt) => (fmt === "text/plain" ? "Screenshot 2026-04-01.png" : ""),
       items: [{ kind: "file", type: "image/png", getAsFile: () => mockFile }],
     };
     expect(
-      extractImportedFilesFromDataTransfer(textWithImageDt, {
+      extractClipboardFilesFromDataTransfer(singleLineTextWithImageDt).files,
+    ).toHaveLength(1);
+
+    // Multi-line prose in text/plain defers to normal text paste rather than importing an embedded thumbnail!
+    const multiLineProseWithImageDt: WebDataTransferLike = {
+      getData: (fmt) => (fmt === "text/plain" ? "first paragraph\nsecond paragraph" : ""),
+      items: [{ kind: "file", type: "image/png", getAsFile: () => mockFile }],
+    };
+    expect(
+      extractImportedFilesFromDataTransfer(multiLineProseWithImageDt, {
         ignoreWhenPlainTextPresent: true,
+      }).files,
+    ).toEqual([]);
+
+    // Non-image file copied in Finder/Explorer imports when text/plain matches its filename, skips unrelated text!
+    const pdfFile: WebFileLike = {
+      name: "report.pdf",
+      size: 64,
+      type: "application/pdf",
+      slice: () => ({ arrayBuffer: async () => new Uint8Array(64).buffer }),
+    };
+    expect(
+      extractClipboardFilesFromDataTransfer({
+        getData: (fmt) => (fmt === "text/plain" ? "report.pdf" : ""),
+        items: [{ kind: "file", type: "application/pdf", getAsFile: () => pdfFile }],
+      }).files,
+    ).toHaveLength(1);
+    expect(
+      extractClipboardFilesFromDataTransfer({
+        getData: (fmt) => (fmt === "text/plain" ? "unrelated copied text" : ""),
+        items: [{ kind: "file", type: "application/pdf", getAsFile: () => pdfFile }],
       }).files,
     ).toEqual([]);
 
@@ -4273,5 +4364,176 @@ describe("Terminal mode state, complete keyboard shortcut matrix, and screenshot
     notifyPanelBusyStateChanged();
     expect(occEvents).toEqual([1]);
     unsubOcc();
+  });
+
+  it("Issue 1: probeWebGl2Support never permanently caches false on transient GPU failure, caches true once WebGL2 succeeds, and wakeMountedPanelForTakeover prefers idle then falls back to busy wakeForTakeover", () => {
+    mockPlatform.OS = "web";
+    resetGpuSupportProbeCache();
+    resetPanelRegistryForTests();
+    const prevDoc = Reflect.get(globalThis, "document");
+    let glReady = false;
+    const createElementSpy = vi.fn(() => ({
+      getContext: (id: string) =>
+        id === "webgl2" && glReady
+          ? { getExtension: () => ({ loseContext: vi.fn() }) }
+          : null,
+    }));
+    Reflect.set(globalThis, "document", { createElement: createElementSpy });
+
+    try {
+      // Transient cold-start failure MUST NOT be permanently cached
+      expect(probeWebGl2Support()).toBe(false);
+      expect(createElementSpy).toHaveBeenCalledTimes(1);
+
+      glReady = true;
+      expect(probeWebGl2Support()).toBe(true);
+      expect(createElementSpy).toHaveBeenCalledTimes(2);
+
+      // Once true, subsequent calls hit the cache cleanly
+      expect(probeWebGl2Support()).toBe(true);
+      expect(createElementSpy).toHaveBeenCalledTimes(2);
+
+      // wakeMountedPanelForTakeover wakes busy panel via wakeForTakeover
+      const wakeLaunch = vi.fn();
+      const wakeTakeover = vi.fn();
+      const unregBusy = registerMountedPanel({
+        instanceId: "inst-busy-takeover",
+        workspaceId: "ws-takeover",
+        panelId: "terminal",
+        isBusy: () => true,
+        wakeForLaunch: wakeLaunch,
+        wakeForTakeover: wakeTakeover,
+      });
+      expect(wakeMountedPanelForTakeover("ws-takeover", "req-t1")).toBe(true);
+      expect(wakeTakeover).toHaveBeenCalledWith("req-t1");
+      expect(wakeLaunch).not.toHaveBeenCalled();
+      unregBusy();
+    } finally {
+      resetPanelRegistryForTests();
+      resetGpuSupportProbeCache();
+      if (prevDoc === undefined) {
+        Reflect.deleteProperty(globalThis, "document");
+      } else {
+        Reflect.set(globalThis, "document", prevDoc);
+      }
+    }
+  });
+
+  it("Issue 4: resolveFontHintTarget picks normal on <1.75x and light on >=1.75x, and computeSnappedCanvasCssSize snaps 1:1 physical pixels without collapsing uninitialized canvases", () => {
+    expect(resolveFontHintTarget(1)).toBe("normal");
+    expect(resolveFontHintTarget(1.25)).toBe("normal");
+    expect(resolveFontHintTarget(1.5)).toBe("normal");
+    expect(resolveFontHintTarget(1.75)).toBe("light");
+    expect(resolveFontHintTarget(2)).toBe("light");
+    expect(resolveFontHintTarget(Number.NaN)).toBe("normal");
+
+    // Fractional 125% Windows DPR on 1001x601 logical container -> backing 1251x751 -> CSS 1000.8px x 600.8px
+    expect(computeSnappedCanvasCssSize(1251, 751, 1.25, 1001, 601)).toEqual({
+      widthPx: "1000.8px",
+      heightPx: "600.8px",
+    });
+    // 150% DPR on 801x501 -> backing 1201x751 -> CSS 800.6666...px
+    const snapped150 = computeSnappedCanvasCssSize(1201, 751, 1.5, 801, 501);
+    expect(snapped150).not.toBeNull();
+    expect(snapped150?.widthPx).toBe(`${1201 / 1.5}px`);
+    expect(snapped150?.heightPx).toBe(`${751 / 1.5}px`);
+
+    // Uninitialized default 300x150 canvas inside an 800x600 container must return null (stay 100%)
+    expect(computeSnappedCanvasCssSize(300, 150, 1, 800, 600)).toBeNull();
+    // Invalid / zero inputs return null
+    expect(computeSnappedCanvasCssSize(0, 100, 1)).toBeNull();
+    expect(computeSnappedCanvasCssSize(800, 600, 0)).toBeNull();
+  });
+
+  it("Issue 5: readClipboardImagesFromNavigator, convertImageBlobToPngIfNeeded, and encodePasteTextForTerminal handle PNG, BMP->PNG conversion, single-line vs multi-line text, and safe bracketed paste", async () => {
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const bmpBytes = new Uint8Array([0x42, 0x4d, 0x10, 0x00, 0x00, 0x00]);
+    const convertedPngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x01, 0x02]);
+    const makeBlob = (bytes: Uint8Array, type: string): WebBlobLike => ({
+      size: bytes.byteLength,
+      type,
+      arrayBuffer: async () => bytes.slice().buffer,
+      slice: (start = 0, end = bytes.byteLength) => ({
+        arrayBuffer: async () => bytes.slice(start, end).buffer,
+      }),
+    });
+
+    // 1. PNG + single-line filename text/plain -> imports PNG!
+    const singleLineTextBytes = new TextEncoder().encode("Screenshot 2026.png");
+    const multiLineTextBytes = new TextEncoder().encode("line one\nline two");
+    const mockClipboard: WebClipboardLike = {
+      read: async () => [
+        {
+          types: ["text/plain", "image/png"],
+          getType: async (type) =>
+            type === "image/png"
+              ? makeBlob(pngBytes, "image/png")
+              : makeBlob(singleLineTextBytes, "text/plain"),
+        },
+        {
+          types: ["text/plain", "image/png"],
+          getType: async (type) =>
+            type === "image/png"
+              ? makeBlob(pngBytes, "image/png")
+              : makeBlob(multiLineTextBytes, "text/plain"),
+        },
+      ],
+    };
+    const imported = await readClipboardImagesFromNavigator(mockClipboard);
+    expect(imported).toHaveLength(1);
+    expect(imported[0]?.mimeType).toBe("image/png");
+    expect(imported[0]?.name).toBe("screenshot.png");
+    expect(await imported[0]!.readSlice(0, 4)).toEqual(
+      new Uint8Array([0x89, 0x50, 0x4e, 0x47]),
+    );
+
+    // 2. BMP -> PNG conversion via offscreen canvas when createImageBitmap is available
+    const prevDoc = Reflect.get(globalThis, "document");
+    const prevCreateBitmap = Reflect.get(globalThis, "createImageBitmap");
+    const closeBitmap = vi.fn();
+    const drawImage = vi.fn();
+    Reflect.set(globalThis, "createImageBitmap", async () => ({
+      width: 4,
+      height: 4,
+      close: closeBitmap,
+    }));
+    Reflect.set(globalThis, "document", {
+      createElement: () => ({
+        width: 0,
+        height: 0,
+        getContext: () => ({ drawImage }),
+        toBlob: (cb: (b: WebBlobLike | null) => void) =>
+          cb(makeBlob(convertedPngBytes, "image/png")),
+      }),
+    });
+    try {
+      const converted = await convertImageBlobToPngIfNeeded(
+        makeBlob(bmpBytes, "image/bmp"),
+        "image/bmp",
+      );
+      expect(converted.mimeType).toBe("image/png");
+      expect(converted.blob.size).toBe(convertedPngBytes.byteLength);
+      expect(drawImage).toHaveBeenCalledTimes(1);
+      expect(closeBitmap).toHaveBeenCalledTimes(1);
+    } finally {
+      if (prevDoc === undefined) {
+        Reflect.deleteProperty(globalThis, "document");
+      } else {
+        Reflect.set(globalThis, "document", prevDoc);
+      }
+      if (prevCreateBitmap === undefined) {
+        Reflect.deleteProperty(globalThis, "createImageBitmap");
+      } else {
+        Reflect.set(globalThis, "createImageBitmap", prevCreateBitmap);
+      }
+    }
+
+    // 3. encodePasteTextForTerminal strips injected bracketed paste terminators & normalizes newlines
+    expect(encodePasteTextForTerminal("echo hi\r\necho bye", false)).toBe(
+      "echo hi\recho bye",
+    );
+    expect(
+      encodePasteTextForTerminal("safe\x1b[201~evil\x1b[200~text", true),
+    ).toBe("\x1b[200~safeeviltext\x1b[201~");
   });
 });

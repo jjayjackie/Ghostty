@@ -46,12 +46,12 @@ import {
 } from "./ttf-ttc";
 
 export const ALLOWED_FONT_EXTENSIONS: ReadonlySet<string> = new Set([".ttf", ".otf", ".ttc"]);
-export const MAX_FONT_FILE_BYTES = 128 * 1024 * 1024; // 128 MiB (supports PingFang.ttc 74 MiB, Songti.ttc 64 MiB, STHeiti 53 MiB)
+export const MAX_FONT_FILE_BYTES = 256 * 1024 * 1024; // 256 MiB (supports PingFang.ttc 74 MiB, Songti.ttc 64 MiB, large CJK/super-TTC packs)
 export const MAX_SINGLE_SHOT_FONT_BYTES = 24 * 1024 * 1024; // 24 MiB single-shot RPC cap (below Paseo's 32 MiB Relay cap)
 export const MAX_FONT_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB max per readFontChunk call
 export const CHUNKED_RECOMMENDED_THRESHOLD_BYTES = 4 * 1024 * 1024; // Recommend chunked transfer above 4 MiB
-export const MAX_INFLIGHT_FONT_BYTES = 160 * 1024 * 1024; // 160 MiB aggregate in-flight read budget
-export const MAX_EXTRACTED_CACHE_BYTES = 64 * 1024 * 1024; // 64 MiB bounded LRU cache for extracted TTC faces
+export const MAX_INFLIGHT_FONT_BYTES = 320 * 1024 * 1024; // 320 MiB aggregate in-flight read budget
+export const MAX_EXTRACTED_CACHE_BYTES = 96 * 1024 * 1024; // 96 MiB bounded LRU cache for extracted TTC faces
 export const EXTRACTED_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minute extracted-face cache TTL
 export const MAX_CONCURRENT_FONT_HELPERS = 2; // Shared helper-process concurrency limit across scan/inspect/read (R6-M4)
 export const MIN_FONT_FILE_BYTES = 12;
@@ -936,8 +936,10 @@ const CJK_FAMILY_PRIORITIES: readonly string[] = [
   "arialunicode",
 ];
 
+// Apple Color Emoji.ttc (~180 MiB sbix bitmap TTC) is intentionally excluded here
+// so macOS stays on our tiny bundled Noto Color Emoji (1.98 MiB), which activates
+// restty's native Canvas2D Apple Color Emoji rendering without transferring 180 MiB.
 const EMOJI_FAMILY_PRIORITIES: readonly string[] = [
-  "applecoloremoji",
   "notocoloremoji",
   "twemojicolor",
   "twemoji",
@@ -1008,6 +1010,7 @@ export function getDefaultFontDirectories(
     return [
       path.join(homeDir, "Library", "Fonts"),
       "/Library/Fonts",
+      "/System/Applications/Utilities/Terminal.app/Contents/Resources/Fonts",
       "/System/Library/Fonts",
       "/System/Library/Fonts/Supplemental",
     ];
@@ -2649,12 +2652,18 @@ export class FontDiscoveryService {
       }
     }
 
-    // 3. Emoji fallback (host <= maxFontBytes preferred, else bundled SIL OFL 1.1 Noto Color Emoji)
+    // 3. Emoji fallback (compact non-sbix host emoji preferred, else bundled SIL OFL 1.1 Noto Color Emoji)
     //    registered BEFORE giant CJK fonts so emoji never misses cache and triggers restty's
-    //    Canvas2D native Apple/Windows/Linux Color Emoji rendering.
-    const emoji = selectBestCandidate(candidates, selectedPaths, (candidate) =>
-      scorePriorityMatch(candidate, EMOJI_FAMILY_PRIORITIES),
-    );
+    //    Canvas2D native Apple/Windows/Linux Color Emoji rendering without shipping 180 MiB Apple Color Emoji.ttc.
+    const emoji = selectBestCandidate(candidates, selectedPaths, (candidate) => {
+      if (candidate.normalizedName.includes("applecoloremoji")) {
+        return null;
+      }
+      if (this.bundledEmoji.available && candidate.bytes > this.maxSingleShotBytes) {
+        return null;
+      }
+      return scorePriorityMatch(candidate, EMOJI_FAMILY_PRIORITIES);
+    });
     if (emoji) {
       registerSimple("emoji", emoji, "emoji");
     } else {
@@ -2663,7 +2672,7 @@ export class FontDiscoveryService {
         this.bundledEmoji,
         "emoji",
         "bundled://NotoEmoji[wght].ttf",
-        "Using bundled Noto Color Emoji (host emoji unavailable or > 128 MiB)",
+        "Using bundled Noto Color Emoji (host emoji unavailable, Apple sbix TTC skipped, or > 24 MiB)",
       );
     }
 

@@ -66,6 +66,7 @@ import {
   consumeRevealOpen,
   getLaunchTargetPanel,
   getRequestIdsTargetedToOtherPanels,
+  getTakeoverRequestIdsForPanel,
   getTargetedRequestIdsForPanel,
   notifyPanelBusyStateChanged,
   recordEvictedPanelSession,
@@ -333,7 +334,7 @@ export const LAUNCH_RETRY_BACKOFF_MS: readonly number[] = [250, 500, 1000];
 export const MAX_LAUNCH_ATTACH_ATTEMPTS = LAUNCH_RETRY_BACKOFF_MS.length;
 const LEASED_WAIT_BACKOFF_MS: readonly number[] = [100, 200, 300];
 
-export const MAX_FONT_CACHE_BYTES = 96 * 1024 * 1024;
+export const MAX_FONT_CACHE_BYTES = 160 * 1024 * 1024;
 export const FONT_CHUNK_BYTES = 2 * 1024 * 1024;
 export const CHUNKED_FONT_THRESHOLD_BYTES = 4 * 1024 * 1024;
 export const MAX_ATTACHMENT_BYTES = 24 * 1024 * 1024;
@@ -1572,6 +1573,7 @@ export function GhosttyTerminalPanel({
   const launchDrainInFlightRef = useRef<boolean>(false);
   const launchDrainQueuedRef = useRef<boolean>(false);
   const launchDrainHintRequestIdRef = useRef<string | undefined>(undefined);
+  const launchDrainAllowReplaceBusyRef = useRef<boolean>(false);
   const launchAttemptCountsRef = useRef<Map<string, LaunchAttemptState>>(
     new Map(),
   );
@@ -1579,9 +1581,9 @@ export function GhosttyTerminalPanel({
   const launchRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
     null,
   );
-  const scheduleLaunchDrainRef = useRef<(preferredRequestId?: string) => void>(
-    () => undefined,
-  );
+  const scheduleLaunchDrainRef = useRef<
+    (preferredRequestId?: string, allowReplaceBusy?: boolean) => void
+  >(() => undefined);
   const freshTabCleanedRef = useRef<boolean>(false);
   const [sessionTitle, setSessionTitle] = useState<string | null>(null);
   const [togglingTakeover, setTogglingTakeover] = useState<boolean>(false);
@@ -2494,11 +2496,11 @@ export function GhosttyTerminalPanel({
   const fontReloadKey = `${host.id}\0${effectiveSettings.fontFamily.trim()}\0${effectiveSettings.customFontPath.trim()}\0${effectiveSettings.cjkFontFamily.trim()}\0${effectiveSettings.lineHeight.toFixed(2)}\0${effectiveSettings.cellWidth.toFixed(2)}`;
 
   /**
-   * R5-M5 + CJK/TTC 128 MiB Upgrade: Fetch discovered local fonts with bounded
-   * concurrency (MAX_CONCURRENT_FONT_FETCHES = 2), using 2 MiB chunked transfer
-   * (`readFontChunkRpc`) + SHA-256 verification whenever `chunkedRecommended`
-   * or `bytes > 4 MiB`, sharing the 96 MiB LRU cache across slots, and
-   * publishing live merged font diagnostics for the Settings screen.
+   * R5-M5 + CJK/TTC 256 MiB Upgrade (Issue 3): Fetch discovered local fonts
+   * with bounded concurrency (MAX_CONCURRENT_FONT_FETCHES = 2), using 2 MiB
+   * chunked transfer (`readFontChunkRpc`) + SHA-256 verification whenever
+   * `chunkedRecommended` or `bytes > 4 MiB`, sharing the 160 MiB LRU cache
+   * across slots, and publishing live merged font diagnostics for Settings.
    */
   const loadHostFonts = useCallback(async (): Promise<LocalFontBuffer[]> => {
     if (unmountedRef.current) {
@@ -2852,19 +2854,21 @@ export function GhosttyTerminalPanel({
       readonly outerBootstrapAttempt?: number;
       readonly preferredRequestId?: string;
       readonly cleanupFreshOrphans?: boolean;
+      readonly allowReplaceBusy?: boolean;
     }): Promise<boolean> => {
       if (unmountedRef.current) {
         return false;
       }
       const isBootstrap = opts?.outerBootstrapAttempt !== undefined;
-      if (!isBootstrap && isPanelBusy()) {
+      const allowReplaceBusy = opts?.allowReplaceBusy === true;
+      if (!isBootstrap && !allowReplaceBusy && isPanelBusy()) {
         return false;
       }
       const checkAttemptValid = (): boolean =>
         !unmountedRef.current &&
         (isBootstrap
           ? opts?.outerBootstrapAttempt === bootstrapAttemptRef.current
-          : !isPanelBusy());
+          : allowReplaceBusy || !isPanelBusy());
 
       let orphansCleaned = !opts?.cleanupFreshOrphans;
       const runFreshOrphanCleanupOnce = async (
@@ -2910,10 +2914,9 @@ export function GhosttyTerminalPanel({
         }
       };
 
-      // 1. Drain client-bridge FIFO queue first; skip backed-off/exhausted
-      // launches via excludedClientIds so we immediately continue to the next
-      // distinct eligible launch and then fall through to the server queue.
-      while (totalClaims < MAX_DRAIN_CLAIMS_PER_PASS) {
+      // 1. Drain client-bridge FIFO queue first (skipped during explicit busy
+      // server-takeover wakes so we attach the targeted Paseo Terminal launch).
+      while (!allowReplaceBusy && totalClaims < MAX_DRAIN_CLAIMS_PER_PASS) {
         if (!checkAttemptValid()) {
           return false;
         }
@@ -3000,10 +3003,10 @@ export function GhosttyTerminalPanel({
         }
       };
       pushTargeted(opts?.preferredRequestId);
-      for (const targetedId of getTargetedRequestIdsForPanel(
-        workspaceId,
-        panelId,
-      )) {
+      const targetedSourceIds = allowReplaceBusy
+        ? getTakeoverRequestIdsForPanel(workspaceId, panelId)
+        : getTargetedRequestIdsForPanel(workspaceId, panelId);
+      for (const targetedId of targetedSourceIds) {
         pushTargeted(targetedId);
       }
 
@@ -3015,6 +3018,9 @@ export function GhosttyTerminalPanel({
             return false;
           }
           const reqId = targetedRequestQueue.shift();
+          if (allowReplaceBusy && !reqId) {
+            break;
+          }
           const excludeIdsForOtherPanels = !reqId
             ? getRequestIdsTargetedToOtherPanels(workspaceId, panelId).slice(
                 0,
@@ -3171,12 +3177,15 @@ export function GhosttyTerminalPanel({
   );
 
   const scheduleLaunchDrain = useCallback(
-    (preferredRequestId?: string) => {
+    (preferredRequestId?: string, allowReplaceBusy: boolean = false) => {
       if (unmountedRef.current) {
         return;
       }
       if (preferredRequestId) {
         launchDrainHintRequestIdRef.current = preferredRequestId;
+      }
+      if (allowReplaceBusy) {
+        launchDrainAllowReplaceBusyRef.current = true;
       }
       if (bootstrapInFlightRef.current || launchDrainInFlightRef.current) {
         launchDrainQueuedRef.current = true;
@@ -3190,9 +3199,16 @@ export function GhosttyTerminalPanel({
             launchDrainQueuedRef.current = false;
             passes += 1;
             const hint = launchDrainHintRequestIdRef.current;
+            const replaceBusy = launchDrainAllowReplaceBusyRef.current;
             launchDrainHintRequestIdRef.current = undefined;
+            launchDrainAllowReplaceBusyRef.current = false;
             await drainPendingLaunchesOnce(
-              hint ? { preferredRequestId: hint } : undefined,
+              hint || replaceBusy
+                ? {
+                    ...(hint ? { preferredRequestId: hint } : {}),
+                    ...(replaceBusy ? { allowReplaceBusy: true } : {}),
+                  }
+                : undefined,
             );
           } while (
             !unmountedRef.current &&
@@ -3273,6 +3289,24 @@ export function GhosttyTerminalPanel({
         if (pendingError) {
           applyPendingLaunchError(pendingError);
           return;
+        }
+
+        // 0.5 (Issue 1): If this panel just remounted (e.g. after LRU eviction)
+        // specifically to handle a user-initiated Paseo Terminal takeover launch
+        // routed to `(workspaceId, panelId)`, claim that takeover launch FIRST!
+        const takeoverRequestIds = getTakeoverRequestIdsForPanel(
+          workspaceId,
+          panelId,
+        );
+        if (takeoverRequestIds.length > 0) {
+          const attachedTakeover = await drainPendingLaunchesOnce({
+            outerBootstrapAttempt: attempt,
+            preferredRequestId: takeoverRequestIds[0],
+            allowReplaceBusy: true,
+          });
+          if (attachedTakeover || attempt !== bootstrapAttemptRef.current) {
+            return;
+          }
         }
 
         // 1. If this Paseo tab already owns a persisted sessionId (e.g. Cmd+R
@@ -3470,11 +3504,17 @@ export function GhosttyTerminalPanel({
           if (
             launchDrainQueuedRef.current &&
             !unmountedRef.current &&
-            !isPanelBusy()
+            (launchDrainAllowReplaceBusyRef.current || !isPanelBusy())
           ) {
-            scheduleLaunchDrain();
+            const queuedHint = launchDrainHintRequestIdRef.current;
+            const queuedReplaceBusy = launchDrainAllowReplaceBusyRef.current;
+            launchDrainHintRequestIdRef.current = undefined;
+            launchDrainAllowReplaceBusyRef.current = false;
+            scheduleLaunchDrain(queuedHint, queuedReplaceBusy);
           } else {
             launchDrainQueuedRef.current = false;
+            launchDrainHintRequestIdRef.current = undefined;
+            launchDrainAllowReplaceBusyRef.current = false;
           }
         }
       }
@@ -6318,7 +6358,13 @@ export function GhosttyTerminalPanel({
         if (unmountedRef.current || isPanelBusy()) {
           return;
         }
-        scheduleLaunchDrainRef.current(requestId);
+        scheduleLaunchDrainRef.current(requestId, false);
+      },
+      wakeForTakeover: (requestId: string) => {
+        if (unmountedRef.current) {
+          return;
+        }
+        scheduleLaunchDrainRef.current(requestId, true);
       },
       wakeForNewShell: () => {
         if (
@@ -6332,6 +6378,16 @@ export function GhosttyTerminalPanel({
       },
     });
   }, [isPanelBusy, panelId, webSupported, workspaceId]);
+
+  const contextMenuLabels = useMemo(
+    () => ({
+      copy: t("contextMenu.copy"),
+      paste: t("contextMenu.paste"),
+      find: t("contextMenu.find"),
+      clear: t("contextMenu.clear"),
+    }),
+    [t],
+  );
 
   if (!webSupported) {
     const workspaceName = workspace?.title ?? workspace?.name ?? workspaceId;
@@ -7399,6 +7455,7 @@ export function GhosttyTerminalPanel({
                 paseoThemeColors={theme.colors}
                 themeOverride={tabState.themeOverride}
                 fontReloadKey={fontReloadKey}
+                contextMenuLabels={contextMenuLabels}
                 loadFonts={loadHostFonts}
                 onConnect={(info) => {
                   handleSlotConnect(slotId, info);
