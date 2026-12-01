@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   ackInitialAttachRpc,
+  claimLaunchRequestRpc,
   closeSessionRpc,
   confirmHandoverRpc,
   createSessionRpc,
@@ -8,11 +9,14 @@ import {
   DEFAULT_GHOSTTY_TAB_STATE,
   formatStreamRecoveryError,
   getSessionRpc,
+  GhosttyLaunchEventSchema,
   ghosttySettings,
   GhosttySettingsSchema,
   GhosttyTabStateSchema,
+  launchEventsSub,
   listFontsRpc,
   listSessionsRpc,
+  listTerminalProfilesRpc,
   listTmuxSessionsRpc,
   parseStreamRecoveryError,
   readFontFileRpc,
@@ -21,6 +25,7 @@ import {
   sessionStatusSub,
   STREAM_ERROR_OFFSET_GAP_PREFIX,
   STREAM_ERROR_OVERFLOW_PREFIX,
+  TerminalProfileInfoSchema,
   writeInputRpc,
 } from "../shared/contracts";
 import { TRANSLATION_RESOURCES } from "../shared/i18n";
@@ -193,6 +198,9 @@ describe("shared/contracts", () => {
       listFontsRpc,
       readFontFileRpc,
       listTmuxSessionsRpc,
+      listTerminalProfilesRpc,
+      claimLaunchRequestRpc,
+      launchEventsSub,
     ];
 
     const names = contracts.map((contract) => contract.name);
@@ -216,14 +224,30 @@ describe("shared/contracts", () => {
         workspaceId: "ws-1",
         tmuxAttachTarget: "$0",
         replaceSessionId: "old-session",
-      }),
+        profileId: "claude-limited",
+        command: "/bin/evil",
+        args: ["-c", "id"],
+      } as Record<string, unknown>),
     ).toEqual({
       workspaceId: "ws-1",
       cols: 120,
       rows: 36,
       tmuxAttachTarget: "$0",
       replaceSessionId: "old-session",
+      profileId: "claude-limited",
     });
+    expect(
+      createSessionRpc.input.safeParse({
+        workspaceId: "ws-1",
+        profileId: "",
+      }).success,
+    ).toBe(false);
+    expect(
+      createSessionRpc.input.safeParse({
+        workspaceId: "ws-1",
+        profileId: "p".repeat(129),
+      }).success,
+    ).toBe(false);
     expect(
       createSessionRpc.input.safeParse({ workspaceId: "" }).success,
     ).toBe(false);
@@ -543,6 +567,153 @@ describe("shared/contracts", () => {
         sessions: [{ name: "paseo-ws", windows: 2, attached: false }],
       }).success,
     ).toBe(false);
+
+    // Settings launcher & minimal mode defaults
+    expect(DEFAULT_GHOSTTY_SETTINGS.useGhosttyForPaseoTerminal).toBe(false);
+    expect(DEFAULT_GHOSTTY_SETTINGS.showHeaderLauncher).toBe(true);
+    expect(DEFAULT_GHOSTTY_SETTINGS.minimalMode).toBe(true);
+    expect(GhosttySettingsSchema.parse({}).minimalMode).toBe(true);
+    expect(
+      GhosttySettingsSchema.parse({ minimalMode: false }).minimalMode,
+    ).toBe(false);
+
+    // Session title defaults to null and accepts string titles
+    expect(
+      createSessionRpc.output.parse({
+        sessionId: "s-1",
+        cwd: "/tmp",
+        shell: "/bin/zsh",
+        backend: "node-pty",
+        createdAt: 1_700_000_000_000,
+        tmuxSession: null,
+        streamOffset: 0,
+        ready: true,
+      }).title,
+    ).toBeNull();
+    expect(
+      createSessionRpc.output.parse({
+        sessionId: "s-2",
+        cwd: "/tmp",
+        shell: "/bin/zsh",
+        backend: "node-pty",
+        createdAt: 1_700_000_000_000,
+        tmuxSession: null,
+        streamOffset: 0,
+        ready: true,
+        title: "Claude Limited",
+      }).title,
+    ).toBe("Claude Limited");
+    expect(
+      getSessionRpc.output.parse({
+        exists: true,
+        alive: true,
+        exitCode: null,
+        cwd: "/tmp",
+        shell: "/bin/zsh",
+        cols: 120,
+        rows: 36,
+        backend: "node-pty",
+        streamOffset: 0,
+        replayStartOffset: 0,
+      }).title,
+    ).toBeNull();
+    expect(
+      listSessionsRpc.output.parse({
+        sessions: [
+          {
+            sessionId: "s-1",
+            workspaceId: "ws-1",
+            cwd: "/tmp",
+            shell: "/bin/zsh",
+            alive: true,
+            exitCode: null,
+            createdAt: 1_700_000_000_000,
+          },
+        ],
+      }).sessions[0].title,
+    ).toBeNull();
+
+    // Terminal profiles & Paseo launch handover contracts
+    expect(listTerminalProfilesRpc.name).toBe("ghostty.profiles.list");
+    expect(claimLaunchRequestRpc.name).toBe("ghostty.launch.claim");
+    expect(launchEventsSub.name).toBe("ghostty.launch.events");
+
+    const parsedProfile = TerminalProfileInfoSchema.parse({
+      id: "claude-limited",
+      name: "Claude Limited",
+      command: "claude",
+    });
+    expect(parsedProfile).toEqual({
+      id: "claude-limited",
+      name: "Claude Limited",
+      command: "claude",
+      args: [],
+      icon: null,
+    });
+    expect(
+      TerminalProfileInfoSchema.safeParse({
+        id: "",
+        name: "Bad",
+        command: "sh",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      listTerminalProfilesRpc.output.parse({
+        profiles: [parsedProfile],
+        useGhosttyForPaseoTerminal: true,
+      }),
+    ).toEqual({
+      profiles: [parsedProfile],
+      useGhosttyForPaseoTerminal: true,
+    });
+
+    const sampleLaunch = GhosttyLaunchEventSchema.parse({
+      requestId: "req-1",
+      workspaceId: "ws-1",
+      sessionId: "sess-9",
+      title: "Codex Limited",
+      shell: "/bin/zsh",
+      cwd: "/workspace/demo",
+      backend: "node-pty",
+      createdAt: 1_700_000_000_000,
+      source: "paseo-terminal",
+    });
+    expect(sampleLaunch.source).toBe("paseo-terminal");
+    expect(
+      GhosttyLaunchEventSchema.safeParse({
+        ...sampleLaunch,
+        source: "unknown-source",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      claimLaunchRequestRpc.input.parse({ workspaceId: "ws-1" }),
+    ).toEqual({ workspaceId: "ws-1" });
+    expect(
+      claimLaunchRequestRpc.input.parse({
+        workspaceId: "ws-1",
+        requestId: "req-1",
+      }),
+    ).toEqual({ workspaceId: "ws-1", requestId: "req-1" });
+    expect(
+      claimLaunchRequestRpc.input.safeParse({ workspaceId: "" }).success,
+    ).toBe(false);
+    expect(claimLaunchRequestRpc.output.parse({ launch: null })).toEqual({
+      launch: null,
+    });
+    expect(
+      claimLaunchRequestRpc.output.parse({ launch: sampleLaunch }),
+    ).toEqual({ launch: sampleLaunch });
+
+    expect(launchEventsSub.input.parse({})).toEqual({});
+    expect(launchEventsSub.input.parse({ workspaceId: "ws-1" })).toEqual({
+      workspaceId: "ws-1",
+    });
+    expect(launchEventsSub.input.safeParse({ workspaceId: "" }).success).toBe(
+      false,
+    );
+    expect(launchEventsSub.event.parse(sampleLaunch)).toEqual(sampleLaunch);
   });
 
   it("enforces top-level Uint8Array wire contracts, offset resume, and host-owned font settings", () => {
@@ -1379,5 +1550,38 @@ describe("shared/i18n", () => {
         `placeholder parity for ${key}`,
       ).toEqual(extractPlaceholders(enText));
     }
+
+    const requiredLaunchKeys = [
+      "settings.useGhosttyForPaseoTerminal",
+      "settings.useGhosttyForPaseoTerminalDesc",
+      "settings.showHeaderLauncher",
+      "settings.showHeaderLauncherDesc",
+      "settings.minimalMode",
+      "settings.minimalModeDesc",
+      "toolbar.profiles",
+      "toolbar.newShell",
+      "toolbar.sessions",
+      "toolbar.paseoTakeoverOn",
+      "toolbar.paseoTakeoverOff",
+      "header.launchGhostty",
+      "header.defaultShell",
+      "header.togglePaseoTakeover",
+      "header.toggleMinimalMode",
+      "header.openSettings",
+      "status.launchedFromPaseo",
+      "status.profileLaunched",
+      "command.openGhostty",
+      "command.launchDefaultShell",
+    ];
+    for (const key of requiredLaunchKeys) {
+      expect(enFlat.has(key), `en has ${key}`).toBe(true);
+      expect(zhFlat.has(key), `zh-CN has ${key}`).toBe(true);
+    }
+    expect(extractPlaceholders(enFlat.get("status.launchedFromPaseo") ?? "")).toEqual([
+      "name",
+    ]);
+    expect(extractPlaceholders(enFlat.get("status.profileLaunched") ?? "")).toEqual([
+      "name",
+    ]);
   });
 });

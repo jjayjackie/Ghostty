@@ -29,12 +29,26 @@ const ALLOWED_RPC_METHODS = new Set([
   "ghostty.fonts.list",
   "ghostty.fonts.read",
   "ghostty.tmux.list",
+  "ghostty.profiles.list",
+  "ghostty.launch.claim",
 ]);
 
 const ALLOWED_SUB_METHODS = new Set([
   "ghostty.session.output",
   "ghostty.session.status",
+  "ghostty.launch.events",
 ]);
+
+const BUNDLED_NERD_SYMBOLS_FONT_ID = "000000000000000000000001";
+const BUNDLED_NERD_SYMBOLS_FONT_NAME = "Symbols Nerd Font";
+const BUNDLED_NERD_SYMBOLS_FONT_BYTES = 2440316;
+
+function isBundledNerdSymbolsFontEnabled(targetDir) {
+  const fontModulePath = path.join(targetDir, "server", "bundled-nerd-symbols-font.ts");
+  if (!fs.existsSync(fontModulePath)) return false;
+  const content = fs.readFileSync(fontModulePath, "utf8");
+  return /\bBUNDLED_NERD_SYMBOLS_FONT_AVAILABLE\s*=\s*true\b/.test(content);
+}
 
 function parseCliArgs(argv) {
   let targetDir = process.cwd();
@@ -111,9 +125,9 @@ function paethPredictor(a, b, c) {
 
 /**
  * Decodes an 8-bit RGB/RGBA PNG screenshot returned by CDP Page.captureScreenshot
- * and counts distinct rendered RGB colors (capped at 64) to prove non-blank WebGL2 output.
+ * into unfiltered RGB/RGBA pixel bytes.
  */
-function countDistinctPngRgbColors(pngBuf) {
+function decodePngPixels(pngBuf) {
   if (pngBuf.length < 33 || pngBuf.readUInt32BE(0) !== 0x89504e47) {
     throw new Error("Screenshot buffer is not a valid PNG");
   }
@@ -151,13 +165,13 @@ function countDistinctPngRgbColors(pngBuf) {
   const inflated = zlib.inflateSync(Buffer.concat(idatChunks), {
     maxOutputLength: height * (1 + rowBytes) + 16,
   });
+  const pixels = new Uint8Array(height * rowBytes);
   let prevRow = new Uint8Array(rowBytes);
-  let currRow = new Uint8Array(rowBytes);
-  const distinctColors = new Set();
 
   for (let y = 0; y < height; y += 1) {
     const rowStart = y * (1 + rowBytes);
     const filter = inflated[rowStart];
+    const currRow = pixels.subarray(y * rowBytes, (y + 1) * rowBytes);
     for (let x = 0; x < rowBytes; x += 1) {
       const raw = inflated[rowStart + 1 + x];
       const a = x >= bpp ? currRow[x - bpp] : 0;
@@ -170,19 +184,138 @@ function countDistinctPngRgbColors(pngBuf) {
       else if (filter === 4) val = (raw + paethPredictor(a, b, c)) & 0xff;
       currRow[x] = val;
     }
-    for (let px = 0; px < width; px += 1) {
-      const idx = px * bpp;
-      const rgb = (currRow[idx] << 16) | (currRow[idx + 1] << 8) | currRow[idx + 2];
-      distinctColors.add(rgb);
-      if (distinctColors.size >= 64) {
-        return { width, height, distinctColors: distinctColors.size };
-      }
-    }
-    const tmp = prevRow;
     prevRow = currRow;
-    currRow = tmp;
+  }
+  return { width, height, bpp, pixels };
+}
+
+/**
+ * Counts distinct rendered RGB colors (capped at 64) to prove non-blank WebGL2 output.
+ */
+function countDistinctPngRgbColors(pngBuf) {
+  const { width, height, bpp, pixels } = decodePngPixels(pngBuf);
+  const distinctColors = new Set();
+  for (let i = 0; i < pixels.length; i += bpp) {
+    const rgb = (pixels[i] << 16) | (pixels[i + 1] << 8) | pixels[i + 2];
+    distinctColors.add(rgb);
+    if (distinctColors.size >= 64) {
+      return { width, height, distinctColors: distinctColors.size };
+    }
   }
   return { width, height, distinctColors: distinctColors.size };
+}
+
+/**
+ * Samples RGB at fractional (fx, fy) coordinates inside a decoded PNG clip.
+ */
+function samplePngRgbAt(pngBuf, fx = 0.5, fy = 0.5) {
+  const { width, height, bpp, pixels } = decodePngPixels(pngBuf);
+  const px = Math.min(width - 1, Math.max(0, Math.floor(width * fx)));
+  const py = Math.min(height - 1, Math.max(0, Math.floor(height * fy)));
+  const idx = (py * width + px) * bpp;
+  return { r: pixels[idx], g: pixels[idx + 1], b: pixels[idx + 2], width, height };
+}
+
+/**
+ * Segments horizontal foreground-ink bands from a composited terminal PNG clip
+ * so Step A2 can verify Powerline separators & Nerd Font icons rendered visible,
+ * geometrically distinct glyphs (neither blank nor uniform .notdef tofu boxes).
+ */
+function analyzeGlyphRowBands(pngBuf, bgRgb = { r: 17, g: 19, b: 24 }) {
+  const { width, height, bpp, pixels } = decodePngPixels(pngBuf);
+  const litMask = new Uint8Array(width * height);
+  const rowLitCounts = new Uint32Array(height);
+
+  for (let y = 0; y < height; y += 1) {
+    let rowLit = 0;
+    for (let x = 0; x < width; x += 1) {
+      const idx = (y * width + x) * bpp;
+      const dr = Math.abs(pixels[idx] - bgRgb.r);
+      const dg = Math.abs(pixels[idx + 1] - bgRgb.g);
+      const db = Math.abs(pixels[idx + 2] - bgRgb.b);
+      if (Math.max(dr, dg, db) > 25) {
+        litMask[y * width + x] = 1;
+        rowLit += 1;
+      }
+    }
+    rowLitCounts[y] = rowLit;
+  }
+
+  // Merge tiny internal glyph gaps (<= 4 px at 2x DPR) while keeping blank terminal rows (~16-44 px) separate.
+  const rawBands = [];
+  let inBand = false;
+  let bandStart = 0;
+  let lastLitY = 0;
+  for (let y = 0; y < height; y += 1) {
+    if (rowLitCounts[y] > 0) {
+      if (!inBand) {
+        inBand = true;
+        bandStart = y;
+      }
+      lastLitY = y;
+    } else if (inBand && y - lastLitY > 4) {
+      rawBands.push({ y0: bandStart, y1: lastLitY });
+      inBand = false;
+    }
+  }
+  if (inBand) {
+    rawBands.push({ y0: bandStart, y1: lastLitY });
+  }
+
+  const bands = [];
+  for (const raw of rawBands) {
+    const bandHeight = raw.y1 - raw.y0 + 1;
+    if (bandHeight < 4) continue;
+    let minX = width;
+    let maxX = -1;
+    let litPixels = 0;
+    for (let y = raw.y0; y <= raw.y1; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        if (litMask[y * width + x]) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          litPixels += 1;
+        }
+      }
+    }
+    if (litPixels < 20 || maxX < minX) continue;
+    const bandWidth = maxX - minX + 1;
+    const bitmap = new Uint8Array(bandWidth * bandHeight);
+    for (let y = 0; y < bandHeight; y += 1) {
+      for (let x = 0; x < bandWidth; x += 1) {
+        bitmap[y * bandWidth + x] = litMask[(raw.y0 + y) * width + (minX + x)];
+      }
+    }
+    bands.push({
+      y0: raw.y0,
+      y1: raw.y1,
+      minX,
+      maxX,
+      width: bandWidth,
+      height: bandHeight,
+      litPixels,
+      bitmap,
+    });
+  }
+  return { width, height, bands };
+}
+
+function computeBitmapXorRatio(bandA, bandB) {
+  const w = Math.max(bandA.width, bandB.width);
+  const h = Math.max(bandA.height, bandB.height);
+  let diff = 0;
+  let union = 0;
+  for (let y = 0; y < h; y += 1) {
+    for (let x = 0; x < w; x += 1) {
+      const a = y < bandA.height && x < bandA.width ? bandA.bitmap[y * bandA.width + x] : 0;
+      const b = y < bandB.height && x < bandB.width ? bandB.bitmap[y * bandB.width + x] : 0;
+      if (a || b) {
+        union += 1;
+        if (a !== b) diff += 1;
+      }
+    }
+  }
+  return union > 0 ? diff / union : 0;
 }
 
 /**
@@ -339,7 +472,48 @@ function buildBrowserBootstrapScript(workspaceDir) {
       return merged;
     }
 
-    const View = React.forwardRef(function View({ style, testID, pointerEvents, children }, ref) {
+    const View = React.forwardRef(function View(
+      { style, testID, pointerEvents, onLayout, children },
+      ref,
+    ) {
+      const innerRef = React.useRef(null);
+      const onLayoutRef = React.useRef(onLayout);
+      onLayoutRef.current = onLayout;
+      const hasOnLayout = typeof onLayout === "function";
+
+      const setRefs = React.useCallback(
+        (node) => {
+          innerRef.current = node;
+          if (typeof ref === "function") ref(node);
+          else if (ref && typeof ref === "object") ref.current = node;
+        },
+        [ref],
+      );
+
+      React.useEffect(() => {
+        const node = innerRef.current;
+        if (!node || !hasOnLayout) return;
+        let lastW = -1;
+        let lastH = -1;
+        const emitLayout = () => {
+          const rect = node.getBoundingClientRect();
+          const w = Math.round(rect.width);
+          const h = Math.round(rect.height);
+          if (w === lastW && h === lastH) return;
+          lastW = w;
+          lastH = h;
+          onLayoutRef.current?.({
+            nativeEvent: {
+              layout: { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
+            },
+          });
+        };
+        emitLayout();
+        const ro = typeof ResizeObserver === "function" ? new ResizeObserver(emitLayout) : null;
+        ro?.observe(node);
+        return () => ro?.disconnect();
+      }, [hasOnLayout]);
+
       const css = flattenRnStyle(style, {
         display: "flex",
         flexDirection: "column",
@@ -348,7 +522,7 @@ function buildBrowserBootstrapScript(workspaceDir) {
         minHeight: 0,
       });
       if (pointerEvents) css.pointerEvents = pointerEvents;
-      return React.createElement("div", { ref, "data-rn": "View", "data-testid": testID, style: css }, children);
+      return React.createElement("div", { ref: setRefs, "data-rn": "View", "data-testid": testID, style: css }, children);
     });
 
     const Text = React.forwardRef(function Text({ style, testID, children }, ref) {
@@ -414,24 +588,87 @@ function buildBrowserBootstrapScript(workspaceDir) {
       }),
     };
 
-    const settingsStateCache = new WeakMap();
-    function useSettings(def) {
-      let cached = settingsStateCache.get(def);
-      if (!cached) {
+    const settingsStoreListeners = new Set();
+    const settingsStoreMap = new Map();
+    let settingsRevCounter = 1;
+
+    function getOrCreateSettingsEntry(def) {
+      const id = def?.id || "__default__";
+      let entry = settingsStoreMap.get(id);
+      if (!entry) {
         const defaults = def?.schema ? def.schema.parse({}) : {};
-        cached = {
-          status: "ready",
-          values: defaults,
+        entry = {
+          def,
+          values: { ...defaults },
           revision: "e2e-rev-1",
+        };
+        settingsStoreMap.set(id, entry);
+      }
+      return entry;
+    }
+
+    function notifySettingsStore() {
+      for (const listener of settingsStoreListeners) {
+        try {
+          listener();
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    E2E.setSettingsPatch = (patch) => {
+      if (!patch || typeof patch !== "object") return null;
+      let updated = null;
+      for (const entry of settingsStoreMap.values()) {
+        const merged = { ...entry.values, ...patch };
+        entry.values = entry.def?.schema ? entry.def.schema.parse(merged) : merged;
+        settingsRevCounter += 1;
+        entry.revision = "e2e-rev-" + settingsRevCounter;
+        updated = { values: entry.values, revision: entry.revision };
+      }
+      notifySettingsStore();
+      return updated;
+    };
+
+    function useSettings(def) {
+      const [, forceTick] = React.useState(0);
+      React.useEffect(() => {
+        const listener = () => forceTick((n) => n + 1);
+        settingsStoreListeners.add(listener);
+        return () => {
+          settingsStoreListeners.delete(listener);
+        };
+      }, []);
+
+      const entry = getOrCreateSettingsEntry(def);
+      return React.useMemo(
+        () => ({
+          status: "ready",
+          values: entry.values,
+          revision: entry.revision,
           saving: false,
           saveError: null,
-          save: async () => true,
-          reset: async () => true,
+          save: async (nextValues) => {
+            const parsed = def?.schema ? def.schema.parse(nextValues) : nextValues;
+            entry.values = { ...parsed };
+            settingsRevCounter += 1;
+            entry.revision = "e2e-rev-" + settingsRevCounter;
+            notifySettingsStore();
+            return true;
+          },
+          reset: async () => {
+            const defaults = def?.schema ? def.schema.parse({}) : {};
+            entry.values = { ...defaults };
+            settingsRevCounter += 1;
+            entry.revision = "e2e-rev-" + settingsRevCounter;
+            notifySettingsStore();
+            return true;
+          },
           reload: async () => undefined,
-        };
-        settingsStateCache.set(def, cached);
-      }
-      return cached;
+        }),
+        [def, entry, entry.values, entry.revision],
+      );
     }
 
     const toastApi = Object.freeze({
@@ -548,7 +785,16 @@ function buildBrowserBootstrapScript(workspaceDir) {
       [
         "@getpaseo/plugin/client/ui",
         {
-          Icon: ({ name }) => React.createElement("span", { "data-rn-icon": name || "" }),
+          Icon: ({ name, size }) =>
+            React.createElement("span", {
+              "data-rn-icon": name || "",
+              style: {
+                display: "inline-block",
+                width: (typeof size === "number" ? size : 14) + "px",
+                height: (typeof size === "number" ? size : 14) + "px",
+                flexShrink: 0,
+              },
+            }),
           Loading: () => React.createElement("span", { "data-rn-loading": "true" }, "Loading..."),
           ScrollView: View,
           SettingsAction: Pressable,
@@ -1052,7 +1298,48 @@ async function assertMarkersInResttyWasmFind(cdp, markers, getDiagnostics) {
       return true;
     })()`);
     if (!clicked) {
-      throw new Error(`Could not click Find button in toolbar\nDiagnostics: ${await getDiagnostics()}`);
+      // Minimal mode (default): top toolbar is hidden, so open restty's built-in WASM search bar
+      // via real keyboard shortcut (Ctrl+F on Linux/Windows, Cmd+F on macOS) with terminal IME focused.
+      const shortcutMeta = await cdp.evaluate(`(() => {
+        const surfaces = Array.from(document.querySelectorAll('[data-testid="terminal-surface"]'));
+        const vis = surfaces.find((el) => {
+          let cur = el;
+          while (cur && cur !== document.body) {
+            const cs = window.getComputedStyle(cur);
+            if (cs.opacity === "0" || cs.pointerEvents === "none" || cs.display === "none") return false;
+            cur = cur.parentElement;
+          }
+          const rect = el.getBoundingClientRect();
+          return rect.width > 10 && rect.height > 10;
+        });
+        const textarea = vis?.querySelector("textarea.ghostty-ime-input, textarea");
+        if (textarea) textarea.focus();
+        return {
+          focused: Boolean(textarea),
+          isMac: typeof navigator !== "undefined" && /mac/i.test(navigator.platform || ""),
+        };
+      })()`);
+      if (!shortcutMeta?.focused) {
+        throw new Error(`Could not click Find button or focus terminal IME for Find shortcut\nDiagnostics: ${await getDiagnostics()}`);
+      }
+      // CDP modifiers bitmask: Alt=1, Ctrl=2, Meta=4, Shift=8.
+      const modifiers = shortcutMeta.isMac ? 4 : 2;
+      await cdp.sendPage("Input.dispatchKeyEvent", {
+        type: "keyDown",
+        key: "f",
+        code: "KeyF",
+        modifiers,
+        windowsVirtualKeyCode: 70,
+        nativeVirtualKeyCode: 70,
+      });
+      await cdp.sendPage("Input.dispatchKeyEvent", {
+        type: "keyUp",
+        key: "f",
+        code: "KeyF",
+        modifiers,
+        windowsVirtualKeyCode: 70,
+        nativeVirtualKeyCode: 70,
+      });
     }
 
     await waitFor(
@@ -1511,6 +1798,36 @@ async function main() {
             pageInfo: { nextCursor: null, prevCursor: null, hasMore: false },
           },
         });
+      } else if (frame.type === "session" && frame.message?.type === "get_daemon_config_request") {
+        sendSession({
+          type: "get_daemon_config_response",
+          payload: {
+            requestId: frame.message.requestId,
+            config: {
+              mcp: { enabled: false, injectIntoAgents: false },
+              browserTools: { enabled: false },
+              providers: {},
+              metadataGeneration: { providers: [] },
+              autoArchiveAfterMerge: false,
+              enableTerminalAgentHooks: false,
+              appendSystemPrompt: "",
+              terminalProfiles: [
+                {
+                  id: "claude-limited",
+                  name: "Claude Limited",
+                  command: "/bin/sh",
+                  args: [],
+                },
+                {
+                  id: "codex-limited",
+                  name: "Codex Limited",
+                  command: "/bin/sh",
+                  args: [],
+                },
+              ],
+            },
+          },
+        });
       }
       return;
     }
@@ -1627,6 +1944,7 @@ async function main() {
   const resizeRpcCalls = [];
   const ackInitialCalls = [];
   const confirmHandoverCalls = [];
+  const listedFontsById = new Map();
   const loadedFonts = [];
   const offsetGapEvents = [];
   const continueSubEvents = [];
@@ -1774,8 +2092,27 @@ async function main() {
             confirmed: Boolean(output?.confirmed),
             reason: output?.reason ?? null,
           });
+        } else if (method === "ghostty.fonts.list" && Array.isArray(output?.fonts)) {
+          for (const fontDesc of output.fonts) {
+            if (fontDesc && typeof fontDesc.id === "string") {
+              listedFontsById.set(fontDesc.id, {
+                id: fontDesc.id,
+                name: fontDesc.name ?? null,
+                kind: fontDesc.kind ?? null,
+                bytes: fontDesc.bytes ?? null,
+                revision: fontDesc.revision ?? null,
+              });
+            }
+          }
         } else if (method === "ghostty.fonts.read" && output instanceof Uint8Array) {
-          loadedFonts.push({ id: input?.id, bytes: output.byteLength });
+          const desc = listedFontsById.get(input?.id);
+          loadedFonts.push({
+            id: input?.id,
+            name: desc?.name ?? null,
+            kind: desc?.kind ?? null,
+            bytes: output.byteLength,
+            magicHex: Buffer.from(output.subarray(0, 4)).toString("hex"),
+          });
         }
 
         if (ws.readyState !== NodeWebSocket.OPEN) return;
@@ -2114,11 +2451,11 @@ async function main() {
     }
     await cdp.sendPage("Runtime.enable");
     await cdp.sendPage("Page.enable");
-    // HiDPI (2x Retina) viewport reproducing macOS Desktop DPR scaling.
+    // Start at 1280x800 @ 1x DPR so Step A exercises full 1x -> 2x -> 1x bidirectional DPR transitions (BR1-M6).
     await cdp.sendPage("Emulation.setDeviceMetricsOverride", {
       width: 1280,
       height: 800,
-      deviceScaleFactor: 2,
+      deviceScaleFactor: 1,
       mobile: false,
     });
 
@@ -2171,7 +2508,8 @@ async function main() {
         confirmHandoverCalls,
         offsetGapEvents,
         continueSubEvents,
-        loadedFontsCount: loadedFonts.length,
+        listedFonts: Array.from(listedFontsById.values()),
+        loadedFonts,
         faultState,
         pageExceptions: cdp.pageExceptions,
         consoleTail: cdp.consoleLogs.slice(-15),
@@ -2182,9 +2520,9 @@ async function main() {
 
     await cdp.sendPage("Page.navigate", { url: `${baseUrl}/` });
 
-    // === Step A: Real Paseo 0.18.2 DaemonClient + PluginRpcProvider + binary WS (0x20/0x21) + real restty WASM ===
+    // === Step A: Real Paseo 0.18.2 DaemonClient + PluginRpcProvider + binary WS (0x20/0x21) + Default Minimal Mode ===
     const stepAReady = await waitFor(
-      "Step A: mounted GhosttyTerminalPanel via real Paseo PluginRpcProvider + DaemonClient with WebGL2 canvas, binary WS fonts, live PTY, and ack-initial",
+      "Step A (default minimalMode=true): mounted GhosttyTerminalPanel via real Paseo PluginRpcProvider + DaemonClient with WebGL2 canvas, binary WS fonts, live PTY, and ack-initial",
       STEP_TIMEOUT_MS,
       async () => {
         const snap = await cdp.evaluate(`(() => {
@@ -2197,13 +2535,11 @@ async function main() {
             .map((s) => s.querySelector("canvas"))
             .find((c) => c && c.width > 0 && c.height > 0 && c.getBoundingClientRect().width > 50 && c.getBoundingClientRect().height > 50);
           const sessionId = e2e.tabState?.sessionId || null;
-          const backendMatch = /(WebGPU|WebGL2)/.exec(bodyText);
           const unavailable = bodyText.includes("GPU renderer unavailable");
           const outSub = e2e.getActiveOutputSubInfo();
           return {
             mounted: e2e.mounted,
             sessionId,
-            backend: backendMatch ? backendMatch[1] : null,
             unavailable,
             outputLive: outSub?.status === "live",
             canvasWidth: visibleCanvas?.width || 0,
@@ -2220,7 +2556,6 @@ async function main() {
           snap &&
           snap.mounted &&
           snap.sessionId &&
-          snap.backend &&
           snap.outputLive &&
           snap.canvasWidth > 0 &&
           snap.canvasHeight > 0 &&
@@ -2258,13 +2593,46 @@ async function main() {
         const ime = surface.querySelector("textarea");
         const sRect = surface.getBoundingClientRect();
         const cRect = canvas ? canvas.getBoundingClientRect() : null;
+        const surfaceHost = surface.parentElement?.parentElement || null;
+        const toolbarEl = surfaceHost?.previousElementSibling || null;
+        const toolbarRect = toolbarEl ? toolbarEl.getBoundingClientRect() : null;
+        const toolbarPresent = Boolean(toolbarEl && toolbarRect && toolbarRect.height > 0);
+        const toolbarHeight = toolbarRect ? toolbarRect.height : 0;
+        const toolbarBottom = toolbarRect ? toolbarRect.bottom : 0;
         const bodyText = document.body?.innerText || "";
+        const backendMatch = /(WebGPU|WebGL2)/.exec(bodyText);
         const gridMatch = /(\\d+)\\s*[×x]\\s*(\\d+)/.exec(bodyText);
         return {
           dpr: window.devicePixelRatio,
           maxTouchPoints: navigator.maxTouchPoints,
-          surfaceRect: { x: sRect.left, y: sRect.top, width: sRect.width, height: sRect.height },
-          canvasRect: cRect ? { x: cRect.left, y: cRect.top, width: cRect.width, height: cRect.height } : null,
+          viewportWidth: window.innerWidth,
+          viewportHeight: window.innerHeight,
+          toolbarPresent,
+          toolbarHeight,
+          toolbarBottom,
+          backendLabel: backendMatch ? backendMatch[1] : null,
+          surfaceRect: {
+            left: sRect.left,
+            top: sRect.top,
+            right: sRect.right,
+            bottom: sRect.bottom,
+            x: sRect.left,
+            y: sRect.top,
+            width: sRect.width,
+            height: sRect.height,
+          },
+          canvasRect: cRect
+            ? {
+                left: cRect.left,
+                top: cRect.top,
+                right: cRect.right,
+                bottom: cRect.bottom,
+                x: cRect.left,
+                y: cRect.top,
+                width: cRect.width,
+                height: cRect.height,
+              }
+            : null,
           canvasWidth: canvas?.width || 0,
           canvasHeight: canvas?.height || 0,
           canvasClasses: canvas ? Array.from(canvas.classList) : [],
@@ -2297,22 +2665,102 @@ async function main() {
       return stats;
     };
 
-    const assertFullBleedGeometry = (layout, label) => {
-      if (!layout || !layout.canvasRect) {
-        throw new Error(`${label}: missing visible terminal-surface or canvas (${JSON.stringify(layout)})`);
-      }
-      const widthDiff = Math.abs(layout.canvasRect.width - layout.surfaceRect.width);
-      const heightDiff = Math.abs(layout.canvasRect.height - layout.surfaceRect.height);
-      if (widthDiff > 2 || heightDiff > 2) {
+    /**
+     * BR1-M6: Samples right edge (x = viewportWidth - 6) and bottom edge (y = viewportHeight - 6)
+     * in composited screenshots to verify full-bleed theme background (not pure #000 black margins).
+     */
+    const assertRightAndBottomEdgeThemePixels = async (layout, label) => {
+      const rightShot = await cdp.sendPage("Page.captureScreenshot", {
+        format: "png",
+        clip: {
+          x: Math.max(0, Math.floor(layout.viewportWidth - 10)),
+          y: Math.max(0, Math.floor(layout.canvasRect.top + layout.canvasRect.height / 2 - 5)),
+          width: 10,
+          height: 10,
+          scale: 1,
+        },
+      });
+      const rightRgb = samplePngRgbAt(Buffer.from(rightShot.data, "base64"), 0.4, 0.5);
+
+      const bottomShot = await cdp.sendPage("Page.captureScreenshot", {
+        format: "png",
+        clip: {
+          x: Math.max(0, Math.floor(layout.viewportWidth / 2 - 5)),
+          y: Math.max(0, Math.floor(layout.viewportHeight - 10)),
+          width: 10,
+          height: 10,
+          scale: 1,
+        },
+      });
+      const bottomRgb = samplePngRgbAt(Buffer.from(bottomShot.data, "base64"), 0.5, 0.4);
+
+      const checkEdge = (edgeName, rgb) => {
+        if (rgb.r === 0 && rgb.g === 0 && rgb.b === 0) {
+          throw new Error(
+            `${label}: ${edgeName} edge pixel is pure black #000 (expected active dark theme rgb(17,19,24))`,
+          );
+        }
+        // Active dark theme surface0 is #111318 -> rgb(17, 19, 24).
+        if (Math.abs(rgb.r - 17) > 20 || Math.abs(rgb.g - 19) > 20 || Math.abs(rgb.b - 24) > 20) {
+          throw new Error(
+            `${label}: ${edgeName} edge pixel rgb(${rgb.r},${rgb.g},${rgb.b}) deviates from active dark theme rgb(17,19,24)`,
+          );
+        }
+      };
+      checkEdge("right", rightRgb);
+      checkEdge("bottom", bottomRgb);
+      return { rightRgb, bottomRgb };
+    };
+
+    const matchesFullBleedGeometry = (
+      layout,
+      expectedDpr,
+      expectedViewportW,
+      expectedViewportH,
+      { minimalMode = false } = {},
+    ) => {
+      if (!layout || !layout.canvasRect) return false;
+      const c = layout.canvasRect;
+      const s = layout.surfaceRect;
+      const edgesVsSurface =
+        Math.abs(c.left - s.left) <= 2 &&
+        Math.abs(c.top - s.top) <= 2 &&
+        Math.abs(c.right - s.right) <= 2 &&
+        Math.abs(c.bottom - s.bottom) <= 2;
+      const topOk = minimalMode
+        ? !layout.toolbarPresent && c.top <= 2
+        : layout.toolbarPresent &&
+          layout.toolbarHeight > 20 &&
+          Math.abs(c.top - layout.toolbarBottom) <= 2 &&
+          c.top > 20 &&
+          c.top < 120;
+      const edgesVsViewport =
+        c.left <= 2 &&
+        Math.abs(c.right - expectedViewportW) <= 2 &&
+        Math.abs(c.bottom - expectedViewportH) <= 2 &&
+        topOk;
+      const expectedW = Math.floor(c.width * expectedDpr);
+      const expectedH = Math.floor(c.height * expectedDpr);
+      const backingExact =
+        Math.abs(layout.canvasWidth - expectedW) <= 4 &&
+        Math.abs(layout.canvasHeight - expectedH) <= 4;
+      return layout.dpr === expectedDpr && edgesVsSurface && edgesVsViewport && backingExact;
+    };
+
+    const assertFullBleedGeometry = (
+      layout,
+      expectedDpr,
+      expectedViewportW,
+      expectedViewportH,
+      label,
+      options = {},
+    ) => {
+      if (!matchesFullBleedGeometry(layout, expectedDpr, expectedViewportW, expectedViewportH, options)) {
+        const c = layout?.canvasRect;
+        const expectedW = c ? Math.floor(c.width * expectedDpr) : 0;
+        const expectedH = c ? Math.floor(c.height * expectedDpr) : 0;
         throw new Error(
-          `${label}: canvas CSS box does not match terminal-surface within 2px (surface=${JSON.stringify(layout.surfaceRect)}, canvas=${JSON.stringify(layout.canvasRect)}, diff=${widthDiff}x${heightDiff})`,
-        );
-      }
-      const expectedMinW = Math.floor(layout.canvasRect.width * 2) - 4;
-      const expectedMinH = Math.floor(layout.canvasRect.height * 2) - 4;
-      if (layout.canvasWidth < expectedMinW || layout.canvasHeight < expectedMinH) {
-        throw new Error(
-          `${label}: HiDPI (2x) canvas backing store too small (${layout.canvasWidth}x${layout.canvasHeight}, expected >= ${expectedMinW}x${expectedMinH} for CSS ${layout.canvasRect.width}x${layout.canvasRect.height})`,
+          `${label}: 4-edge full-bleed / bidirectional ${expectedDpr}x backing check failed (minimalMode=${Boolean(options.minimalMode)}, expected viewport=${expectedViewportW}x${expectedViewportH}, expectedBacking≈${expectedW}x${expectedH}, got=${JSON.stringify(layout)})`,
         );
       }
     };
@@ -2326,54 +2774,103 @@ async function main() {
       );
     }
 
-    // Bug #1 Regression Gate: HiDPI (2x) + maxTouchPoints=1 full-bleed sizing, restty DOM classes, and themed .pane bg.
-    const stepALayout = await waitFor(
-      "Step A: HiDPI 2x full-bleed layout with pane-canvas & themed .pane",
+    // Step A (Default Minimal Mode + Bug #1 + BR1-M6): toolbar NOT rendered, 100% edge-to-edge top<=2..bottom=800!
+    const stepA1xLayout = await waitFor(
+      "Step A (default minimalMode=true @ 1x): toolbar absent, 100% edge-to-edge viewport (top<=2..bottom=800), PTY cols>=80 & rows>=20",
       10_000,
       async () => {
         const l = await inspectFullBleedLayout();
-        if (!l || !l.canvasRect) return null;
-        const wDiff = Math.abs(l.canvasRect.width - l.surfaceRect.width);
-        const hDiff = Math.abs(l.canvasRect.height - l.surfaceRect.height);
-        const minW = Math.floor(l.canvasRect.width * 2) - 4;
-        const minH = Math.floor(l.canvasRect.height * 2) - 4;
-        if (wDiff <= 2 && hDiff <= 2 && l.canvasWidth >= minW && l.canvasHeight >= minH && l.gridCols >= 80 && l.gridRows >= 20) {
-          return l;
-        }
-        return null;
+        if (!matchesFullBleedGeometry(l, 1, 1280, 800, { minimalMode: true })) return null;
+        const sessionInfo = await invokeWorkerRpc("ghostty.session.get", { sessionId: initialSessionId });
+        return sessionInfo?.cols >= 80 && sessionInfo?.rows >= 20 ? { ...l, ptyCols: sessionInfo.cols, ptyRows: sessionInfo.rows } : null;
       },
       getDiagnostics,
     );
 
-    if (stepALayout.dpr !== 2 || stepALayout.maxTouchPoints < 1) {
-      throw new Error(`Expected HiDPI dpr=2 and maxTouchPoints>=1, got ${JSON.stringify(stepALayout)}`);
+    if (stepA1xLayout.toolbarPresent) {
+      throw new Error(`Expected top toolbar to be hidden by default (minimalMode=true), got ${JSON.stringify(stepA1xLayout)}`);
     }
-    if (!stepALayout.canvasClasses.includes("pane-canvas") || !stepALayout.canvasClasses.includes("ghostty-canvas")) {
-      throw new Error(`Expected canvas to include BOTH "pane-canvas" and "ghostty-canvas", got ${JSON.stringify(stepALayout.canvasClasses)}`);
+    if (stepA1xLayout.maxTouchPoints < 1) {
+      throw new Error(`Expected maxTouchPoints>=1, got ${JSON.stringify(stepA1xLayout)}`);
     }
-    if (
-      !stepALayout.imeClasses.includes("pane-ime-input") ||
-      !stepALayout.imeClasses.includes("restty-pane-ime-input") ||
-      !stepALayout.imeClasses.includes("ghostty-ime-input")
-    ) {
-      throw new Error(`Expected IME textarea to include restty + ghostty classes, got ${JSON.stringify(stepALayout.imeClasses)}`);
+    if (!stepA1xLayout.canvasClasses.includes("pane-canvas") || !stepA1xLayout.canvasClasses.includes("ghostty-canvas")) {
+      throw new Error(`Expected canvas to include BOTH "pane-canvas" and "ghostty-canvas", got ${JSON.stringify(stepA1xLayout.canvasClasses)}`);
     }
     if (
-      !stepALayout.paneBackground ||
-      stepALayout.paneBackground === "rgb(0, 0, 0)" ||
-      stepALayout.paneBackground === "rgba(0, 0, 0, 1)" ||
-      stepALayout.paneBackground === "rgba(0, 0, 0, 0)"
+      !stepA1xLayout.imeClasses.includes("pane-ime-input") ||
+      !stepA1xLayout.imeClasses.includes("restty-pane-ime-input") ||
+      !stepA1xLayout.imeClasses.includes("ghostty-ime-input")
     ) {
-      throw new Error(`Expected themed .pane background (not #000), got ${JSON.stringify(stepALayout.paneBackground)}`);
+      throw new Error(`Expected IME textarea to include restty + ghostty classes, got ${JSON.stringify(stepA1xLayout.imeClasses)}`);
     }
-    assertFullBleedGeometry(stepALayout, "Step A HiDPI+touch full-bleed");
+    if (
+      !stepA1xLayout.paneBackground ||
+      stepA1xLayout.paneBackground === "rgb(0, 0, 0)" ||
+      stepA1xLayout.paneBackground === "rgba(0, 0, 0, 1)" ||
+      stepA1xLayout.paneBackground === "rgba(0, 0, 0, 0)"
+    ) {
+      throw new Error(`Expected themed .pane background (not #000), got ${JSON.stringify(stepA1xLayout.paneBackground)}`);
+    }
+    assertFullBleedGeometry(stepA1xLayout, 1, 1280, 800, "Step A 1x minimalMode", { minimalMode: true });
 
-    // Type a real shell command via Chrome CDP keyboard events and verify via REAL restty@0.3.0 WASM Find UI (1/1)!
+    // Type a real shell command via Chrome CDP keyboard events and verify via REAL restty@0.3.0 keyboard-shortcut WASM Find UI (1/1)!
     await typeTerminalCommandViaCdp(cdp, "printf %s-%s browser e2e-ok\n");
     await assertMarkersInResttyWasmFind(cdp, ["browser-e2e-ok"], getDiagnostics);
 
-    // Verify composited WebGL2 <canvas> screenshot contains non-blank rendered pixels (multiple RGB colors).
-    const pixelStats = await assertCanvasNonBlankPixels(stepALayout.canvasRect, "Step A");
+    // Verify composited top-left pixels AND right/bottom edge theme pixels at 1x!
+    const pixelStats = await assertCanvasNonBlankPixels(stepA1xLayout.canvasRect, "Step A 1x minimalMode");
+    const edgePixels1x = await assertRightAndBottomEdgeThemePixels(stepA1xLayout, "Step A 1x minimalMode");
+
+    // BR1-M6: Bidirectional DPR transition 1x -> 2x -> 1x -> 2x in edge-to-edge default minimal mode!
+    await cdp.sendPage("Emulation.setDeviceMetricsOverride", {
+      width: 1280,
+      height: 800,
+      deviceScaleFactor: 2,
+      mobile: false,
+    });
+    const stepA2xLayout = await waitFor(
+      "Step A (minimalMode 1x -> 2x): exact 2x Retina backing store & edge-to-edge viewport",
+      10_000,
+      async () => {
+        const l = await inspectFullBleedLayout();
+        return matchesFullBleedGeometry(l, 2, 1280, 800, { minimalMode: true }) ? l : null;
+      },
+      getDiagnostics,
+    );
+    await sleep(100);
+    await assertRightAndBottomEdgeThemePixels(stepA2xLayout, "Step A 2x minimalMode");
+
+    await cdp.sendPage("Emulation.setDeviceMetricsOverride", {
+      width: 1280,
+      height: 800,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    const stepABack1xLayout = await waitFor(
+      "Step A (minimalMode 2x -> 1x): exact 1x backing store scale-down (no stale Retina buffer)",
+      10_000,
+      async () => {
+        const l = await inspectFullBleedLayout();
+        return matchesFullBleedGeometry(l, 1, 1280, 800, { minimalMode: true }) ? l : null;
+      },
+      getDiagnostics,
+    );
+
+    await cdp.sendPage("Emulation.setDeviceMetricsOverride", {
+      width: 1280,
+      height: 800,
+      deviceScaleFactor: 2,
+      mobile: false,
+    });
+    const stepAMinimal2x = await waitFor(
+      "Step A (minimalMode 1x -> 2x): ready at 1280x800 @ 2x for Step A2 Powerline/Nerd check",
+      10_000,
+      async () => {
+        const l = await inspectFullBleedLayout();
+        return matchesFullBleedGeometry(l, 2, 1280, 800, { minimalMode: true }) && l.sameCanvas ? l : null;
+      },
+      getDiagnostics,
+    );
 
     const stepAWrites = writeSessionIds.filter((w) => w.sessionId === initialSessionId);
     if (stepAWrites.length === 0) {
@@ -2381,7 +2878,233 @@ async function main() {
     }
 
     pass(
-      `Browser E2E Step A passed (real Paseo 0.18.2 DaemonClient + PluginRpcProvider, backend=${stepAReady.backend}, dpr=${stepALayout.dpr}, maxTouchPoints=${stepALayout.maxTouchPoints}, full-bleed canvas=${stepALayout.canvasWidth}x${stepALayout.canvasHeight} / CSS ${Math.round(stepALayout.canvasRect.width)}x${Math.round(stepALayout.canvasRect.height)}, grid=${stepALayout.gridCols}x${stepALayout.gridRows}, paneBg=${stepALayout.paneBackground}, ${pixelStats.distinctColors}+ distinct composited RGB colors, ${loadedFonts.length} daemon font(s) / ${totalFontBytes} B over ${binaryOutputFrameCount} binary 0x21 WS frame(s), ${binaryEventFrameCount} binary 0x20 PTY frames, ack-initial ok, real restty WASM Find verified "browser-e2e-ok" 1/1, zero CDN)`,
+      `Browser E2E Step A passed (default minimalMode=true toolbar hidden, edge-to-edge top=${stepA1xLayout.canvasRect.top}px..bottom=${stepA1xLayout.canvasRect.bottom}px, PTY=${stepA1xLayout.ptyCols}x${stepA1xLayout.ptyRows}, maxTouchPoints=${stepA1xLayout.maxTouchPoints}, 4-edge full-bleed DPR 1x=${stepA1xLayout.canvasWidth}x${stepA1xLayout.canvasHeight} -> 2x=${stepA2xLayout.canvasWidth}x${stepA2xLayout.canvasHeight} -> 1x=${stepABack1xLayout.canvasWidth}x${stepABack1xLayout.canvasHeight} -> 2x=${stepAMinimal2x.canvasWidth}x${stepAMinimal2x.canvasHeight}, rightEdge=rgb(${edgePixels1x.rightRgb.r},${edgePixels1x.rightRgb.g},${edgePixels1x.rightRgb.b}), bottomEdge=rgb(${edgePixels1x.bottomRgb.r},${edgePixels1x.bottomRgb.g},${edgePixels1x.bottomRgb.b}), ${pixelStats.distinctColors}+ RGB colors, ${loadedFonts.length} font(s) / ${totalFontBytes} B over ${binaryOutputFrameCount} binary 0x21 WS frame(s), ${binaryEventFrameCount} binary 0x20 PTY frames, ack-initial ok, keyboard-shortcut WASM Find "browser-e2e-ok" 1/1, zero CDN)`,
+    );
+
+    // === Step A2: Powerline Separators & Nerd Fonts Icons Rendering Verification (in default minimalMode=true) ===
+    const nerdBundled = isBundledNerdSymbolsFontEnabled(TARGET_DIR);
+    let nerdLoaded = null;
+    if (nerdBundled) {
+      nerdLoaded = await waitFor(
+        'Step A2: "Symbols Nerd Font" loaded over binary 0x21 WS frame (zero CDN)',
+        STEP_TIMEOUT_MS,
+        async () => {
+          const found = loadedFonts.find(
+            (f) =>
+              f.name === BUNDLED_NERD_SYMBOLS_FONT_NAME &&
+              (f.id !== BUNDLED_NERD_SYMBOLS_FONT_ID ||
+                (f.bytes === BUNDLED_NERD_SYMBOLS_FONT_BYTES && f.magicHex === "00010000")),
+          );
+          if (!found) return null;
+          // Wait until client font fetch finishes all listed descriptors so setFonts() commits cleanly.
+          if (listedFontsById.size > 0 && loadedFonts.length < listedFontsById.size) {
+            return null;
+          }
+          return found;
+        },
+        getDiagnostics,
+      );
+      if (binaryOutputFrameCount < 1) {
+        throw new Error(
+          `Step A2: expected binary 0x21 WS output frame(s) for Symbols Nerd Font, got ${binaryOutputFrameCount}`,
+        );
+      }
+      // Allow restty's serialized setFonts() queue to commit the loaded Nerd Symbols buffer into the text shaper.
+      await sleep(350);
+    } else {
+      nerdLoaded =
+        loadedFonts.find((f) => f.name === BUNDLED_NERD_SYMBOLS_FONT_NAME) || null;
+    }
+
+    // Write spaced Powerline pills/triangles + BMP & SMP Nerd Font icons to clean viewport rows (2, 4, 6, 8, 10, 12),
+    // parking the cursor & shell prompt safely down at row 20 so rows 2..12 render cleanly without cursor overlap.
+    const rowPill = "\uE0B6 \uE0B6 \uE0B6 \uE0B6";
+    const rowPowerlineMix = "\uE0B0 \uE0B2 \uE0B4 \uE0B6";
+    const rowBmpGithub = "\uF09B \uF09B \uF09B \uF09B";
+    const rowBmpBranch = "\uE725 \uE725 \uE725 \uE725";
+    const rowSmpFolder = "\u{F024B} \u{F024B} \u{F024B} \u{F024B}";
+    const rowCombinedPrefix = "\uE0B6 \uF09B \uE725 \u{F024B} \uE0B0 \uE0B2 \uE0B4";
+
+    const powerlineProbeWrite = await invokeWorkerRpc("ghostty.session.write", {
+      sessionId: initialSessionId,
+      data: `printf '\\033[2J\\033[2;1H${rowPill}\\033[4;1H${rowPowerlineMix}\\033[6;1H${rowBmpGithub}\\033[8;1H${rowBmpBranch}\\033[10;1H${rowSmpFolder}\\033[12;1H${rowCombinedPrefix} %s-%s\\033[20;1H' pl-nerd ok\n`,
+    });
+    if (!powerlineProbeWrite?.ok) {
+      throw new Error(`Step A2 Powerline/Nerd probe write failed: ${JSON.stringify(powerlineProbeWrite)}`);
+    }
+
+    // Prove real restty WASM parsed the entire UTF-8 Powerline + BMP/SMP Nerd Font statusline cleanly.
+    await assertMarkersInResttyWasmFind(cdp, ["pl-nerd-ok"], getDiagnostics);
+    // Allow 2+ clean WebGL2 frames after closing the Find bar before capturing glyph pixels.
+    await sleep(200);
+
+    const stepA2Layout = await inspectFullBleedLayout();
+    if (!stepA2Layout?.canvasRect) {
+      throw new Error(`Step A2: failed to inspect active canvas rect (${JSON.stringify(stepA2Layout)})`);
+    }
+    const glyphClipShot = await cdp.sendPage("Page.captureScreenshot", {
+      format: "png",
+      clip: {
+        x: Math.max(0, Math.floor(stepA2Layout.canvasRect.x)),
+        y: Math.max(0, Math.floor(stepA2Layout.canvasRect.y)),
+        width: Math.min(Math.floor(stepA2Layout.canvasRect.width), 360),
+        height: Math.min(Math.floor(stepA2Layout.canvasRect.height), 310),
+        scale: 1,
+      },
+    });
+    const glyphClipBuf = Buffer.from(glyphClipShot.data, "base64");
+    const glyphColorStats = countDistinctPngRgbColors(glyphClipBuf);
+    if (glyphColorStats.distinctColors < 4) {
+      throw new Error(
+        `Step A2: Powerline/Nerd statusline clip appears blank (${glyphColorStats.distinctColors} RGB color(s))`,
+      );
+    }
+
+    if (nerdBundled || nerdLoaded) {
+      const bandReport = analyzeGlyphRowBands(glyphClipBuf);
+      if (bandReport.bands.length < 6) {
+        throw new Error(
+          `Step A2: expected >= 6 rendered glyph bands for Powerline pills/triangles + BMP/SMP Nerd icons, found ${bandReport.bands.length} (bands=${JSON.stringify(bandReport.bands.map((b) => ({ y0: b.y0, y1: b.y1, w: b.width, h: b.height, lit: b.litPixels })))})`,
+        );
+      }
+      const isolatedSymbolBands = [
+        { name: "U+E0B6-pill", band: bandReport.bands[0] },
+        { name: "U+F09B-github", band: bandReport.bands[2] },
+        { name: "U+E725-branch", band: bandReport.bands[3] },
+        { name: "U+F024B-folder", band: bandReport.bands[4] },
+      ];
+      for (const entry of isolatedSymbolBands) {
+        if (entry.band.litPixels < 40) {
+          throw new Error(
+            `Step A2: glyph row ${entry.name} rendered too few foreground pixels (${entry.band.litPixels} < 40, band=${JSON.stringify({ y0: entry.band.y0, y1: entry.band.y1, w: entry.band.width, h: entry.band.height })})`,
+          );
+        }
+      }
+      let minXorDiff = 1;
+      const xorPairs = [];
+      for (let i = 0; i < isolatedSymbolBands.length; i += 1) {
+        for (let j = i + 1; j < isolatedSymbolBands.length; j += 1) {
+          const ratio = computeBitmapXorRatio(
+            isolatedSymbolBands[i].band,
+            isolatedSymbolBands[j].band,
+          );
+          if (ratio < minXorDiff) minXorDiff = ratio;
+          xorPairs.push(`${isolatedSymbolBands[i].name}/${isolatedSymbolBands[j].name}=${ratio.toFixed(2)}`);
+        }
+      }
+      if (minXorDiff < 0.12) {
+        throw new Error(
+          `Step A2: Powerline/Nerd glyph rows appear visually identical (possible .notdef tofu fallback! minXorDiff=${minXorDiff.toFixed(3)}, pairs=[${xorPairs.join(", ")}])`,
+        );
+      }
+      pass(
+        `Browser E2E Step A2 passed (Powerline U+E0B6/U+E0B4/U+E0B0/U+E0B2 + BMP U+F09B/U+E725 + SMP U+F024B: "${nerdLoaded.name}" ${nerdLoaded.bytes} B loaded over binary 0x21 WS zero-CDN, ${bandReport.bands.length} rendered glyph bands, minPairwiseXorDiff=${minXorDiff.toFixed(2)} proving distinct non-tofu glyphs, ${glyphColorStats.distinctColors}+ RGB colors, WASM Find "pl-nerd-ok" 1/1)`,
+      );
+    } else {
+      pass(
+        `Browser E2E Step A2 passed (pre-sync: BUNDLED_NERD_SYMBOLS_FONT_AVAILABLE=false, Powerline+Nerd probe parsed with ${glyphColorStats.distinctColors}+ RGB colors and WASM Find "pl-nerd-ok" 1/1; strict binary 0x21 + non-tofu glyph bitmap checks activate once sync-nerd-symbols-font.yml runs)`,
+      );
+    }
+
+    // === Step A3: Toggle minimalMode=false -> Full Toolbar Renders Below Header + 540px Narrow Split Check ===
+    const patchResult = await cdp.evaluate("window.__paseoE2E.setSettingsPatch({ minimalMode: false })");
+    if (!patchResult || patchResult.values?.minimalMode !== false) {
+      throw new Error(`Step A3: failed to toggle minimalMode=false via E2E.setSettingsPatch (${JSON.stringify(patchResult)})`);
+    }
+
+    const stepAFullToolbarLayout = await waitFor(
+      "Step A3 (minimalMode=false): top toolbar renders with GPU badge & grid dims, canvas fills 100% below toolbarBottom with same <canvas>",
+      10_000,
+      async () => {
+        const l = await inspectFullBleedLayout();
+        return matchesFullBleedGeometry(l, 2, 1280, 800, { minimalMode: false }) &&
+          Boolean(l.backendLabel) &&
+          l.gridCols >= 80 &&
+          l.gridRows >= 20 &&
+          l.sameCanvas
+          ? l
+          : null;
+      },
+      getDiagnostics,
+    );
+
+    // BR1-M4: Narrow desktop split pane (540x800 @ 1x) toolbar visibility & clickability check!
+    await cdp.sendPage("Emulation.setDeviceMetricsOverride", {
+      width: 540,
+      height: 800,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    const narrowCheck = await waitFor(
+      "Step A3 (BR1-M4 narrow split 540x800): all toolbar buttons unclipped & clickable + full-bleed canvas below toolbar",
+      10_000,
+      async () => {
+        const l = await inspectFullBleedLayout();
+        if (!matchesFullBleedGeometry(l, 1, 540, 800, { minimalMode: false })) return null;
+        const buttonsInfo = await cdp.evaluate(`(() => {
+          const surface = document.querySelector('[data-testid="terminal-surface"]');
+          const surfaceHost = surface?.parentElement?.parentElement || null;
+          const toolbar = surfaceHost?.parentElement?.firstElementChild || surfaceHost?.previousElementSibling || null;
+          if (!toolbar) return null;
+          const buttons = Array.from(toolbar.querySelectorAll("button")).map((b) => {
+            const r = b.getBoundingClientRect();
+            const cx = Math.floor(r.left + r.width / 2);
+            const cy = Math.floor(r.top + r.height / 2);
+            const hit = document.elementFromPoint(cx, cy);
+            const clickable = Boolean(hit && (hit === b || b.contains(hit)));
+            return {
+              label: (b.getAttribute("aria-label") || b.textContent || "").trim(),
+              left: r.left,
+              right: r.right,
+              width: r.width,
+              height: r.height,
+              clickable,
+            };
+          });
+          return {
+            toolbarRight: toolbar.getBoundingClientRect().right,
+            buttons,
+          };
+        })()`);
+        if (!buttonsInfo || buttonsInfo.buttons.length === 0) return null;
+        const profilesBtn = buttonsInfo.buttons.find((b) => /Profiles/i.test(b.label));
+        const reloadBtn = buttonsInfo.buttons.find((b) => /Reload/i.test(b.label));
+        const endBtn = buttonsInfo.buttons.find((b) => /^End$/i.test(b.label));
+        const allFitAndClickable = buttonsInfo.buttons.every(
+          (b) => b.width > 0 && b.height > 0 && b.left >= 0 && b.right <= 540 && b.clickable,
+        );
+        if (profilesBtn && reloadBtn && endBtn && allFitAndClickable) {
+          return { layout: l, buttonsInfo };
+        }
+        return null;
+      },
+      getDiagnostics,
+    );
+
+    // Restore 1280x800 @ 2x HiDPI (keeping minimalMode=false for Step B Restart button + Steps C/C2/C3/C4)!
+    await cdp.sendPage("Emulation.setDeviceMetricsOverride", {
+      width: 1280,
+      height: 800,
+      deviceScaleFactor: 2,
+      mobile: false,
+    });
+    const stepARestored2x = await waitFor(
+      "Step A3: restore 1280x800 @ 2x after narrow split check",
+      10_000,
+      async () => {
+        const l = await inspectFullBleedLayout();
+        return matchesFullBleedGeometry(l, 2, 1280, 800, { minimalMode: false }) &&
+          l.gridCols >= 80 &&
+          l.gridRows >= 20 &&
+          l.sameCanvas
+          ? l
+          : null;
+      },
+      getDiagnostics,
+    );
+
+    pass(
+      `Browser E2E Step A3 passed (minimalMode=false toggled reactively preserving exact <canvas> & PTY, toolbarHeight=${Math.round(stepAFullToolbarLayout.toolbarHeight)}px, backend=${stepAFullToolbarLayout.backendLabel}, grid=${stepAFullToolbarLayout.gridCols}x${stepAFullToolbarLayout.gridRows}, narrow 540px split ${narrowCheck.buttonsInfo.buttons.length} toolbar buttons unclipped & clickable, restored 2x canvas=${stepARestored2x.canvasWidth}x${stepARestored2x.canvasHeight})`,
     );
 
     // === Step B: Atomic handover rollback on staging output subscription rpc_error + canvas/sub identity survival ===
@@ -2625,27 +3348,11 @@ async function main() {
     })()`);
 
     const restoredLayout = await waitFor(
-      "Step C2: RetainedPanel restored from display:none with full-bleed canvas, full grid (>=80x20), and same <canvas>",
+      "Step C2: RetainedPanel restored from display:none with 4-edge full-bleed 2x canvas, full grid (>=80x20), and same <canvas>",
       STEP_TIMEOUT_MS,
       async () => {
         const l = await inspectFullBleedLayout();
-        if (!l || !l.canvasRect) return null;
-        const wDiff = Math.abs(l.canvasRect.width - l.surfaceRect.width);
-        const hDiff = Math.abs(l.canvasRect.height - l.surfaceRect.height);
-        const minW = Math.floor(l.canvasRect.width * 2) - 4;
-        const minH = Math.floor(l.canvasRect.height * 2) - 4;
-        if (
-          wDiff <= 2 &&
-          hDiff <= 2 &&
-          l.canvasWidth >= minW &&
-          l.canvasHeight >= minH &&
-          l.gridCols >= 80 &&
-          l.gridRows >= 20 &&
-          l.sameCanvas
-        ) {
-          return l;
-        }
-        return null;
+        return matchesFullBleedGeometry(l, 2, 1280, 800) && l.gridCols >= 80 && l.gridRows >= 20 && l.sameCanvas ? l : null;
       },
       getDiagnostics,
     );
@@ -2656,14 +3363,15 @@ async function main() {
         `Step C2 regression: collapsed 10x4 resize RPC(s) emitted while hidden: ${JSON.stringify(collapsedResizes)}`,
       );
     }
-    assertFullBleedGeometry(restoredLayout, "Step C2 restored");
+    assertFullBleedGeometry(restoredLayout, 2, 1280, 800, "Step C2 restored");
     // Give unpaused renderer a couple frames to paint restored pixels before screenshot capture.
     await sleep(150);
     const restoredPixelStats = await assertCanvasNonBlankPixels(restoredLayout.canvasRect, "Step C2 restored");
+    await assertRightAndBottomEdgeThemePixels(restoredLayout, "Step C2 restored");
     await assertMarkersInResttyWasmFind(cdp, ["background-resume-ok"], getDiagnostics);
 
     pass(
-      `Browser E2E Step C2 passed (RetainedPanel display:none 400ms -> visible restore, 0 collapsed <=10x4 resize RPCs, grid=${restoredLayout.gridCols}x${restoredLayout.gridRows}, full-bleed canvas=${restoredLayout.canvasWidth}x${restoredLayout.canvasHeight} preserved exact DOM identity, ${restoredPixelStats.distinctColors}+ distinct composited RGB colors, real restty WASM Find verified "background-resume-ok" 1/1 without reload)`,
+      `Browser E2E Step C2 passed (RetainedPanel display:none 400ms -> visible restore, 0 collapsed <=10x4 resize RPCs, grid=${restoredLayout.gridCols}x${restoredLayout.gridRows}, 4-edge full-bleed canvas=${restoredLayout.canvasWidth}x${restoredLayout.canvasHeight} preserved exact DOM identity, ${restoredPixelStats.distinctColors}+ distinct composited RGB colors, right/bottom edges themed, real restty WASM Find verified "background-resume-ok" 1/1 without reload)`,
     );
 
     // === Step C3 (Bug #2 Regression): Automatic GPU Context-Loss Recovery Without Losing PTY Session ===
@@ -2688,7 +3396,7 @@ async function main() {
     }
 
     const recoveredState = await waitFor(
-      "Step C3: automatic renderer recovery mounting a fresh full-bleed <canvas> on the SAME PTY session",
+      "Step C3: automatic renderer recovery mounting a fresh full-bleed 2x <canvas> on the SAME PTY session",
       STEP_TIMEOUT_MS,
       async () => {
         const snap = await cdp.evaluate(`(() => {
@@ -2722,15 +3430,7 @@ async function main() {
           return null;
         }
         const layout = await inspectFullBleedLayout();
-        if (!layout || !layout.canvasRect) return null;
-        const wDiff = Math.abs(layout.canvasRect.width - layout.surfaceRect.width);
-        const hDiff = Math.abs(layout.canvasRect.height - layout.surfaceRect.height);
-        const minW = Math.floor(layout.canvasRect.width * 2) - 4;
-        const minH = Math.floor(layout.canvasRect.height * 2) - 4;
-        if (wDiff <= 2 && hDiff <= 2 && layout.canvasWidth >= minW && layout.canvasHeight >= minH) {
-          return { snap, layout };
-        }
-        return null;
+        return matchesFullBleedGeometry(layout, 2, 1280, 800) ? { snap, layout } : null;
       },
       getDiagnostics,
     );
@@ -2745,7 +3445,7 @@ async function main() {
         `Step C3 regression: GPU context-loss recovery closed original PTY session ${initialSessionId} (closed=${JSON.stringify(closedSessionIds)})`,
       );
     }
-    assertFullBleedGeometry(recoveredState.layout, "Step C3 recovered");
+    assertFullBleedGeometry(recoveredState.layout, 2, 1280, 800, "Step C3 recovered");
 
     // Verify earlier marker replayed from server 2 MiB ring into the freshly recovered GPU canvas!
     await assertMarkersInResttyWasmFind(cdp, ["background-resume-ok"], getDiagnostics);
@@ -2761,7 +3461,130 @@ async function main() {
     }
 
     pass(
-      `Browser E2E Step C3 passed (webglcontextlost triggered automatic GPU recovery on SAME PTY ${initialSessionId}, fresh full-bleed canvas=${recoveredState.layout.canvasWidth}x${recoveredState.layout.canvasHeight}, ${recoveredPixelStats.distinctColors}+ distinct composited RGB colors, real restty WASM Find verified BOTH replayed "background-resume-ok" 1/1 AND new "after-gpu-recover-ok" 1/1, 0 uncaught page exceptions)`,
+      `Browser E2E Step C3 passed (webglcontextlost triggered automatic GPU recovery on SAME PTY ${initialSessionId}, fresh 4-edge full-bleed canvas=${recoveredState.layout.canvasWidth}x${recoveredState.layout.canvasHeight}, ${recoveredPixelStats.distinctColors}+ distinct composited RGB colors, real restty WASM Find verified BOTH replayed "background-resume-ok" 1/1 AND new "after-gpu-recover-ok" 1/1, 0 uncaught page exceptions)`,
+    );
+
+    // === Step C4 (BR1-M5 + BR1-H1): WebGPU adapter probe + real stalled WebGL2 draw-loop watchdog recovery ===
+    const webgpuAdapterInfo = await cdp.evaluate(`(async () => {
+      if (!navigator.gpu || typeof navigator.gpu.requestAdapter !== "function") {
+        return { available: false, reason: "navigator.gpu unavailable" };
+      }
+      try {
+        const adapter = await navigator.gpu.requestAdapter();
+        return { available: Boolean(adapter), reason: adapter ? "adapter acquired" : "requestAdapter() returned null" };
+      } catch (err) {
+        return { available: false, reason: String(err) };
+      }
+    })()`);
+
+    const createdBeforeStall = createdSessionIds.length;
+    const closedBeforeStall = closedSessionIds.length;
+
+    // Silence draw/clear calls ONLY on the currently active WebGL2RenderingContext instance (never touching
+    // HTMLCanvasElement.prototype.getContext), then hide -> emit output -> restore so the pane-scoped
+    // frame-progress watchdog detects a full-size stalled/black resume and auto-recovers on the SAME PTY!
+    const stallInjected = await cdp.evaluate(`(() => {
+      const surfaces = Array.from(document.querySelectorAll('[data-testid="terminal-surface"]'));
+      const surface = surfaces.find((el) => {
+        let cur = el;
+        while (cur && cur !== document.body) {
+          const cs = window.getComputedStyle(cur);
+          if (cs.opacity === "0" || cs.pointerEvents === "none" || cs.display === "none") return false;
+          cur = cur.parentElement;
+        }
+        const rect = el.getBoundingClientRect();
+        return rect.width > 10 && rect.height > 10;
+      });
+      const canvas = surface?.querySelector("canvas");
+      if (!canvas) return { ok: false, reason: "no active canvas" };
+      window.__e2ePreStallCanvas = canvas;
+      const gl = canvas.getContext("webgl2");
+      if (!gl) return { ok: false, reason: "canvas is not webgl2" };
+      const noop = () => {};
+      gl.clear = noop;
+      gl.drawArrays = noop;
+      gl.drawElements = noop;
+      gl.drawArraysInstanced = noop;
+      gl.drawElementsInstanced = noop;
+      return { ok: true };
+    })()`);
+    if (!stallInjected?.ok) {
+      throw new Error(`Step C4: failed to silence active WebGL2 draw context (${JSON.stringify(stallInjected)})`);
+    }
+
+    await cdp.evaluate(`(() => {
+      const host = document.getElementById("paseo-retained-panel-sim");
+      host.style.display = "none";
+    })()`);
+    await sleep(250);
+    const stallWrite = await invokeWorkerRpc("ghostty.session.write", {
+      sessionId: initialSessionId,
+      data: "printf '%s-%s\\n' after stall-recover-ok\n",
+    });
+    if (!stallWrite?.ok) {
+      throw new Error(`Step C4 background write failed: ${JSON.stringify(stallWrite)}`);
+    }
+    await cdp.evaluate(`(() => {
+      const host = document.getElementById("paseo-retained-panel-sim");
+      host.style.display = "flex";
+    })()`);
+
+    const stallRecovered = await waitFor(
+      "Step C4: pane-scoped frame-progress watchdog detects stalled WebGL2 resume and auto-recovers fresh <canvas> on SAME PTY",
+      STEP_TIMEOUT_MS,
+      async () => {
+        const snap = await cdp.evaluate(`(() => {
+          const e2e = window.__paseoE2E;
+          const surfaces = Array.from(document.querySelectorAll('[data-testid="terminal-surface"]'));
+          const surface = surfaces.find((el) => {
+            let cur = el;
+            while (cur && cur !== document.body) {
+              const cs = window.getComputedStyle(cur);
+              if (cs.opacity === "0" || cs.pointerEvents === "none" || cs.display === "none") return false;
+              cur = cur.parentElement;
+            }
+            const rect = el.getBoundingClientRect();
+            return rect.width > 10 && rect.height > 10;
+          });
+          const canvas = surface?.querySelector("canvas") || null;
+          const bodyText = document.body?.innerText || "";
+          const outSub = e2e?.getActiveOutputSubInfo?.() || null;
+          return {
+            sessionId: e2e?.tabState?.sessionId || null,
+            hasFreshCanvas: Boolean(canvas && window.__e2ePreStallCanvas && canvas !== window.__e2ePreStallCanvas),
+            outputLive: outSub?.status === "live",
+            unavailable: bodyText.includes("GPU renderer unavailable"),
+            hasGpuBackend: /(WebGPU|WebGL2)/.test(bodyText),
+          };
+        })()`);
+        if (snap?.unavailable) {
+          throw new Error("Step C4: renderer settled on GPU renderer unavailable after draw-loop stall");
+        }
+        if (!snap || snap.sessionId !== initialSessionId || !snap.hasFreshCanvas || !snap.outputLive || !snap.hasGpuBackend) {
+          return null;
+        }
+        const layout = await inspectFullBleedLayout();
+        return matchesFullBleedGeometry(layout, 2, 1280, 800) ? { snap, layout } : null;
+      },
+      getDiagnostics,
+    );
+
+    if (createdSessionIds.length !== createdBeforeStall || closedSessionIds.length !== closedBeforeStall || closedSessionIds.includes(initialSessionId)) {
+      throw new Error(
+        `Step C4 regression: stall recovery replaced or closed PTY ${initialSessionId} (created=${JSON.stringify(createdSessionIds)}, closed=${JSON.stringify(closedSessionIds)})`,
+      );
+    }
+
+    await assertMarkersInResttyWasmFind(cdp, ["after-stall-recover-ok", "after-gpu-recover-ok"], getDiagnostics);
+    const stallPixelStats = await assertCanvasNonBlankPixels(stallRecovered.layout.canvasRect, "Step C4 stall recovered");
+    await assertRightAndBottomEdgeThemePixels(stallRecovered.layout, "Step C4 stall recovered");
+
+    if (cdp.pageExceptions.length > 0) {
+      throw new Error(`Uncaught browser page exception(s) after Step C4: ${JSON.stringify(cdp.pageExceptions)}`);
+    }
+
+    pass(
+      `Browser E2E Step C4 passed (WebGPU probe: available=${webgpuAdapterInfo.available} [${webgpuAdapterInfo.reason}]; real stalled WebGL2 draw-loop on resume detected by pane-scoped frame-progress watchdog -> auto-recovered fresh 4-edge full-bleed canvas=${stallRecovered.layout.canvasWidth}x${stallRecovered.layout.canvasHeight} on SAME PTY ${initialSessionId}, ${stallPixelStats.distinctColors}+ RGB colors, right/bottom edges themed, WASM Find verified BOTH "after-stall-recover-ok" 1/1 AND "after-gpu-recover-ok" 1/1, 0 uncaught page exceptions)`,
     );
 
     // === Step D: Clean DaemonClient + Chrome pipe close + graceful plugin-process.js shutdown (exit code 0) ===

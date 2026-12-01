@@ -42,11 +42,13 @@ export interface PtyProcess {
 
 export interface SpawnPtyOptions {
   shell: string;
+  command?: string;
   args?: readonly string[];
   cwd: string;
   cols: number;
   rows: number;
   env?: NodeJS.ProcessEnv;
+  extraEnv?: Readonly<Record<string, string>>;
   preferredBackend?: PtyBackend | "auto";
   pythonBinary?: string;
 }
@@ -55,6 +57,7 @@ export type PtySpawner = (options: SpawnPtyOptions) => PtyProcess;
 
 export interface BuildPtyEnvOptions {
   baseEnv?: NodeJS.ProcessEnv;
+  extraEnv?: Readonly<Record<string, string>>;
   stripTmux?: boolean;
 }
 
@@ -678,6 +681,38 @@ export function resolveShell(
 }
 
 /**
+ * Resolves a trusted daemon command (absolute executable path or bare command
+ * name on PATH) without using a shell. Rejects NUL/CR/LF and relative traversal.
+ */
+export function resolveCommandExecutable(
+  command: string,
+  options?: {
+    env?: NodeJS.ProcessEnv;
+    checkExecutable?: (filePath: string) => boolean;
+  },
+): string | null {
+  if (typeof command !== "string" || FORBIDDEN_PATH_CHAR_PATTERN.test(command)) {
+    return null;
+  }
+  const env = options?.env ?? process.env;
+  const checkExecutable = options?.checkExecutable ?? isExecutableFile;
+  const resolved = resolveValidatedExecutable(command, env, checkExecutable);
+  if (resolved) {
+    return resolved;
+  }
+  const trimmed = command.trim();
+  if (options?.env === undefined && SIMPLE_COMMAND_NAME_PATTERN.test(trimmed)) {
+    for (const dir of ["/opt/homebrew/bin", "/usr/local/bin"]) {
+      const candidate = path.join(dir, trimmed);
+      if (checkExecutable(candidate)) {
+        return candidate;
+      }
+    }
+  }
+  return null;
+}
+
+/**
  * Builds a clean terminal environment for spawned PTY children.
  */
 export function buildPtyEnv(options?: BuildPtyEnvOptions): Record<string, string> {
@@ -687,6 +722,21 @@ export function buildPtyEnv(options?: BuildPtyEnvOptions): Record<string, string
   for (const [key, value] of Object.entries(source)) {
     if (typeof value === "string") {
       env[key] = value;
+    }
+  }
+
+  if (options?.extraEnv) {
+    for (const [key, value] of Object.entries(options.extraEnv)) {
+      if (
+        typeof key === "string" &&
+        key.length > 0 &&
+        !key.includes("=") &&
+        !FORBIDDEN_PATH_CHAR_PATTERN.test(key) &&
+        typeof value === "string" &&
+        !value.includes("\0")
+      ) {
+        env[key] = value;
+      }
     }
   }
 
@@ -1341,10 +1391,11 @@ export function loadNodePty(): NodePtyModule | null {
 function spawnWithNodePty(nodePty: NodePtyModule, options: SpawnPtyOptions): PtyProcess {
   const cols = clampDimension(options.cols, 10, 500, 120);
   const rows = clampDimension(options.rows, 4, 200, 36);
-  const env = buildPtyEnv({ baseEnv: options.env });
+  const env = buildPtyEnv({ baseEnv: options.env, extraEnv: options.extraEnv });
   const args = options.args ? [...options.args] : [];
+  const executable = options.command ?? options.shell;
 
-  const instance = nodePty.spawn(options.shell, args, {
+  const instance = nodePty.spawn(executable, args, {
     name: env.TERM ?? "xterm-256color",
     cols,
     rows,
@@ -1482,8 +1533,9 @@ function spawnWithNodePty(nodePty: NodePtyModule, options: SpawnPtyOptions): Pty
 export function spawnPythonPty(options: SpawnPtyOptions): PtyProcess {
   const cols = clampDimension(options.cols, 10, 500, 120);
   const rows = clampDimension(options.rows, 4, 200, 36);
-  const env = buildPtyEnv({ baseEnv: options.env });
+  const env = buildPtyEnv({ baseEnv: options.env, extraEnv: options.extraEnv });
   const args = options.args ? [...options.args] : [];
+  const executable = options.command ?? options.shell;
   const pythonBinary = resolveTrustedPythonBinary({
     overridePath: options.pythonBinary,
   });
@@ -1496,7 +1548,7 @@ export function spawnPythonPty(options: SpawnPtyOptions): PtyProcess {
       "-u",
       "-c",
       PYTHON_PTY_BRIDGE,
-      options.shell,
+      executable,
       options.cwd,
       String(cols),
       String(rows),

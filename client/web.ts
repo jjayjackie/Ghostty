@@ -94,13 +94,22 @@ interface WebVisualViewportLike {
   removeEventListener?(type: string, listener: () => void): void;
 }
 
-interface WebErrorEventLike {
-  readonly message?: string;
-  readonly error?: unknown;
-}
-
 interface WebCancelableEventLike {
   preventDefault?(): void;
+}
+
+interface WebGpuCanvasContextLike {
+  configure?(config: unknown): void;
+  getCurrentTexture?(): unknown;
+}
+
+interface WebGlCanvasContextLike {
+  isContextLost?(): boolean;
+  clear?: (...args: unknown[]) => unknown;
+  drawArrays?: (...args: unknown[]) => unknown;
+  drawElements?: (...args: unknown[]) => unknown;
+  drawArraysInstanced?: (...args: unknown[]) => unknown;
+  drawElementsInstanced?: (...args: unknown[]) => unknown;
 }
 
 export interface WebEventTargetLike {
@@ -146,6 +155,7 @@ export interface WebElementLike extends WebEventTargetLike {
 interface WebCanvasLike extends WebElementLike {
   readonly width?: number;
   readonly height?: number;
+  getContext?(contextId: string, options?: unknown): unknown;
 }
 
 interface WebDomListenerTargetLike {
@@ -264,7 +274,7 @@ export interface ContainerVisibilitySnapshot {
   readonly hasDisplayNoneAncestor: boolean;
   readonly rectWidth: number;
   readonly rectHeight: number;
-  readonly hasObservedNonZeroSize: boolean;
+  readonly hasObservedNonZeroSize?: boolean;
 }
 
 export type ContainerVisibilityResult =
@@ -288,7 +298,8 @@ export interface GhosttyWebTerminalCanvasProps {
   readonly onBackendChange?: (backend: string) => void;
   readonly onRendererReady?: (backend: string) => void;
   readonly onRendererError?: (backend: string, message?: string) => void;
-  readonly onRendererContextLost?: (reason: string) => void;
+  readonly onRendererContextLost?: (reason: string) => boolean | void;
+  readonly onSurfaceWidthChange?: (width: number) => void;
   readonly onFontWarning?: (missing: boolean) => void;
   readonly onFontsLoadingChange?: (loading: boolean) => void;
 }
@@ -301,8 +312,12 @@ export const VT_FULL_RESET_SEQUENCE =
 const DIV_ELEMENT_TAG: string = "div";
 const POST_MOUNT_SETTLE_DELAYS_MS: readonly number[] = [0, 50, 150, 400, 1000];
 const RESUME_SETTLE_DELAYS_MS: readonly number[] = [50, 150];
-const WEBGPU_RENDER_ERROR_RE =
-  /getCurrentTexture|createView|GPUDevice|GPUCanvasContext|InvalidStateError/i;
+const WAKE_DRIFT_POLL_MS = 5_000;
+const WAKE_DRIFT_THRESHOLD_MS = 15_000;
+const FRAME_WATCHDOG_RAF_STEPS = 3;
+const FRAME_WATCHDOG_FALLBACK_MS = 350;
+const RECOVERABLE_GPU_INIT_ERROR_RE =
+  /device.*lost|context.*lost|surface|swapchain|getcurrenttexture|invalidstate|gpu.*lost/i;
 
 const CONTAINER_STYLE: Readonly<Record<string, string | number>> = {
   position: "absolute",
@@ -459,11 +474,10 @@ export function evaluateContainerVisibility(
     return { visible: false, reason: "display-none" };
   }
   if (
-    snapshot.hasObservedNonZeroSize &&
-    (!Number.isFinite(snapshot.rectWidth) ||
-      !Number.isFinite(snapshot.rectHeight) ||
-      snapshot.rectWidth < MIN_RENDERABLE_CONTAINER_PX ||
-      snapshot.rectHeight < MIN_RENDERABLE_CONTAINER_PX)
+    !Number.isFinite(snapshot.rectWidth) ||
+    !Number.isFinite(snapshot.rectHeight) ||
+    snapshot.rectWidth < MIN_RENDERABLE_CONTAINER_PX ||
+    snapshot.rectHeight < MIN_RENDERABLE_CONTAINER_PX
   ) {
     return { visible: false, reason: "collapsed" };
   }
@@ -554,23 +568,6 @@ function enforceFullBleedPaneStyles(
   }
 }
 
-function isWebGpuRenderLoopError(event: unknown): boolean {
-  if (!event || typeof event !== "object") {
-    return false;
-  }
-  const errEvent = event as WebErrorEventLike;
-  const parts: string[] = [];
-  if (typeof errEvent.message === "string") {
-    parts.push(errEvent.message);
-  }
-  if (errEvent.error instanceof Error) {
-    parts.push(errEvent.error.name, errEvent.error.message);
-  } else if (typeof errEvent.error === "string") {
-    parts.push(errEvent.error);
-  }
-  return parts.some((text) => WEBGPU_RENDER_ERROR_RE.test(text));
-}
-
 interface WebGpuDeviceLike {
   readonly lost?: Promise<{
     readonly reason?: string;
@@ -582,37 +579,138 @@ interface WebGpuCoreLike {
   readonly device?: WebGpuDeviceLike;
 }
 
+const MAX_TRACKED_LOST_CORE_GENERATIONS = 64;
+
+let nextManagedCoreGeneration = 1;
+let activeCoreGeneration = 0;
 let managedWebGpuSession: ResttyRuntimeSession | null = null;
 let managedWebGpuCorePromise: ReturnType<
   ResttyRuntimeSession["getWebGPUCore"]
 > | null = null;
-const webGpuDeviceLostListeners = new Set<(reason: string) => void>();
+const lostCoreGenerations = new Map<number, string>();
+const webGpuGenerationListeners = new Map<
+  number,
+  Set<(reason: string) => void>
+>();
 
 /**
  * Invalidates the cached WebGPU runtime session so the next remounted `Restty`
  * instance acquires a fresh `GPUDevice` rather than reusing a lost singleton.
+ * When `expectedGeneration` is supplied, invalidation applies strictly to that
+ * generation so healthy sibling panes on a newer core are never disturbed.
  */
-export function invalidateManagedWebGpuSession(): void {
+export function invalidateManagedWebGpuSession(
+  expectedGeneration?: number,
+): void {
+  if (
+    expectedGeneration !== undefined &&
+    activeCoreGeneration !== expectedGeneration
+  ) {
+    return;
+  }
   managedWebGpuSession = null;
   managedWebGpuCorePromise = null;
+  activeCoreGeneration = 0;
+  if (expectedGeneration === undefined) {
+    lostCoreGenerations.clear();
+    webGpuGenerationListeners.clear();
+  }
 }
 
-function notifyWebGpuDeviceLost(reason: string): void {
-  for (const listener of [...webGpuDeviceLostListeners]) {
-    try {
-      listener(reason);
-    } catch {
-      // Isolate per-instance recovery listeners.
+function recordLostCoreGeneration(generation: number, reason: string): void {
+  lostCoreGenerations.set(generation, reason);
+  if (lostCoreGenerations.size > MAX_TRACKED_LOST_CORE_GENERATIONS) {
+    const oldest = lostCoreGenerations.keys().next().value;
+    if (oldest !== undefined) {
+      lostCoreGenerations.delete(oldest);
     }
   }
 }
 
-function createManagedResttyRuntimeSession(): ResttyRuntimeSession {
+function notifyWebGpuGenerationLost(generation: number, reason: string): void {
+  recordLostCoreGeneration(generation, reason);
+  const listeners = webGpuGenerationListeners.get(generation);
+  webGpuGenerationListeners.delete(generation);
+  if (!listeners) {
+    return;
+  }
+  for (const listener of [...listeners]) {
+    try {
+      listener(reason);
+    } catch {
+      // Isolate per-pane recovery listeners.
+    }
+  }
+}
+
+interface PaneManagedRuntimeSessionController {
+  readonly session: ResttyRuntimeSession;
+  getAcquiredCoreGeneration(): number | null;
+  dispose(): void;
+}
+
+function createPaneManagedResttyRuntimeSession(options: {
+  readonly onAcquireCoreGeneration: (generation: number) => void;
+  readonly onCoreGenerationLost: (generation: number, reason: string) => void;
+}): PaneManagedRuntimeSessionController {
   const shared = getDefaultResttyRuntimeSession();
   const sharedGetFontResourceStore = shared.getFontResourceStore;
   const sharedAddWasmLogListener = shared.addWasmLogListener;
   const sharedRemoveWasmLogListener = shared.removeWasmLogListener;
-  return {
+
+  let disposed = false;
+  let acquiredGeneration: number | null = null;
+  let registeredGeneration: number | null = null;
+  let registeredListener: ((reason: string) => void) | null = null;
+
+  const detachGenerationListener = () => {
+    if (registeredGeneration !== null && registeredListener !== null) {
+      const listeners = webGpuGenerationListeners.get(registeredGeneration);
+      if (listeners) {
+        listeners.delete(registeredListener);
+        if (listeners.size === 0) {
+          webGpuGenerationListeners.delete(registeredGeneration);
+        }
+      }
+    }
+    registeredGeneration = null;
+    registeredListener = null;
+  };
+
+  const attachGenerationListener = (generation: number) => {
+    if (disposed) {
+      return;
+    }
+    if (registeredGeneration === generation && registeredListener !== null) {
+      return;
+    }
+    detachGenerationListener();
+    acquiredGeneration = generation;
+    options.onAcquireCoreGeneration(generation);
+
+    const alreadyLostReason = lostCoreGenerations.get(generation);
+    if (alreadyLostReason !== undefined) {
+      options.onCoreGenerationLost(generation, alreadyLostReason);
+      return;
+    }
+
+    const listener = (reason: string) => {
+      if (disposed || acquiredGeneration !== generation) {
+        return;
+      }
+      options.onCoreGenerationLost(generation, reason);
+    };
+    let listeners = webGpuGenerationListeners.get(generation);
+    if (!listeners) {
+      listeners = new Set<(reason: string) => void>();
+      webGpuGenerationListeners.set(generation, listeners);
+    }
+    listeners.add(listener);
+    registeredGeneration = generation;
+    registeredListener = listener;
+  };
+
+  const session: ResttyRuntimeSession = {
     getWasm: () => shared.getWasm(),
     ...(sharedGetFontResourceStore
       ? { getFontResourceStore: () => sharedGetFontResourceStore() }
@@ -627,16 +725,24 @@ function createManagedResttyRuntimeSession(): ResttyRuntimeSession {
         }
       : {}),
     getWebGPUCore: (canvas) => {
-      if (!managedWebGpuSession || !managedWebGpuCorePromise) {
+      let corePromise = managedWebGpuCorePromise;
+      if (
+        !managedWebGpuSession ||
+        !corePromise ||
+        activeCoreGeneration === 0
+      ) {
+        const generation = nextManagedCoreGeneration++;
         const nextSession = createResttyRuntimeSession();
         managedWebGpuSession = nextSession;
+        activeCoreGeneration = generation;
         const nextPromise = nextSession.getWebGPUCore(canvas);
         managedWebGpuCorePromise = nextPromise;
+        corePromise = nextPromise;
         void nextPromise.then(
           (core) => {
             if (!core) {
               if (managedWebGpuCorePromise === nextPromise) {
-                invalidateManagedWebGpuSession();
+                invalidateManagedWebGpuSession(generation);
               }
               return;
             }
@@ -646,32 +752,64 @@ function createManagedResttyRuntimeSession(): ResttyRuntimeSession {
               void lostPromise.then(
                 (info) => {
                   if (managedWebGpuCorePromise === nextPromise) {
-                    invalidateManagedWebGpuSession();
+                    invalidateManagedWebGpuSession(generation);
                   }
                   const detail =
                     (typeof info?.message === "string" &&
                       info.message.trim()) ||
                     (typeof info?.reason === "string" && info.reason.trim()) ||
                     "WebGPU device lost";
-                  notifyWebGpuDeviceLost(detail);
+                  notifyWebGpuGenerationLost(generation, detail);
                 },
                 () => {
                   if (managedWebGpuCorePromise === nextPromise) {
-                    invalidateManagedWebGpuSession();
+                    invalidateManagedWebGpuSession(generation);
                   }
-                  notifyWebGpuDeviceLost("WebGPU device lost");
+                  notifyWebGpuGenerationLost(generation, "WebGPU device lost");
                 },
               );
             }
           },
           () => {
             if (managedWebGpuCorePromise === nextPromise) {
-              invalidateManagedWebGpuSession();
+              invalidateManagedWebGpuSession(generation);
             }
           },
         );
       }
-      return managedWebGpuCorePromise;
+
+      const assignedGeneration = activeCoreGeneration;
+      attachGenerationListener(assignedGeneration);
+
+      void corePromise.then(
+        (core) => {
+          if (core === null && acquiredGeneration === assignedGeneration) {
+            detachGenerationListener();
+            acquiredGeneration = null;
+          }
+        },
+        () => {
+          if (
+            acquiredGeneration === assignedGeneration &&
+            !lostCoreGenerations.has(assignedGeneration)
+          ) {
+            detachGenerationListener();
+            acquiredGeneration = null;
+          }
+        },
+      );
+
+      return corePromise;
+    },
+  };
+
+  return {
+    session,
+    getAcquiredCoreGeneration: () => acquiredGeneration,
+    dispose: () => {
+      disposed = true;
+      detachGenerationListener();
+      acquiredGeneration = null;
     },
   };
 }
@@ -947,14 +1085,27 @@ function createUtf8StreamDecoder(): Utf8StreamDecoder {
   };
 }
 
-function ensureLocalOnlyFonts(
+export const CANONICAL_NERD_SYMBOLS_FONT_NAME = "Symbols Nerd Font";
+
+const NERD_SYMBOLS_FONT_NAME_RE =
+  /symbols\s*nerd|nerd\s*fonts?\s*symbols|symbolsnerd/i;
+
+export function normalizeLocalFontName(name: string): string {
+  const trimmed = name.trim();
+  if (NERD_SYMBOLS_FONT_NAME_RE.test(trimmed)) {
+    return CANONICAL_NERD_SYMBOLS_FONT_NAME;
+  }
+  return trimmed;
+}
+
+export function ensureLocalOnlyFonts(
   loadedFonts: readonly LocalFontBuffer[],
   preferredFamily: string,
 ): ResttyFontInput[] {
   if (loadedFonts.length > 0) {
     return loadedFonts.map((font) => ({
       data: font.data,
-      name: font.name,
+      name: normalizeLocalFontName(font.name),
     }));
   }
   const family = preferredFamily.trim() || "monospace";
@@ -1147,13 +1298,19 @@ export const GhosttyWebTerminalCanvas = forwardRef<
     onRendererReady,
     onRendererError,
     onRendererContextLost,
+    onSurfaceWidthChange,
     onFontWarning,
     onFontsLoadingChange,
   } = props;
 
   const containerRef = useRef<WebElementLike | null>(null);
   const resttyRef = useRef<Restty | null>(null);
+  const activePaneDomRef = useRef<ResttyPaneDomLike | null>(null);
   const safeUpdateSizeRef = useRef<(force: boolean) => boolean>(() => false);
+  const lastReportedGridRef = useRef<TerminalConnectInfo | null>(null);
+  const observedTermSizeRef = useRef<TerminalConnectInfo | null>(null);
+  const pendingRejectedGridRef = useRef<TerminalConnectInfo | null>(null);
+  const hiddenMetricsDirtyRef = useRef<boolean>(false);
   const ptyCallbacksRef = useRef<PtyCallbacks | null>(null);
   const ptyConnectedRef = useRef<boolean>(false);
   const processingOutputDepthRef = useRef<number>(0);
@@ -1210,11 +1367,52 @@ export const GhosttyWebTerminalCanvas = forwardRef<
   const onRendererContextLostRef = useRef(onRendererContextLost);
   onRendererContextLostRef.current = onRendererContextLost;
 
+  const onSurfaceWidthChangeRef = useRef(onSurfaceWidthChange);
+  onSurfaceWidthChangeRef.current = onSurfaceWidthChange;
+
   const onFontWarningRef = useRef(onFontWarning);
   onFontWarningRef.current = onFontWarning;
 
   const onFontsLoadingChangeRef = useRef(onFontsLoadingChange);
   onFontsLoadingChangeRef.current = onFontsLoadingChange;
+
+  const resolveCurrentThemeAndBg = () => {
+    const curSettings = settingsRef.current;
+    const curColors = paseoThemeColorsRef.current;
+    const curOverride = themeOverrideRef.current;
+    const theme = resolveGhosttyTheme(curSettings, curColors, curOverride);
+    const bgHex = ghosttyColorToHex(
+      theme.colors.background,
+      curColors.surface0,
+    );
+    const label = resolveThemeLabel(curSettings, curOverride);
+    return { theme, bgHex, label };
+  };
+
+  const applyCurrentTheme = (instance: Restty): string => {
+    const { theme, bgHex, label } = resolveCurrentThemeAndBg();
+    try {
+      instance.applyTheme(theme, label);
+    } catch {
+      // Ignore applyTheme errors during teardown.
+    }
+    try {
+      instance.setPaneStyleOptions?.({
+        paneBackground: bgHex,
+        splitBackground: bgHex,
+        inactivePaneOpacity: 1,
+        activePaneOpacity: 1,
+      });
+    } catch {
+      // Ignore pane style sync errors during teardown.
+    }
+    enforceFullBleedPaneStyles(
+      containerRef.current,
+      activePaneDomRef.current,
+      bgHex,
+    );
+    return bgHex;
+  };
 
   const clearPendingOutput = () => {
     pendingChunksRef.current = [];
@@ -1444,6 +1642,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
 
     const globals = getWebGlobals();
     let disposed = false;
+    let mountInitialized = false;
     let resizeObserver: WebResizeObserverLike | null = null;
     let intersectionObserver: WebIntersectionObserverLike | null = null;
     let resizeRafId: number | null = null;
@@ -1452,19 +1651,37 @@ export const GhosttyWebTerminalCanvas = forwardRef<
     let attachedCanvas: WebCanvasLike | null = null;
     let attachedWebGlListener: ((event: WebCancelableEventLike) => void) | null =
       null;
+    let instrumentedCanvas: WebCanvasLike | null = null;
+    let originalCanvasGetContext: WebCanvasLike["getContext"] | null = null;
+    let canvasHadOwnGetContext = false;
     let cancelVisibilityWait: (() => void) | null = null;
+    let cancelFrameProbe: (() => void) | null = null;
+    let wakeDriftInterval: ReturnType<typeof setInterval> | null = null;
     let windowListenersAttached = false;
-    let webGpuListenersAttached = false;
     let dprMql: WebMediaQueryListLike | null = null;
     let dprChangeHandler: (() => void) | null = null;
     let activePaneRef: ResttyPaneDomLike | null = null;
     let activePaneLifecycleStateFn: (() => string) | null = null;
-    let hasObservedNonZeroSize = false;
+    let paneSessionController: PaneManagedRuntimeSessionController | null =
+      null;
+    let coreLostDuringInitReason: string | null = null;
     let isHiddenOrPaused = false;
     let recoveryEmitted = false;
     let pendingRecoveryReason: string | null = null;
+    let lastReportedSurfaceWidth = 0;
     const trackedTimers = new Set<ReturnType<typeof setTimeout>>();
+    const instrumentedContexts = new WeakSet<object>();
+    const paneHealth = {
+      drawFrameSeq: 0,
+      instrumented: false,
+      lastWebGpuConfig: null as unknown,
+    };
     const macHost = isMacWebHost();
+
+    lastReportedGridRef.current = null;
+    observedTermSizeRef.current = null;
+    pendingRejectedGridRef.current = null;
+    hiddenMetricsDirtyRef.current = false;
 
     const scheduleTrackedTimer = (delayMs: number, fn: () => void) => {
       if (disposed) {
@@ -1486,52 +1703,39 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       trackedTimers.clear();
     };
 
+    const reportSurfaceWidth = (rawWidth: number) => {
+      if (
+        !Number.isFinite(rawWidth) ||
+        rawWidth < MIN_RENDERABLE_CONTAINER_PX
+      ) {
+        return;
+      }
+      const rounded = Math.round(rawWidth);
+      if (rounded !== lastReportedSurfaceWidth) {
+        lastReportedSurfaceWidth = rounded;
+        onSurfaceWidthChangeRef.current?.(rounded);
+      }
+    };
+
     const evaluateCurrentVisibility = (): {
       readonly result: ContainerVisibilityResult;
       readonly rect: WebRectLike;
-      readonly hasPartialTinyRect: boolean;
     } => {
       const rect = readElementRect(container);
-      if (
-        rect.width >= MIN_RENDERABLE_CONTAINER_PX &&
-        rect.height >= MIN_RENDERABLE_CONTAINER_PX
-      ) {
-        hasObservedNonZeroSize = true;
-      }
-      const hasPartialTinyRect =
-        (rect.width > 0 || rect.height > 0) &&
-        (rect.width < MIN_RENDERABLE_CONTAINER_PX ||
-          rect.height < MIN_RENDERABLE_CONTAINER_PX);
       const result = evaluateContainerVisibility({
         documentVisibilityState: globals.document?.visibilityState,
         hasDisplayNoneAncestor: hasDisplayNoneAncestor(container),
         rectWidth: rect.width,
         rectHeight: rect.height,
-        hasObservedNonZeroSize,
       });
-      return { result, rect, hasPartialTinyRect };
+      return { result, rect };
     };
 
     const isContainerRenderable = (): boolean => {
       if (disposed || isHiddenOrPaused) {
         return false;
       }
-      const { result, rect, hasPartialTinyRect } = evaluateCurrentVisibility();
-      if (!result.visible || hasPartialTinyRect) {
-        return false;
-      }
-      if (
-        hasObservedNonZeroSize &&
-        (rect.width < MIN_RENDERABLE_CONTAINER_PX ||
-          rect.height < MIN_RENDERABLE_CONTAINER_PX ||
-          (typeof container.offsetWidth === "number" &&
-            container.offsetWidth <= 0) ||
-          (typeof container.offsetHeight === "number" &&
-            container.offsetHeight <= 0))
-      ) {
-        return false;
-      }
-      return true;
+      return evaluateCurrentVisibility().result.visible;
     };
 
     const safeUpdateSize = (force: boolean): boolean => {
@@ -1539,21 +1743,11 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       if (disposed || !instance) {
         return false;
       }
-      const { result, rect, hasPartialTinyRect } = evaluateCurrentVisibility();
-      if (!result.visible || hasPartialTinyRect) {
+      const { result, rect } = evaluateCurrentVisibility();
+      if (!result.visible) {
         return false;
       }
-      if (
-        hasObservedNonZeroSize &&
-        (rect.width < MIN_RENDERABLE_CONTAINER_PX ||
-          rect.height < MIN_RENDERABLE_CONTAINER_PX ||
-          (typeof container.offsetWidth === "number" &&
-            container.offsetWidth <= 0) ||
-          (typeof container.offsetHeight === "number" &&
-            container.offsetHeight <= 0))
-      ) {
-        return false;
-      }
+      reportSurfaceWidth(rect.width);
       enforceFullBleedPaneStyles(container, activePaneRef);
       try {
         instance.updateSize(force);
@@ -1584,30 +1778,93 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       }
     };
 
-    const triggerAutoRecovery = (reason: string) => {
+    const stopFrameProbe = () => {
+      cancelFrameProbe?.();
+      cancelFrameProbe = null;
+    };
+
+    const getCurrentCoreLostReason = (): string | null => {
+      if (coreLostDuringInitReason !== null) {
+        return coreLostDuringInitReason;
+      }
+      const gen = paneSessionController?.getAcquiredCoreGeneration() ?? null;
+      if (gen !== null) {
+        return lostCoreGenerations.get(gen) ?? null;
+      }
+      return null;
+    };
+
+    const invalidateAcquiredCore = () => {
+      const gen = paneSessionController?.getAcquiredCoreGeneration() ?? null;
+      if (gen !== null) {
+        invalidateManagedWebGpuSession(gen);
+      }
+    };
+
+    const triggerAutoRecovery = (reason: string): boolean => {
       if (disposed || recoveryEmitted) {
-        return;
+        return false;
       }
       const { result } = evaluateCurrentVisibility();
       if (!result.visible) {
         pendingRecoveryReason = reason;
-        return;
+        return false;
+      }
+      const accepted = onRendererContextLostRef.current?.(reason);
+      if (accepted === false) {
+        pendingRecoveryReason = reason;
+        return false;
       }
       recoveryEmitted = true;
       pendingRecoveryReason = null;
-      onRendererContextLostRef.current?.(reason);
+      stopFrameProbe();
+      return true;
+    };
+
+    const reconcileHiddenMetrics = (instance: Restty) => {
+      if (!hiddenMetricsDirtyRef.current) {
+        return;
+      }
+      if (!evaluateCurrentVisibility().result.visible) {
+        return;
+      }
+      hiddenMetricsDirtyRef.current = false;
+      observedTermSizeRef.current = null;
+      try {
+        instance.setFontSize(settingsRef.current.fontSize);
+      } catch {
+        // Ignore font size re-application errors during teardown.
+      }
+      safeUpdateSize(true);
+    };
+
+    const reconcileVisibleGridIfChanged = () => {
+      if (!isContainerRenderable() || !ptyConnectedRef.current) {
+        return;
+      }
+      const candidate =
+        pendingRejectedGridRef.current ?? observedTermSizeRef.current;
+      pendingRejectedGridRef.current = null;
+      if (!candidate || candidate.cols < 10 || candidate.rows < 4) {
+        return;
+      }
+      const last = lastReportedGridRef.current;
+      if (last && last.cols === candidate.cols && last.rows === candidate.rows) {
+        return;
+      }
+      lastReportedGridRef.current = {
+        cols: candidate.cols,
+        rows: candidate.rows,
+      };
+      onResizeRef.current(candidate.cols, candidate.rows);
     };
 
     const runPostResumeHealthCheck = () => {
       if (disposed || !resttyRef.current || recoveryEmitted) {
         return;
       }
-      const { result, rect } = evaluateCurrentVisibility();
-      if (
-        !result.visible ||
-        rect.width < MIN_RENDERABLE_CONTAINER_PX ||
-        rect.height < MIN_RENDERABLE_CONTAINER_PX
-      ) {
+      const { result } = evaluateCurrentVisibility();
+      if (!result.visible) {
         return;
       }
       if (
@@ -1628,13 +1885,117 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       }
     };
 
-    const syncVisibilityAndSize = (forceFitOnVisible: boolean = false) => {
-      const instance = resttyRef.current;
-      if (disposed || !instance) {
+    /**
+     * BR1-H1: Pane-scoped frame-progress watchdog. After a visible resume,
+     * focus, visibilitychange, pageshow, or OS wake drift, verifies that an
+     * instrumented GPU context actually emits draw/swapchain progress within a
+     * bounded 3-rAF / 350ms window; if the render loop died silently, triggers
+     * pane-scoped auto-recovery on the same PTY.
+     */
+    const probeFrameProgress = (reason: string) => {
+      if (
+        disposed ||
+        !mountInitialized ||
+        recoveryEmitted ||
+        !paneHealth.instrumented ||
+        cancelFrameProbe !== null
+      ) {
         return;
       }
-      const { result } = evaluateCurrentVisibility();
+      if (!evaluateCurrentVisibility().result.visible) {
+        return;
+      }
+
+      const seqBefore = paneHealth.drawFrameSeq;
+      let finished = false;
+      let rafId: number | null = null;
+      let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+      let remainingRafs = FRAME_WATCHDOG_RAF_STEPS;
+
+      const cleanupProbe = () => {
+        if (finished) {
+          return;
+        }
+        finished = true;
+        if (rafId !== null) {
+          globals.cancelAnimationFrame?.(rafId);
+          rafId = null;
+        }
+        if (fallbackTimer !== null) {
+          clearTimeout(fallbackTimer);
+          trackedTimers.delete(fallbackTimer);
+          fallbackTimer = null;
+        }
+        if (cancelFrameProbe === cleanupProbe) {
+          cancelFrameProbe = null;
+        }
+      };
+
+      const checkStalled = () => {
+        cleanupProbe();
+        if (
+          disposed ||
+          !mountInitialized ||
+          !resttyRef.current ||
+          recoveryEmitted ||
+          !paneHealth.instrumented
+        ) {
+          return;
+        }
+        if (!evaluateCurrentVisibility().result.visible) {
+          return;
+        }
+        if (paneHealth.drawFrameSeq === seqBefore) {
+          invalidateAcquiredCore();
+          triggerAutoRecovery(`Terminal render loop stalled after ${reason}`);
+        }
+      };
+
+      cancelFrameProbe = cleanupProbe;
+
+      fallbackTimer = setTimeout(() => {
+        if (fallbackTimer !== null) {
+          trackedTimers.delete(fallbackTimer);
+          fallbackTimer = null;
+        }
+        checkStalled();
+      }, FRAME_WATCHDOG_FALLBACK_MS);
+      trackedTimers.add(fallbackTimer);
+
+      const raf = globals.requestAnimationFrame;
+      if (typeof raf === "function") {
+        const step = () => {
+          rafId = null;
+          if (finished || disposed) {
+            return;
+          }
+          if (paneHealth.drawFrameSeq > seqBefore) {
+            cleanupProbe();
+            return;
+          }
+          if (!evaluateCurrentVisibility().result.visible) {
+            cleanupProbe();
+            return;
+          }
+          remainingRafs -= 1;
+          if (remainingRafs <= 0) {
+            checkStalled();
+            return;
+          }
+          rafId = raf(step);
+        };
+        rafId = raf(step);
+      }
+    };
+
+    const probePaneLiveness = (reason: string) => {
+      const instance = resttyRef.current;
+      if (disposed || !instance || !mountInitialized) {
+        return;
+      }
+      const { result, rect } = evaluateCurrentVisibility();
       if (!result.visible) {
+        stopFrameProbe();
         if (!isHiddenOrPaused) {
           isHiddenOrPaused = true;
           try {
@@ -1646,52 +2007,108 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         return;
       }
 
+      reportSurfaceWidth(rect.width);
+      const wasHiddenOrPaused = isHiddenOrPaused;
+      isHiddenOrPaused = false;
+
+      if (pendingRecoveryReason !== null) {
+        const deferredReason = pendingRecoveryReason;
+        if (triggerAutoRecovery(deferredReason)) {
+          return;
+        }
+      }
+
+      try {
+        instance.setPaused?.(false);
+      } catch {
+        // Ignore resume errors during teardown.
+      }
+
+      if (hiddenMetricsDirtyRef.current) {
+        reconcileHiddenMetrics(instance);
+      } else {
+        safeUpdateSize(false);
+      }
+
+      // BR1-M3 + BR1-L1: Buffer-preserving explicit redraw nudge via applyTheme.
+      applyCurrentTheme(instance);
+      reconcileVisibleGridIfChanged();
+
+      const raf = globals.requestAnimationFrame;
+      if (typeof raf === "function") {
+        if (postResumeHealthRafId !== null) {
+          globals.cancelAnimationFrame?.(postResumeHealthRafId);
+        }
+        postResumeHealthRafId = raf(() => {
+          postResumeHealthRafId = null;
+          if (!disposed) {
+            safeUpdateSize(false);
+            reconcileVisibleGridIfChanged();
+            runPostResumeHealthCheck();
+          }
+        });
+      } else {
+        safeUpdateSize(false);
+        reconcileVisibleGridIfChanged();
+        runPostResumeHealthCheck();
+      }
+
+      if (wasHiddenOrPaused) {
+        for (const delayMs of RESUME_SETTLE_DELAYS_MS) {
+          scheduleTrackedTimer(delayMs, () => {
+            safeUpdateSize(false);
+            reconcileVisibleGridIfChanged();
+          });
+        }
+      }
+
+      probeFrameProgress(reason);
+    };
+
+    const syncVisibilityAndSize = (fitOnVisible: boolean = false) => {
+      const instance = resttyRef.current;
+      if (disposed || !instance || !mountInitialized) {
+        return;
+      }
+      const { result, rect } = evaluateCurrentVisibility();
+      if (!result.visible) {
+        stopFrameProbe();
+        if (!isHiddenOrPaused) {
+          isHiddenOrPaused = true;
+          try {
+            instance.setPaused?.(true);
+          } catch {
+            // Ignore pause errors during teardown.
+          }
+        }
+        return;
+      }
+
+      reportSurfaceWidth(rect.width);
       const wasHiddenOrPaused = isHiddenOrPaused;
       isHiddenOrPaused = false;
       enforceFullBleedPaneStyles(container, activePaneRef);
 
       if (pendingRecoveryReason !== null) {
         const deferredReason = pendingRecoveryReason;
-        pendingRecoveryReason = null;
-        triggerAutoRecovery(deferredReason);
-        return;
+        if (triggerAutoRecovery(deferredReason)) {
+          return;
+        }
       }
 
       if (wasHiddenOrPaused) {
-        try {
-          instance.setPaused?.(false);
-        } catch {
-          // Ignore resume errors during teardown.
-        }
-        safeUpdateSize(true);
-
-        const raf = globals.requestAnimationFrame;
-        if (typeof raf === "function") {
-          if (postResumeHealthRafId !== null) {
-            globals.cancelAnimationFrame?.(postResumeHealthRafId);
-          }
-          postResumeHealthRafId = raf(() => {
-            postResumeHealthRafId = null;
-            if (!disposed) {
-              safeUpdateSize(true);
-              runPostResumeHealthCheck();
-            }
-          });
-        } else {
-          safeUpdateSize(true);
-          runPostResumeHealthCheck();
-        }
-
-        for (const delayMs of RESUME_SETTLE_DELAYS_MS) {
-          scheduleTrackedTimer(delayMs, () => {
-            safeUpdateSize(true);
-          });
-        }
+        probePaneLiveness("resume");
         return;
       }
 
-      if (forceFitOnVisible) {
-        scheduleSafeResize(true);
+      if (hiddenMetricsDirtyRef.current) {
+        reconcileHiddenMetrics(instance);
+        reconcileVisibleGridIfChanged();
+        return;
+      }
+
+      if (fitOnVisible) {
+        scheduleSafeResize(false);
       }
     };
 
@@ -1725,7 +2142,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
             return;
           }
           armDprListener();
-          scheduleSafeResize(true);
+          scheduleSafeResize(false);
         };
         dprMql = mql;
         dprChangeHandler = onChange;
@@ -1736,6 +2153,189 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         }
       } catch {
         // Ignore unsupported resolution media queries.
+      }
+    };
+
+    const restorePaneCanvasGetContext = () => {
+      if (instrumentedCanvas && originalCanvasGetContext !== null) {
+        try {
+          if (canvasHadOwnGetContext) {
+            instrumentedCanvas.getContext = originalCanvasGetContext;
+          } else {
+            Reflect.deleteProperty(
+              instrumentedCanvas as unknown as Record<string, unknown>,
+              "getContext",
+            );
+          }
+        } catch {
+          // Ignore restoration errors on frozen/mock canvases.
+        }
+      }
+      instrumentedCanvas = null;
+      originalCanvasGetContext = null;
+      canvasHadOwnGetContext = false;
+    };
+
+    /**
+     * BR1-H1 & BR1-M1: Pane-scoped `canvas.getContext` instrumentation installed
+     * strictly on THIS pane's `<canvas>` BEFORE `lifecycle.init()`. Wraps WebGPU
+     * `configure` + `getCurrentTexture` (one inline self-heal retry before
+     * pane-scoped invalidation/recovery) and WebGL2 draw/clear calls to track
+     * real frame progress without touching global `window` error events.
+     */
+    const instrumentPaneCanvasGetContext = (
+      pane: ResttyPaneDomLike | null,
+    ) => {
+      const canvas = resolvePaneCanvas(pane);
+      if (!canvas || canvas === instrumentedCanvas) {
+        return;
+      }
+      restorePaneCanvasGetContext();
+      if (typeof canvas.getContext !== "function") {
+        return;
+      }
+
+      const origGetContext = canvas.getContext;
+      canvasHadOwnGetContext = Object.prototype.hasOwnProperty.call(
+        canvas,
+        "getContext",
+      );
+      originalCanvasGetContext = origGetContext;
+      instrumentedCanvas = canvas;
+
+      try {
+        canvas.getContext = function wrappedPaneGetContext(
+          this: unknown,
+          contextId: string,
+          options?: unknown,
+        ): unknown {
+          const ctx = origGetContext.call(this, contextId, options);
+          if (!ctx || typeof ctx !== "object") {
+            return ctx;
+          }
+          const normalizedId =
+            typeof contextId === "string"
+              ? contextId.trim().toLowerCase()
+              : "";
+
+          if (normalizedId === "webgpu") {
+            if (!instrumentedContexts.has(ctx)) {
+              instrumentedContexts.add(ctx);
+              const gpuCtx = ctx as WebGpuCanvasContextLike;
+              const origConfigure =
+                typeof gpuCtx.configure === "function"
+                  ? gpuCtx.configure
+                  : null;
+              const origGetCurrentTexture =
+                typeof gpuCtx.getCurrentTexture === "function"
+                  ? gpuCtx.getCurrentTexture
+                  : null;
+
+              if (origConfigure) {
+                try {
+                  gpuCtx.configure = function wrappedWebGpuConfigure(
+                    this: unknown,
+                    config: unknown,
+                  ): void {
+                    paneHealth.lastWebGpuConfig = config;
+                    return origConfigure.call(this, config);
+                  };
+                } catch {
+                  // Ignore non-writable context properties.
+                }
+              }
+
+              if (origGetCurrentTexture) {
+                try {
+                  gpuCtx.getCurrentTexture =
+                    function wrappedWebGpuGetCurrentTexture(
+                      this: unknown,
+                    ): unknown {
+                      try {
+                        const texture = origGetCurrentTexture.call(this);
+                        paneHealth.drawFrameSeq += 1;
+                        return texture;
+                      } catch (firstErr) {
+                        if (
+                          origConfigure &&
+                          paneHealth.lastWebGpuConfig !== null
+                        ) {
+                          try {
+                            origConfigure.call(
+                              this,
+                              paneHealth.lastWebGpuConfig,
+                            );
+                            const recovered = origGetCurrentTexture.call(this);
+                            paneHealth.drawFrameSeq += 1;
+                            return recovered;
+                          } catch {
+                            // Fall through to pane-scoped auto-recovery.
+                          }
+                        }
+                        invalidateAcquiredCore();
+                        triggerAutoRecovery(
+                          "WebGPU surface acquisition failed",
+                        );
+                        throw firstErr;
+                      }
+                    };
+                  paneHealth.instrumented = true;
+                } catch {
+                  // Ignore non-writable context properties.
+                }
+              }
+            }
+          } else if (normalizedId === "webgl2" || normalizedId === "webgl") {
+            if (!instrumentedContexts.has(ctx)) {
+              instrumentedContexts.add(ctx);
+              const gl = ctx as WebGlCanvasContextLike;
+              const drawMethods = [
+                "clear",
+                "drawArrays",
+                "drawElements",
+                "drawArraysInstanced",
+                "drawElementsInstanced",
+              ] as const;
+              let wrappedAny = false;
+              for (const methodName of drawMethods) {
+                const origFn = gl[methodName];
+                if (typeof origFn !== "function") {
+                  continue;
+                }
+                try {
+                  gl[methodName] = function wrappedWebGlDraw(
+                    this: unknown,
+                    ...args: unknown[]
+                  ): unknown {
+                    if (typeof gl.isContextLost === "function") {
+                      try {
+                        if (gl.isContextLost()) {
+                          triggerAutoRecovery("WebGL context lost");
+                          return undefined;
+                        }
+                      } catch {
+                        // Ignore isContextLost inspection errors.
+                      }
+                    }
+                    paneHealth.drawFrameSeq += 1;
+                    return origFn.apply(this, args);
+                  };
+                  wrappedAny = true;
+                } catch {
+                  // Ignore non-writable context properties.
+                }
+              }
+              if (wrappedAny) {
+                paneHealth.instrumented = true;
+              }
+            }
+          }
+          return ctx;
+        };
+      } catch {
+        instrumentedCanvas = null;
+        originalCanvasGetContext = null;
+        canvasHadOwnGetContext = false;
       }
     };
 
@@ -1776,11 +2376,19 @@ export const GhosttyWebTerminalCanvas = forwardRef<
     };
 
     const handleVisibilityChange = () => {
-      syncVisibilityAndSize(true);
+      if (!evaluateCurrentVisibility().result.visible) {
+        syncVisibilityAndSize(false);
+        return;
+      }
+      probePaneLiveness("visibility");
     };
 
-    const handleWindowFocusOrPageShow = () => {
-      syncVisibilityAndSize(true);
+    const handleWindowFocus = () => {
+      probePaneLiveness("focus");
+    };
+
+    const handleWindowPageShow = () => {
+      probePaneLiveness("pageshow");
     };
 
     const handleWindowPageHide = () => {
@@ -1788,6 +2396,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       if (disposed || !instance) {
         return;
       }
+      stopFrameProbe();
       if (!isHiddenOrPaused) {
         isHiddenOrPaused = true;
         try {
@@ -1798,37 +2407,13 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       }
     };
 
-    const handleGlobalError = (event?: unknown) => {
-      if (
-        disposed ||
-        lastReportedBackendRef.current.toLowerCase() !== "webgpu"
-      ) {
-        return;
-      }
-      if (isWebGpuRenderLoopError(event)) {
-        invalidateManagedWebGpuSession();
-        triggerAutoRecovery("WebGPU render loop interrupted");
-      }
-    };
-
-    const handleWebGpuDeviceLost = (reason: string) => {
-      if (disposed) {
-        return;
-      }
-      const backend = lastReportedBackendRef.current.toLowerCase();
-      if (
-        backend === "webgpu" ||
-        (backend === "" && settingsRef.current.renderer !== "webgl2")
-      ) {
-        triggerAutoRecovery(reason);
-      }
-    };
-
     const waitUntilContainerVisible = (): Promise<boolean> => {
       if (disposed) {
         return Promise.resolve(false);
       }
-      if (evaluateCurrentVisibility().result.visible) {
+      const initialVis = evaluateCurrentVisibility();
+      if (initialVis.result.visible) {
+        reportSurfaceWidth(initialVis.rect.width);
         return Promise.resolve(true);
       }
       return new Promise<boolean>((resolve) => {
@@ -1858,7 +2443,9 @@ export const GhosttyWebTerminalCanvas = forwardRef<
             finish(false);
             return;
           }
-          if (evaluateCurrentVisibility().result.visible) {
+          const current = evaluateCurrentVisibility();
+          if (current.result.visible) {
+            reportSurfaceWidth(current.rect.width);
             finish(true);
           }
         };
@@ -1930,25 +2517,28 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       onFontWarningRef.current?.(validFonts.length === 0);
 
       const initialSettings = settingsRef.current;
-      const initialColors = paseoThemeColorsRef.current;
-      const initialOverride = themeOverrideRef.current;
-
       const resolvedFonts = ensureLocalOnlyFonts(
         validFonts,
         initialSettings.fontFamily,
       );
-      const initialTheme = resolveGhosttyTheme(
-        initialSettings,
-        initialColors,
-        initialOverride,
-      );
-      const initialBgHex = ghosttyColorToHex(
-        initialTheme.colors.background,
-        initialColors.surface0,
-      );
+      const { theme: initialTheme, bgHex: initialBgHex } =
+        resolveCurrentThemeAndBg();
       if (container.style) {
         container.style.backgroundColor = initialBgHex;
       }
+
+      paneSessionController = createPaneManagedResttyRuntimeSession({
+        onAcquireCoreGeneration: () => {
+          coreLostDuringInitReason = null;
+        },
+        onCoreGenerationLost: (_generation, reason) => {
+          if (disposed) {
+            return;
+          }
+          coreLostDuringInitReason = reason;
+          triggerAutoRecovery(reason);
+        },
+      });
 
       const ptyTransport: PtyTransport = {
         connect(options: PtyConnectOptions): void {
@@ -1973,6 +2563,11 @@ export const GhosttyWebTerminalCanvas = forwardRef<
             typeof options.rows === "number" && options.rows > 0
               ? Math.round(options.rows)
               : 36;
+          lastReportedGridRef.current = {
+            cols: initialCols,
+            rows: initialRows,
+          };
+          pendingRejectedGridRef.current = null;
           onConnectRef.current({ cols: initialCols, rows: initialRows });
         },
         disconnect(): void {
@@ -2009,10 +2604,25 @@ export const GhosttyWebTerminalCanvas = forwardRef<
           ) {
             return false;
           }
+          const roundedCols = Math.round(cols);
+          const roundedRows = Math.round(rows);
           if (!isContainerRenderable()) {
+            // BR1-M2: Remember valid non-collapsed grid changes (e.g. fontSize
+            // or font family updates while hidden) so restore reconciles PTY.
+            if (roundedCols >= 10 && roundedRows >= 4) {
+              pendingRejectedGridRef.current = {
+                cols: roundedCols,
+                rows: roundedRows,
+              };
+            }
             return false;
           }
-          onResizeRef.current(Math.round(cols), Math.round(rows));
+          pendingRejectedGridRef.current = null;
+          lastReportedGridRef.current = {
+            cols: roundedCols,
+            rows: roundedRows,
+          };
+          onResizeRef.current(roundedCols, roundedRows);
           return true;
         },
         isConnected(): boolean {
@@ -2026,7 +2636,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
 
       const config: ResttyConfig = {
         root: container as unknown as ResttyConfig["root"],
-        session: createManagedResttyRuntimeSession(),
+        session: paneSessionController.session,
         surface: {
           createInitialPane: { focus: autoFocusRef.current },
           autoInit: false,
@@ -2099,7 +2709,11 @@ export const GhosttyWebTerminalCanvas = forwardRef<
             ensureLocalOnlyFonts(nextValid, settingsRef.current.fontFamily),
           );
           if (!disposed && resttyRef.current === restty) {
-            safeUpdateSize(true);
+            if (!safeUpdateSize(true)) {
+              hiddenMetricsDirtyRef.current = true;
+            } else {
+              reconcileVisibleGridIfChanged();
+            }
           }
         },
       );
@@ -2124,14 +2738,11 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       }
 
       activePaneRef = activePane as unknown as ResttyPaneDomLike;
+      activePaneDomRef.current = activePaneRef;
       activePaneLifecycleStateFn = () => activePane.runtime.lifecycle.state();
       enforceFullBleedPaneStyles(container, activePaneRef, initialBgHex);
       attachCanvasContextLostListener(activePaneRef);
-
-      // Register GPU loss listeners before init() so early device loss is caught.
-      webGpuDeviceLostListeners.add(handleWebGpuDeviceLost);
-      globals.addEventListener?.("error", handleGlobalError);
-      webGpuListenersAttached = true;
+      instrumentPaneCanvasGetContext(activePaneRef);
 
       unsubscribeRuntimeEvents = activePane.runtime.events.subscribe(
         (event) => {
@@ -2145,20 +2756,52 @@ export const GhosttyWebTerminalCanvas = forwardRef<
               onBackendChangeRef.current?.(nextBackend);
             }
             if (nextBackend.toLowerCase() === "none") {
-              onRendererErrorRef.current?.("none");
+              const lostReason = getCurrentCoreLostReason();
+              if (lostReason !== null) {
+                invalidateAcquiredCore();
+                triggerAutoRecovery(lostReason);
+              } else {
+                onRendererErrorRef.current?.("none");
+              }
             }
           } else if (event.type === "state" && event.state === "failed") {
+            const lostReason = getCurrentCoreLostReason();
+            if (lostReason !== null) {
+              invalidateAcquiredCore();
+              triggerAutoRecovery(lostReason);
+              return;
+            }
             const failedBackend = (restty.getBackend() ?? "").trim() || "none";
             lastReportedBackendRef.current = failedBackend;
             onBackendChangeRef.current?.(failedBackend);
             onRendererErrorRef.current?.(failedBackend);
+          } else if (event.type === "term-size") {
+            const termEvt = event as {
+              readonly cols?: unknown;
+              readonly rows?: unknown;
+            };
+            const nextCols =
+              typeof termEvt.cols === "number" && Number.isFinite(termEvt.cols)
+                ? Math.round(termEvt.cols)
+                : 0;
+            const nextRows =
+              typeof termEvt.rows === "number" && Number.isFinite(termEvt.rows)
+                ? Math.round(termEvt.rows)
+                : 0;
+            if (nextCols >= 10 && nextRows >= 4) {
+              observedTermSizeRef.current = { cols: nextCols, rows: nextRows };
+              if (isContainerRenderable()) {
+                reconcileVisibleGridIfChanged();
+              }
+            }
           }
         },
       );
 
-      // Wait until container is visible before calling lifecycle.init() so a
-      // tab mounted while hidden under Paseo <RetainedPanel display: none>
-      // never initializes a 0x0 WebGPU swapchain.
+      // BR1-H2: Wait until container is genuinely visible & measurable
+      // (>= 16x16, !display-none, visibilityState === "visible") before
+      // calling lifecycle.init() so a hidden/collapsed tab never initializes
+      // a 0x0 WebGPU swapchain or publishes 10x4 to the PTY.
       const becameVisible = await waitUntilContainerVisible();
       if (!becameVisible || disposed || resttyRef.current !== restty) {
         return;
@@ -2171,6 +2814,15 @@ export const GhosttyWebTerminalCanvas = forwardRef<
           return;
         }
         const message = err instanceof Error ? err.message : String(err);
+        const lostReason = getCurrentCoreLostReason();
+        if (
+          lostReason !== null ||
+          RECOVERABLE_GPU_INIT_ERROR_RE.test(message)
+        ) {
+          invalidateAcquiredCore();
+          triggerAutoRecovery(lostReason ?? message);
+          return;
+        }
         const failedBackend = (restty.getBackend() ?? "").trim() || "none";
         lastReportedBackendRef.current = failedBackend;
         onBackendChangeRef.current?.(failedBackend);
@@ -2179,6 +2831,15 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       }
 
       if (disposed || resttyRef.current !== restty) {
+        return;
+      }
+
+      // BR1-H3: If this pane's WebGPU core generation was lost during async
+      // init(), invalidate strictly that generation and trigger auto-recovery.
+      const lostDuringInitReason = getCurrentCoreLostReason();
+      if (lostDuringInitReason !== null) {
+        invalidateAcquiredCore();
+        triggerAutoRecovery(lostDuringInitReason);
         return;
       }
 
@@ -2192,11 +2853,29 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         return;
       }
 
+      // BR1-H2: Re-verify measurable visibility AFTER async lifecycle.init()
+      // and BEFORE connectPty("") in case the pane collapsed during init.
+      if (!evaluateCurrentVisibility().result.visible) {
+        const stillVisible = await waitUntilContainerVisible();
+        if (!stillVisible || disposed || resttyRef.current !== restty) {
+          return;
+        }
+        const postWaitLostReason = getCurrentCoreLostReason();
+        if (postWaitLostReason !== null) {
+          invalidateAcquiredCore();
+          triggerAutoRecovery(postWaitLostReason);
+          return;
+        }
+      }
+
       lastReportedBackendRef.current = resolvedBackend;
       onBackendChangeRef.current?.(resolvedBackend);
 
-      enforceFullBleedPaneStyles(container, activePaneRef, initialBgHex);
+      // BR1-L1: Dynamically re-resolve and apply the latest theme & background
+      // hex after (possibly deferred) startup rather than using stale initialBgHex.
+      applyCurrentTheme(restty);
       attachCanvasContextLostListener(activePaneRef);
+      instrumentPaneCanvasGetContext(activePaneRef);
 
       container.addEventListener?.("keydown", handleKeyDown, { capture: true });
 
@@ -2231,18 +2910,34 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         "visibilitychange",
         handleVisibilityChange,
       );
-      globals.addEventListener?.("focus", handleWindowFocusOrPageShow);
-      globals.addEventListener?.("pageshow", handleWindowFocusOrPageShow);
+      globals.addEventListener?.("focus", handleWindowFocus);
+      globals.addEventListener?.("pageshow", handleWindowPageShow);
       globals.addEventListener?.("pagehide", handleWindowPageHide);
       windowListenersAttached = true;
       armDprListener();
 
-      try {
-        restty.connectPty("");
-        syncVisibilityAndSize(false);
-        if (!isHiddenOrPaused) {
-          safeUpdateSize(true);
+      let lastWakeTickAt = Date.now();
+      wakeDriftInterval = setInterval(() => {
+        const now = Date.now();
+        const elapsed = now - lastWakeTickAt;
+        lastWakeTickAt = now;
+        if (disposed || !mountInitialized) {
+          return;
         }
+        if (elapsed > WAKE_DRIFT_THRESHOLD_MS) {
+          probePaneLiveness("wake");
+        }
+      }, WAKE_DRIFT_POLL_MS);
+
+      try {
+        if (hiddenMetricsDirtyRef.current) {
+          reconcileHiddenMetrics(restty);
+        } else {
+          safeUpdateSize(false);
+        }
+        restty.connectPty("");
+        mountInitialized = true;
+        reportSurfaceWidth(readElementRect(container).width);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         lastReportedBackendRef.current = "none";
@@ -2276,16 +2971,25 @@ export const GhosttyWebTerminalCanvas = forwardRef<
 
     return () => {
       disposed = true;
+      mountInitialized = false;
       safeUpdateSizeRef.current = () => false;
+      stopFrameProbe();
       cancelVisibilityWait?.();
       cancelVisibilityWait = null;
+      if (wakeDriftInterval !== null) {
+        clearInterval(wakeDriftInterval);
+        wakeDriftInterval = null;
+      }
       clearAllTrackedTimers();
       fontReconcilerRef.current?.cancel();
       fontReconcilerRef.current = null;
       unsubscribeRuntimeEvents?.();
       unsubscribeRuntimeEvents = null;
       detachCanvasContextLostListener();
+      restorePaneCanvasGetContext();
       detachDprListener();
+      paneSessionController?.dispose();
+      paneSessionController = null;
 
       if (resizeRafId !== null) {
         globals.cancelAnimationFrame?.(resizeRafId);
@@ -2310,15 +3014,10 @@ export const GhosttyWebTerminalCanvas = forwardRef<
           "visibilitychange",
           handleVisibilityChange,
         );
-        globals.removeEventListener?.("focus", handleWindowFocusOrPageShow);
-        globals.removeEventListener?.("pageshow", handleWindowFocusOrPageShow);
+        globals.removeEventListener?.("focus", handleWindowFocus);
+        globals.removeEventListener?.("pageshow", handleWindowPageShow);
         globals.removeEventListener?.("pagehide", handleWindowPageHide);
         windowListenersAttached = false;
-      }
-      if (webGpuListenersAttached) {
-        webGpuDeviceLostListeners.delete(handleWebGpuDeviceLost);
-        globals.removeEventListener?.("error", handleGlobalError);
-        webGpuListenersAttached = false;
       }
 
       container.removeEventListener?.("keydown", handleKeyDown, {
@@ -2328,6 +3027,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       const activeInstance = resttyRef.current;
       resttyRef.current = null;
       activePaneRef = null;
+      activePaneDomRef.current = null;
       activePaneLifecycleStateFn = null;
       ptyCallbacksRef.current = null;
       ptyConnectedRef.current = false;
@@ -2356,7 +3056,9 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       return;
     }
     instance.setFontSize(settings.fontSize);
-    safeUpdateSizeRef.current(true);
+    if (!safeUpdateSizeRef.current(true)) {
+      hiddenMetricsDirtyRef.current = true;
+    }
   }, [settings.fontSize]);
 
   useEffect(() => {
@@ -2380,29 +3082,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
     if (!instance) {
       return;
     }
-    const nextTheme = resolveGhosttyTheme(
-      settings,
-      paseoThemeColors,
-      themeOverride,
-    );
-    const nextBgHex = ghosttyColorToHex(
-      nextTheme.colors.background,
-      paseoThemeColors.surface0,
-    );
-    instance.applyTheme(nextTheme, resolveThemeLabel(settings, themeOverride));
-    try {
-      instance.setPaneStyleOptions?.({
-        paneBackground: nextBgHex,
-        splitBackground: nextBgHex,
-        inactivePaneOpacity: 1,
-        activePaneOpacity: 1,
-      });
-    } catch {
-      // Ignore pane style sync errors during teardown.
-    }
-    if (containerRef.current?.style) {
-      containerRef.current.style.backgroundColor = nextBgHex;
-    }
+    applyCurrentTheme(instance);
   }, [
     settings.themeMode,
     settings.builtinTheme,

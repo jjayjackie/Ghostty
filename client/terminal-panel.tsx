@@ -14,13 +14,17 @@ import {
   DEFAULT_GHOSTTY_TAB_STATE,
   GhosttyTabStateSchema,
   ackInitialAttachRpc,
+  claimLaunchRequestRpc,
   closeSessionRpc,
   confirmHandoverRpc,
   createSessionRpc,
   formatStreamRecoveryError,
   getSessionRpc,
   ghosttySettings,
+  launchEventsSub,
   listFontsRpc,
+  listSessionsRpc,
+  listTerminalProfilesRpc,
   listTmuxSessionsRpc,
   parseStreamRecoveryError,
   readFontFileRpc,
@@ -28,13 +32,16 @@ import {
   sessionOutputSub,
   sessionStatusSub,
   writeInputRpc,
+  type GhosttyLaunchEvent,
   type GhosttyRenderer,
   type GhosttySettings,
   type GhosttyTabState,
   type PtyBackend,
   type SessionStatusEvent,
+  type SessionSummary,
   type StreamRecoveryError,
   type StreamSubscribeMode,
+  type TerminalProfileInfo,
   type TmuxSessionInfo,
 } from "../shared/contracts";
 import {
@@ -46,6 +53,14 @@ import {
 import { CURATED_GHOSTTY_THEMES } from "../shared/themes";
 import { useGhosttyTranslation } from "./i18n";
 import { GHOSTTY_PLUGIN_ICON } from "./icon";
+import {
+  consumePendingClientLaunch,
+  publishGhosttyLauncherSettings,
+  subscribePendingClientLaunch,
+  unregisterMinimalModeToggle,
+  unregisterTakeoverToggle,
+  type GhosttyPendingClientLaunch,
+} from "./settings-screen";
 import {
   GhosttyWebTerminalCanvas,
   isWebHost,
@@ -1071,6 +1086,28 @@ function SlotSessionSubscriber({
   );
 }
 
+interface WorkspaceLaunchSubscriberProps {
+  readonly workspaceId: string;
+  readonly onLaunchEvent: (event: GhosttyLaunchEvent) => void;
+}
+
+function WorkspaceLaunchSubscriber({
+  workspaceId,
+  onLaunchEvent,
+}: WorkspaceLaunchSubscriberProps) {
+  const onLaunchEventRef = useRef(onLaunchEvent);
+  onLaunchEventRef.current = onLaunchEvent;
+
+  const launchInput = useMemo(() => ({ workspaceId }), [workspaceId]);
+
+  const handleEvent = useCallback((event: GhosttyLaunchEvent) => {
+    onLaunchEventRef.current(event);
+  }, []);
+
+  useSubscription(launchEventsSub, launchInput, handleEvent);
+  return null;
+}
+
 interface ToolbarButtonProps {
   readonly label: string;
   readonly iconName?: string;
@@ -1102,6 +1139,7 @@ function ToolbarButton({
       onPress={onPress}
       style={({ pressed }) => [
         styles.toolbarButton,
+        compact ? styles.toolbarButtonCompact : null,
         {
           borderColor,
           backgroundColor: pressed ? activeBackgroundColor : backgroundColor,
@@ -1141,6 +1179,7 @@ export function GhosttyTerminalPanel({
 
   const createSession = useRpc(createSessionRpc);
   const getSession = useRpc(getSessionRpc);
+  const listSessions = useRpc(listSessionsRpc);
   const writeInput = useRpc(writeInputRpc);
   const resizeSession = useRpc(resizeSessionRpc);
   const closeSession = useRpc(closeSessionRpc);
@@ -1149,6 +1188,8 @@ export function GhosttyTerminalPanel({
   const listFonts = useRpc(listFontsRpc);
   const readFontFile = useRpc(readFontFileRpc);
   const listTmuxSessions = useRpc(listTmuxSessionsRpc);
+  const listTerminalProfiles = useRpc(listTerminalProfilesRpc);
+  const claimLaunchRequest = useRpc(claimLaunchRequestRpc);
 
   const webSupported =
     layout.platform === "web" && Platform.OS === "web" && isWebHost();
@@ -1157,6 +1198,7 @@ export function GhosttyTerminalPanel({
     settingsState.status === "ready"
       ? settingsState.values
       : DEFAULT_GHOSTTY_SETTINGS;
+  const isMinimalMode = effectiveSettings.minimalMode;
 
   const panelIdRef = useRef<number>(0);
   if (panelIdRef.current === 0) {
@@ -1291,12 +1333,23 @@ export function GhosttyTerminalPanel({
     cols: 120,
     rows: 36,
   });
+  const [panelWidth, setPanelWidth] = useState<number>(0);
   const [fontsLoading, setFontsLoading] = useState<boolean>(true);
   const [tmuxBarOpen, setTmuxBarOpen] = useState<boolean>(false);
   const [tmuxLoading, setTmuxLoading] = useState<boolean>(false);
   const [tmuxSessions, setTmuxSessions] = useState<readonly TmuxSessionInfo[]>(
     [],
   );
+  const [profilesBarOpen, setProfilesBarOpen] = useState<boolean>(false);
+  const [profilesLoading, setProfilesLoading] = useState<boolean>(false);
+  const [terminalProfiles, setTerminalProfiles] = useState<
+    readonly TerminalProfileInfo[]
+  >([]);
+  const [workspaceSessions, setWorkspaceSessions] = useState<
+    readonly SessionSummary[]
+  >([]);
+  const [sessionTitle, setSessionTitle] = useState<string | null>(null);
+  const [togglingTakeover, setTogglingTakeover] = useState<boolean>(false);
 
   const getSlotRefCallback = useCallback((slotId: number) => {
     let cb = slotRefCallbacksRef.current.get(slotId);
@@ -1642,6 +1695,142 @@ export function GhosttyTerminalPanel({
     }
   }, [abortProvisionalHandover]);
 
+  const refreshWorkspaceSessions = useCallback(async () => {
+    if (unmountedRef.current) {
+      return;
+    }
+    try {
+      const res = await listSessions({ workspaceId });
+      if (unmountedRef.current) {
+        return;
+      }
+      setWorkspaceSessions(res.sessions.filter((session) => session.alive));
+    } catch {
+      // Ignore transient workspace session listing failures.
+    }
+  }, [listSessions, workspaceId]);
+
+  /**
+   * Attaches the terminal panel to an already-running workspace PTY session
+   * (e.g. claimed Paseo Terminal launch, header launcher pre-created session,
+   * or switching between live sessions in the Session Tabs bar) WITHOUT
+   * closing any other live workspace sessions.
+   */
+  const attachExistingSession = useCallback(
+    async (
+      targetSessionId: string,
+      opts: {
+        readonly mode: StreamSubscribeMode;
+        readonly titleHint?: string | null;
+        readonly toastMessage?: string;
+      },
+    ): Promise<boolean> => {
+      if (unmountedRef.current || !targetSessionId) {
+        return false;
+      }
+      cancelActiveProvisionalHandover();
+      const attempt = ++bootstrapAttemptRef.current;
+      const cols = clampInt(gridSizeRef.current.cols, 10, 500);
+      const rows = clampInt(gridSizeRef.current.rows, 4, 200);
+
+      try {
+        const existing = await getSession({ sessionId: targetSessionId });
+        if (unmountedRef.current || attempt !== bootstrapAttemptRef.current) {
+          return false;
+        }
+        if (!existing.exists || !existing.alive) {
+          void refreshWorkspaceSessions();
+          return false;
+        }
+
+        const isInitial = opts.mode === "initial";
+        const startOffset = isInitial ? 0 : (existing.replayStartOffset ?? 0);
+        const nextGen = ++nextSessionGenRef.current;
+
+        terminalRef.current?.setAllowAutoReplies(false);
+        terminalRef.current?.resetForReplay();
+
+        activeSessionIdRef.current = targetSessionId;
+        activeSessionGenRef.current = nextGen;
+        appliedOffsetRef.current = startOffset;
+        resyncTrackerRef.current.reset(startOffset);
+        isResyncingRef.current = false;
+        isReconstructingRef.current = true;
+        activeInitialAttachRequestedRef.current = isInitial;
+        activeInitialAttachCompletedRef.current = !isInitial;
+        resetActiveStartupDelivery(targetSessionId, nextGen);
+        connectionStatusRef.current = "connected";
+        exitCodeRef.current = null;
+
+        const serverSize: SessionGridSize | null =
+          existing.cols !== null && existing.rows !== null
+            ? {
+                sessionId: targetSessionId,
+                cols: existing.cols,
+                rows: existing.rows,
+              }
+            : null;
+        resetResizeSync(serverSize);
+
+        const resolvedTitle = existing.title ?? opts.titleHint ?? null;
+        setIsResyncing(false);
+        setResyncExhausted(false);
+        setHistoryGapNotice(false);
+        setProfilesBarOpen(false);
+        setTmuxBarOpen(false);
+        setExitCode(null);
+        setStatusMessage(null);
+        setActiveSessionGen(nextGen);
+        setStreamFromOffset(startOffset);
+        setStreamMode(opts.mode);
+        activeStatusRetryCountRef.current = 0;
+        bumpSubNonce();
+        bumpStatusSubNonce();
+        setActiveSessionId(targetSessionId);
+        setSuspendingForReload(false);
+        setConnectionStatus("connected");
+        setShellLabel(existing.shell ? basenameFromPath(existing.shell) : "");
+        setCwdLabel(existing.cwd ?? "");
+        setPtyBackend(existing.backend);
+        setSessionTitle(resolvedTitle);
+        tab.setModified(false);
+        setTabState({
+          ...tabStateRef.current,
+          sessionId: targetSessionId,
+          title: resolvedTitle,
+        });
+        terminalRef.current?.notifyConnected(existing.shell ?? "shell");
+        terminalRef.current?.focus();
+
+        if (existing.cols !== cols || existing.rows !== rows) {
+          desiredSizeRef.current = { sessionId: targetSessionId, cols, rows };
+          flushDesiredResize(true);
+        }
+
+        if (opts.toastMessage) {
+          toast.show(opts.toastMessage, { variant: "info" });
+        }
+        void refreshWorkspaceSessions();
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [
+      bumpStatusSubNonce,
+      bumpSubNonce,
+      cancelActiveProvisionalHandover,
+      flushDesiredResize,
+      getSession,
+      refreshWorkspaceSessions,
+      resetActiveStartupDelivery,
+      resetResizeSync,
+      setTabState,
+      tab,
+      toast,
+    ],
+  );
+
   /**
    * R4-H1: Explicit handover deadline timer so a stalled provisional session
    * or staging renderer aborts cleanly, closes only the provisional PTY, and
@@ -1903,6 +2092,14 @@ export function GhosttyTerminalPanel({
       const rows = clampInt(size.rows, 4, 200);
       gridSizeRef.current = { cols, rows };
       setGridSize({ cols, rows });
+      // BR1-H4: Preserve pending initial-attach handshake if the previous
+      // renderer died before first REPLAY_END or while ack-initial was in flight.
+      const preserveInitialPending =
+        activeInitialAttachRequestedRef.current &&
+        !activeInitialAttachCompletedRef.current;
+      const nextMode: StreamSubscribeMode = preserveInitialPending
+        ? "initial"
+        : "reconstruct";
 
       try {
         const info = await getSession({ sessionId });
@@ -1917,8 +2114,8 @@ export function GhosttyTerminalPanel({
         appliedOffsetRef.current = startOffset;
         resyncTrackerRef.current.reset(startOffset);
         isReconstructingRef.current = true;
-        activeInitialAttachRequestedRef.current = false;
-        activeInitialAttachCompletedRef.current = true;
+        activeInitialAttachRequestedRef.current = preserveInitialPending;
+        activeInitialAttachCompletedRef.current = !preserveInitialPending;
         resetActiveStartupDelivery(sessionId, activeSessionGenRef.current);
         terminalRef.current?.setAllowAutoReplies(false);
         terminalRef.current?.resetDecoder();
@@ -1937,7 +2134,7 @@ export function GhosttyTerminalPanel({
         }
 
         setStreamFromOffset(startOffset);
-        setStreamMode("reconstruct");
+        setStreamMode(nextMode);
         activeStatusRetryCountRef.current = 0;
         bumpSubNonce();
         bumpStatusSubNonce();
@@ -1952,13 +2149,13 @@ export function GhosttyTerminalPanel({
         appliedOffsetRef.current = 0;
         resyncTrackerRef.current.reset(0);
         isReconstructingRef.current = true;
-        activeInitialAttachRequestedRef.current = false;
-        activeInitialAttachCompletedRef.current = true;
+        activeInitialAttachRequestedRef.current = preserveInitialPending;
+        activeInitialAttachCompletedRef.current = !preserveInitialPending;
         resetActiveStartupDelivery(sessionId, activeSessionGenRef.current);
         terminalRef.current?.setAllowAutoReplies(false);
         terminalRef.current?.resetDecoder();
         setStreamFromOffset(0);
-        setStreamMode("reconstruct");
+        setStreamMode(nextMode);
         activeStatusRetryCountRef.current = 0;
         bumpSubNonce();
         bumpStatusSubNonce();
@@ -1993,6 +2190,49 @@ export function GhosttyTerminalPanel({
       setIsResyncing(false);
 
       try {
+        // 1. Attach any pending client launch created by the Workspace Header launcher.
+        const pendingClientLaunch = consumePendingClientLaunch(workspaceId);
+        if (pendingClientLaunch) {
+          const attachedClientLaunch = await attachExistingSession(
+            pendingClientLaunch.sessionId,
+            {
+              mode: "initial",
+              titleHint: pendingClientLaunch.title,
+              toastMessage: pendingClientLaunch.title
+                ? t("status.profileLaunched", {
+                    name: pendingClientLaunch.title,
+                  })
+                : undefined,
+            },
+          );
+          if (attachedClientLaunch || attempt !== bootstrapAttemptRef.current) {
+            return;
+          }
+        }
+
+        // 2. Claim any pending daemon launch redirected from Paseo Terminal / profiles.
+        const claimed = await claimLaunchRequest({ workspaceId }).catch(
+          () => null,
+        );
+        if (attempt !== bootstrapAttemptRef.current) {
+          return;
+        }
+        if (claimed?.launch) {
+          const attachedClaimed = await attachExistingSession(
+            claimed.launch.sessionId,
+            {
+              mode: "initial",
+              titleHint: claimed.launch.title,
+              toastMessage: t("status.launchedFromPaseo", {
+                name: claimed.launch.title,
+              }),
+            },
+          );
+          if (attachedClaimed || attempt !== bootstrapAttemptRef.current) {
+            return;
+          }
+        }
+
         const savedSessionId = tabStateRef.current.sessionId;
         if (savedSessionId && savedSessionId.length > 0) {
           try {
@@ -2040,6 +2280,7 @@ export function GhosttyTerminalPanel({
               );
               setCwdLabel(existing.cwd ?? "");
               setPtyBackend(existing.backend);
+              setSessionTitle(existing.title ?? null);
               tab.setModified(false);
               terminalRef.current?.notifyConnected(existing.shell ?? "shell");
 
@@ -2051,6 +2292,7 @@ export function GhosttyTerminalPanel({
                 };
                 flushDesiredResize(true);
               }
+              void refreshWorkspaceSessions();
               return;
             }
           } catch {
@@ -2110,13 +2352,16 @@ export function GhosttyTerminalPanel({
         setShellLabel(basenameFromPath(created.shell));
         setCwdLabel(created.cwd);
         setPtyBackend(created.backend);
+        setSessionTitle(created.title ?? null);
         tab.setModified(false);
         setTabState({
           ...tabStateRef.current,
           sessionId: created.sessionId,
+          title: created.title ?? null,
         });
         terminalRef.current?.notifyConnected(created.shell);
         terminalRef.current?.focus();
+        void refreshWorkspaceSessions();
       } catch (err) {
         if (attempt !== bootstrapAttemptRef.current) {
           return;
@@ -2134,15 +2379,19 @@ export function GhosttyTerminalPanel({
       }
     },
     [
+      attachExistingSession,
       bumpStatusSubNonce,
       bumpSubNonce,
+      claimLaunchRequest,
       closeSession,
       createSession,
       flushDesiredResize,
       getSession,
+      refreshWorkspaceSessions,
       resetActiveStartupDelivery,
       resetResizeSync,
       setTabState,
+      t,
       tab,
       workspaceId,
     ],
@@ -4162,12 +4411,17 @@ export function GhosttyTerminalPanel({
   ]);
 
   /**
-   * R2-H4: Suspend active & provisional subscriptions BEFORE remounting the GPU
-   * renderer, then wait for onRendererReady + reattach to mount one clean replay.
+   * R2-H4 + BR1-H4: Suspend active & provisional subscriptions BEFORE
+   * remounting the GPU renderer, then wait for onRendererReady + reattach to
+   * mount one clean replay while preserving any pending initial-attach
+   * handshake (`mode="initial"`) if startup had not yet been acknowledged.
    */
   const reloadRendererSurface = useCallback(() => {
     cancelActiveProvisionalHandover();
     clearResizeRetryTimer();
+    const preserveInitialPending =
+      activeInitialAttachRequestedRef.current &&
+      !activeInitialAttachCompletedRef.current;
     const nextSlot = ++nextSlotIdRef.current;
     activeSlotIdRef.current = nextSlot;
     terminalRef.current = null;
@@ -4183,14 +4437,24 @@ export function GhosttyTerminalPanel({
     appliedOffsetRef.current = 0;
     resyncTrackerRef.current.reset(0);
     isReconstructingRef.current = true;
-    activeInitialAttachRequestedRef.current = false;
-    activeInitialAttachCompletedRef.current = true;
+    activeInitialAttachRequestedRef.current = preserveInitialPending;
+    activeInitialAttachCompletedRef.current = !preserveInitialPending;
+    if (preserveInitialPending) {
+      const nextGen = ++nextSessionGenRef.current;
+      activeSessionGenRef.current = nextGen;
+      setActiveSessionGen(nextGen);
+      resetActiveStartupDelivery(activeSessionIdRef.current, nextGen);
+    }
     activeOutputSubStatusRef.current = "connecting";
     activeStatusRetryCountRef.current = 0;
     setStreamFromOffset(0);
-    setStreamMode("reconstruct");
+    setStreamMode(preserveInitialPending ? "initial" : "reconstruct");
     setActiveSlotId(nextSlot);
-  }, [cancelActiveProvisionalHandover, clearResizeRetryTimer]);
+  }, [
+    cancelActiveProvisionalHandover,
+    clearResizeRetryTimer,
+    resetActiveStartupDelivery,
+  ]);
 
   const handleReloadRenderer = useCallback(() => {
     autoRecoveryBudgetRef.current.reset();
@@ -4198,12 +4462,14 @@ export function GhosttyTerminalPanel({
   }, [reloadRendererSurface]);
 
   /**
-   * Bounded automatic GPU recovery handler wired to WebGL context loss,
-   * WebGPU device loss, and post-resume collapsed-surface detection. Remounts
-   * the GPU canvas & replays from the server ring without closing the PTY.
+   * BR1-H3: Bounded automatic GPU recovery handler wired to WebGL context loss,
+   * WebGPU device/swapchain loss, and frame-progress stall detection. Accepts
+   * losses on the active slot even while `suspendingForReload` is true so a
+   * replacement renderer that loses its GPU during startup retries cleanly
+   * within the sliding-window budget without closing the PTY.
    */
   const handleSlotRendererContextLost = useCallback(
-    (slotId: number, reason: string) => {
+    (slotId: number, reason: string): boolean => {
       if (slotId !== activeSlotIdRef.current) {
         const target = provisionalTargetRef.current;
         if (target && target.slotId === slotId) {
@@ -4212,17 +4478,14 @@ export function GhosttyTerminalPanel({
             reason || "Replacement renderer context lost",
           );
         }
-        return;
+        return false;
       }
-      if (
-        suspendingForReloadRef.current ||
-        rendererErrorRef.current !== null
-      ) {
-        return;
+      if (rendererErrorRef.current !== null) {
+        return false;
       }
       if (autoRecoveryBudgetRef.current.tryConsume()) {
         reloadRendererSurface();
-        return;
+        return true;
       }
       const detail = reason.trim() || "context-lost";
       rendererReadyRef.current = false;
@@ -4231,8 +4494,34 @@ export function GhosttyTerminalPanel({
       setRendererReady(false);
       setSuspendingForReload(false);
       setRendererError(detail);
+      return true;
     },
     [abortProvisionalHandover, reloadRendererSurface],
+  );
+
+  const handleRootLayout = useCallback(
+    (event: {
+      readonly nativeEvent: { readonly layout: { readonly width: number } };
+    }) => {
+      const width = Math.round(event.nativeEvent.layout.width);
+      if (Number.isFinite(width) && width > 0) {
+        setPanelWidth((prev) => (prev === width ? prev : width));
+      }
+    },
+    [],
+  );
+
+  const handleSlotSurfaceWidthChange = useCallback(
+    (slotId: number, width: number) => {
+      if (slotId !== activeSlotIdRef.current) {
+        return;
+      }
+      const rounded = Math.round(width);
+      if (Number.isFinite(rounded) && rounded > 0) {
+        setPanelWidth((prev) => (prev === rounded ? prev : rounded));
+      }
+    },
+    [],
   );
 
   const handleCycleTheme = useCallback(() => {
@@ -4278,6 +4567,7 @@ export function GhosttyTerminalPanel({
         return;
       }
       setTmuxSessions(result.sessions);
+      setProfilesBarOpen(false);
       setTmuxBarOpen(true);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -4286,6 +4576,333 @@ export function GhosttyTerminalPanel({
       setTmuxLoading(false);
     }
   }, [listTmuxSessions, t, tmuxBarOpen, toast, workspaceId]);
+
+  const handleTogglePaseoTakeover = useCallback(async (): Promise<boolean> => {
+    if (
+      settingsState.status !== "ready" ||
+      settingsState.saving ||
+      togglingTakeover
+    ) {
+      return false;
+    }
+    setTogglingTakeover(true);
+    try {
+      const nextValue = !settingsState.values.useGhosttyForPaseoTerminal;
+      const ok = await settingsState.save(
+        {
+          ...settingsState.values,
+          useGhosttyForPaseoTerminal: nextValue,
+        },
+        settingsState.revision,
+      );
+      if (ok) {
+        toast.show(
+          t(
+            nextValue ? "toolbar.paseoTakeoverOn" : "toolbar.paseoTakeoverOff",
+          ),
+          { variant: "success" },
+        );
+      }
+      return ok;
+    } finally {
+      setTogglingTakeover(false);
+    }
+  }, [settingsState, t, toast, togglingTakeover]);
+
+  const handleToggleMinimalMode = useCallback(async (): Promise<boolean> => {
+    if (
+      settingsState.status !== "ready" ||
+      settingsState.saving ||
+      togglingTakeover
+    ) {
+      return false;
+    }
+    const nextValue = !settingsState.values.minimalMode;
+    return await settingsState.save(
+      {
+        ...settingsState.values,
+        minimalMode: nextValue,
+      },
+      settingsState.revision,
+    );
+  }, [settingsState, togglingTakeover]);
+
+  useEffect(() => {
+    if (settingsState.status !== "ready") {
+      return;
+    }
+    publishGhosttyLauncherSettings(
+      {
+        useGhosttyForPaseoTerminal:
+          settingsState.values.useGhosttyForPaseoTerminal,
+        showHeaderLauncher: settingsState.values.showHeaderLauncher,
+        minimalMode: settingsState.values.minimalMode,
+      },
+      handleTogglePaseoTakeover,
+      handleToggleMinimalMode,
+    );
+    return () => {
+      unregisterTakeoverToggle(handleTogglePaseoTakeover);
+      unregisterMinimalModeToggle(handleToggleMinimalMode);
+    };
+  }, [handleToggleMinimalMode, handleTogglePaseoTakeover, settingsState]);
+
+  const prevMinimalModeRef = useRef<boolean>(isMinimalMode);
+  useEffect(() => {
+    if (isMinimalMode) {
+      setProfilesBarOpen(false);
+      setTmuxBarOpen(false);
+    }
+    if (prevMinimalModeRef.current !== isMinimalMode) {
+      prevMinimalModeRef.current = isMinimalMode;
+      terminalRef.current?.fit();
+    }
+  }, [isMinimalMode]);
+
+  const handleToggleProfilesBar = useCallback(async () => {
+    if (profilesBarOpen) {
+      setProfilesBarOpen(false);
+      return;
+    }
+    setTmuxBarOpen(false);
+    setProfilesBarOpen(true);
+    setProfilesLoading(true);
+    try {
+      const result = await listTerminalProfiles({});
+      if (!unmountedRef.current) {
+        setTerminalProfiles(result.profiles);
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      toast.error(message);
+    } finally {
+      if (!unmountedRef.current) {
+        setProfilesLoading(false);
+      }
+    }
+  }, [listTerminalProfiles, profilesBarOpen, toast]);
+
+  /**
+   * Spawns a new Ghostty PTY session (either Default Shell or a configured
+   * Paseo Terminal profile via `profileId`) and switches active focus to it
+   * WITHOUT closing existing live workspace sessions.
+   */
+  const handleLaunchNewSession = useCallback(
+    async (profile?: { readonly id: string; readonly name: string }) => {
+      if (isSwitchingSession || endingSession) {
+        return;
+      }
+      if (!rendererReadyRef.current || rendererError !== null) {
+        toast.error(
+          t("status.rendererUnavailable", {
+            backend: rendererError ?? (gpuBackend || "none"),
+          }),
+        );
+        return;
+      }
+      const cols = clampInt(gridSizeRef.current.cols, 10, 500);
+      const rows = clampInt(gridSizeRef.current.rows, 4, 200);
+      setIsSwitchingSession(true);
+      try {
+        const created = await createSession({
+          workspaceId,
+          cols,
+          rows,
+          ...(profile ? { profileId: profile.id } : {}),
+        });
+        if (unmountedRef.current) {
+          return;
+        }
+        if (!created.ready) {
+          void closeSession({ sessionId: created.sessionId }).catch(
+            () => undefined,
+          );
+          throw new Error("Session did not pass startup readiness check");
+        }
+
+        cancelActiveProvisionalHandover();
+        const nextGen = ++nextSessionGenRef.current;
+        terminalRef.current?.setAllowAutoReplies(false);
+        terminalRef.current?.resetForReplay();
+
+        activeSessionIdRef.current = created.sessionId;
+        activeSessionGenRef.current = nextGen;
+        appliedOffsetRef.current = created.streamOffset;
+        resyncTrackerRef.current.reset(created.streamOffset);
+        isResyncingRef.current = false;
+        isReconstructingRef.current = true;
+        activeInitialAttachRequestedRef.current = true;
+        activeInitialAttachCompletedRef.current = false;
+        resetActiveStartupDelivery(created.sessionId, nextGen);
+        connectionStatusRef.current = "connected";
+        exitCodeRef.current = null;
+        resetResizeSync({ sessionId: created.sessionId, cols, rows });
+
+        const resolvedTitle = created.title ?? profile?.name ?? null;
+        setIsResyncing(false);
+        setResyncExhausted(false);
+        setHistoryGapNotice(false);
+        setProfilesBarOpen(false);
+        setTmuxBarOpen(false);
+        setExitCode(null);
+        setStatusMessage(null);
+        setActiveSessionGen(nextGen);
+        setStreamFromOffset(created.streamOffset);
+        setStreamMode("initial");
+        activeStatusRetryCountRef.current = 0;
+        bumpSubNonce();
+        bumpStatusSubNonce();
+        setActiveSessionId(created.sessionId);
+        setConnectionStatus("connected");
+        setShellLabel(basenameFromPath(created.shell));
+        setCwdLabel(created.cwd);
+        setPtyBackend(created.backend);
+        setSessionTitle(resolvedTitle);
+        tab.setModified(false);
+        setTabState({
+          ...tabStateRef.current,
+          sessionId: created.sessionId,
+          title: resolvedTitle,
+        });
+        terminalRef.current?.notifyConnected(created.shell);
+        terminalRef.current?.focus();
+
+        if (profile) {
+          toast.show(t("status.profileLaunched", { name: profile.name }), {
+            variant: "success",
+          });
+        }
+        void refreshWorkspaceSessions();
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        toast.error(t("status.switchFailed", { message }));
+      } finally {
+        if (!unmountedRef.current) {
+          setIsSwitchingSession(false);
+        }
+      }
+    },
+    [
+      bumpStatusSubNonce,
+      bumpSubNonce,
+      cancelActiveProvisionalHandover,
+      closeSession,
+      createSession,
+      endingSession,
+      gpuBackend,
+      isSwitchingSession,
+      refreshWorkspaceSessions,
+      rendererError,
+      resetActiveStartupDelivery,
+      resetResizeSync,
+      setTabState,
+      t,
+      tab,
+      toast,
+      workspaceId,
+    ],
+  );
+
+  const handleCloseWorkspaceSessionTab = useCallback(
+    async (targetSessionId: string) => {
+      if (!targetSessionId || isSwitchingSession || endingSession) {
+        return;
+      }
+      if (targetSessionId === activeSessionIdRef.current) {
+        const fallbackSession = workspaceSessions.find(
+          (session) => session.alive && session.sessionId !== targetSessionId,
+        );
+        if (!fallbackSession) {
+          await handleEndSession();
+          return;
+        }
+        setEndingSession(true);
+        try {
+          await closeSession({ sessionId: targetSessionId }).catch(
+            () => undefined,
+          );
+          await attachExistingSession(fallbackSession.sessionId, {
+            mode: "reconstruct",
+            titleHint: fallbackSession.title,
+          });
+        } finally {
+          if (!unmountedRef.current) {
+            setEndingSession(false);
+          }
+        }
+        return;
+      }
+
+      await closeSession({ sessionId: targetSessionId }).catch(() => undefined);
+      void refreshWorkspaceSessions();
+    },
+    [
+      attachExistingSession,
+      closeSession,
+      endingSession,
+      handleEndSession,
+      isSwitchingSession,
+      refreshWorkspaceSessions,
+      workspaceSessions,
+    ],
+  );
+
+  const handleLaunchEvent = useCallback(
+    (event: GhosttyLaunchEvent) => {
+      if (unmountedRef.current || event.workspaceId !== workspaceId) {
+        return;
+      }
+      void claimLaunchRequest({
+        workspaceId,
+        requestId: event.requestId,
+      })
+        .then((res) => {
+          if (unmountedRef.current || !res.launch) {
+            return;
+          }
+          void attachExistingSession(res.launch.sessionId, {
+            mode: "initial",
+            titleHint: res.launch.title,
+            toastMessage: t("status.launchedFromPaseo", {
+              name: res.launch.title,
+            }),
+          });
+        })
+        .catch(() => undefined);
+    },
+    [attachExistingSession, claimLaunchRequest, t, workspaceId],
+  );
+
+  useEffect(() => {
+    if (!webSupported) {
+      return;
+    }
+    return subscribePendingClientLaunch(
+      workspaceId,
+      (launch: GhosttyPendingClientLaunch) => {
+        if (unmountedRef.current) {
+          return;
+        }
+        void attachExistingSession(launch.sessionId, {
+          mode: "initial",
+          titleHint: launch.title,
+          toastMessage: launch.title
+            ? t("status.profileLaunched", { name: launch.title })
+            : undefined,
+        });
+      },
+    );
+  }, [attachExistingSession, t, webSupported, workspaceId]);
+
+  useEffect(() => {
+    if (
+      !webSupported ||
+      (connectionStatus !== "exited" && connectionStatus !== "ended")
+    ) {
+      return;
+    }
+    void refreshWorkspaceSessions();
+  }, [connectionStatus, refreshWorkspaceSessions, webSupported]);
 
   if (!webSupported) {
     const workspaceName = workspace?.title ?? workspace?.name ?? workspaceId;
@@ -4402,9 +5019,19 @@ export function GhosttyTerminalPanel({
           ? theme.colors.foregroundMuted
           : theme.colors.statusWarning;
 
-  const backendBadgeLabel = `${formatGpuBackendName(gpuBackend, rendererError)} · libghostty-vt`;
+  const isCompactToolbar =
+    layout.compact || (panelWidth > 0 && panelWidth < 900);
+  const isNarrowToolbar = panelWidth > 0 && panelWidth < 600;
+
+  const gpuBackendDisplay = formatGpuBackendName(gpuBackend, rendererError);
+  const backendBadgeLabel = isNarrowToolbar
+    ? gpuBackendDisplay
+    : `${gpuBackendDisplay} · libghostty-vt`;
   const resolvedCwd = cwdLabel || workspace?.directory || "";
   const contextMetaParts: string[] = [];
+  if (sessionTitle && sessionTitle !== shellLabel) {
+    contextMetaParts.push(sessionTitle);
+  }
   if (shellLabel) {
     contextMetaParts.push(shellLabel);
   }
@@ -4473,7 +5100,10 @@ export function GhosttyTerminalPanel({
       : [activeSlotId];
 
   return (
-    <View style={[styles.root, { backgroundColor: theme.colors.surface0 }]}>
+    <View
+      onLayout={handleRootLayout}
+      style={[styles.root, { backgroundColor: theme.colors.surface0 }]}
+    >
       {renderedSubscriptions.map((entry) => (
         <SlotSessionSubscriber
           key={`${entry.slotId}:${entry.subNonce}`}
@@ -4497,15 +5127,22 @@ export function GhosttyTerminalPanel({
         />
       ))}
 
-      <View
-        style={[
-          styles.toolbar,
-          {
-            backgroundColor: theme.colors.surface1,
-            borderBottomColor: theme.colors.border,
-          },
-        ]}
-      >
+      <WorkspaceLaunchSubscriber
+        workspaceId={workspaceId}
+        onLaunchEvent={handleLaunchEvent}
+      />
+
+      {!isMinimalMode ? (
+        <View
+          style={[
+            styles.toolbar,
+            isNarrowToolbar ? styles.toolbarNarrow : null,
+            {
+              backgroundColor: theme.colors.surface1,
+              borderBottomColor: theme.colors.border,
+            },
+          ]}
+        >
         <View style={styles.toolbarLeft}>
           <View
             style={[styles.statusDot, { backgroundColor: statusDotColor }]}
@@ -4547,7 +5184,7 @@ export function GhosttyTerminalPanel({
             </Text>
           </View>
 
-          {!layout.compact && contextMetaText ? (
+          {!isCompactToolbar && contextMetaText ? (
             <Text
               numberOfLines={1}
               ellipsizeMode="middle"
@@ -4561,8 +5198,13 @@ export function GhosttyTerminalPanel({
           ) : null}
         </View>
 
-        <View style={styles.toolbarRight}>
-          {!layout.compact ? (
+        <View
+          style={[
+            styles.toolbarRight,
+            isCompactToolbar ? styles.toolbarRightCompact : null,
+          ]}
+        >
+          {!layout.compact && !isNarrowToolbar ? (
             <Text
               style={[
                 styles.sizeText,
@@ -4582,6 +5224,7 @@ export function GhosttyTerminalPanel({
             onPress={handleCycleTheme}
             style={({ pressed }) => [
               styles.themePill,
+              isCompactToolbar ? styles.themePillCompact : null,
               {
                 borderColor: tabState.themeOverride
                   ? theme.colors.accent
@@ -4601,21 +5244,45 @@ export function GhosttyTerminalPanel({
                   : theme.colors.foregroundMuted
               }
             />
-            <Text
-              numberOfLines={1}
-              style={[
-                styles.themePillText,
-                { color: theme.colors.foreground },
-              ]}
-            >
-              {activeThemeLabel}
-            </Text>
+            {!isNarrowToolbar ? (
+              <Text
+                numberOfLines={1}
+                style={[
+                  styles.themePillText,
+                  { color: theme.colors.foreground },
+                ]}
+              >
+                {activeThemeLabel}
+              </Text>
+            ) : null}
           </Pressable>
+
+          <ToolbarButton
+            label={t("toolbar.profiles")}
+            iconName="Terminal"
+            compact={isCompactToolbar}
+            disabled={profilesLoading || isSwitchingSession || endingSession}
+            borderColor={
+              profilesBarOpen || effectiveSettings.useGhosttyForPaseoTerminal
+                ? theme.colors.accent
+                : theme.colors.border
+            }
+            backgroundColor={theme.colors.surface2}
+            activeBackgroundColor={theme.colors.surface0}
+            textColor={
+              profilesBarOpen || effectiveSettings.useGhosttyForPaseoTerminal
+                ? theme.colors.accent
+                : theme.colors.foreground
+            }
+            onPress={() => {
+              void handleToggleProfilesBar();
+            }}
+          />
 
           <ToolbarButton
             label={t("toolbar.reinitRenderer")}
             iconName="RefreshCw"
-            compact={layout.compact}
+            compact={isCompactToolbar}
             borderColor={
               rendererSettingsDiverged || rendererError !== null
                 ? theme.colors.accent
@@ -4634,7 +5301,7 @@ export function GhosttyTerminalPanel({
           <ToolbarButton
             label={t("toolbar.tmux")}
             iconName="Layers"
-            compact={layout.compact}
+            compact={isCompactToolbar}
             disabled={tmuxLoading || isSwitchingSession || endingSession}
             borderColor={tmuxBarOpen ? theme.colors.accent : theme.colors.border}
             backgroundColor={theme.colors.surface2}
@@ -4648,7 +5315,7 @@ export function GhosttyTerminalPanel({
           <ToolbarButton
             label={t("toolbar.search")}
             iconName="Search"
-            compact={layout.compact}
+            compact={isCompactToolbar}
             borderColor={theme.colors.border}
             backgroundColor={theme.colors.surface2}
             activeBackgroundColor={theme.colors.surface0}
@@ -4659,7 +5326,7 @@ export function GhosttyTerminalPanel({
           <ToolbarButton
             label={t("toolbar.copy")}
             iconName="Copy"
-            compact={layout.compact}
+            compact={isCompactToolbar}
             borderColor={theme.colors.border}
             backgroundColor={theme.colors.surface2}
             activeBackgroundColor={theme.colors.surface0}
@@ -4672,7 +5339,7 @@ export function GhosttyTerminalPanel({
           <ToolbarButton
             label={t("toolbar.clear")}
             iconName="Trash2"
-            compact={layout.compact}
+            compact={isCompactToolbar}
             borderColor={theme.colors.border}
             backgroundColor={theme.colors.surface2}
             activeBackgroundColor={theme.colors.surface0}
@@ -4683,7 +5350,7 @@ export function GhosttyTerminalPanel({
           <ToolbarButton
             label={t("toolbar.restart")}
             iconName="RotateCw"
-            compact={layout.compact}
+            compact={isCompactToolbar}
             disabled={isSwitchingSession || endingSession}
             borderColor={theme.colors.border}
             backgroundColor={theme.colors.surface2}
@@ -4697,7 +5364,7 @@ export function GhosttyTerminalPanel({
           <ToolbarButton
             label={t("toolbar.endSession")}
             iconName="Power"
-            compact={layout.compact}
+            compact={isCompactToolbar}
             disabled={!activeSessionId || isSwitchingSession || endingSession}
             borderColor={theme.colors.border}
             backgroundColor={theme.colors.surface2}
@@ -4708,9 +5375,206 @@ export function GhosttyTerminalPanel({
             }}
           />
         </View>
-      </View>
+        </View>
+      ) : null}
 
-      {tmuxBarOpen && tmuxSessions.length > 0 ? (
+      {!isMinimalMode && profilesBarOpen ? (
+        <View
+          style={[
+            styles.subBanner,
+            {
+              backgroundColor: theme.colors.surface1,
+              borderBottomColor: theme.colors.border,
+            },
+          ]}
+        >
+          <View style={styles.tmuxChipsWrap}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t("toolbar.newShell")}
+              disabled={isSwitchingSession || endingSession}
+              onPress={() => {
+                void handleLaunchNewSession();
+              }}
+              style={({ pressed }) => [
+                styles.tmuxChip,
+                {
+                  backgroundColor: pressed
+                    ? theme.colors.surface0
+                    : theme.colors.surface2,
+                  borderColor: theme.colors.border,
+                  opacity: isSwitchingSession || endingSession ? 0.5 : 1,
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  styles.tmuxChipText,
+                  { color: theme.colors.foreground },
+                ]}
+              >
+                {t("toolbar.newShell")}
+              </Text>
+            </Pressable>
+
+            {terminalProfiles.map((profile) => (
+              <Pressable
+                key={profile.id}
+                accessibilityRole="button"
+                accessibilityLabel={profile.name}
+                disabled={isSwitchingSession || endingSession}
+                onPress={() => {
+                  void handleLaunchNewSession({
+                    id: profile.id,
+                    name: profile.name,
+                  });
+                }}
+                style={({ pressed }) => [
+                  styles.tmuxChip,
+                  {
+                    backgroundColor: pressed
+                      ? theme.colors.surface0
+                      : theme.colors.surface2,
+                    borderColor: theme.colors.border,
+                    opacity: isSwitchingSession || endingSession ? 0.5 : 1,
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.tmuxChipText,
+                    { color: theme.colors.foreground },
+                  ]}
+                >
+                  {profile.name}
+                </Text>
+              </Pressable>
+            ))}
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t(
+                effectiveSettings.useGhosttyForPaseoTerminal
+                  ? "toolbar.paseoTakeoverOn"
+                  : "toolbar.paseoTakeoverOff",
+              )}
+              disabled={togglingTakeover || settingsState.saving}
+              onPress={() => {
+                void handleTogglePaseoTakeover();
+              }}
+              style={({ pressed }) => [
+                styles.tmuxChip,
+                {
+                  backgroundColor: pressed
+                    ? theme.colors.surface0
+                    : theme.colors.surface2,
+                  borderColor: effectiveSettings.useGhosttyForPaseoTerminal
+                    ? theme.colors.accent
+                    : theme.colors.border,
+                  opacity: togglingTakeover || settingsState.saving ? 0.5 : 1,
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  styles.tmuxChipText,
+                  {
+                    color: effectiveSettings.useGhosttyForPaseoTerminal
+                      ? theme.colors.accent
+                      : theme.colors.foregroundMuted,
+                  },
+                ]}
+              >
+                {t(
+                  effectiveSettings.useGhosttyForPaseoTerminal
+                    ? "toolbar.paseoTakeoverOn"
+                    : "toolbar.paseoTakeoverOff",
+                )}
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
+
+      {workspaceSessions.length > 1 ? (
+        <View
+          style={[
+            styles.sessionTabsBar,
+            {
+              backgroundColor: theme.colors.surface1,
+              borderBottomColor: theme.colors.border,
+            },
+          ]}
+        >
+          {workspaceSessions.map((session) => {
+            const isCurrent = session.sessionId === activeSessionId;
+            const tabLabel =
+              session.title ||
+              basenameFromPath(session.shell) ||
+              session.sessionId.slice(0, 8);
+            return (
+              <View
+                key={session.sessionId}
+                style={[
+                  styles.sessionTabItem,
+                  {
+                    backgroundColor: isCurrent
+                      ? theme.colors.surface0
+                      : theme.colors.surface2,
+                    borderColor: isCurrent
+                      ? theme.colors.accent
+                      : theme.colors.border,
+                  },
+                ]}
+              >
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={tabLabel}
+                  disabled={isCurrent || isSwitchingSession || endingSession}
+                  onPress={() => {
+                    void attachExistingSession(session.sessionId, {
+                      mode: "reconstruct",
+                      titleHint: session.title,
+                    });
+                  }}
+                  style={styles.sessionTabSelect}
+                >
+                  <Text
+                    numberOfLines={1}
+                    style={[
+                      styles.tmuxChipText,
+                      {
+                        color: isCurrent
+                          ? theme.colors.foreground
+                          : theme.colors.foregroundMuted,
+                      },
+                    ]}
+                  >
+                    {tabLabel}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`Close ${tabLabel}`}
+                  disabled={isSwitchingSession || endingSession}
+                  onPress={() => {
+                    void handleCloseWorkspaceSessionTab(session.sessionId);
+                  }}
+                  style={styles.sessionTabClose}
+                >
+                  <Icon
+                    name="X"
+                    size={11}
+                    color={theme.colors.foregroundMuted}
+                  />
+                </Pressable>
+              </View>
+            );
+          })}
+        </View>
+      ) : null}
+
+      {!isMinimalMode && tmuxBarOpen && tmuxSessions.length > 0 ? (
         <View
           style={[
             styles.subBanner,
@@ -5078,8 +5942,11 @@ export function GhosttyTerminalPanel({
                 onRendererError={(backend, message) => {
                   handleSlotRendererError(slotId, backend, message);
                 }}
-                onRendererContextLost={(reason) => {
-                  handleSlotRendererContextLost(slotId, reason);
+                onRendererContextLost={(reason) =>
+                  handleSlotRendererContextLost(slotId, reason)
+                }
+                onSurfaceWidthChange={(width) => {
+                  handleSlotSurfaceWidthChange(slotId, width);
                 }}
                 onFontWarning={(missing) => {
                   handleSlotFontWarning(slotId, missing);
@@ -5111,18 +5978,26 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
     gap: 8,
   },
+  toolbarNarrow: {
+    paddingHorizontal: 8,
+    gap: 6,
+  },
   toolbarLeft: {
+    flex: 1,
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
-    flexShrink: 1,
     minWidth: 0,
+    overflow: "hidden",
   },
   toolbarRight: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
     flexShrink: 0,
+  },
+  toolbarRightCompact: {
+    gap: 4,
   },
   statusDot: {
     width: 8,
@@ -5138,7 +6013,8 @@ const styles = StyleSheet.create({
     paddingVertical: 3,
     borderRadius: 6,
     borderWidth: 1,
-    flexShrink: 0,
+    flexShrink: 1,
+    minWidth: 0,
   },
   backendBadgeText: {
     fontSize: 11,
@@ -5166,6 +6042,9 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     maxWidth: 150,
   },
+  themePillCompact: {
+    paddingHorizontal: 6,
+  },
   themePillText: {
     fontSize: 11,
     fontWeight: "500",
@@ -5178,6 +6057,9 @@ const styles = StyleSheet.create({
     paddingVertical: 4,
     borderRadius: 6,
     borderWidth: 1,
+  },
+  toolbarButtonCompact: {
+    paddingHorizontal: 6,
   },
   toolbarButtonText: {
     fontSize: 11,
@@ -5203,6 +6085,34 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontFamily: "monospace",
     fontWeight: "500",
+  },
+  sessionTabsBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderBottomWidth: 1,
+    gap: 6,
+  },
+  sessionTabItem: {
+    flexDirection: "row",
+    alignItems: "center",
+    borderRadius: 6,
+    borderWidth: 1,
+    overflow: "hidden",
+    maxWidth: 180,
+  },
+  sessionTabSelect: {
+    paddingLeft: 8,
+    paddingRight: 4,
+    paddingVertical: 3,
+  },
+  sessionTabClose: {
+    paddingHorizontal: 5,
+    paddingVertical: 3,
+    alignItems: "center",
+    justifyContent: "center",
   },
   statusBanner: {
     flexDirection: "row",

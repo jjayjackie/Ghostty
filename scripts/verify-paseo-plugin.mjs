@@ -37,12 +37,37 @@ const EXPECTED_RPC_METHODS = [
   "ghostty.fonts.list",
   "ghostty.fonts.read",
   "ghostty.tmux.list",
+  "ghostty.profiles.list",
+  "ghostty.launch.claim",
 ];
 
 const EXPECTED_SUBSCRIPTIONS = [
   "ghostty.session.output",
   "ghostty.session.status",
+  "ghostty.launch.events",
 ];
+
+const BUNDLED_NERD_SYMBOLS_FONT_ID = "000000000000000000000001";
+const BUNDLED_NERD_SYMBOLS_FONT_NAME = "Symbols Nerd Font";
+const BUNDLED_NERD_SYMBOLS_FONT_BYTES = 2440316;
+
+function isBundledNerdSymbolsFontEnabled(targetDir) {
+  const fontModulePath = path.join(targetDir, "server", "bundled-nerd-symbols-font.ts");
+  if (!fs.existsSync(fontModulePath)) return false;
+  const content = fs.readFileSync(fontModulePath, "utf8");
+  return /\bBUNDLED_NERD_SYMBOLS_FONT_AVAILABLE\s*=\s*true\b/.test(content);
+}
+
+function hasValidSfntMagic(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength < 12) return false;
+  const [b0, b1, b2, b3] = bytes;
+  if (b0 === 0x00 && b1 === 0x01 && b2 === 0x00 && b3 === 0x00) return true; // TrueType
+  if (b0 === 0x4f && b1 === 0x54 && b2 === 0x54 && b3 === 0x4f) return true; // OTTO
+  if (b0 === 0x74 && b1 === 0x74 && b2 === 0x63 && b3 === 0x66) return true; // ttcf
+  if (b0 === 0x74 && b1 === 0x72 && b2 === 0x75 && b3 === 0x65) return true; // true
+  if (b0 === 0x74 && b1 === 0x79 && b2 === 0x70 && b3 === 0x31) return true; // typ1
+  return false;
+}
 
 const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"]);
 
@@ -567,7 +592,13 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
     return;
   }
 
-  const { PluginFrameOpcode, encodePluginEventFrame, decodePluginFrame, assertPluginWireValue } = protocolBinary;
+  const {
+    PluginFrameOpcode,
+    encodePluginEventFrame,
+    encodePluginOutputFrame,
+    decodePluginFrame,
+    assertPluginWireValue,
+  } = protocolBinary;
 
   const workerPath = fs.realpathSync(path.join(pluginsDir, "plugin-process.js"));
   const settingsDir = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-plugin-settings-"));
@@ -652,6 +683,37 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
               },
             ],
             pageInfo: { nextCursor: null, prevCursor: null, hasMore: false },
+          },
+        });
+      } else if (frame.type === "session" && frame.message?.type === "get_daemon_config_request") {
+        seenSessionTypes.push("get_daemon_config_request");
+        sendSession({
+          type: "get_daemon_config_response",
+          payload: {
+            requestId: frame.message.requestId,
+            config: {
+              mcp: { enabled: false, injectIntoAgents: false },
+              browserTools: { enabled: false },
+              providers: {},
+              metadataGeneration: { providers: [] },
+              autoArchiveAfterMerge: false,
+              enableTerminalAgentHooks: false,
+              appendSystemPrompt: "",
+              terminalProfiles: [
+                {
+                  id: "claude-limited",
+                  name: "Claude Limited",
+                  command: "/bin/sh",
+                  args: ["-c", "printf '%s-%s\\n' profile claude-ok; exec /bin/sh"],
+                },
+                {
+                  id: "codex-limited",
+                  name: "Codex Limited",
+                  command: "/bin/sh",
+                  args: [],
+                },
+              ],
+            },
           },
         });
       } else if (frame.type === "session" && typeof frame.message?.type === "string") {
@@ -776,6 +838,104 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
       if (!Array.isArray(readyMsg.subscriptions) || !readyMsg.subscriptions.includes(sub)) {
         throw new Error(`plugin-process ready missing expected subscription "${sub}"`);
       }
+    }
+
+    // 0a. Verify Paseo Terminal profiles RPC (ghostty.profiles.list) & empty launch claim (ghostty.launch.claim).
+    const profilesRes = await invokeRpc("ghostty.profiles.list", {});
+    if (
+      !profilesRes ||
+      !Array.isArray(profilesRes.profiles) ||
+      profilesRes.useGhosttyForPaseoTerminal !== false
+    ) {
+      throw new Error(`Unexpected worker ghostty.profiles.list output: ${JSON.stringify(profilesRes)}`);
+    }
+    const claudeProfile = profilesRes.profiles.find(
+      (p) => p?.id === "claude-limited" && p?.name === "Claude Limited",
+    );
+    const codexProfile = profilesRes.profiles.find(
+      (p) => p?.id === "codex-limited" && p?.name === "Codex Limited",
+    );
+    if (!claudeProfile || !codexProfile) {
+      throw new Error(
+        `Worker ghostty.profiles.list missing expected daemon Terminal profiles (got ${JSON.stringify(profilesRes.profiles)})`,
+      );
+    }
+
+    const emptyClaim = await invokeRpc("ghostty.launch.claim", { workspaceId: "ws-ipc-smoke" });
+    if (!emptyClaim || emptyClaim.launch !== null) {
+      throw new Error(`Expected empty worker ghostty.launch.claim to return { launch: null }, got ${JSON.stringify(emptyClaim)}`);
+    }
+
+    // 0b. Verify ghostty.fonts.list / ghostty.fonts.read returning "Symbols Nerd Font" (2,440,316 B valid TTF once bundled!).
+    const nerdBundled = isBundledNerdSymbolsFontEnabled(TARGET_DIR);
+    const workerFontsRes = await invokeRpc("ghostty.fonts.list", {
+      preferredFamily: "JetBrains Mono",
+    });
+    if (!workerFontsRes || !Array.isArray(workerFontsRes.fonts)) {
+      throw new Error(`Unexpected worker ghostty.fonts.list output: ${JSON.stringify(workerFontsRes)}`);
+    }
+    const nerdDesc = workerFontsRes.fonts.find(
+      (f) => f?.kind === "symbol" && f?.name === BUNDLED_NERD_SYMBOLS_FONT_NAME,
+    );
+    let nerdFontSummary = "Symbols Nerd Font pending sync";
+    if (nerdBundled) {
+      if (!nerdDesc) {
+        throw new Error(
+          `Expected "${BUNDLED_NERD_SYMBOLS_FONT_NAME}" in worker ghostty.fonts.list when bundled (got ${JSON.stringify(workerFontsRes.fonts)})`,
+        );
+      }
+      if (nerdDesc.id === BUNDLED_NERD_SYMBOLS_FONT_ID && nerdDesc.bytes !== BUNDLED_NERD_SYMBOLS_FONT_BYTES) {
+        throw new Error(
+          `Expected bundled Symbols Nerd Font descriptor bytes=${BUNDLED_NERD_SYMBOLS_FONT_BYTES}, got ${JSON.stringify(nerdDesc)}`,
+        );
+      }
+      const nerdBytes = await invokeRpc("ghostty.fonts.read", {
+        id: nerdDesc.id,
+        revision: nerdDesc.revision,
+      });
+      if (!(nerdBytes instanceof Uint8Array)) {
+        throw new Error(
+          `Worker ghostty.fonts.read for Symbols Nerd Font did not return Uint8Array: ${Object.prototype.toString.call(nerdBytes)}`,
+        );
+      }
+      assertPluginWireValue(nerdBytes, "worker ghostty.fonts.read Symbols Nerd Font");
+      const nerdWire = encodePluginOutputFrame("worker-nerd-font", nerdBytes);
+      const nerdDecoded = decodePluginFrame(nerdWire);
+      if (
+        !nerdDecoded ||
+        nerdDecoded.opcode !== PluginFrameOpcode.Output ||
+        !bytesEqual(nerdDecoded.payload, nerdBytes)
+      ) {
+        throw new Error("Paseo binary Output frame round-trip failed for worker Symbols Nerd Font");
+      }
+      if (!hasValidSfntMagic(nerdBytes)) {
+        throw new Error(
+          `Worker Symbols Nerd Font failed SFNT magic validation: ${Buffer.from(nerdBytes.subarray(0, 4)).toString("hex")}`,
+        );
+      }
+      if (nerdDesc.id === BUNDLED_NERD_SYMBOLS_FONT_ID) {
+        if (
+          nerdBytes.byteLength !== BUNDLED_NERD_SYMBOLS_FONT_BYTES ||
+          nerdBytes[0] !== 0x00 ||
+          nerdBytes[1] !== 0x01 ||
+          nerdBytes[2] !== 0x00 ||
+          nerdBytes[3] !== 0x00
+        ) {
+          throw new Error(
+            `Bundled Symbols Nerd Font bytes/magic mismatch (bytes=${nerdBytes.byteLength}, magic=${Buffer.from(nerdBytes.subarray(0, 4)).toString("hex")})`,
+          );
+        }
+      }
+      nerdFontSummary = `${BUNDLED_NERD_SYMBOLS_FONT_NAME} ${nerdBytes.byteLength} B valid TTF ok`;
+    } else if (nerdDesc) {
+      const nerdBytes = await invokeRpc("ghostty.fonts.read", {
+        id: nerdDesc.id,
+        revision: nerdDesc.revision,
+      });
+      if (!(nerdBytes instanceof Uint8Array) || !hasValidSfntMagic(nerdBytes)) {
+        throw new Error("Host Symbols Nerd Font failed Uint8Array / SFNT validation");
+      }
+      nerdFontSummary = `host ${BUNDLED_NERD_SYMBOLS_FONT_NAME} ${nerdBytes.byteLength} B valid SFNT ok`;
     }
 
     // 1. Real worker IPC create -> first attach with mode: "initial" -> verify
@@ -1773,7 +1933,7 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
     }
 
     pass(
-      `Real Paseo plugin-process.js worker IPC smoke passed (${created.backend}, ${ipcFrames} frames, replyId dedup ok, resize ok/error ok, unacked startup-probe promotion ok, pre-ack initial retry + confirm-handover + ack-initial + post-ack downgrade ok, ${droppedOverlapBytes}/${postAckBaseOffset} reconnect bytes deduplicated, split UTF-8 "中文🚀-utf8-ok" STREAM_FLAG_CATCHUP ok, natural & shared-PTY explicit close STREAM_FLAG_SESSION_EXITED + status exit/auto-closed ok, idempotent close ok, exit code 0)`,
+      `Real Paseo plugin-process.js worker IPC smoke passed (${created.backend}, profiles.list ${profilesRes.profiles.length} ok, launch.claim ok, ${nerdFontSummary}, ${ipcFrames} frames, replyId dedup ok, resize ok/error ok, unacked startup-probe promotion ok, pre-ack initial retry + confirm-handover + ack-initial + post-ack downgrade ok, ${droppedOverlapBytes}/${postAckBaseOffset} reconnect bytes deduplicated, split UTF-8 "中文🚀-utf8-ok" STREAM_FLAG_CATCHUP ok, natural & shared-PTY explicit close STREAM_FLAG_SESSION_EXITED + status exit/auto-closed ok, idempotent close ok, exit code 0)`,
     );
   } finally {
     if (child.exitCode === null && child.signalCode === null) {
@@ -1838,9 +1998,23 @@ async function runLiveBinaryPtySmoke(serverEntryFn, protocolBinary) {
     tmuxSessionPrefix: "paseo",
     macOptionIsMeta: true,
     showResizeOverlay: true,
+    useGhosttyForPaseoTerminal: false,
+    showHeaderLauncher: true,
+    minimalMode: true,
   };
 
   const mockPaseo = {
+    config: {
+      async get() {
+        return {
+          config: {
+            terminalProfiles: [
+              { id: "claude-limited", name: "Claude Limited", command: "/bin/sh", args: [] },
+            ],
+          },
+        };
+      },
+    },
     workspaces: {
       ref(workspaceId) {
         return {
@@ -1870,6 +2044,9 @@ async function runLiveBinaryPtySmoke(serverEntryFn, protocolBinary) {
     },
     handle(contract, handler) {
       handlers.set(contract.name, { contract, handler });
+    },
+    addHook() {
+      return () => {};
     },
   };
 

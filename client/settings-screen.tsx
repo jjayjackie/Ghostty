@@ -24,9 +24,176 @@ import {
   type GhosttyRenderer,
   type GhosttySettings,
   type GhosttyThemeMode,
+  type PtyBackend,
 } from "../shared/contracts";
 import { CURATED_GHOSTTY_THEMES } from "../shared/themes";
 import { useGhosttyTranslation } from "./i18n";
+
+export interface GhosttyLauncherSettingsSnapshot {
+  readonly useGhosttyForPaseoTerminal: boolean;
+  readonly showHeaderLauncher: boolean;
+  readonly minimalMode: boolean;
+}
+
+export interface GhosttyPendingClientLaunch {
+  readonly workspaceId: string;
+  readonly sessionId: string;
+  readonly title: string | null;
+  readonly shell: string;
+  readonly cwd: string;
+  readonly backend: PtyBackend;
+  readonly streamOffset: number;
+}
+
+let launcherSettingsSnapshot: GhosttyLauncherSettingsSnapshot = {
+  useGhosttyForPaseoTerminal:
+    DEFAULT_GHOSTTY_SETTINGS.useGhosttyForPaseoTerminal,
+  showHeaderLauncher: DEFAULT_GHOSTTY_SETTINGS.showHeaderLauncher,
+  minimalMode: DEFAULT_GHOSTTY_SETTINGS.minimalMode,
+};
+let activeTakeoverToggleFn: (() => Promise<boolean>) | null = null;
+let activeMinimalModeToggleFn: (() => Promise<boolean>) | null = null;
+const launcherSettingsListeners = new Set<
+  (snapshot: GhosttyLauncherSettingsSnapshot) => void
+>();
+const pendingClientLaunches = new Map<string, GhosttyPendingClientLaunch>();
+const pendingClientLaunchListeners = new Map<
+  string,
+  Set<(launch: GhosttyPendingClientLaunch) => void>
+>();
+
+export function getGhosttyLauncherSettingsSnapshot(): GhosttyLauncherSettingsSnapshot {
+  return launcherSettingsSnapshot;
+}
+
+export function publishGhosttyLauncherSettings(
+  snapshot: GhosttyLauncherSettingsSnapshot,
+  toggleTakeover?: () => Promise<boolean>,
+  toggleMinimalMode?: () => Promise<boolean>,
+): void {
+  if (toggleTakeover) {
+    activeTakeoverToggleFn = toggleTakeover;
+  }
+  if (toggleMinimalMode) {
+    activeMinimalModeToggleFn = toggleMinimalMode;
+  }
+  const changed =
+    launcherSettingsSnapshot.useGhosttyForPaseoTerminal !==
+      snapshot.useGhosttyForPaseoTerminal ||
+    launcherSettingsSnapshot.showHeaderLauncher !==
+      snapshot.showHeaderLauncher ||
+    launcherSettingsSnapshot.minimalMode !== snapshot.minimalMode;
+  launcherSettingsSnapshot = {
+    useGhosttyForPaseoTerminal: snapshot.useGhosttyForPaseoTerminal,
+    showHeaderLauncher: snapshot.showHeaderLauncher,
+    minimalMode: snapshot.minimalMode,
+  };
+  if (changed) {
+    for (const listener of [...launcherSettingsListeners]) {
+      try {
+        listener(launcherSettingsSnapshot);
+      } catch {
+        // Isolate subscriber errors.
+      }
+    }
+  }
+}
+
+export function unregisterTakeoverToggle(
+  toggleTakeover: () => Promise<boolean>,
+): void {
+  if (activeTakeoverToggleFn === toggleTakeover) {
+    activeTakeoverToggleFn = null;
+  }
+}
+
+export function unregisterMinimalModeToggle(
+  toggleMinimalMode: () => Promise<boolean>,
+): void {
+  if (activeMinimalModeToggleFn === toggleMinimalMode) {
+    activeMinimalModeToggleFn = null;
+  }
+}
+
+export async function requestTogglePaseoTakeover(): Promise<boolean> {
+  if (!activeTakeoverToggleFn) {
+    return false;
+  }
+  try {
+    return await activeTakeoverToggleFn();
+  } catch {
+    return false;
+  }
+}
+
+export async function requestToggleMinimalMode(): Promise<boolean> {
+  if (!activeMinimalModeToggleFn) {
+    return false;
+  }
+  try {
+    return await activeMinimalModeToggleFn();
+  } catch {
+    return false;
+  }
+}
+
+export function subscribeGhosttyLauncherSettings(
+  listener: (snapshot: GhosttyLauncherSettingsSnapshot) => void,
+): () => void {
+  launcherSettingsListeners.add(listener);
+  return () => {
+    launcherSettingsListeners.delete(listener);
+  };
+}
+
+export function publishPendingClientLaunch(
+  launch: GhosttyPendingClientLaunch,
+): void {
+  const listeners = pendingClientLaunchListeners.get(launch.workspaceId);
+  if (listeners && listeners.size > 0) {
+    for (const listener of [...listeners]) {
+      try {
+        listener(launch);
+        return;
+      } catch {
+        // Fall through to next listener or store pending.
+      }
+    }
+  }
+  pendingClientLaunches.set(launch.workspaceId, launch);
+}
+
+export function consumePendingClientLaunch(
+  workspaceId: string,
+): GhosttyPendingClientLaunch | null {
+  const existing = pendingClientLaunches.get(workspaceId) ?? null;
+  if (existing) {
+    pendingClientLaunches.delete(workspaceId);
+  }
+  return existing;
+}
+
+export function subscribePendingClientLaunch(
+  workspaceId: string,
+  listener: (launch: GhosttyPendingClientLaunch) => void,
+): () => void {
+  let set = pendingClientLaunchListeners.get(workspaceId);
+  if (!set) {
+    set = new Set<(launch: GhosttyPendingClientLaunch) => void>();
+    pendingClientLaunchListeners.set(workspaceId, set);
+  }
+  set.add(listener);
+  return () => {
+    const current = pendingClientLaunchListeners.get(workspaceId);
+    if (!current) {
+      return;
+    }
+    current.delete(listener);
+    if (current.size === 0) {
+      pendingClientLaunchListeners.delete(workspaceId);
+    }
+  };
+}
 
 export type DraftFieldKey =
   | "scrollbackMb"
@@ -552,6 +719,52 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
     [persistValidated, readyValues, reloading, settings.saving],
   );
 
+  const handleToggleTakeoverFromHost = useCallback(async (): Promise<boolean> => {
+    if (!readyValues || settings.saving || reloading) {
+      return false;
+    }
+    const saved = await persistValidated({
+      ...readyValues,
+      useGhosttyForPaseoTerminal: !readyValues.useGhosttyForPaseoTerminal,
+    });
+    return saved !== null;
+  }, [persistValidated, readyValues, reloading, settings.saving]);
+
+  const handleToggleMinimalModeFromHost =
+    useCallback(async (): Promise<boolean> => {
+      if (!readyValues || settings.saving || reloading) {
+        return false;
+      }
+      const saved = await persistValidated({
+        ...readyValues,
+        minimalMode: !readyValues.minimalMode,
+      });
+      return saved !== null;
+    }, [persistValidated, readyValues, reloading, settings.saving]);
+
+  useEffect(() => {
+    if (!readyValues) {
+      return;
+    }
+    publishGhosttyLauncherSettings(
+      {
+        useGhosttyForPaseoTerminal: readyValues.useGhosttyForPaseoTerminal,
+        showHeaderLauncher: readyValues.showHeaderLauncher,
+        minimalMode: readyValues.minimalMode,
+      },
+      handleToggleTakeoverFromHost,
+      handleToggleMinimalModeFromHost,
+    );
+    return () => {
+      unregisterTakeoverToggle(handleToggleTakeoverFromHost);
+      unregisterMinimalModeToggle(handleToggleMinimalModeFromHost);
+    };
+  }, [
+    handleToggleMinimalModeFromHost,
+    handleToggleTakeoverFromHost,
+    readyValues,
+  ]);
+
   const handleSaveDrafts = useCallback(() => {
     const activeDirtyBases = dirtyFieldBasesRef.current;
     const activeDirtyKeys = Object.keys(activeDirtyBases) as DraftFieldKey[];
@@ -795,9 +1008,41 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
       ) : null}
 
       <SettingsSection
-        title={t("settings.sections.rendering")}
+        title={isChineseLocale ? "Paseo 集成" : "Paseo Integration"}
         trailing={saveTrailingPill}
       >
+        <SettingsCard>
+          <SettingsSwitch
+            label={t("settings.minimalMode")}
+            hint={t("settings.minimalModeDesc")}
+            value={values.minimalMode}
+            disabled={settings.saving || reloading}
+            onValueChange={(minimalMode) =>
+              handlePatchImmediate({ minimalMode })
+            }
+          />
+          <SettingsSwitch
+            label={t("settings.useGhosttyForPaseoTerminal")}
+            hint={t("settings.useGhosttyForPaseoTerminalDesc")}
+            value={values.useGhosttyForPaseoTerminal}
+            disabled={settings.saving || reloading}
+            onValueChange={(useGhosttyForPaseoTerminal) =>
+              handlePatchImmediate({ useGhosttyForPaseoTerminal })
+            }
+          />
+          <SettingsSwitch
+            label={t("settings.showHeaderLauncher")}
+            hint={t("settings.showHeaderLauncherDesc")}
+            value={values.showHeaderLauncher}
+            disabled={settings.saving || reloading}
+            onValueChange={(showHeaderLauncher) =>
+              handlePatchImmediate({ showHeaderLauncher })
+            }
+          />
+        </SettingsCard>
+      </SettingsSection>
+
+      <SettingsSection title={t("settings.sections.rendering")}>
         <SettingsCard>
           <SettingsSelect<GhosttyRenderer>
             label={t("settings.fields.renderer.label")}

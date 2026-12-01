@@ -18,6 +18,22 @@ export const TRANSLATION_RESOURCES = {
       fontDecrease: "Decrease font size",
       endSession: "End",
       reinitRenderer: "Reload GPU",
+      profiles: "Profiles",
+      newShell: "New shell",
+      sessions: "Sessions",
+      paseoTakeoverOn: "Paseo Terminal -> Ghostty: ON",
+      paseoTakeoverOff: "Paseo Terminal -> Ghostty: OFF",
+    },
+    header: {
+      launchGhostty: "Ghostty Terminal",
+      defaultShell: "Default shell",
+      togglePaseoTakeover: "Use Ghostty for Paseo Terminal",
+      toggleMinimalMode: "Minimal Mode (Hide Toolbar)",
+      openSettings: "Ghostty settings",
+    },
+    command: {
+      openGhostty: "Open Ghostty Terminal",
+      launchDefaultShell: "Launch default shell in Ghostty",
     },
     status: {
       connecting: "Connecting to shell...",
@@ -47,6 +63,8 @@ export const TRANSLATION_RESOURCES = {
       sessionEnded: "Session ended.",
       endFailed: "Failed to end session: {{message}}",
       historyGap: "Some terminal output was dropped; display resynced.",
+      launchedFromPaseo: "Launched {{name}} in Ghostty Terminal",
+      profileLaunched: "Started profile {{name}}",
     },
     mobile: {
       title: "Desktop browser required",
@@ -66,6 +84,15 @@ export const TRANSLATION_RESOURCES = {
       fieldConflict:
         "Updated on another client ({{serverValue}}). Save again to keep your edit, or Reload to accept the server value.",
       reloadFailed: "Failed to reload settings.",
+      useGhosttyForPaseoTerminal: "Use Ghostty for Paseo Terminal",
+      useGhosttyForPaseoTerminalDesc:
+        "Redirect Paseo Terminal and Terminal profile launches into Ghostty Terminal instead of the built-in xterm.",
+      showHeaderLauncher: "Show header launcher",
+      showHeaderLauncherDesc:
+        "Show the Ghostty Terminal profiles menu button in the workspace header.",
+      minimalMode: "Minimal Mode (Hide Top Toolbar)",
+      minimalModeDesc:
+        "Hide the top status and action toolbar for a clean, edge-to-edge terminal canvas (default on). Turn off to show renderer status, theme, tmux, and session buttons.",
       sections: {
         rendering: "Rendering",
         appearance: "Theme & Appearance",
@@ -177,6 +204,22 @@ export const TRANSLATION_RESOURCES = {
       fontDecrease: "减小字号",
       endSession: "结束",
       reinitRenderer: "重载渲染",
+      profiles: "配置档",
+      newShell: "新建 Shell",
+      sessions: "会话",
+      paseoTakeoverOn: "Paseo 终端 -> Ghostty：开启",
+      paseoTakeoverOff: "Paseo 终端 -> Ghostty：关闭",
+    },
+    header: {
+      launchGhostty: "Ghostty 终端",
+      defaultShell: "默认 Shell",
+      togglePaseoTakeover: "将 Paseo 终端切换至 Ghostty",
+      toggleMinimalMode: "精简模式（隐藏工具栏）",
+      openSettings: "Ghostty 设置",
+    },
+    command: {
+      openGhostty: "打开 Ghostty 终端",
+      launchDefaultShell: "在 Ghostty 中启动默认 Shell",
     },
     status: {
       connecting: "正在连接终端...",
@@ -205,6 +248,8 @@ export const TRANSLATION_RESOURCES = {
       sessionEnded: "会话已结束。",
       endFailed: "结束会话失败：{{message}}",
       historyGap: "部分终端输出已丢弃，显示已重新同步。",
+      launchedFromPaseo: "已在 Ghostty 终端中启动 {{name}}",
+      profileLaunched: "已启动配置档 {{name}}",
     },
     mobile: {
       title: "需要桌面浏览器环境",
@@ -223,6 +268,15 @@ export const TRANSLATION_RESOURCES = {
       fieldConflict:
         "已在其他客户端更新（{{serverValue}}）。再次保存以保留本地修改，或点击重新加载采用服务端值。",
       reloadFailed: "重新加载设置失败。",
+      useGhosttyForPaseoTerminal: "使用 Ghostty 替代 Paseo 终端",
+      useGhosttyForPaseoTerminalDesc:
+        "将 Paseo 终端与终端配置档启动重定向至 Ghostty 终端，替代内置 xterm。",
+      showHeaderLauncher: "显示顶部启动按钮",
+      showHeaderLauncherDesc:
+        "在工作区顶部栏显示 Ghostty 终端配置档快速启动菜单。",
+      minimalMode: "精简模式（隐藏顶部工具栏）",
+      minimalModeDesc:
+        "隐藏顶部状态与操作工具栏，提供纯净全屏终端画布（默认开启）；关闭后可显示渲染器状态、主题、tmux 及会话操作按钮。",
       sections: {
         rendering: "渲染",
         appearance: "主题与外观",

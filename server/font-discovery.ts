@@ -5,6 +5,14 @@ import fs, { type FileHandle } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { FontDescriptor, FontKind } from "../shared/contracts";
+import {
+  BUNDLED_NERD_SYMBOLS_FONT_AVAILABLE,
+  BUNDLED_NERD_SYMBOLS_FONT_ID,
+  BUNDLED_NERD_SYMBOLS_FONT_NAME,
+  BUNDLED_NERD_SYMBOLS_FONT_RAW_BYTES,
+  BUNDLED_NERD_SYMBOLS_FONT_REVISION,
+  loadBundledNerdSymbolsFont,
+} from "./bundled-nerd-symbols-font";
 import { resolveTrustedPythonBinary } from "./pty-adapter";
 
 export const ALLOWED_FONT_EXTENSIONS: ReadonlySet<string> = new Set([".ttf", ".otf", ".ttc"]);
@@ -36,9 +44,33 @@ const OPEN_DIR_NOFOLLOW_FLAGS =
   (fsConstants.O_NOFOLLOW ?? 0) |
   (fsConstants.O_NONBLOCK ?? 0);
 
-export type FontDescriptorBackend = "linux-proc-dirfd" | "posix-python-dirfd";
-export type FontTraversalMode = FontDescriptorBackend | "unavailable";
+export type FontDescriptorBackend = "linux-proc-dirfd" | "posix-python-dirfd" | "bundled";
+export type FontTraversalMode = "linux-proc-dirfd" | "posix-python-dirfd" | "unavailable";
 export type FontHelperOperationKind = "scan" | "inspect" | "read";
+
+export interface BundledNerdSymbolsFontSource {
+  readonly available: boolean;
+  readonly id: string;
+  readonly name: string;
+  readonly bytes: number;
+  readonly revision: string;
+  readonly load: () => Uint8Array | null;
+}
+
+const DEFAULT_BUNDLED_NERD_SYMBOLS_FONT: BundledNerdSymbolsFontSource = {
+  get available() {
+    return BUNDLED_NERD_SYMBOLS_FONT_AVAILABLE;
+  },
+  id: BUNDLED_NERD_SYMBOLS_FONT_ID,
+  name: BUNDLED_NERD_SYMBOLS_FONT_NAME,
+  get bytes() {
+    return BUNDLED_NERD_SYMBOLS_FONT_RAW_BYTES;
+  },
+  get revision() {
+    return BUNDLED_NERD_SYMBOLS_FONT_REVISION;
+  },
+  load: loadBundledNerdSymbolsFont,
+};
 
 interface BigIntFileStat {
   readonly dev: bigint;
@@ -129,6 +161,10 @@ export interface FontDiscoveryOptions {
    * Optional override for quarantined process-group watcher poll interval (default 250ms).
    */
   quarantinePollIntervalMs?: number;
+  /**
+   * Optional bundled Nerd Symbols font source override (primarily for tests).
+   */
+  bundledNerdSymbols?: BundledNerdSymbolsFontSource;
   /**
    * Optional test hook replacing `terminateHelperGroup` for deterministic stuck-slot tests.
    */
@@ -639,18 +675,58 @@ const PRIMARY_FAMILY_PRIORITIES: readonly string[] = [
   "andalemono",
 ];
 
-const SYMBOL_FAMILY_PRIORITIES: readonly string[] = [
-  "symbolsnerdfontmono",
-  "symbolsnerdfont",
-  "nerdfontsymbols",
-  "nerdfontmono",
-  "nerdfont",
+const SYSTEM_SYMBOL_FAMILY_PRIORITIES: readonly string[] = [
   "applesymbols",
   "notosanssymbols2",
   "notosanssymbols",
   "symbola",
   "dejavusans",
 ];
+
+const NERD_PATCHED_WORD_PATTERN = /(?:nerd\s*fonts?|powerline)/i;
+const NERD_PATCHED_SHORT_PATTERN = /(?:^|[\s_-]|[a-z])NF[MP]?(?:$|[\s_.-])/;
+
+/**
+ * Detects Nerd Font / Powerline patched font filenames using token-boundary rules
+ * (matching `NerdFont`, `Nerd Font`, `Powerline`, and uppercase `NF`/`NFM`/`NFP`
+ * without false positives on names like `Conf` or `Info`).
+ */
+export function isNerdPatchedFontName(rawName: string): boolean {
+  const stem = rawName.replace(/\.(?:ttf|otf|ttc)$/i, "");
+  return NERD_PATCHED_WORD_PATTERN.test(stem) || NERD_PATCHED_SHORT_PATTERN.test(stem);
+}
+
+/**
+ * Identifies dedicated Nerd Fonts Symbols Only font files (e.g.
+ * `SymbolsNerdFont-Regular.ttf`, `SymbolsNerdFontMono-Regular.ttf`).
+ */
+export function isDedicatedNerdSymbolsFont(
+  candidate: Pick<ValidatedFontFile, "name" | "normalizedName">,
+): boolean {
+  return (
+    candidate.normalizedName.includes("symbolsnerdfont") ||
+    candidate.normalizedName.includes("nerdfontsymbols") ||
+    candidate.normalizedName.includes("nerdfontssymbols")
+  );
+}
+
+function computeNerdPrimaryBonus(candidate: ValidatedFontFile): number {
+  if (!isNerdPatchedFontName(candidate.name)) {
+    return 0;
+  }
+  const hasNonRegularStyle =
+    candidate.normalizedName.includes("italic") ||
+    candidate.normalizedName.includes("oblique") ||
+    candidate.normalizedName.includes("bold") ||
+    candidate.normalizedName.includes("black") ||
+    candidate.normalizedName.includes("heavy") ||
+    candidate.normalizedName.includes("semibold") ||
+    candidate.normalizedName.includes("demibold") ||
+    candidate.normalizedName.includes("extrabold") ||
+    candidate.normalizedName.includes("light") ||
+    candidate.normalizedName.includes("thin");
+  return hasNonRegularStyle ? 0 : 60;
+}
 
 const CJK_FAMILY_PRIORITIES: readonly string[] = [
   "pingfang",
@@ -981,6 +1057,7 @@ export class FontDiscoveryService {
   private readonly helperCleanupGraceMs: number;
   private readonly helperCleanupTimeoutMs: number;
   private readonly quarantinePollIntervalMs: number;
+  private readonly bundledNerdSymbols: BundledNerdSymbolsFontSource;
   private readonly terminateHelperGroupOverride:
     | ((pgid: number, graceMs: number, maxWaitMs: number) => Promise<boolean>)
     | undefined;
@@ -1067,6 +1144,7 @@ export class FontDiscoveryService {
       Number.isFinite(options.quarantinePollIntervalMs)
         ? Math.max(10, Math.floor(options.quarantinePollIntervalMs))
         : DEFAULT_QUARANTINE_POLL_INTERVAL_MS;
+    this.bundledNerdSymbols = options?.bundledNerdSymbols ?? DEFAULT_BUNDLED_NERD_SYMBOLS_FONT;
     this.terminateHelperGroupOverride = options?.terminateHelperGroupOverride;
   }
 
@@ -1882,12 +1960,13 @@ export class FontDiscoveryService {
     const selectedPaths = new Set<string>();
     const descriptors: FontDescriptor[] = [];
 
-    const register = (file: ValidatedFontFile, kind: FontKind): void => {
+    const register = (file: ValidatedFontFile, kind: FontKind, nameOverride?: string): void => {
+      const displayName = nameOverride ?? file.name;
       selectedPaths.add(file.path);
       this.registerAllowlistEntry({
         id: file.id,
         path: file.path,
-        name: file.name,
+        name: displayName,
         kind,
         bytes: file.bytes,
         dev: file.dev,
@@ -1907,7 +1986,7 @@ export class FontDiscoveryService {
       });
       descriptors.push({
         id: file.id,
-        name: file.name,
+        name: displayName,
         kind,
         bytes: file.bytes,
         revision: file.revision,
@@ -1928,7 +2007,13 @@ export class FontDiscoveryService {
           if (!candidate.normalizedName.includes(preferredToken)) return null;
           const prefixBonus = candidate.normalizedName.startsWith(preferredToken) ? 500 : 0;
           const exactBonus = candidate.normalizedName === preferredToken ? 1000 : 0;
-          return 10000 + exactBonus + prefixBonus + computeStyleScore(candidate.normalizedName, candidate.extension);
+          return (
+            10000 +
+            exactBonus +
+            prefixBonus +
+            computeNerdPrimaryBonus(candidate) +
+            computeStyleScore(candidate.normalizedName, candidate.extension)
+          );
         });
       }
     }
@@ -1936,7 +2021,8 @@ export class FontDiscoveryService {
     if (!primary) {
       primary = selectBestCandidate(candidates, selectedPaths, (candidate) => {
         if (isIconOrEmojiOnly(candidate.normalizedName)) return null;
-        return scorePriorityMatch(candidate, PRIMARY_FAMILY_PRIORITIES);
+        const baseScore = scorePriorityMatch(candidate, PRIMARY_FAMILY_PRIORITIES);
+        return baseScore === null ? null : baseScore + computeNerdPrimaryBonus(candidate);
       });
     }
 
@@ -1948,7 +2034,11 @@ export class FontDiscoveryService {
           candidate.normalizedName.includes("code") ||
           candidate.normalizedName.includes("console")
         ) {
-          return 100 + computeStyleScore(candidate.normalizedName, candidate.extension);
+          return (
+            100 +
+            computeNerdPrimaryBonus(candidate) +
+            computeStyleScore(candidate.normalizedName, candidate.extension)
+          );
         }
         return null;
       });
@@ -1958,12 +2048,66 @@ export class FontDiscoveryService {
       register(primary, "primary");
     }
 
-    // 2. Symbol / Nerd Font glyphs
-    const symbol = selectBestCandidate(candidates, selectedPaths, (candidate) =>
-      scorePriorityMatch(candidate, SYMBOL_FAMILY_PRIORITIES),
+    // 2a. Dedicated Nerd Symbols font (host preferred, else bundled MIT Symbols Nerd Font,
+    //     else host Nerd-patched fallback) labeled "Symbols Nerd Font" so restty@0.3.0
+    //     activates Ghostty's NERD_CONSTRAINTS & Powerline rendering.
+    const hostNerdSymbols = selectBestCandidate(candidates, selectedPaths, (candidate) => {
+      if (!isDedicatedNerdSymbolsFont(candidate)) return null;
+      const nonMonoBonus = candidate.normalizedName.includes("mono") ? 0 : 50;
+      return 1000 + nonMonoBonus + computeStyleScore(candidate.normalizedName, candidate.extension);
+    });
+    if (hostNerdSymbols) {
+      register(hostNerdSymbols, "symbol", BUNDLED_NERD_SYMBOLS_FONT_NAME);
+    } else if (
+      this.bundledNerdSymbols.available &&
+      this.bundledNerdSymbols.bytes >= MIN_FONT_FILE_BYTES &&
+      this.bundledNerdSymbols.bytes <= this.maxFontBytes
+    ) {
+      this.registerAllowlistEntry({
+        id: this.bundledNerdSymbols.id,
+        path: "bundled://SymbolsNerdFont-Regular.ttf",
+        name: this.bundledNerdSymbols.name,
+        kind: "symbol",
+        bytes: this.bundledNerdSymbols.bytes,
+        dev: 0,
+        ino: 0,
+        devStr: "0",
+        inoStr: "0",
+        mtimeMs: 0,
+        mtimeNs: "0",
+        revision: this.bundledNerdSymbols.revision,
+        backend: "bundled",
+        rootPath: null,
+        rootDev: null,
+        rootIno: null,
+        rootDevStr: null,
+        rootInoStr: null,
+        relativeSegments: [],
+      });
+      descriptors.push({
+        id: this.bundledNerdSymbols.id,
+        name: this.bundledNerdSymbols.name,
+        kind: "symbol",
+        bytes: this.bundledNerdSymbols.bytes,
+        revision: this.bundledNerdSymbols.revision,
+      });
+    } else {
+      const hostNerdFallback = selectBestCandidate(candidates, selectedPaths, (candidate) => {
+        if (!isNerdPatchedFontName(candidate.name)) return null;
+        return 500 + computeStyleScore(candidate.normalizedName, candidate.extension);
+      });
+      if (hostNerdFallback) {
+        register(hostNerdFallback, "symbol");
+      }
+    }
+
+    // 2b. General system symbol fallback (Apple Symbols, Noto Sans Symbols 2, etc.)
+    //     registered as a second `symbol` descriptor so standard Unicode symbols remain crisp.
+    const systemSymbol = selectBestCandidate(candidates, selectedPaths, (candidate) =>
+      scorePriorityMatch(candidate, SYSTEM_SYMBOL_FAMILY_PRIORITIES),
     );
-    if (symbol) {
-      register(symbol, "symbol");
+    if (systemSymbol) {
+      register(systemSymbol, "symbol");
     }
 
     // 3. CJK fallback
@@ -2046,6 +2190,16 @@ export class FontDiscoveryService {
 
       if (this.disposed) {
         throw new Error("Font discovery service is disposed");
+      }
+
+      if (entry.backend === "bundled") {
+        const bundledBytes = this.bundledNerdSymbols.load();
+        if (!bundledBytes) {
+          this.allowlist.delete(id);
+          throw new Error("Bundled Nerd Symbols font is unavailable");
+        }
+        this.completedReads++;
+        return bundledBytes;
       }
 
       if (entry.relativeSegments.length === 0) {

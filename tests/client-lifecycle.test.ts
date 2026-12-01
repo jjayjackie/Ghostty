@@ -1,12 +1,21 @@
 // @vitest-environment happy-dom
 
-import { act, createElement, type ReactNode } from "react";
+import {
+  act,
+  createElement,
+  type ForwardedRef,
+  type ReactNode,
+} from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
+import type {
+  PluginSurfaceProps,
+  PluginWorkspacePanelProps,
+} from "@getpaseo/plugin/client";
 import type { PtyCallbacks, PtyTransport, ResttyConfig } from "restty";
 import {
   DEFAULT_GHOSTTY_SETTINGS,
+  type GhosttyLaunchEvent,
   type GhosttyTabState,
 } from "../shared/contracts";
 import {
@@ -25,16 +34,49 @@ interface DomEventLike {
   readonly defaultPrevented: boolean;
 }
 
+interface TestRectSize {
+  readonly width: number;
+  readonly height: number;
+}
+
+interface DomRectLike {
+  readonly x: number;
+  readonly y: number;
+  readonly left: number;
+  readonly top: number;
+  readonly right: number;
+  readonly bottom: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+interface DomLayoutEventLike {
+  readonly nativeEvent: {
+    readonly layout: {
+      readonly x: number;
+      readonly y: number;
+      readonly width: number;
+      readonly height: number;
+    };
+  };
+}
+
 interface DomElementLike {
   textContent: string | null;
   className: string;
+  readonly parentElement?: DomElementLike | null;
   readonly style: {
     display: string;
     width: string;
     height: string;
     backgroundColor: string;
   };
+  __testRect?: TestRectSize;
+  __onLayout?: (event: DomLayoutEventLike) => void;
+  getContext?(contextId: string, options?: unknown): unknown;
+  getBoundingClientRect?(): DomRectLike;
   getAttribute(name: string): string | null;
+  querySelector?(selector: string): DomElementLike | null;
   querySelectorAll(selector: string): Iterable<DomElementLike>;
   appendChild(child: DomElementLike): DomElementLike;
   dispatchEvent(event: unknown): boolean;
@@ -52,6 +94,12 @@ interface DomDocumentLike {
 interface TestGlobalScope {
   document: DomDocumentLike;
   IS_REACT_ACT_ENVIRONMENT: boolean;
+  devicePixelRatio?: number;
+  matchMedia?: (query: string) => {
+    readonly matches: boolean;
+    addEventListener(type: string, listener: () => void): void;
+    removeEventListener(type: string, listener: () => void): void;
+  };
   dispatchEvent?: (event: unknown) => boolean;
   Event?: new (type: string, init?: { cancelable?: boolean }) => DomEventLike;
 }
@@ -88,13 +136,25 @@ interface MockResttyInstance {
   readonly transport: PtyTransport;
   readonly paneContainer: DomElementLike;
   readonly canvas: DomElementLike;
+  readonly backend: string;
   screen: string;
   destroyed: boolean;
   clearedCount: number;
   paused: boolean;
   readonly pauseHistory: boolean[];
+  initCalls: number;
+  connectPtyCalls: number;
   updateSizeCalls: number;
+  readonly updateSizeHistory: boolean[];
+  readonly fontSizeHistory: number[];
+  readonly setFontsCalls: unknown[];
+  readonly applyThemeCalls: Array<{
+    readonly theme: unknown;
+    readonly label?: string;
+  }>;
   readonly paneStyleOptionsHistory: unknown[];
+  acquiredGpuContext: unknown;
+  emitRuntimeEvent(event: Record<string, unknown>): void;
   simulateUserInput(text: string): boolean;
   simulateResize(cols: number, rows: number): boolean;
 }
@@ -181,6 +241,23 @@ const { harness } = vi.hoisted(() => {
     >(),
     nextResttyInitMode: "ready" as MockResttyInitMode,
     nextResttyInitGate: null as Promise<void> | null,
+    nextResttyInitError: null as Error | null,
+    nextResttyBackend: "webgpu" as string,
+    nextCanvasContextFactory: null as
+      | ((contextId: string) => unknown)
+      | null,
+    connectGridResolver: null as
+      | ((root: DomElementLike | undefined) => {
+          readonly cols: number;
+          readonly rows: number;
+        })
+      | null,
+    onMockSetFontSize: null as
+      | ((inst: MockResttyInstance, size: number) => void)
+      | null,
+    onMockSetFonts: null as
+      | ((inst: MockResttyInstance, fonts: unknown) => void)
+      | null,
     webGpuSessionCount: 0,
     webGpuLostResolvers: [] as Array<
       (info: { reason?: string; message?: string }) => void
@@ -194,6 +271,23 @@ const { harness } = vi.hoisted(() => {
       const gate = state.nextResttyInitGate;
       state.nextResttyInitGate = null;
       return gate;
+    },
+    consumeNextResttyInitError(): Error | null {
+      const err = state.nextResttyInitError;
+      state.nextResttyInitError = null;
+      return err;
+    },
+    consumeNextResttyBackend(): string {
+      const backend = state.nextResttyBackend;
+      state.nextResttyBackend = "webgpu";
+      return backend;
+    },
+    consumeNextCanvasContextFactory():
+      | ((contextId: string) => unknown)
+      | null {
+      const factory = state.nextCanvasContextFactory;
+      state.nextCanvasContextFactory = null;
+      return factory;
     },
     resolveTemplate: resolveEnglishTemplate,
     nextSubId: () => nextSubId++,
@@ -225,6 +319,14 @@ const { harness } = vi.hoisted(() => {
               return validTtfBytes.slice();
             case "ghostty.session.create": {
               const sessionId = state.nextSessionId();
+              const profileId =
+                typeof input.profileId === "string" ? input.profileId : null;
+              const title =
+                profileId === "claude-limited"
+                  ? "Claude Limited"
+                  : profileId === "codex-limited"
+                    ? "Codex Limited"
+                    : null;
               return {
                 sessionId,
                 cwd: "/workspace/demo",
@@ -232,6 +334,7 @@ const { harness } = vi.hoisted(() => {
                 backend: "node-pty",
                 createdAt: Date.now(),
                 tmuxSession: null,
+                title,
                 streamOffset: 0,
                 ready: true,
               };
@@ -246,9 +349,12 @@ const { harness } = vi.hoisted(() => {
                 cols: 120,
                 rows: 36,
                 backend: "node-pty",
+                title: null,
                 streamOffset: 0,
                 replayStartOffset: 0,
               };
+            case "ghostty.session.list":
+              return { sessions: [] };
             case "ghostty.session.write":
               return { ok: true, error: null };
             case "ghostty.session.resize":
@@ -261,6 +367,34 @@ const { harness } = vi.hoisted(() => {
               return { ok: true, confirmed: true, reason: null };
             case "ghostty.tmux.list":
               return { available: false, sessions: [] };
+            case "ghostty.profiles.list": {
+              const currentSettings = state.settingsState.values as {
+                readonly useGhosttyForPaseoTerminal?: boolean;
+              } | null;
+              return {
+                profiles: [
+                  {
+                    id: "claude-limited",
+                    name: "Claude Limited",
+                    command: "claude",
+                    args: [],
+                    icon: null,
+                  },
+                  {
+                    id: "codex-limited",
+                    name: "Codex Limited",
+                    command: "codex",
+                    args: [],
+                    icon: null,
+                  },
+                ],
+                useGhosttyForPaseoTerminal: Boolean(
+                  currentSettings?.useGhosttyForPaseoTerminal,
+                ),
+              };
+            }
+            case "ghostty.launch.claim":
+              return { launch: null };
             default:
               throw new Error(`Unhandled mock RPC: ${method}`);
           }
@@ -281,11 +415,29 @@ const { harness } = vi.hoisted(() => {
       state.customRpcHandlers.clear();
       state.nextResttyInitMode = "ready";
       state.nextResttyInitGate = null;
+      state.nextResttyInitError = null;
+      state.nextResttyBackend = "webgpu";
+      state.nextCanvasContextFactory = null;
+      state.connectGridResolver = null;
+      state.onMockSetFontSize = null;
+      state.onMockSetFonts = null;
       state.webGpuSessionCount = 0;
       state.webGpuLostResolvers = [];
       state.toastShow.mockReset();
       state.toastError.mockReset();
-      state.settingsState.values = defaultSettings;
+      state.settingsState.save.mockClear();
+      state.settingsState.reset.mockClear();
+      state.settingsState.reload.mockClear();
+      state.settingsState = {
+        status: "ready" as const,
+        values: defaultSettings,
+        revision: "rev-1",
+        saving: false,
+        saveError: null,
+        save: state.settingsState.save,
+        reset: state.settingsState.reset,
+        reload: state.settingsState.reload,
+      };
     },
   };
 
@@ -304,8 +456,39 @@ vi.mock("react-native", async () => {
     StyleSheet: {
       create: <T extends Record<string, unknown>>(styles: T): T => styles,
     },
-    View: ({ children }: { children?: ReactNode }) =>
-      React.createElement("div", { "data-rn": "View" }, children),
+    View: ({
+      children,
+      onLayout,
+    }: {
+      children?: ReactNode;
+      onLayout?: (event: DomLayoutEventLike) => void;
+    }) => {
+      const nodeRef = React.useRef<DomElementLike | null>(null);
+      const onLayoutRef = React.useRef(onLayout);
+      onLayoutRef.current = onLayout;
+      const setRef = React.useCallback((node: unknown) => {
+        const el =
+          node && typeof node === "object" ? (node as DomElementLike) : null;
+        nodeRef.current = el;
+        if (el) {
+          el.__onLayout = onLayoutRef.current;
+        }
+      }, []);
+      React.useEffect(() => {
+        if (nodeRef.current) {
+          nodeRef.current.__onLayout = onLayout;
+        }
+      }, [onLayout]);
+      return React.createElement(
+        "div",
+        {
+          ref: setRef,
+          "data-rn": "View",
+          ...(onLayout ? { "data-has-onlayout": "1" } : {}),
+        },
+        children,
+      );
+    },
     Text: ({ children }: { children?: ReactNode }) =>
       React.createElement("span", { "data-rn": "Text" }, children),
     Pressable: ({
@@ -338,9 +521,139 @@ vi.mock("react-native", async () => {
 
 vi.mock("@getpaseo/plugin/client/ui", async () => {
   const React = await vi.importActual<typeof import("react")>("react");
+  const SettingsInput = React.forwardRef(function MockSettingsInput(
+    props: {
+      readonly label?: string;
+      readonly initialValue?: string;
+      readonly disabled?: boolean;
+      readonly onChangeText?: (value: string) => void;
+    },
+    ref: ForwardedRef<{ replaceText: (value: string) => void }>,
+  ) {
+    const [val, setVal] = React.useState(props.initialValue ?? "");
+    React.useImperativeHandle(
+      ref,
+      () => ({
+        replaceText(next: string) {
+          setVal(next);
+        },
+      }),
+      [],
+    );
+    return React.createElement("input", {
+      type: "text",
+      "aria-label": props.label,
+      value: val,
+      disabled: Boolean(props.disabled),
+      onChange: (event: { readonly target?: { readonly value?: string } }) => {
+        const next = event?.target?.value ?? "";
+        setVal(next);
+        props.onChangeText?.(next);
+      },
+    });
+  });
+
   return {
     Icon: () => React.createElement("span", { "data-rn": "Icon" }),
     Loading: () => React.createElement("span", { "data-rn": "Loading" }),
+    ScrollView: ({ children }: { children?: ReactNode }) =>
+      React.createElement("div", { "data-rn": "ScrollView" }, children),
+    SettingsSection: ({
+      title,
+      trailing,
+      children,
+    }: {
+      title?: string;
+      trailing?: ReactNode;
+      children?: ReactNode;
+    }) =>
+      React.createElement(
+        "section",
+        { "data-rn": "SettingsSection" },
+        title ? React.createElement("h2", null, title) : null,
+        trailing ?? null,
+        children,
+      ),
+    SettingsCard: ({ children }: { children?: ReactNode }) =>
+      React.createElement("div", { "data-rn": "SettingsCard" }, children),
+    SettingsRow: ({
+      label,
+      children,
+    }: {
+      label?: string;
+      children?: ReactNode;
+    }) =>
+      React.createElement(
+        "div",
+        { "data-rn": "SettingsRow" },
+        label ? React.createElement("span", null, label) : null,
+        children,
+      ),
+    SettingsAction: ({
+      label,
+      actionLabel,
+      disabled,
+      onPress,
+    }: {
+      label?: string;
+      actionLabel?: string;
+      disabled?: boolean;
+      onPress?: () => void;
+    }) =>
+      React.createElement(
+        "button",
+        {
+          type: "button",
+          disabled: Boolean(disabled),
+          "aria-label": label ?? actionLabel,
+          onClick: () => {
+            if (!disabled) {
+              onPress?.();
+            }
+          },
+        },
+        actionLabel ?? label,
+      ),
+    SettingsSelect: ({
+      label,
+      value,
+    }: {
+      label?: string;
+      value?: string;
+    }) =>
+      React.createElement(
+        "div",
+        { "data-rn": "SettingsSelect", "data-label": label },
+        value ?? "",
+      ),
+    SettingsInput,
+    SettingsSwitch: ({
+      label,
+      value,
+      disabled,
+      onValueChange,
+    }: {
+      label?: string;
+      value?: boolean;
+      disabled?: boolean;
+      onValueChange?: (next: boolean) => void;
+    }) =>
+      React.createElement(
+        "button",
+        {
+          type: "button",
+          role: "switch",
+          "aria-label": label,
+          "aria-checked": Boolean(value) ? "true" : "false",
+          disabled: Boolean(disabled),
+          onClick: () => {
+            if (!disabled) {
+              onValueChange?.(!Boolean(value));
+            }
+          },
+        },
+        label,
+      ),
     useToast: () => harness.toastApi,
   };
 });
@@ -487,15 +800,31 @@ vi.mock("restty", async (importOriginal) => {
     readonly transport: PtyTransport;
     readonly paneContainer: DomElementLike;
     readonly canvas: DomElementLike;
+    readonly backend: string;
     screen = "";
     destroyed = false;
     clearedCount = 0;
     paused = false;
     readonly pauseHistory: boolean[] = [];
+    initCalls = 0;
+    connectPtyCalls = 0;
     updateSizeCalls = 0;
+    readonly updateSizeHistory: boolean[] = [];
+    readonly fontSizeHistory: number[] = [];
+    readonly setFontsCalls: unknown[] = [];
+    readonly applyThemeCalls: Array<{
+      readonly theme: unknown;
+      readonly label?: string;
+    }> = [];
     readonly paneStyleOptionsHistory: unknown[] = [];
+    acquiredGpuContext: unknown = null;
     private readonly initMode: MockResttyInitMode;
     private readonly initGate: Promise<void> | null;
+    private readonly initRejectError: Error | null;
+    private readonly hasCustomContextFactory: boolean;
+    private readonly eventListeners = new Set<
+      (event: Record<string, unknown>) => void
+    >();
     private lifecycleState: "created" | "ready" | "destroyed" = "created";
 
     constructor(config: ResttyConfig) {
@@ -503,6 +832,10 @@ vi.mock("restty", async (importOriginal) => {
       this.config = config;
       this.initMode = harness.consumeNextResttyInitMode();
       this.initGate = harness.consumeNextResttyInitGate();
+      this.initRejectError = harness.consumeNextResttyInitError();
+      this.backend = harness.consumeNextResttyBackend();
+      const ctxFactory = harness.consumeNextCanvasContextFactory();
+      this.hasCustomContextFactory = ctxFactory !== null;
       const services =
         typeof config.services === "function"
           ? config.services({} as never)
@@ -518,6 +851,9 @@ vi.mock("restty", async (importOriginal) => {
       const canvasEl = doc.createElement("canvas");
       canvasEl.className =
         config.surface?.paneDom?.canvasClassName ?? "pane-canvas";
+      if (ctxFactory) {
+        canvasEl.getContext = (contextId: string) => ctxFactory(contextId);
+      }
       paneEl.appendChild(canvasEl);
       const rootEl = config.root as unknown as DomElementLike | undefined;
       rootEl?.appendChild?.(paneEl);
@@ -528,6 +864,12 @@ vi.mock("restty", async (importOriginal) => {
       harness.timeline.push({ kind: "restty_construct", resttyId: this.id });
     }
 
+    emitRuntimeEvent(event: Record<string, unknown>): void {
+      for (const listener of [...this.eventListeners]) {
+        listener(event);
+      }
+    }
+
     getActivePane() {
       return {
         container: this.paneContainer,
@@ -536,23 +878,50 @@ vi.mock("restty", async (importOriginal) => {
         runtime: {
           lifecycle: {
             init: async () => {
+              this.initCalls += 1;
               if (this.initGate) {
                 await this.initGate;
               }
               if (this.initMode === "init_reject") {
-                throw new Error("WebGPU adapter unavailable");
+                throw (
+                  this.initRejectError ??
+                  new Error("WebGPU adapter unavailable")
+                );
               }
               if (this.initMode === "ready") {
-                await this.config.session?.getWebGPUCore?.(
-                  this.canvas as never,
-                );
+                if (this.backend === "webgpu") {
+                  await this.config.session?.getWebGPUCore?.(
+                    this.canvas as never,
+                  );
+                }
+                if (this.hasCustomContextFactory) {
+                  const ctx = this.canvas.getContext?.(this.backend);
+                  this.acquiredGpuContext = ctx ?? null;
+                  if (
+                    this.backend === "webgpu" &&
+                    ctx &&
+                    typeof ctx === "object" &&
+                    typeof (ctx as { configure?: (cfg: unknown) => void })
+                      .configure === "function"
+                  ) {
+                    (ctx as { configure: (cfg: unknown) => void }).configure({
+                      device: { label: "mock-gpu-device" },
+                      format: "bgra8unorm",
+                    });
+                  }
+                }
               }
               this.lifecycleState = "ready";
             },
             state: () => this.lifecycleState,
           },
           events: {
-            subscribe: () => () => {},
+            subscribe: (listener: (event: Record<string, unknown>) => void) => {
+              this.eventListeners.add(listener);
+              return () => {
+                this.eventListeners.delete(listener);
+              };
+            },
           },
         },
       };
@@ -565,10 +934,11 @@ vi.mock("restty", async (importOriginal) => {
       ) {
         return "none";
       }
-      return "webgpu";
+      return this.backend;
     }
 
     connectPty(_url = ""): void {
+      this.connectPtyCalls += 1;
       const callbacks: PtyCallbacks = {
         onData: (text: string) => {
           this.screen += text;
@@ -578,10 +948,15 @@ vi.mock("restty", async (importOriginal) => {
           }
         },
       };
-      void this.transport.connect({
-        url: "",
+      const rootEl = this.config.root as unknown as DomElementLike | undefined;
+      const grid = harness.connectGridResolver?.(rootEl) ?? {
         cols: 120,
         rows: 36,
+      };
+      void this.transport.connect({
+        url: "",
+        cols: grid.cols,
+        rows: grid.rows,
         callbacks,
       });
     }
@@ -607,19 +982,28 @@ vi.mock("restty", async (importOriginal) => {
       this.paneStyleOptionsHistory.push(options);
     }
 
-    updateSize(): void {
+    updateSize(force = false): void {
       this.updateSizeCalls += 1;
+      this.updateSizeHistory.push(Boolean(force));
     }
     clearScreen(): void {
       this.screen = "";
       this.clearedCount += 1;
     }
     setMouseMode(): void {}
-    setFontSize(): void {}
+    setFontSize(size: number): void {
+      this.fontSizeHistory.push(size);
+      harness.onMockSetFontSize?.(this, size);
+    }
     setLigatures(): void {}
     setFontHinting(): void {}
-    async setFonts(): Promise<void> {}
-    applyTheme(): void {}
+    async setFonts(fonts: unknown): Promise<void> {
+      this.setFontsCalls.push(fonts);
+      harness.onMockSetFonts?.(this, fonts);
+    }
+    applyTheme(theme: unknown, label?: string): void {
+      this.applyThemeCalls.push({ theme, label });
+    }
     focus(): void {}
     toggleSearch(): void {}
     async copySelectionToClipboard(): Promise<boolean> {
@@ -632,6 +1016,7 @@ vi.mock("restty", async (importOriginal) => {
     destroy(): void {
       this.destroyed = true;
       this.lifecycleState = "destroyed";
+      this.eventListeners.clear();
       this.paneContainer.remove();
       harness.timeline.push({ kind: "restty_destroy", resttyId: this.id });
     }
@@ -643,6 +1028,7 @@ vi.mock("restty", async (importOriginal) => {
   };
 });
 
+import { GhosttySettingsScreen } from "../client/settings-screen";
 import { GhosttyTerminalPanel } from "../client/terminal-panel";
 import { invalidateManagedWebGpuSession } from "../client/web";
 
@@ -746,6 +1132,42 @@ function requireActiveStatusSub(sessionId: string): ActiveSubscriptionEntry {
   return subs[subs.length - 1];
 }
 
+function getActiveLaunchSubs(workspaceId: string): ActiveSubscriptionEntry[] {
+  return harness.activeSubscriptions.filter(
+    (s) =>
+      !s.unmounted &&
+      s.name === "ghostty.launch.events" &&
+      s.input.workspaceId === workspaceId,
+  );
+}
+
+function createSettingsHarness() {
+  const globals = getTestGlobals();
+  globals.IS_REACT_ACT_ENVIRONMENT = true;
+
+  const container = globals.document.createElement("div");
+  globals.document.body.appendChild(container);
+  const root = createRoot(
+    container as unknown as Parameters<typeof createRoot>[0],
+  );
+  activeMounts.push({ root, container });
+
+  const props: PluginSurfaceProps = {
+    theme: DARK_THEME,
+    host: { id: `host-settings-${hostCounter++}`, label: "Local Daemon" },
+    layout: { compact: false, platform: "web" },
+  };
+
+  const mount = async () => {
+    await act(async () => {
+      root.render(createElement(GhosttySettingsScreen, props));
+    });
+    await flushAsync();
+  };
+
+  return { container, mount };
+}
+
 function makeFrame(
   offset: number,
   payload: Uint8Array | string,
@@ -764,12 +1186,110 @@ function makeFrame(
 
 const activeMounts: Array<{ root: Root; container: DomElementLike }> = [];
 let hostCounter = 1;
+let savedRectProto: object | null = null;
+let savedRectDescriptor: PropertyDescriptor | undefined = undefined;
 
-function createPanelHarness(initialSessionId: string | null = null) {
+function makeDomRect(width: number, height: number): DomRectLike {
+  return {
+    x: 0,
+    y: 0,
+    left: 0,
+    top: 0,
+    right: width,
+    bottom: height,
+    width,
+    height,
+  };
+}
+
+function installDefaultMockGeometry(): void {
+  const globals = getTestGlobals();
+  const sample = globals.document.createElement("div");
+  let proto: object | null = Object.getPrototypeOf(sample);
+  while (
+    proto &&
+    !Object.prototype.hasOwnProperty.call(proto, "getBoundingClientRect")
+  ) {
+    proto = Object.getPrototypeOf(proto);
+  }
+  if (!proto) {
+    return;
+  }
+  savedRectProto = proto;
+  savedRectDescriptor = Object.getOwnPropertyDescriptor(
+    proto,
+    "getBoundingClientRect",
+  );
+  Object.defineProperty(proto, "getBoundingClientRect", {
+    configurable: true,
+    writable: true,
+    value: function mockGetBoundingClientRect(
+      this: DomElementLike,
+    ): DomRectLike {
+      let node: DomElementLike | null | undefined = this;
+      let matchedRect: TestRectSize | null = null;
+      while (node) {
+        if (node.style?.display?.trim().toLowerCase() === "none") {
+          return makeDomRect(0, 0);
+        }
+        if (matchedRect === null && node.__testRect) {
+          matchedRect = node.__testRect;
+        }
+        node = node.parentElement;
+      }
+      if (matchedRect) {
+        return makeDomRect(matchedRect.width, matchedRect.height);
+      }
+      return makeDomRect(1280, 720);
+    },
+  });
+}
+
+function restoreMockGeometry(): void {
+  if (savedRectProto) {
+    if (savedRectDescriptor) {
+      Object.defineProperty(
+        savedRectProto,
+        "getBoundingClientRect",
+        savedRectDescriptor,
+      );
+    } else {
+      Reflect.deleteProperty(savedRectProto, "getBoundingClientRect");
+    }
+  }
+  savedRectProto = null;
+  savedRectDescriptor = undefined;
+}
+
+function createPanelHarness(
+  initialSessionId: string | null = null,
+  options: {
+    readonly width?: number;
+    readonly height?: number;
+    readonly initialDisplay?: string;
+    readonly minimalMode?: boolean;
+  } = {},
+) {
+  if (options.minimalMode !== undefined) {
+    harness.settingsState = {
+      ...harness.settingsState,
+      values: {
+        ...(harness.settingsState.values as Record<string, unknown>),
+        minimalMode: options.minimalMode,
+      },
+    };
+  }
   const globals = getTestGlobals();
   globals.IS_REACT_ACT_ENVIRONMENT = true;
 
   const container = globals.document.createElement("div");
+  container.__testRect = {
+    width: options.width ?? 1280,
+    height: options.height ?? 720,
+  };
+  if (options.initialDisplay !== undefined) {
+    container.style.display = options.initialDisplay;
+  }
   globals.document.body.appendChild(container);
 
   const root = createRoot(
@@ -794,22 +1314,54 @@ function createPanelHarness(initialSessionId: string | null = null) {
   };
 
   const hostId = `host-test-${hostCounter++}`;
-  const props: PluginWorkspacePanelProps = {
+  let revisionCounter = 1;
+  let currentTheme = DARK_THEME;
+  const buildProps = (): PluginWorkspacePanelProps => ({
     context: "workspace",
     workspaceId: "ws-1",
     params: {},
-    revision: 1,
+    revision: revisionCounter,
     tab,
-    theme: DARK_THEME,
+    theme: currentTheme,
     host: { id: hostId, label: "Local Daemon" },
     layout: { compact: false, platform: "web" },
-  };
+  });
 
   const mount = async () => {
     await act(async () => {
-      root.render(createElement(GhosttyTerminalPanel, props));
+      root.render(createElement(GhosttyTerminalPanel, buildProps()));
     });
     await flushAsync();
+  };
+
+  const rerender = async (nextTheme?: PluginWorkspacePanelProps["theme"]) => {
+    revisionCounter += 1;
+    if (nextTheme) {
+      currentTheme = nextTheme;
+    }
+    await act(async () => {
+      root.render(createElement(GhosttyTerminalPanel, buildProps()));
+    });
+    await flushAsync(8);
+  };
+
+  const setSize = async (width: number, height: number) => {
+    container.__testRect = { width, height };
+    await act(async () => {
+      globals.dispatchEvent?.(new globals.Event!("resize"));
+    });
+    await flushAsync(8);
+  };
+
+  const triggerLayout = async (width: number, height: number) => {
+    container.__testRect = { width, height };
+    const rootView = container.querySelector?.('[data-has-onlayout="1"]');
+    await act(async () => {
+      rootView?.__onLayout?.({
+        nativeEvent: { layout: { x: 0, y: 0, width, height } },
+      });
+    });
+    await flushAsync(6);
   };
 
   return {
@@ -817,10 +1369,14 @@ function createPanelHarness(initialSessionId: string | null = null) {
     tab,
     getTabState: () => persistedTabState,
     mount,
+    rerender,
+    setSize,
+    triggerLayout,
   };
 }
 
 beforeEach(() => {
+  installDefaultMockGeometry();
   invalidateManagedWebGpuSession();
   harness.reset(DEFAULT_GHOSTTY_SETTINGS);
 });
@@ -836,6 +1392,7 @@ afterEach(async () => {
     });
     mountEntry.container.remove();
   }
+  restoreMockGeometry();
 });
 
 describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
@@ -968,7 +1525,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
   });
 
   it("aborts failed provisional replacement on SESSION_EXITED while preserving the live active session, screen, and input routing", async () => {
-    const panel = createPanelHarness();
+    const panel = createPanelHarness(null, { minimalMode: false });
     await panel.mount();
 
     const inst1 = harness.resttyInstances[0];
@@ -1064,7 +1621,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
   });
 
   it("commits successful handover into a fresh Restty instance, flushes staged output, and closes old PTY only after commit", async () => {
-    const panel = createPanelHarness();
+    const panel = createPanelHarness(null, { minimalMode: false });
     await panel.mount();
 
     const inst1 = harness.resttyInstances[0];
@@ -1217,7 +1774,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
   });
 
   it("unmounts subscriptions before remounting Restty on Reload GPU, suppresses replies during nonzero-offset replay, and resumes live input after REPLAY_END", async () => {
-    const panel = createPanelHarness();
+    const panel = createPanelHarness(null, { minimalMode: false });
     await panel.mount();
 
     const inst1 = harness.resttyInstances[0];
@@ -1403,7 +1960,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
   });
 
   it("R5-H1: keeps active canvas and PTY untouched when off-screen replacement renderer init rejects or reports backend 'none'", async () => {
-    const panel = createPanelHarness();
+    const panel = createPanelHarness(null, { minimalMode: false });
     await panel.mount();
 
     const inst1 = harness.resttyInstances[0];
@@ -1522,7 +2079,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
   });
 
   it("R5-M1: answers buffered startup DA1 queries immediately on initial first attach, then suppresses historical DA1 replay on Reload GPU", async () => {
-    const panel = createPanelHarness();
+    const panel = createPanelHarness(null, { minimalMode: false });
     await panel.mount();
 
     const inst1 = harness.resttyInstances[0];
@@ -1581,6 +2138,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
         ),
       );
     });
+    await flushAsync(6);
 
     // Trigger Reload GPU -> reattaches in mode="reconstruct" (historical replay without STREAM_FLAG_INITIAL)
     await act(async () => {
@@ -1723,9 +2281,9 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     });
 
     // Mount Viewer 1 (primary), Viewer 2 (ordered SESSION_EXITED path), and Viewer 3 (clean close + !exists path)
-    const viewer1 = createPanelHarness("sess-1");
-    const viewer2 = createPanelHarness("sess-1");
-    const viewer3 = createPanelHarness("sess-1");
+    const viewer1 = createPanelHarness("sess-1", { minimalMode: false });
+    const viewer2 = createPanelHarness("sess-1", { minimalMode: false });
+    const viewer3 = createPanelHarness("sess-1", { minimalMode: false });
     await viewer1.mount();
     await viewer2.mount();
     await viewer3.mount();
@@ -1837,7 +2395,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
   });
 
   it("R6-H1: aborts handover cleanly when staging output subscription errors AFTER staging renderer init succeeds", async () => {
-    const panel = createPanelHarness();
+    const panel = createPanelHarness(null, { minimalMode: false });
     await panel.mount();
 
     const inst1 = harness.resttyInstances[0];
@@ -1933,7 +2491,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
   });
 
   it("R6-M1: aborts handover immediately when staging buffer exceeds 512 KiB before staging renderer finishes init", async () => {
-    const panel = createPanelHarness();
+    const panel = createPanelHarness(null, { minimalMode: false });
     await panel.mount();
 
     const inst1 = harness.resttyInstances[0];
@@ -2241,7 +2799,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
   });
 
   it("R7-M1: sends ghostty.session.ack-initial ONLY after primary processes startup boundary and DA1 replies, never on secondary or aborted staging slots", async () => {
-    const primary = createPanelHarness();
+    const primary = createPanelHarness(null, { minimalMode: false });
     await primary.mount();
 
     const subPrimary = requireActiveOutputSub("sess-1");
@@ -2402,7 +2960,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
   });
 
   it("R7-M2: aborts staging handover on status error after output boundary, and isolates active status errors without disrupting live output", async () => {
-    const panel = createPanelHarness();
+    const panel = createPanelHarness(null, { minimalMode: false });
     await panel.mount();
 
     const inst1 = harness.resttyInstances[0];
@@ -2553,7 +3111,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
   });
 
   it("R8-H1: retries transient staging startup replies with identical replyId before ack-initial/promotion, and aborts handover on permanent reply failure", async () => {
-    const panel = createPanelHarness();
+    const panel = createPanelHarness(null, { minimalMode: false });
     await panel.mount();
 
     const inst1 = harness.resttyInstances[0];
@@ -2853,7 +3411,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
   });
 
   it("R8-M2: gates handover promotion on fresh confirm-handover RPC and aborts on confirmed:false or offline readiness revocation", async () => {
-    const panel = createPanelHarness();
+    const panel = createPanelHarness(null, { minimalMode: false });
     await panel.mount();
 
     const inst1 = harness.resttyInstances[0];
@@ -3646,5 +4204,1262 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     expect(
       harness.rpcCalls.filter((c) => c.method === "ghostty.session.close"),
     ).toEqual([]);
+  });
+
+  it("BR1-H2: initially 0x0 collapsed pane waits until measurable before lifecycle.init() and connectPty(), never publishing 10x4", async () => {
+    harness.connectGridResolver = (root) => {
+      const rect = root?.getBoundingClientRect?.();
+      if (rect && rect.width >= 16 && rect.height >= 16) {
+        return { cols: 120, rows: 36 };
+      }
+      return { cols: 10, rows: 4 };
+    };
+
+    const panel = createPanelHarness(null, { width: 0, height: 0 });
+    await panel.mount();
+
+    expect(harness.resttyInstances.length).toBe(1);
+    const inst = harness.resttyInstances[0];
+    expect(inst.initCalls).toBe(0);
+    expect(inst.connectPtyCalls).toBe(0);
+    expect(
+      harness.rpcCalls.filter(
+        (c) =>
+          c.method === "ghostty.session.create" ||
+          c.method === "ghostty.session.resize",
+      ),
+    ).toEqual([]);
+
+    // Resize container from 0x0 to measurable 1280x720 -> unblocks init + connectPty at 120x36
+    await panel.setSize(1280, 720);
+    await flushAsync(14);
+
+    expect(inst.initCalls).toBe(1);
+    expect(inst.connectPtyCalls).toBe(1);
+    expect(inst.updateSizeCalls).toBeGreaterThanOrEqual(1);
+    expect(inst.updateSizeHistory[0]).toBe(false);
+
+    const createCalls = harness.rpcCalls.filter(
+      (c) => c.method === "ghostty.session.create",
+    );
+    expect(createCalls).toEqual([
+      {
+        method: "ghostty.session.create",
+        input: { workspaceId: "ws-1", cols: 120, rows: 36 },
+      },
+    ]);
+    expect(
+      harness.rpcCalls.filter(
+        (c) =>
+          c.method === "ghostty.session.resize" &&
+          (Number(c.input.cols) <= 10 || Number(c.input.rows) <= 4),
+      ),
+    ).toEqual([]);
+  });
+
+  it("BR1-H1: pane-scoped WebGPU getCurrentTexture inline configure self-heal, fallback recovery, and focus stall watchdog without prior pause", async () => {
+    let configureCalls = 0;
+    let failNextGetTextureCount = 0;
+    let rawTextureCount = 0;
+
+    const makeMockWebGpuCtx = () => ({
+      configure(_cfg: unknown) {
+        configureCalls += 1;
+      },
+      getCurrentTexture() {
+        if (failNextGetTextureCount > 0) {
+          failNextGetTextureCount -= 1;
+          throw new Error("InvalidStateError: WebGPU swapchain invalidated");
+        }
+        rawTextureCount += 1;
+        return { id: `tex-${rawTextureCount}` };
+      },
+    });
+
+    harness.nextCanvasContextFactory = (id) =>
+      id === "webgpu" ? makeMockWebGpuCtx() : null;
+
+    const panel = createPanelHarness();
+    await panel.mount();
+
+    expect(harness.resttyInstances.length).toBe(1);
+    const inst1 = harness.resttyInstances[0];
+    expect(configureCalls).toBe(1);
+    expect(inst1.acquiredGpuContext).not.toBeNull();
+
+    const sub1 = requireActiveOutputSub("sess-1");
+    await act(async () => {
+      sub1.setState({ status: "live" });
+      sub1.onEventRef.current(
+        makeFrame(
+          0,
+          "gpu-ok$ ",
+          STREAM_FLAG_REPLAY |
+            STREAM_FLAG_INITIAL |
+            STREAM_FLAG_REPLAY_END |
+            STREAM_FLAG_SESSION_ALIVE |
+            STREAM_FLAG_PRIMARY_VIEWER,
+          1,
+        ),
+      );
+    });
+    await flushAsync(8);
+
+    // Part A: single transient getCurrentTexture() throw self-heals inline via configure() + retry with zero reload
+    failNextGetTextureCount = 1;
+    const gpuCtx1 = inst1.acquiredGpuContext as {
+      getCurrentTexture(): { id: string };
+    };
+    const recoveredTex = gpuCtx1.getCurrentTexture();
+    expect(recoveredTex.id).toBe("tex-1");
+    expect(configureCalls).toBe(2);
+    expect(harness.resttyInstances.length).toBe(1);
+    expect(inst1.destroyed).toBe(false);
+
+    // Part B: persistent throw (inline retry also fails) invalidates this core & auto-recovers on SAME sess-1
+    harness.nextCanvasContextFactory = (id) =>
+      id === "webgpu" ? makeMockWebGpuCtx() : null;
+    harness.rpcCalls.length = 0;
+    failNextGetTextureCount = 2;
+    let caughtError: unknown = null;
+    await act(async () => {
+      try {
+        gpuCtx1.getCurrentTexture();
+      } catch (err) {
+        caughtError = err;
+      }
+    });
+    await flushAsync(20);
+
+    expect(caughtError).toBeInstanceOf(Error);
+    expect(harness.resttyInstances.length).toBe(2);
+    expect(inst1.destroyed).toBe(true);
+    const inst2 = harness.resttyInstances[1];
+    expect(inst2.destroyed).toBe(false);
+    expect(inst2.acquiredGpuContext).not.toBeNull();
+    expect(panel.getTabState().sessionId).toBe("sess-1");
+    expect(
+      harness.rpcCalls.filter(
+        (c) =>
+          c.method === "ghostty.session.close" ||
+          c.method === "ghostty.session.create",
+      ),
+    ).toEqual([]);
+
+    // Part C: focus event WITHOUT prior pause detects stalled draw loop (drawFrameSeq stuck) & auto-recovers on SAME PTY
+    const globals = getTestGlobals();
+    expect(inst2.connectPtyCalls).toBe(1);
+    expect(inst2.paused).toBe(false);
+    harness.rpcCalls.length = 0;
+
+    await act(async () => {
+      globals.dispatchEvent!(new globals.Event!("focus"));
+    });
+    await waitForCondition(() => harness.resttyInstances.length >= 3, 2500);
+
+    expect(harness.resttyInstances.length).toBe(3);
+    expect(inst2.destroyed).toBe(true);
+    expect(harness.resttyInstances[2].destroyed).toBe(false);
+    expect(panel.getTabState().sessionId).toBe("sess-1");
+    expect(
+      harness.rpcCalls.filter(
+        (c) =>
+          c.method === "ghostty.session.close" ||
+          c.method === "ghostty.session.create",
+      ),
+    ).toEqual([]);
+  });
+
+  it("BR1-M1: isolates sibling panes across coreGeneration device losses, pane-scoped draw failures, and ignores global window error events", async () => {
+    const makeFailingWebGpuCtx = () => ({
+      configure() {},
+      getCurrentTexture() {
+        throw new Error("InvalidStateError: pane A surface lost");
+      },
+    });
+
+    // Mount Pane A on WebGPU coreGeneration 1
+    const panelA = createPanelHarness("sess-A");
+    await panelA.mount();
+    expect(harness.resttyInstances.length).toBe(1);
+    const instA1 = harness.resttyInstances[0];
+    expect(harness.webGpuLostResolvers.length).toBe(1);
+    const paneAGen1LostResolver = harness.webGpuLostResolvers[0];
+
+    // Advance cached core so Pane B mounts on distinct WebGPU coreGeneration 2
+    invalidateManagedWebGpuSession();
+    const panelB = createPanelHarness("sess-B");
+    await panelB.mount();
+    expect(harness.resttyInstances.length).toBe(2);
+    const instB = harness.resttyInstances[1];
+    expect(harness.webGpuLostResolvers.length).toBe(2);
+
+    // Mount Pane C on WebGL2 (no WebGPU core)
+    harness.nextResttyBackend = "webgl2";
+    const panelC = createPanelHarness("sess-C");
+    await panelC.mount();
+    expect(harness.resttyInstances.length).toBe(3);
+    const instC = harness.resttyInstances[2];
+
+    // Global window "error" event MUST NOT trigger recovery on ANY pane (wildcard removed)
+    const globals = getTestGlobals();
+    await act(async () => {
+      const fakeErrEvt = Object.assign(new globals.Event!("error"), {
+        message: "InvalidStateError: GPUCanvasContext getCurrentTexture failed",
+      });
+      globals.dispatchEvent!(fakeErrEvt);
+    });
+    await flushAsync(8);
+    expect(instA1.destroyed).toBe(false);
+    expect(instB.destroyed).toBe(false);
+    expect(instC.destroyed).toBe(false);
+    expect(harness.resttyInstances.length).toBe(3);
+
+    // Resolving coreGeneration 1's device.lost reloads ONLY Pane A; Pane B (gen 2) & Pane C (WebGL2) stay untouched
+    harness.nextCanvasContextFactory = (id) =>
+      id === "webgpu" ? makeFailingWebGpuCtx() : null;
+    await act(async () => {
+      paneAGen1LostResolver({
+        reason: "destroyed",
+        message: "Pane A gen1 device lost",
+      });
+    });
+    await flushAsync(20);
+
+    expect(instA1.destroyed).toBe(true);
+    expect(harness.resttyInstances.length).toBe(4);
+    const instA2 = harness.resttyInstances[3];
+    expect(instA2.destroyed).toBe(false);
+    expect(instB.destroyed).toBe(false);
+    expect(instC.destroyed).toBe(false);
+    expect(getActiveOutputSubs("sess-B").length).toBe(1);
+    expect(getActiveOutputSubs("sess-C").length).toBe(1);
+
+    // Pane A's own getCurrentTexture() failure reloads ONLY Pane A, leaving healthy sibling Pane B & C untouched
+    await act(async () => {
+      try {
+        (
+          instA2.acquiredGpuContext as { getCurrentTexture(): unknown }
+        ).getCurrentTexture();
+      } catch {
+        // Expected rethrow from failing mock context.
+      }
+    });
+    await flushAsync(20);
+
+    expect(instA2.destroyed).toBe(true);
+    expect(harness.resttyInstances.length).toBe(5);
+    expect(harness.resttyInstances[4].destroyed).toBe(false);
+    expect(instB.destroyed).toBe(false);
+    expect(instC.destroyed).toBe(false);
+    expect(panelB.getTabState().sessionId).toBe("sess-B");
+    expect(panelC.getTabState().sessionId).toBe("sess-C");
+  });
+
+  it("BR1-H3: retries replacement renderer GPU loss during startup (suspendingForReload=true) within 3-attempt budget without closing PTY", async () => {
+    const panel = createPanelHarness();
+    await panel.mount();
+
+    const inst1 = harness.resttyInstances[0];
+    const sub1 = requireActiveOutputSub("sess-1");
+    await act(async () => {
+      sub1.setState({ status: "live" });
+      sub1.onEventRef.current(
+        makeFrame(
+          0,
+          "h3-ok$ ",
+          STREAM_FLAG_REPLAY |
+            STREAM_FLAG_INITIAL |
+            STREAM_FLAG_REPLAY_END |
+            STREAM_FLAG_SESSION_ALIVE |
+            STREAM_FLAG_PRIMARY_VIEWER,
+          1,
+        ),
+      );
+    });
+    await flushAsync(8);
+
+    // Attempt 1: inst1 loses context -> mounts replacement slot inst2 while suspendingForReload=true.
+    // Attempt 2: inst2 hits a recoverable GPUDevice lost error DURING lifecycle.init() ->
+    // MUST NOT be discarded while suspendingForReload=true; retries cleanly with slot inst3!
+    harness.nextResttyInitMode = "init_reject";
+    harness.nextResttyInitError = new Error(
+      "GPUDevice lost during swapchain init",
+    );
+    harness.rpcCalls.length = 0;
+
+    const globals = getTestGlobals();
+    await act(async () => {
+      inst1.canvas.dispatchEvent(
+        new globals.Event!("webglcontextlost", { cancelable: true }),
+      );
+    });
+    await waitForCondition(
+      () =>
+        harness.resttyInstances.length >= 3 &&
+        harness.resttyInstances[2].connectPtyCalls >= 1,
+      2500,
+    );
+    await flushAsync(10);
+
+    expect(harness.resttyInstances.length).toBe(3);
+    expect(inst1.destroyed).toBe(true);
+    expect(harness.resttyInstances[1].destroyed).toBe(true);
+    const inst3 = harness.resttyInstances[2];
+    expect(inst3.destroyed).toBe(false);
+    expect(panel.container.textContent ?? "").not.toContain(
+      "GPU renderer unavailable",
+    );
+    expect(panel.getTabState().sessionId).toBe("sess-1");
+    expect(requireActiveOutputSub("sess-1").input.sessionId).toBe("sess-1");
+    expect(
+      harness.rpcCalls.filter(
+        (c) =>
+          c.method === "ghostty.session.close" ||
+          c.method === "ghostty.session.create",
+      ),
+    ).toEqual([]);
+
+    // Attempt 3 still succeeds within 3-attempt budget -> mounts inst4
+    await act(async () => {
+      inst3.canvas.dispatchEvent(
+        new globals.Event!("webglcontextlost", { cancelable: true }),
+      );
+    });
+    await flushAsync(20);
+    expect(harness.resttyInstances.length).toBe(4);
+    expect(inst3.destroyed).toBe(true);
+    expect(harness.resttyInstances[3].destroyed).toBe(false);
+
+    // 4th loss within 30s exhausts the 3-attempt budget cleanly
+    await act(async () => {
+      harness.resttyInstances[3].canvas.dispatchEvent(
+        new globals.Event!("webglcontextlost", { cancelable: true }),
+      );
+    });
+    await flushAsync(12);
+    expect(harness.resttyInstances.length).toBe(4);
+    expect(panel.container.textContent ?? "").toContain(
+      "GPU renderer unavailable",
+    );
+  });
+
+  it("BR1-H4: preserves mode='initial', canonical replyId, and ack-initial across GPU loss before REPLAY_END and while ack-initial is in flight", async () => {
+    const globals = getTestGlobals();
+
+    // Part A: GPU loss BEFORE first REPLAY_END
+    const panelA = createPanelHarness();
+    await panelA.mount();
+
+    const instA1 = harness.resttyInstances[0];
+    const subA1 = requireActiveOutputSub("sess-1");
+    expect(subA1.input.mode).toBe("initial");
+
+    await act(async () => {
+      subA1.setState({ status: "live" });
+      subA1.onEventRef.current(
+        makeFrame(
+          0,
+          "boot\x1b[c",
+          STREAM_FLAG_REPLAY |
+            STREAM_FLAG_INITIAL |
+            STREAM_FLAG_PRIMARY_VIEWER,
+          1,
+        ),
+      );
+    });
+    await flushAsync(6);
+
+    harness.rpcCalls.length = 0;
+    await act(async () => {
+      instA1.canvas.dispatchEvent(
+        new globals.Event!("webglcontextlost", { cancelable: true }),
+      );
+    });
+    await flushAsync(20);
+
+    const subA2 = requireActiveOutputSub("sess-1");
+    expect(subA2.id).not.toBe(subA1.id);
+    expect(subA2.input).toEqual({
+      sessionId: "sess-1",
+      fromOffset: 0,
+      mode: "initial",
+      viewerId: expect.any(String),
+    });
+
+    await act(async () => {
+      subA2.setState({ status: "live" });
+      subA2.onEventRef.current(
+        makeFrame(
+          0,
+          "boot\x1b[c",
+          STREAM_FLAG_REPLAY |
+            STREAM_FLAG_INITIAL |
+            STREAM_FLAG_REPLAY_END |
+            STREAM_FLAG_SESSION_ALIVE |
+            STREAM_FLAG_PRIMARY_VIEWER,
+          2,
+        ),
+      );
+    });
+    await flushAsync(8);
+
+    expect(
+      harness.rpcCalls.filter(
+        (c) =>
+          c.method === "ghostty.session.write" &&
+          c.input.sessionId === "sess-1",
+      ),
+    ).toEqual([
+      {
+        method: "ghostty.session.write",
+        input: {
+          sessionId: "sess-1",
+          data: "\x1b[?62;1;2;6c",
+          replyId: "startup:da1:0",
+        },
+      },
+    ]);
+    expect(
+      harness.rpcCalls.filter(
+        (c) =>
+          c.method === "ghostty.session.ack-initial" &&
+          c.input.sessionId === "sess-1",
+      ),
+    ).toEqual([
+      {
+        method: "ghostty.session.ack-initial",
+        input: {
+          sessionId: "sess-1",
+          streamGeneration: 2,
+          appliedOffset: 7,
+        },
+      },
+    ]);
+
+    // Part B: GPU loss WHILE ack-initial is in flight
+    let resolveFirstAck!: (value: { ok: boolean }) => void;
+    let ackCallCount = 0;
+    harness.customRpcHandlers.set("ghostty.session.ack-initial", (input) => {
+      if (input.sessionId === "sess-2") {
+        ackCallCount += 1;
+        if (ackCallCount === 1) {
+          return new Promise<{ ok: boolean }>((resolve) => {
+            resolveFirstAck = resolve;
+          });
+        }
+      }
+      return { ok: true };
+    });
+
+    const panelB = createPanelHarness();
+    await panelB.mount();
+
+    const instB1 = harness.resttyInstances[harness.resttyInstances.length - 1];
+    const subB1 = requireActiveOutputSub("sess-2");
+    expect(subB1.input.mode).toBe("initial");
+
+    harness.rpcCalls.length = 0;
+    await act(async () => {
+      subB1.setState({ status: "live" });
+      subB1.onEventRef.current(
+        makeFrame(
+          0,
+          "init\x1b[c",
+          STREAM_FLAG_REPLAY |
+            STREAM_FLAG_INITIAL |
+            STREAM_FLAG_REPLAY_END |
+            STREAM_FLAG_SESSION_ALIVE |
+            STREAM_FLAG_PRIMARY_VIEWER,
+          1,
+        ),
+      );
+    });
+    await flushAsync(8);
+
+    // First ack-initial is actively in flight (unresolved) when GPU loss strikes
+    expect(ackCallCount).toBe(1);
+
+    await act(async () => {
+      instB1.canvas.dispatchEvent(
+        new globals.Event!("webglcontextlost", { cancelable: true }),
+      );
+    });
+    await flushAsync(20);
+
+    // Resolve the stale first ack late -> must NOT mark the reloaded slot completed
+    await act(async () => {
+      resolveFirstAck({ ok: true });
+    });
+    await flushAsync(4);
+
+    const subB2 = requireActiveOutputSub("sess-2");
+    expect(subB2.id).not.toBe(subB1.id);
+    expect(subB2.input).toEqual({
+      sessionId: "sess-2",
+      fromOffset: 0,
+      mode: "initial",
+      viewerId: expect.any(String),
+    });
+
+    harness.rpcCalls.length = 0;
+    await act(async () => {
+      subB2.setState({ status: "live" });
+      subB2.onEventRef.current(
+        makeFrame(
+          0,
+          "init\x1b[c",
+          STREAM_FLAG_REPLAY |
+            STREAM_FLAG_INITIAL |
+            STREAM_FLAG_REPLAY_END |
+            STREAM_FLAG_SESSION_ALIVE |
+            STREAM_FLAG_PRIMARY_VIEWER,
+          2,
+        ),
+      );
+    });
+    await flushAsync(8);
+
+    expect(
+      harness.rpcCalls.filter(
+        (c) =>
+          c.method === "ghostty.session.write" &&
+          c.input.sessionId === "sess-2",
+      ),
+    ).toEqual([
+      {
+        method: "ghostty.session.write",
+        input: {
+          sessionId: "sess-2",
+          data: "\x1b[?62;1;2;6c",
+          replyId: "startup:da1:0",
+        },
+      },
+    ]);
+    expect(
+      harness.rpcCalls.filter(
+        (c) =>
+          c.method === "ghostty.session.ack-initial" &&
+          c.input.sessionId === "sess-2",
+      ),
+    ).toEqual([
+      {
+        method: "ghostty.session.ack-initial",
+        input: {
+          sessionId: "sess-2",
+          streamGeneration: 2,
+          appliedOffset: 7,
+        },
+      },
+    ]);
+  });
+
+  it("BR1-M2: reconciles hidden fontSize and setFonts grid changes to PTY upon visible restore", async () => {
+    const panel = createPanelHarness();
+    await panel.mount();
+
+    const inst1 = harness.resttyInstances[0];
+    const sub1 = requireActiveOutputSub("sess-1");
+    await act(async () => {
+      sub1.setState({ status: "live" });
+      sub1.onEventRef.current(
+        makeFrame(
+          0,
+          "m2$ ",
+          STREAM_FLAG_REPLAY |
+            STREAM_FLAG_INITIAL |
+            STREAM_FLAG_REPLAY_END |
+            STREAM_FLAG_SESSION_ALIVE |
+            STREAM_FLAG_PRIMARY_VIEWER,
+          1,
+        ),
+      );
+    });
+    await flushAsync(6);
+
+    const globals = getTestGlobals();
+
+    // Hide container under display: none
+    await act(async () => {
+      panel.container.style.display = "none";
+      globals.dispatchEvent!(new globals.Event!("resize"));
+    });
+    await flushAsync(4);
+    expect(inst1.paused).toBe(true);
+
+    // Part A: change fontSize while hidden -> dropped while hidden, reconciled on visible restore
+    let simulatedHiddenResizeCount = 0;
+    harness.onMockSetFontSize = (inst, size) => {
+      if (size === 20 && simulatedHiddenResizeCount === 0) {
+        simulatedHiddenResizeCount += 1;
+        expect(inst.simulateResize(84, 24)).toBe(false);
+      }
+    };
+    harness.rpcCalls.length = 0;
+    harness.settingsState = {
+      ...harness.settingsState,
+      values: { ...DEFAULT_GHOSTTY_SETTINGS, fontSize: 20 },
+    };
+    await panel.rerender();
+
+    expect(inst1.fontSizeHistory).toContain(20);
+    expect(
+      harness.rpcCalls.filter((c) => c.method === "ghostty.session.resize"),
+    ).toEqual([]);
+
+    // Restore visibility -> re-applies metric invalidation & reconciles 84x24 to PTY
+    await act(async () => {
+      panel.container.style.display = "flex";
+      globals.dispatchEvent!(new globals.Event!("resize"));
+    });
+    await flushAsync(8);
+
+    expect(
+      harness.rpcCalls.filter((c) => c.method === "ghostty.session.resize"),
+    ).toEqual([
+      {
+        method: "ghostty.session.resize",
+        input: { sessionId: "sess-1", cols: 84, rows: 24 },
+      },
+    ]);
+
+    // Part B: setFonts completes while hidden, then first visible term-size event reconciles 96x28 to PTY
+    await act(async () => {
+      panel.container.style.display = "none";
+      globals.dispatchEvent!(new globals.Event!("resize"));
+    });
+    await flushAsync(4);
+    harness.rpcCalls.length = 0;
+    harness.settingsState = {
+      ...harness.settingsState,
+      values: {
+        ...DEFAULT_GHOSTTY_SETTINGS,
+        fontSize: 20,
+        fontFamily: "Fira Code",
+      },
+    };
+    await panel.rerender();
+    await flushAsync(14);
+
+    expect(inst1.setFontsCalls.length).toBeGreaterThanOrEqual(1);
+    expect(
+      harness.rpcCalls.filter((c) => c.method === "ghostty.session.resize"),
+    ).toEqual([]);
+
+    await act(async () => {
+      panel.container.style.display = "flex";
+      globals.dispatchEvent!(new globals.Event!("resize"));
+    });
+    await flushAsync(6);
+    await act(async () => {
+      inst1.emitRuntimeEvent({ type: "term-size", cols: 96, rows: 28 });
+    });
+    await flushAsync(6);
+
+    expect(
+      harness.rpcCalls.filter((c) => c.method === "ghostty.session.resize"),
+    ).toEqual([
+      {
+        method: "ghostty.session.resize",
+        input: { sessionId: "sess-1", cols: 96, rows: 28 },
+      },
+    ]);
+  });
+
+  it("BR1-M3: uses updateSize(false) for routine resize, DPR change, focus, and visible resume while reserving updateSize(true) for fontSize invalidation", async () => {
+    const globals = getTestGlobals();
+    const savedMatchMedia = globals.matchMedia;
+    const savedDpr = globals.devicePixelRatio;
+    const dprListeners = new Set<() => void>();
+    globals.devicePixelRatio = 1;
+    globals.matchMedia = () => ({
+      matches: true,
+      addEventListener(_type: string, listener: () => void) {
+        dprListeners.add(listener);
+      },
+      removeEventListener(_type: string, listener: () => void) {
+        dprListeners.delete(listener);
+      },
+    });
+
+    try {
+      const panel = createPanelHarness();
+      await panel.mount();
+
+      const inst1 = harness.resttyInstances[0];
+      inst1.updateSizeHistory.length = 0;
+      inst1.applyThemeCalls.length = 0;
+
+      // 1. Routine window resize -> updateSize(false)
+      await act(async () => {
+        globals.dispatchEvent!(new globals.Event!("resize"));
+      });
+      // 2. DPR change via matchMedia -> updateSize(false)
+      globals.devicePixelRatio = 2;
+      await act(async () => {
+        for (const fn of [...dprListeners]) {
+          fn();
+        }
+      });
+      // 3. Focus -> updateSize(false) + applyTheme buffer-preserving redraw nudge
+      await act(async () => {
+        globals.dispatchEvent!(new globals.Event!("focus"));
+      });
+      // 4. Hide + visible resume -> updateSize(false) + applyTheme redraw nudge
+      await act(async () => {
+        panel.container.style.display = "none";
+        globals.dispatchEvent!(new globals.Event!("resize"));
+      });
+      await flushAsync(4);
+      await act(async () => {
+        panel.container.style.display = "flex";
+        globals.dispatchEvent!(new globals.Event!("resize"));
+      });
+
+      await act(async () => {
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 40);
+        });
+      });
+      await flushAsync(6);
+
+      expect(inst1.updateSizeHistory.length).toBeGreaterThan(0);
+      expect(inst1.updateSizeHistory.every((force) => force === false)).toBe(
+        true,
+      );
+      expect(inst1.applyThemeCalls.length).toBeGreaterThan(0);
+
+      // 5. Genuine fontSize metric invalidation -> updateSize(true)
+      inst1.updateSizeHistory.length = 0;
+      harness.settingsState = {
+        ...harness.settingsState,
+        values: { ...DEFAULT_GHOSTTY_SETTINGS, fontSize: 16 },
+      };
+      await panel.rerender();
+
+      expect(inst1.updateSizeHistory).toContain(true);
+    } finally {
+      if (savedMatchMedia === undefined) {
+        Reflect.deleteProperty(globals, "matchMedia");
+      } else {
+        globals.matchMedia = savedMatchMedia;
+      }
+      if (savedDpr === undefined) {
+        Reflect.deleteProperty(globals, "devicePixelRatio");
+      } else {
+        globals.devicePixelRatio = savedDpr;
+      }
+    }
+  });
+
+  it("BR1-M4: switches toolbar to icon-only compact mode at narrow panel width (540px) while keeping Reload GPU and End buttons accessible", async () => {
+    const panel = createPanelHarness(null, { minimalMode: false });
+    await panel.mount();
+
+    // Wide desktop width (1280px): full badge, grid dimensions, and button labels visible
+    expect(panel.container.textContent ?? "").toContain(
+      "WebGPU · libghostty-vt",
+    );
+    expect(panel.container.textContent ?? "").toContain("120×36");
+    expect((findButton(panel.container, "Reload GPU").textContent ?? "").trim()).toBe(
+      "Reload GPU",
+    );
+    expect((findButton(panel.container, "End").textContent ?? "").trim()).toBe(
+      "End",
+    );
+
+    // Narrow desktop split (540px via RN View onLayout): compact icon-only buttons, short badge, no size/theme text
+    await panel.triggerLayout(540, 800);
+
+    const reloadBtn = findButton(panel.container, "Reload GPU");
+    const endBtn = findButton(panel.container, "End");
+    expect(reloadBtn.getAttribute("aria-label")).toBe("Reload GPU");
+    expect(endBtn.getAttribute("aria-label")).toBe("End");
+    expect((reloadBtn.textContent ?? "").trim()).toBe("");
+    expect((endBtn.textContent ?? "").trim()).toBe("");
+    expect(panel.container.textContent ?? "").toContain("WebGPU");
+    expect(panel.container.textContent ?? "").not.toContain("· libghostty-vt");
+    expect(panel.container.textContent ?? "").not.toContain("120×36");
+    expect(panel.container.textContent ?? "").not.toContain("Paseo Sync");
+
+    // Compact Reload GPU button remains fully interactive
+    await act(async () => {
+      reloadBtn.click();
+    });
+    await flushAsync(20);
+    expect(harness.resttyInstances.length).toBe(2);
+  });
+
+  it("BR1-L1: applies latest theme background hex after deferred hidden startup instead of overwriting with stale initialBgHex", async () => {
+    const panel = createPanelHarness(null, { initialDisplay: "none" });
+    await panel.mount();
+
+    expect(harness.resttyInstances.length).toBe(1);
+    const inst = harness.resttyInstances[0];
+    // Init is deferred while mounted hidden under display: none
+    expect(inst.initCalls).toBe(0);
+    expect(inst.connectPtyCalls).toBe(0);
+
+    // Change theme while init is STILL deferred
+    harness.settingsState = {
+      ...harness.settingsState,
+      values: {
+        ...DEFAULT_GHOSTTY_SETTINGS,
+        themeMode: "custom",
+        customThemeText: "background = #224466\nforeground = #ffffff",
+      },
+    };
+    await panel.rerender();
+    expect(inst.initCalls).toBe(0);
+
+    // Reveal container so deferred lifecycle.init() runs and completes
+    const globals = getTestGlobals();
+    await act(async () => {
+      panel.container.style.display = "flex";
+      globals.dispatchEvent!(new globals.Event!("resize"));
+    });
+    await flushAsync(14);
+
+    expect(inst.initCalls).toBe(1);
+    expect(inst.connectPtyCalls).toBe(1);
+
+    const latestPaneStyles =
+      inst.paneStyleOptionsHistory[inst.paneStyleOptionsHistory.length - 1];
+    expect(latestPaneStyles).toEqual({
+      paneBackground: "#224466",
+      splitBackground: "#224466",
+      inactivePaneOpacity: 1,
+      activePaneOpacity: 1,
+    });
+
+    const latestThemeCall =
+      inst.applyThemeCalls[inst.applyThemeCalls.length - 1] as
+        | {
+            readonly theme?: {
+              readonly colors?: { readonly background?: unknown };
+            };
+          }
+        | undefined;
+    expect(latestThemeCall?.theme?.colors?.background).toMatchObject({
+      r: 0x22,
+      g: 0x44,
+      b: 0x66,
+    });
+
+    const surfaceEl = panel.container.querySelector?.(
+      '[data-testid="terminal-surface"]',
+    );
+    const bg = (surfaceEl?.style.backgroundColor ?? "").trim().toLowerCase();
+    expect(bg === "#224466" || bg === "rgb(34, 68, 102)").toBe(true);
+  });
+
+  it("renders Paseo Integration settings switches and persists minimalMode, useGhosttyForPaseoTerminal, and showHeaderLauncher toggles", async () => {
+    const settingsScreen = createSettingsHarness();
+    await settingsScreen.mount();
+
+    const minimalSwitch = findButton(
+      settingsScreen.container,
+      "Minimal Mode (Hide Top Toolbar)",
+    );
+    const takeoverSwitch = findButton(
+      settingsScreen.container,
+      "Use Ghostty for Paseo Terminal",
+    );
+    const headerSwitch = findButton(
+      settingsScreen.container,
+      "Show header launcher",
+    );
+
+    expect(minimalSwitch.getAttribute("aria-checked")).toBe("true");
+    expect(takeoverSwitch.getAttribute("aria-checked")).toBe("false");
+    expect(headerSwitch.getAttribute("aria-checked")).toBe("true");
+
+    await act(async () => {
+      minimalSwitch.click();
+    });
+    await flushAsync();
+
+    expect(harness.settingsState.save).toHaveBeenCalledWith(
+      {
+        ...DEFAULT_GHOSTTY_SETTINGS,
+        minimalMode: false,
+      },
+      "rev-1",
+    );
+
+    harness.settingsState.save.mockClear();
+
+    await act(async () => {
+      takeoverSwitch.click();
+    });
+    await flushAsync();
+
+    expect(harness.settingsState.save).toHaveBeenCalledWith(
+      {
+        ...DEFAULT_GHOSTTY_SETTINGS,
+        useGhosttyForPaseoTerminal: true,
+      },
+      "rev-1",
+    );
+
+    harness.settingsState.save.mockClear();
+
+    await act(async () => {
+      headerSwitch.click();
+    });
+    await flushAsync();
+
+    expect(harness.settingsState.save).toHaveBeenCalledWith(
+      {
+        ...DEFAULT_GHOSTTY_SETTINGS,
+        showHeaderLauncher: false,
+      },
+      "rev-1",
+    );
+  });
+
+  it("claims a paseo-terminal launch event, attaches in initial mode without closing existing sessions, and switches non-destructively via session tabs", async () => {
+    const panel = createPanelHarness();
+    await panel.mount();
+
+    expect(requireActiveOutputSub("sess-1").input).toEqual({
+      sessionId: "sess-1",
+      fromOffset: 0,
+      mode: "initial",
+      viewerId: expect.any(String),
+    });
+
+    const launchSubs = getActiveLaunchSubs("ws-1");
+    expect(launchSubs.length).toBe(1);
+    const launchSub = launchSubs[0];
+
+    const launchEvent: GhosttyLaunchEvent = {
+      requestId: "req-paseo-1",
+      workspaceId: "ws-1",
+      sessionId: "sess-paseo-1",
+      title: "Claude Limited",
+      shell: "/usr/local/bin/claude",
+      cwd: "/workspace/demo",
+      backend: "node-pty",
+      createdAt: Date.now(),
+      source: "paseo-terminal",
+    };
+
+    harness.customRpcHandlers.set("ghostty.launch.claim", (input) => {
+      if (input.workspaceId === "ws-1" && input.requestId === "req-paseo-1") {
+        return { launch: launchEvent };
+      }
+      return { launch: null };
+    });
+
+    harness.customRpcHandlers.set("ghostty.session.get", (input) => {
+      if (input.sessionId === "sess-paseo-1") {
+        return {
+          exists: true,
+          alive: true,
+          exitCode: null,
+          cwd: "/workspace/demo",
+          shell: "/usr/local/bin/claude",
+          cols: 120,
+          rows: 36,
+          backend: "node-pty",
+          title: "Claude Limited",
+          streamOffset: 0,
+          replayStartOffset: 0,
+        };
+      }
+      return {
+        exists: true,
+        alive: true,
+        exitCode: null,
+        cwd: "/workspace/demo",
+        shell: "/bin/zsh",
+        cols: 120,
+        rows: 36,
+        backend: "node-pty",
+        title: null,
+        streamOffset: 100,
+        replayStartOffset: 42,
+      };
+    });
+
+    harness.customRpcHandlers.set("ghostty.session.list", () => ({
+      sessions: [
+        {
+          sessionId: "sess-1",
+          workspaceId: "ws-1",
+          cwd: "/workspace/demo",
+          shell: "/bin/zsh",
+          alive: true,
+          exitCode: null,
+          createdAt: Date.now() - 5000,
+          title: null,
+        },
+        {
+          sessionId: "sess-paseo-1",
+          workspaceId: "ws-1",
+          cwd: "/workspace/demo",
+          shell: "/usr/local/bin/claude",
+          alive: true,
+          exitCode: null,
+          createdAt: Date.now(),
+          title: "Claude Limited",
+        },
+      ],
+    }));
+
+    harness.rpcCalls.length = 0;
+
+    await act(async () => {
+      launchSub.setState({ status: "live" });
+      launchSub.onEventRef.current(launchEvent);
+    });
+    await flushAsync(20);
+
+    expect(
+      harness.rpcCalls.some(
+        (c) =>
+          c.method === "ghostty.launch.claim" &&
+          c.input.workspaceId === "ws-1" &&
+          c.input.requestId === "req-paseo-1",
+      ),
+    ).toBe(true);
+
+    const paseoSub = requireActiveOutputSub("sess-paseo-1");
+    expect(paseoSub.input).toEqual({
+      sessionId: "sess-paseo-1",
+      fromOffset: 0,
+      mode: "initial",
+      viewerId: expect.any(String),
+    });
+    expect(panel.getTabState().sessionId).toBe("sess-paseo-1");
+    expect(panel.getTabState().title).toBe("Claude Limited");
+    expect(
+      harness.rpcCalls.filter((c) => c.method === "ghostty.session.close"),
+    ).toEqual([]);
+
+    // Multi-session tabs bar renders both sessions; clicking "zsh" switches back non-destructively
+    const claudeTab = findButton(panel.container, "Claude Limited");
+    const zshTab = findButton(panel.container, "zsh");
+    expect(claudeTab.getAttribute("aria-label")).toBe("Claude Limited");
+    expect(zshTab.getAttribute("aria-label")).toBe("zsh");
+
+    await act(async () => {
+      zshTab.click();
+    });
+    await flushAsync(20);
+
+    const switchedBackSub = requireActiveOutputSub("sess-1");
+    expect(switchedBackSub.input).toEqual({
+      sessionId: "sess-1",
+      fromOffset: 42,
+      mode: "reconstruct",
+      viewerId: expect.any(String),
+    });
+    expect(panel.getTabState().sessionId).toBe("sess-1");
+    expect(
+      harness.rpcCalls.filter((c) => c.method === "ghostty.session.close"),
+    ).toEqual([]);
+  });
+
+  it("launches a Paseo Terminal profile from the Profiles bar without closing existing sessions and toggles Paseo takeover inline", async () => {
+    const liveSessions: Array<{
+      readonly sessionId: string;
+      readonly workspaceId: string;
+      readonly cwd: string;
+      readonly shell: string;
+      readonly alive: boolean;
+      readonly exitCode: number | null;
+      readonly createdAt: number;
+      readonly title: string | null;
+    }> = [];
+
+    harness.customRpcHandlers.set("ghostty.session.create", (input) => {
+      const sessionId = harness.nextSessionId();
+      const profileId =
+        typeof input.profileId === "string" ? input.profileId : null;
+      const title =
+        profileId === "claude-limited"
+          ? "Claude Limited"
+          : profileId === "codex-limited"
+            ? "Codex Limited"
+            : null;
+      const shell =
+        profileId === "claude-limited" ? "/usr/local/bin/claude" : "/bin/zsh";
+      const createdAt = Date.now();
+      liveSessions.push({
+        sessionId,
+        workspaceId: "ws-1",
+        cwd: "/workspace/demo",
+        shell,
+        alive: true,
+        exitCode: null,
+        createdAt,
+        title,
+      });
+      return {
+        sessionId,
+        cwd: "/workspace/demo",
+        shell,
+        backend: "node-pty",
+        createdAt,
+        tmuxSession: null,
+        title,
+        streamOffset: 0,
+        ready: true,
+      };
+    });
+
+    harness.customRpcHandlers.set("ghostty.session.list", () => ({
+      sessions: liveSessions.slice(),
+    }));
+
+    const panel = createPanelHarness(null, { minimalMode: false });
+    await panel.mount();
+
+    expect(requireActiveOutputSub("sess-1").input.sessionId).toBe("sess-1");
+
+    await act(async () => {
+      findButton(panel.container, "Profiles").click();
+    });
+    await flushAsync();
+
+    expect(
+      harness.rpcCalls.some((c) => c.method === "ghostty.profiles.list"),
+    ).toBe(true);
+    expect(findButton(panel.container, "New shell")).toBeTruthy();
+    expect(findButton(panel.container, "Codex Limited")).toBeTruthy();
+
+    const takeoverBtn = findButton(
+      panel.container,
+      "Paseo Terminal -> Ghostty: OFF",
+    );
+    await act(async () => {
+      takeoverBtn.click();
+    });
+    await flushAsync();
+
+    expect(harness.settingsState.save).toHaveBeenCalledWith(
+      {
+        ...DEFAULT_GHOSTTY_SETTINGS,
+        minimalMode: false,
+        useGhosttyForPaseoTerminal: true,
+      },
+      "rev-1",
+    );
+
+    harness.rpcCalls.length = 0;
+
+    await act(async () => {
+      findButton(panel.container, "Claude Limited").click();
+    });
+    await flushAsync(20);
+
+    const createCalls = harness.rpcCalls.filter(
+      (c) => c.method === "ghostty.session.create",
+    );
+    expect(createCalls).toEqual([
+      {
+        method: "ghostty.session.create",
+        input: {
+          workspaceId: "ws-1",
+          cols: 120,
+          rows: 36,
+          profileId: "claude-limited",
+        },
+      },
+    ]);
+    expect("command" in (createCalls[0]?.input ?? {})).toBe(false);
+    expect("args" in (createCalls[0]?.input ?? {})).toBe(false);
+
+    const profileSub = requireActiveOutputSub("sess-2");
+    expect(profileSub.input).toEqual({
+      sessionId: "sess-2",
+      fromOffset: 0,
+      mode: "initial",
+      viewerId: expect.any(String),
+    });
+    expect(panel.getTabState().sessionId).toBe("sess-2");
+    expect(panel.getTabState().title).toBe("Claude Limited");
+    expect(
+      harness.rpcCalls.filter((c) => c.method === "ghostty.session.close"),
+    ).toEqual([]);
+
+    // Both the original zsh shell and the newly launched Claude Limited profile appear in session tabs
+    expect(findButton(panel.container, "zsh")).toBeTruthy();
+    expect(findButton(panel.container, "Claude Limited")).toBeTruthy();
+  });
+
+  it("hides top toolbar by default in minimalMode while keeping critical recovery banners visible, and restores full toolbar with refit on toggle", async () => {
+    const panel = createPanelHarness();
+    await panel.mount();
+
+    expect(harness.resttyInstances.length).toBe(1);
+    const inst = harness.resttyInstances[0];
+    const statusSub = requireActiveStatusSub("sess-1");
+
+    // Default minimalMode=true: zero toolbar buttons and zero toolbar status metadata rendered
+    const initialButtons = [...panel.container.querySelectorAll("button")];
+    expect(initialButtons.length).toBe(0);
+    expect(panel.container.textContent ?? "").not.toContain(
+      "WebGPU · libghostty-vt",
+    );
+    expect(panel.container.textContent ?? "").not.toContain("120×36");
+    expect(panel.container.textContent ?? "").not.toContain("Paseo Sync");
+
+    // Critical exit recovery banner MUST still appear even in minimalMode=true
+    await act(async () => {
+      statusSub.setState({ status: "live" });
+      statusSub.onEventRef.current({ type: "exit", exitCode: 137 });
+    });
+    await flushAsync();
+
+    expect(panel.container.textContent ?? "").toContain(
+      "Process exited with code 137",
+    );
+    expect(findButton(panel.container, "Restart")).toBeTruthy();
+
+    // Toggling minimalMode=false restores the full toolbar and triggers a refit
+    const fitCountBefore = inst.updateSizeCalls;
+    harness.settingsState = {
+      ...harness.settingsState,
+      values: {
+        ...DEFAULT_GHOSTTY_SETTINGS,
+        minimalMode: false,
+      },
+    };
+    await panel.rerender();
+
+    expect(panel.container.textContent ?? "").toContain(
+      "WebGPU · libghostty-vt",
+    );
+    expect(findButton(panel.container, "Profiles")).toBeTruthy();
+    expect(findButton(panel.container, "Reload GPU")).toBeTruthy();
+    expect(findButton(panel.container, "End")).toBeTruthy();
+    expect(inst.updateSizeCalls).toBeGreaterThan(fitCountBefore);
+
+    // Open Profiles bar, then switch minimalMode back to true -> hides both toolbar and Profiles bar
+    await act(async () => {
+      findButton(panel.container, "Profiles").click();
+    });
+    await flushAsync();
+    expect(findButton(panel.container, "New shell")).toBeTruthy();
+
+    harness.settingsState = {
+      ...harness.settingsState,
+      values: {
+        ...DEFAULT_GHOSTTY_SETTINGS,
+        minimalMode: true,
+      },
+    };
+    await panel.rerender();
+
+    expect(panel.container.textContent ?? "").not.toContain(
+      "WebGPU · libghostty-vt",
+    );
+    expect(panel.container.textContent ?? "").not.toContain("New shell");
+    expect(panel.container.textContent ?? "").toContain(
+      "Process exited with code 137",
+    );
   });
 });

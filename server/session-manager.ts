@@ -77,10 +77,14 @@ export interface CreateSessionParams {
   workspaceId: string;
   cwd: string;
   shell: string;
+  command?: string;
   args?: readonly string[];
   cols: number;
   rows: number;
   env?: NodeJS.ProcessEnv;
+  extraEnv?: Readonly<Record<string, string>>;
+  initialInput?: string | null;
+  title?: string | null;
   maxReplayBytes?: number;
   tmuxSession?: string | null;
   replaceSessionId?: string;
@@ -173,6 +177,7 @@ interface ManagedSession {
   readonly workspaceId: string;
   readonly cwd: string;
   readonly shell: string;
+  readonly title: string | null;
   readonly backend: PtyBackend;
   readonly createdAt: number;
   readonly maxReplayBytes: number;
@@ -454,7 +459,19 @@ export class SessionManager {
   }
 
   async createSession(params: CreateSessionParams): Promise<CreateSessionOutput> {
-    const { created } = await this.admitAndSpawnSession(params, false);
+    const { created, session } = await this.admitAndSpawnSession(params, false);
+    if (
+      session.alive &&
+      typeof params.initialInput === "string" &&
+      params.initialInput.length > 0 &&
+      !params.initialInput.includes("\0")
+    ) {
+      try {
+        session.pty.write(params.initialInput);
+      } catch {
+        // Ignore early write failure on direct create
+      }
+    }
     return created;
   }
 
@@ -484,6 +501,19 @@ export class SessionManager {
         throw new Error(
           this.disposed ? "Plugin is shutting down" : "Session closed before startup completed",
         );
+      }
+
+      if (
+        session.alive &&
+        typeof params.initialInput === "string" &&
+        params.initialInput.length > 0 &&
+        !params.initialInput.includes("\0")
+      ) {
+        try {
+          session.pty.write(params.initialInput);
+        } catch {
+          // Ignore initial input write race
+        }
       }
 
       if (earlyExitWindowMs > 0 && session.alive) {
@@ -619,25 +649,33 @@ export class SessionManager {
         ? Math.max(1, Math.floor(params.maxReplayBytes))
         : this.defaultMaxReplayBytes;
 
+    const executable = params.command ?? params.shell;
     const pty = this.spawner({
       shell: params.shell,
+      command: params.command,
       args: params.args,
       cwd: params.cwd,
       cols,
       rows,
       env: params.env,
+      extraEnv: params.extraEnv,
       preferredBackend: params.preferredBackend,
     });
 
     const sessionId = crypto.randomUUID();
     const createdAt = this.now();
     const tmuxSession = params.tmuxSession ?? null;
+    const normalizedTitle =
+      typeof params.title === "string" && params.title.trim().length > 0
+        ? params.title.trim()
+        : null;
 
     const session: ManagedSession = {
       sessionId,
       workspaceId: params.workspaceId,
       cwd: params.cwd,
-      shell: params.shell,
+      shell: executable,
+      title: normalizedTitle,
       backend: pty.backend,
       createdAt,
       maxReplayBytes,
@@ -737,6 +775,7 @@ export class SessionManager {
         tmuxSession: session.tmuxSession,
         streamOffset: 0,
         ready: true,
+        title: session.title,
       },
     };
   }
@@ -755,6 +794,7 @@ export class SessionManager {
         backend: null,
         streamOffset: null,
         replayStartOffset: null,
+        title: null,
       };
     }
     return {
@@ -768,6 +808,7 @@ export class SessionManager {
       backend: session.backend,
       streamOffset: session.replayBuffer.endOffset,
       replayStartOffset: session.replayBuffer.startOffset,
+      title: session.title,
     };
   }
 
@@ -785,6 +826,7 @@ export class SessionManager {
         alive: session.alive,
         exitCode: session.exitCode,
         createdAt: session.createdAt,
+        title: session.title,
       });
     }
 

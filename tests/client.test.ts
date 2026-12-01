@@ -81,8 +81,10 @@ import {
   resolveRecoverySubscribeMode,
 } from "../client/terminal-panel";
 import {
+  CANONICAL_NERD_SYMBOLS_FONT_NAME,
   createFontReconciler,
   createLatestOnlySerializer,
+  ensureLocalOnlyFonts,
   evaluateContainerVisibility,
   filterValidLocalFonts,
   getAvailableBuiltinGhosttyThemes,
@@ -94,6 +96,7 @@ import {
   mapMacOptionKeyToMetaSequence,
   MAX_PENDING_OUTPUT_BYTES,
   MIN_RENDERABLE_CONTAINER_PX,
+  normalizeLocalFontName,
   resolveGhosttyTheme,
   VT_FULL_RESET_SEQUENCE,
   type LocalFontBuffer,
@@ -337,6 +340,9 @@ describe("client static DOM, Node isolation, and Round 1/2/3 safety invariants",
     expect(webSource).toMatch(/\bcontextMenu\s*:\s*null\b/);
     expect(webSource).not.toMatch(/\.setRenderer\s*\(/);
     expect(webSource).not.toMatch(/\.sendInput\s*\(/);
+    // BR1-H1 + BR1-M1: No global window "error" wildcard listener in client/web.ts
+    expect(webSource).not.toMatch(/addEventListener\s*\??\.\s*\(\s*["']error["']/);
+    expect(webSource).not.toMatch(/addEventListener\s*\(\s*["']error["']/);
   });
 
   it("enforces rendererReady subscription gating, convergent closeSessionRpc, framed stream reconciliation, and revisioned font reads in client/terminal-panel.tsx", () => {
@@ -395,7 +401,7 @@ describe("client/web.ts pure helpers", () => {
     expect(isWebHost()).toBe(true);
   });
 
-  it("evaluates container visibility cleanly across visible, document-hidden, display-none, collapsed, and happy-dom no-layout states", () => {
+  it("evaluates container visibility strictly across visible, document-hidden, display-none, and collapsed states (BR1-H2)", () => {
     expect(MIN_RENDERABLE_CONTAINER_PX).toBe(16);
 
     // Visible full-size container
@@ -451,7 +457,8 @@ describe("client/web.ts pure helpers", () => {
       }),
     ).toEqual({ visible: false, reason: "collapsed" });
 
-    // happy-dom no-layout-engine (0x0 rect, never observed non-zero size, no display:none) stays visible
+    // BR1-H2: Initially 0x0 or sub-16px containers ALWAYS evaluate as collapsed
+    // (never allowed to initialize a 0x0 swapchain or publish 10x4 to the PTY).
     expect(
       evaluateContainerVisibility({
         documentVisibilityState: "visible",
@@ -460,7 +467,31 @@ describe("client/web.ts pure helpers", () => {
         rectHeight: 0,
         hasObservedNonZeroSize: false,
       }),
-    ).toEqual({ visible: true, reason: "visible" });
+    ).toEqual({ visible: false, reason: "collapsed" });
+    expect(
+      evaluateContainerVisibility({
+        documentVisibilityState: "visible",
+        hasDisplayNoneAncestor: false,
+        rectWidth: 0,
+        rectHeight: 0,
+      }),
+    ).toEqual({ visible: false, reason: "collapsed" });
+    expect(
+      evaluateContainerVisibility({
+        documentVisibilityState: "visible",
+        hasDisplayNoneAncestor: false,
+        rectWidth: 400,
+        rectHeight: 15,
+      }),
+    ).toEqual({ visible: false, reason: "collapsed" });
+    expect(
+      evaluateContainerVisibility({
+        documentVisibilityState: "visible",
+        hasDisplayNoneAncestor: false,
+        rectWidth: Number.NaN,
+        rectHeight: 400,
+      }),
+    ).toEqual({ visible: false, reason: "collapsed" });
   });
 
   it("normalizes Ghostty RGB/hex colors via ghosttyColorToHex and extracts background from resolved themes", () => {
@@ -544,6 +575,52 @@ describe("client/web.ts pure helpers", () => {
     expect(filterValidLocalFonts(mixed).map((f) => f.name)).toEqual([
       "JetBrainsMono.ttf",
       "Menlo.ttc",
+    ]);
+  });
+
+  it("normalizes Nerd Symbols font names to 'Symbols Nerd Font' in ensureLocalOnlyFonts while preserving descriptor order and zero-CDN fallback", () => {
+    expect(CANONICAL_NERD_SYMBOLS_FONT_NAME).toBe("Symbols Nerd Font");
+    expect(normalizeLocalFontName("SymbolsNerdFont-Regular.ttf")).toBe(
+      "Symbols Nerd Font",
+    );
+    expect(normalizeLocalFontName("Symbols Nerd Font Mono")).toBe(
+      "Symbols Nerd Font",
+    );
+    expect(normalizeLocalFontName("Nerd Fonts Symbols")).toBe(
+      "Symbols Nerd Font",
+    );
+    expect(normalizeLocalFontName("JetBrainsMonoNerdFont-Regular.ttf")).toBe(
+      "JetBrainsMonoNerdFont-Regular.ttf",
+    );
+    expect(normalizeLocalFontName("Apple Symbols.ttf")).toBe(
+      "Apple Symbols.ttf",
+    );
+
+    const ttf = makeFontBytes([0x00, 0x01, 0x00, 0x00]);
+    const ordered: LocalFontBuffer[] = [
+      { name: "JetBrainsMonoNerdFont-Regular.ttf", data: ttf },
+      { name: "SymbolsNerdFont-Regular.ttf", data: ttf },
+      { name: "Apple Symbols.ttf", data: ttf },
+      { name: "PingFang.ttc", data: ttf },
+      { name: "Apple Color Emoji.ttc", data: ttf },
+    ];
+    const resolved = ensureLocalOnlyFonts(ordered, "JetBrains Mono");
+    expect(
+      resolved.map((entry) => ("name" in entry ? entry.name : "")),
+    ).toEqual([
+      "JetBrainsMonoNerdFont-Regular.ttf",
+      "Symbols Nerd Font",
+      "Apple Symbols.ttf",
+      "PingFang.ttc",
+      "Apple Color Emoji.ttc",
+    ]);
+
+    // Empty local list falls back strictly to local-only require (never CDN)
+    expect(ensureLocalOnlyFonts([], "JetBrains Mono")).toEqual([
+      { family: "JetBrains Mono", local: "require" },
+    ]);
+    expect(ensureLocalOnlyFonts([], "   ")).toEqual([
+      { family: "monospace", local: "require" },
     ]);
   });
 
@@ -1768,6 +1845,196 @@ describe("index.client.tsx registration contract", () => {
 
     void cleanup();
 
+    expect(removePanel).toHaveBeenCalledTimes(1);
+    expect(removeCommand).toHaveBeenCalledTimes(1);
+    expect(removeSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it("subscribes to launchEventsSub to open Ghostty panel, manages reactive workspace header profile menus, and cleans up all registrations", async () => {
+    const removePanel = vi.fn();
+    const removeCommand = vi.fn();
+    const removeSettings = vi.fn();
+    const openPanel = vi.fn();
+    const openSettings = vi.fn();
+    const releaseLaunchSub = vi.fn();
+    const unsubscribeWorkspaces = vi.fn();
+    const headerButtonUpdates = new Map<string, ReturnType<typeof vi.fn>>();
+    const headerButtonRemoves = new Map<string, ReturnType<typeof vi.fn>>();
+    const latestHeaderButtons = new Map<string, Record<string, unknown>>();
+
+    const captured: {
+      launchEventCallback: ((event: Record<string, unknown>) => void) | null;
+      subscribedContractName: string;
+    } = {
+      launchEventCallback: null,
+      subscribedContractName: "",
+    };
+
+    const rpc = vi.fn(
+      async (
+        contract: { name: string },
+        input: Record<string, unknown>,
+      ): Promise<unknown> => {
+        if (contract.name === "ghostty.profiles.list") {
+          return {
+            profiles: [
+              {
+                id: "claude-limited",
+                name: "Claude Limited",
+                command: "claude",
+                args: [],
+                icon: null,
+              },
+              {
+                id: "codex-limited",
+                name: "Codex Limited",
+                command: "codex",
+                args: [],
+                icon: null,
+              },
+            ],
+            useGhosttyForPaseoTerminal: true,
+          };
+        }
+        if (contract.name === "ghostty.session.create") {
+          return {
+            sessionId: `sess-from-header-${String(input.profileId ?? "shell")}`,
+            cwd: "/workspace/ws-1",
+            shell: String(input.profileId ?? "/bin/zsh"),
+            backend: "node-pty",
+            createdAt: Date.now(),
+            tmuxSession: null,
+            streamOffset: 0,
+            ready: true,
+            title:
+              input.profileId === "claude-limited" ? "Claude Limited" : null,
+          };
+        }
+        throw new Error(`Unexpected RPC: ${contract.name}`);
+      },
+    );
+
+    const addHeaderButton = vi.fn(
+      (contrib: { workspaceId: string; button: Record<string, unknown> }) => {
+        const update = vi.fn((patch: Record<string, unknown>) => {
+          latestHeaderButtons.set(contrib.workspaceId, {
+            ...(latestHeaderButtons.get(contrib.workspaceId) ?? {}),
+            ...patch,
+          });
+        });
+        const remove = vi.fn();
+        latestHeaderButtons.set(contrib.workspaceId, contrib.button);
+        headerButtonUpdates.set(contrib.workspaceId, update);
+        headerButtonRemoves.set(contrib.workspaceId, remove);
+        return { update, remove };
+      },
+    );
+
+    const subscribe = vi.fn(
+      (
+        contract: { name: string },
+        _input: Record<string, unknown>,
+        onEvent: (event: Record<string, unknown>) => void,
+      ) => {
+        captured.subscribedContractName = contract.name;
+        captured.launchEventCallback = onEvent;
+        return Object.assign(releaseLaunchSub, {
+          ready: Promise.resolve(),
+          release: async () => {
+            releaseLaunchSub();
+          },
+        });
+      },
+    );
+
+    const mockClient = {
+      addWorkspacePanel: vi.fn(() => removePanel),
+      addCommandCenterItem: vi.fn(() => removeCommand),
+      addSettingsScreen: vi.fn(() => removeSettings),
+      addHeaderButton,
+      openPanel,
+      openSettings,
+      subscribe,
+      rpc,
+      paseo: {
+        workspaces: {
+          list: vi.fn(async () => ({
+            entries: [{ id: "ws-1", archivedAt: null }],
+          })),
+          subscribe: vi.fn(() => unsubscribeWorkspaces),
+        },
+      },
+    } as unknown as PluginClientContext;
+
+    const cleanup = contribute(mockClient);
+    for (let i = 0; i < 6; i += 1) {
+      await Promise.resolve();
+    }
+
+    expect(captured.subscribedContractName).toBe("ghostty.launch.events");
+    expect(captured.launchEventCallback).not.toBeNull();
+
+    // Launch event from daemon opens the Ghostty panel in the target workspace
+    captured.launchEventCallback!({
+      requestId: "req-42",
+      workspaceId: "ws-42",
+      sessionId: "sess-42",
+      title: "Claude Limited",
+      shell: "claude",
+      cwd: "/workspace/42",
+      backend: "node-pty",
+      createdAt: Date.now(),
+      source: "paseo-terminal",
+    });
+    expect(openPanel).toHaveBeenCalledWith("terminal", {
+      workspaceId: "ws-42",
+    });
+
+    // Header button for ws-1 was registered and populated with daemon profiles
+    expect(addHeaderButton).toHaveBeenCalled();
+    const ws1Button = latestHeaderButtons.get("ws-1") as {
+      behavior?: {
+        kind: string;
+        items?: Array<{
+          kind: string;
+          id: string;
+          title?: unknown;
+          behavior?: { kind: string; onPress?: () => void | Promise<void> };
+        }>;
+      };
+    };
+    expect(ws1Button?.behavior?.kind).toBe("menu");
+    const claudeItem = ws1Button?.behavior?.items?.find(
+      (item) => item.id === "profile:claude-limited",
+    );
+    expect(claudeItem).toBeDefined();
+    expect(claudeItem?.title).toBe("Claude Limited");
+    const minimalModeItem = ws1Button?.behavior?.items?.find(
+      (item) => item.id === "toggle-minimal-mode",
+    );
+    expect(minimalModeItem).toBeDefined();
+
+    // Pressing a profile item creates a Ghostty session via profileId and opens panel
+    await claudeItem?.behavior?.onPress?.();
+    expect(rpc).toHaveBeenCalledWith(
+      expect.objectContaining({ name: "ghostty.session.create" }),
+      {
+        workspaceId: "ws-1",
+        cols: 120,
+        rows: 36,
+        profileId: "claude-limited",
+      },
+    );
+    expect(openPanel).toHaveBeenCalledWith("terminal", {
+      workspaceId: "ws-1",
+    });
+
+    // Cleanup releases launch subscription, workspace subscription, and all header buttons
+    void cleanup();
+    expect(releaseLaunchSub).toHaveBeenCalledTimes(1);
+    expect(unsubscribeWorkspaces).toHaveBeenCalledTimes(1);
+    expect(headerButtonRemoves.get("ws-1")).toHaveBeenCalledTimes(1);
+    expect(headerButtonRemoves.get("ws-42")).toHaveBeenCalledTimes(1);
     expect(removePanel).toHaveBeenCalledTimes(1);
     expect(removeCommand).toHaveBeenCalledTimes(1);
     expect(removeSettings).toHaveBeenCalledTimes(1);

@@ -99,6 +99,9 @@ export const GhosttySettingsSchema = z.object({
   tmuxSessionPrefix: z.string().max(64).default("paseo"),
   macOptionIsMeta: z.boolean().default(true),
   showResizeOverlay: z.boolean().default(true),
+  useGhosttyForPaseoTerminal: z.boolean().default(false),
+  showHeaderLauncher: z.boolean().default(true),
+  minimalMode: z.boolean().default(true),
 });
 
 export type GhosttySettings = z.output<typeof GhosttySettingsSchema>;
@@ -119,6 +122,9 @@ export const DEFAULT_GHOSTTY_SETTINGS: GhosttySettings = {
   tmuxSessionPrefix: "paseo",
   macOptionIsMeta: true,
   showResizeOverlay: true,
+  useGhosttyForPaseoTerminal: false,
+  showHeaderLauncher: true,
+  minimalMode: true,
 };
 
 export const ghosttySettings = defineSettings({
@@ -155,9 +161,34 @@ export const SessionSummarySchema = z.object({
   alive: z.boolean(),
   exitCode: z.number().nullable(),
   createdAt: z.number(),
+  title: z.string().nullable().default(null),
 });
 
 export type SessionSummary = z.output<typeof SessionSummarySchema>;
+
+export const TerminalProfileInfoSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  command: z.string().min(1),
+  args: z.array(z.string()).default([]),
+  icon: z.string().nullable().default(null),
+});
+
+export type TerminalProfileInfo = z.output<typeof TerminalProfileInfoSchema>;
+
+export const GhosttyLaunchEventSchema = z.object({
+  requestId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  sessionId: z.string().min(1),
+  title: z.string().min(1),
+  shell: z.string(),
+  cwd: z.string(),
+  backend: PtyBackendSchema,
+  createdAt: z.number(),
+  source: z.enum(["paseo-terminal", "profile-launcher"]),
+});
+
+export type GhosttyLaunchEvent = z.output<typeof GhosttyLaunchEventSchema>;
 
 export const SessionStatusEventSchema = z.discriminatedUnion("type", [
   z.object({
@@ -205,6 +236,7 @@ export const createSessionRpc = defineRpc({
     rows: z.number().int().min(4).max(200).default(36),
     tmuxAttachTarget: z.string().min(1).max(128).optional(),
     replaceSessionId: z.string().min(1).optional(),
+    profileId: z.string().min(1).max(128).optional(),
   }),
   output: z.object({
     sessionId: z.string(),
@@ -215,6 +247,7 @@ export const createSessionRpc = defineRpc({
     tmuxSession: z.string().nullable(),
     streamOffset: z.number().int().min(0),
     ready: z.boolean(),
+    title: z.string().nullable().default(null),
   }),
 });
 
@@ -234,6 +267,7 @@ export const getSessionRpc = defineRpc({
     backend: PtyBackendSchema.nullable(),
     streamOffset: z.number().int().min(0).nullable(),
     replayStartOffset: z.number().int().min(0).nullable(),
+    title: z.string().nullable().default(null),
   }),
 });
 
@@ -360,6 +394,34 @@ export const listTmuxSessionsRpc = defineRpc({
   }),
 });
 
+export const listTerminalProfilesRpc = defineRpc({
+  name: "ghostty.profiles.list",
+  input: z.object({}),
+  output: z.object({
+    profiles: z.array(TerminalProfileInfoSchema),
+    useGhosttyForPaseoTerminal: z.boolean(),
+  }),
+});
+
+export const claimLaunchRequestRpc = defineRpc({
+  name: "ghostty.launch.claim",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    requestId: z.string().min(1).optional(),
+  }),
+  output: z.object({
+    launch: GhosttyLaunchEventSchema.nullable(),
+  }),
+});
+
+export const launchEventsSub = defineSubscription({
+  name: "ghostty.launch.events",
+  input: z.object({
+    workspaceId: z.string().min(1).optional(),
+  }),
+  event: GhosttyLaunchEventSchema,
+});
+
 export type CreateSessionInput = RpcInput<typeof createSessionRpc>;
 export type CreateSessionOutput = RpcOutput<typeof createSessionRpc>;
 export type GetSessionInput = RpcInput<typeof getSessionRpc>;
@@ -385,3 +447,13 @@ export type ReadFontFileInput = RpcInput<typeof readFontFileRpc>;
 export type ReadFontFileOutput = RpcOutput<typeof readFontFileRpc>;
 export type ListTmuxSessionsInput = RpcInput<typeof listTmuxSessionsRpc>;
 export type ListTmuxSessionsOutput = RpcOutput<typeof listTmuxSessionsRpc>;
+export type ListTerminalProfilesInput = RpcInput<
+  typeof listTerminalProfilesRpc
+>;
+export type ListTerminalProfilesOutput = RpcOutput<
+  typeof listTerminalProfilesRpc
+>;
+export type ClaimLaunchRequestInput = RpcInput<typeof claimLaunchRequestRpc>;
+export type ClaimLaunchRequestOutput = RpcOutput<typeof claimLaunchRequestRpc>;
+export type LaunchEventsInput = SubscriptionInput<typeof launchEventsSub>;
+export type LaunchEventsEvent = SubscriptionEvent<typeof launchEventsSub>;

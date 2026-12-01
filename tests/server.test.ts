@@ -1,8 +1,10 @@
 import { execFileSync, spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { Writable } from "node:stream";
+import zlib from "node:zlib";
 import type {
   PluginRpcContract,
   PluginSubscriptionContract,
@@ -15,19 +17,27 @@ import type {
   PluginSubscriptionContext,
 } from "@getpaseo/plugin/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import contribute, { createServerPlugin } from "../index.server";
+import contribute, {
+  DEFAULT_PASEO_TERMINAL_PROFILES,
+  LaunchCoordinator,
+  createServerPlugin,
+  resolveProfileArgs,
+} from "../index.server";
 import {
   DEFAULT_GHOSTTY_SETTINGS,
   STREAM_ERROR_OFFSET_GAP_PREFIX,
   STREAM_ERROR_OVERFLOW_PREFIX,
   ackInitialAttachRpc,
+  claimLaunchRequestRpc,
   closeSessionRpc,
   confirmHandoverRpc,
   createSessionRpc,
   getSessionRpc,
   ghosttySettings,
+  launchEventsSub,
   listFontsRpc,
   listSessionsRpc,
+  listTerminalProfilesRpc,
   listTmuxSessionsRpc,
   parseStreamRecoveryError,
   readFontFileRpc,
@@ -35,8 +45,10 @@ import {
   sessionOutputSub,
   sessionStatusSub,
   writeInputRpc,
+  type GhosttyLaunchEvent,
   type GhosttySettings,
   type SessionStatusEvent,
+  type TerminalProfileInfo,
   type TmuxSessionInfo,
 } from "../shared/contracts";
 import {
@@ -46,6 +58,11 @@ import {
   type DecodedStreamFrame,
 } from "../shared/stream-frame";
 import {
+  BUNDLED_NERD_SYMBOLS_FONT_ID,
+  BUNDLED_NERD_SYMBOLS_FONT_NAME,
+  decodeVerifiedBundledFontPayload,
+} from "../server/bundled-nerd-symbols-font";
+import {
   ALLOWED_FONT_EXTENSIONS,
   FontDiscoveryService,
   MAX_CONCURRENT_FONT_HELPERS,
@@ -53,6 +70,8 @@ import {
   MAX_INFLIGHT_FONT_BYTES,
   getDefaultFontDirectories,
   hasValidFontMagicHeader,
+  isDedicatedNerdSymbolsFont,
+  isNerdPatchedFontName,
   normalizeFontToken,
   type FontHelperOperationKind,
 } from "../server/font-discovery";
@@ -78,6 +97,7 @@ import {
   matchesSuffixedTmuxName,
   parseSuffixedTmuxNameIndex,
   resolveAutoTmuxSession,
+  resolveCommandExecutable,
   resolveShell,
   resolveTrustedPythonBinary,
   sanitizeTmuxAttachTarget,
@@ -433,6 +453,7 @@ describe("SessionManager", () => {
       backend: "node-pty",
       streamOffset: 5,
       replayStartOffset: 0,
+      title: null,
     });
 
     expect(manager.getSession("missing-id")).toEqual({
@@ -446,6 +467,7 @@ describe("SessionManager", () => {
       backend: null,
       streamOffset: null,
       replayStartOffset: null,
+      title: null,
     });
 
     expect(manager.listSessions().map((s) => s.sessionId)).toEqual([s1.sessionId, s2.sessionId]);
@@ -2391,7 +2413,7 @@ describe("FontDiscoveryService", () => {
     const fonts = await service.listFonts({ preferredFamily: "JetBrains Mono" });
     expect(fonts.map((f) => f.kind)).toEqual(["primary", "symbol", "cjk", "emoji"]);
     expect(fonts[0].name).toBe("JetBrainsMono-Regular");
-    expect(fonts[1].name).toBe("SymbolsNerdFontMono-Regular");
+    expect(fonts[1].name).toBe(BUNDLED_NERD_SYMBOLS_FONT_NAME);
     expect(fonts[2].name).toBe("NotoSansCJKsc-Regular");
     expect(fonts[3].name).toBe("NotoColorEmoji");
 
@@ -2457,7 +2479,7 @@ describe("FontDiscoveryService", () => {
       service.listFonts(),
       service.listFonts(),
     ]);
-    expect(r1).toHaveLength(1);
+    expect(r1.filter((f) => f.id !== BUNDLED_NERD_SYMBOLS_FONT_ID)).toHaveLength(1);
     expect(r2).toEqual(r1);
     expect(r3).toEqual(r1);
     expect(service.completedScanCount).toBe(1);
@@ -2591,7 +2613,7 @@ describe("FontDiscoveryService", () => {
         } else if (process.platform === "linux") {
           expect(service.lastTraversalMode).toBe("linux-proc-dirfd");
         }
-        expect(listed).toHaveLength(1);
+        expect(listed.filter((f) => f.id !== BUNDLED_NERD_SYMBOLS_FONT_ID)).toHaveLength(1);
         expect(listed[0].name).toBe("SwapMono");
         expect(await service.validateCustomFontPath(fifoPath)).toBeNull();
 
@@ -2678,7 +2700,9 @@ describe("FontDiscoveryService", () => {
       });
       expect(await noDirFdService.discoverFonts()).toEqual([]);
       expect(noDirFdService.lastTraversalMode).toBe("unavailable");
-      expect(await noDirFdService.listFonts()).toEqual([]);
+      expect(
+        (await noDirFdService.listFonts()).filter((f) => f.id !== BUNDLED_NERD_SYMBOLS_FONT_ID),
+      ).toEqual([]);
       expect(
         await noDirFdService.validateCustomFontPath(
           path.join(fontsDir, "JetBrainsMono-Regular.ttf"),
@@ -3373,6 +3397,138 @@ describe("FontDiscoveryService", () => {
     },
     15000,
   );
+
+  it("detects Nerd Font/Powerline tokens without false positives, prefers Nerd-patched primary, and serves dual Symbols Nerd Font + system symbol fallback", async () => {
+    // 1. Token-boundary Nerd/Powerline detection (zero false positives on Conf/Info/CONFERENCE)
+    expect(isNerdPatchedFontName("JetBrainsMonoNerdFont-Regular.ttf")).toBe(true);
+    expect(isNerdPatchedFontName("MesloLGS NF.ttf")).toBe(true);
+    expect(isNerdPatchedFontName("FiraCodeNFM-Regular.ttf")).toBe(true);
+    expect(isNerdPatchedFontName("CascadiaCodeNFP-Regular.otf")).toBe(true);
+    expect(isNerdPatchedFontName("DejaVu Sans Mono for Powerline.ttf")).toBe(true);
+    expect(isNerdPatchedFontName("Conf-Regular.ttf")).toBe(false);
+    expect(isNerdPatchedFontName("InfoSans-Regular.ttf")).toBe(false);
+    expect(isNerdPatchedFontName("CONFERENCE-Regular.ttf")).toBe(false);
+    expect(isNerdPatchedFontName("JetBrainsMono-Regular.ttf")).toBe(false);
+
+    expect(
+      isDedicatedNerdSymbolsFont({
+        name: "SymbolsNerdFont-Regular",
+        normalizedName: normalizeFontToken("SymbolsNerdFont-Regular"),
+      }),
+    ).toBe(true);
+    expect(
+      isDedicatedNerdSymbolsFont({
+        name: "AppleSymbols",
+        normalizedName: normalizeFontToken("AppleSymbols"),
+      }),
+    ).toBe(false);
+
+    // 2. Brotli bundled payload verification (magic + length + SHA-256)
+    const rawBundled = makeFakeFontBytes("ttf", "bundled-symbols-nerd-font-v3.4.0-payload");
+    const bundledSha256 = crypto.createHash("sha256").update(rawBundled).digest("hex");
+    const bundledBrotliBase64 = zlib.brotliCompressSync(rawBundled).toString("base64");
+    const decoded = decodeVerifiedBundledFontPayload({
+      brotliBase64: bundledBrotliBase64,
+      expectedBytes: rawBundled.byteLength,
+      expectedSha256: bundledSha256,
+    });
+    expect(decoded).not.toBeNull();
+    expect(Array.from(decoded!)).toEqual(Array.from(rawBundled));
+    expect(
+      decodeVerifiedBundledFontPayload({
+        brotliBase64: bundledBrotliBase64,
+        expectedBytes: rawBundled.byteLength + 1,
+        expectedSha256: bundledSha256,
+      }),
+    ).toBeNull();
+    expect(
+      decodeVerifiedBundledFontPayload({
+        brotliBase64: bundledBrotliBase64,
+        expectedBytes: rawBundled.byteLength,
+        expectedSha256: "0".repeat(64),
+      }),
+    ).toBeNull();
+    const badMagic = Buffer.from("not-a-valid-sfnt-header-payload");
+    expect(
+      decodeVerifiedBundledFontPayload({
+        brotliBase64: zlib.brotliCompressSync(badMagic).toString("base64"),
+        expectedBytes: badMagic.byteLength,
+        expectedSha256: crypto.createHash("sha256").update(badMagic).digest("hex"),
+      }),
+    ).toBeNull();
+
+    // 3. Primary Nerd-patched Regular bonus (+60) & dual symbol fallback with bundled Symbols Nerd Font
+    await fs.writeFile(path.join(fontsDir, "JetBrainsMono-Regular.ttf"), makeFakeFontBytes("ttf", "jb-plain"));
+    await fs.writeFile(
+      path.join(fontsDir, "JetBrainsMonoNerdFont-Regular.ttf"),
+      makeFakeFontBytes("ttf", "jb-nerd-reg"),
+    );
+    await fs.writeFile(
+      path.join(fontsDir, "JetBrainsMonoNerdFont-Bold.ttf"),
+      makeFakeFontBytes("ttf", "jb-nerd-bold"),
+    );
+    await fs.writeFile(path.join(fontsDir, "AppleSymbols.ttf"), makeFakeFontBytes("ttf", "apple-sym"));
+
+    const bundledRevision = bundledSha256.slice(0, 16);
+    const bundledService = new FontDiscoveryService({
+      fontDirs: [fontsDir],
+      homeDir,
+      scanCacheTtlMs: 0,
+      bundledNerdSymbols: {
+        available: true,
+        id: BUNDLED_NERD_SYMBOLS_FONT_ID,
+        name: BUNDLED_NERD_SYMBOLS_FONT_NAME,
+        bytes: rawBundled.byteLength,
+        revision: bundledRevision,
+        load: () => rawBundled.slice(),
+      },
+    });
+
+    const bundledList = await bundledService.listFonts({ preferredFamily: "JetBrains Mono" });
+    expect(bundledList[0].kind).toBe("primary");
+    expect(bundledList[0].name).toBe("JetBrainsMonoNerdFont-Regular");
+
+    const bundledSymbols = bundledList.filter((f) => f.kind === "symbol");
+    expect(bundledSymbols.map((f) => ({ id: f.id, name: f.name }))).toEqual([
+      { id: BUNDLED_NERD_SYMBOLS_FONT_ID, name: "Symbols Nerd Font" },
+      { id: bundledSymbols[1].id, name: "AppleSymbols" },
+    ]);
+
+    const readBundledA = await bundledService.readFontById(
+      BUNDLED_NERD_SYMBOLS_FONT_ID,
+      bundledRevision,
+    );
+    const readBundledB = await bundledService.readFontById(
+      BUNDLED_NERD_SYMBOLS_FONT_ID,
+      bundledRevision,
+    );
+    expect(Array.from(readBundledA)).toEqual(Array.from(rawBundled));
+    readBundledA[0] = 0xff;
+    expect(readBundledB[0]).toBe(rawBundled[0]);
+    await expect(
+      bundledService.readFontById(BUNDLED_NERD_SYMBOLS_FONT_ID, "0000000000000000"),
+    ).rejects.toThrow(/revision mismatch/i);
+
+    // 4. When host HAS SymbolsNerdFont-Regular.ttf, host overrides bundled (still labeled "Symbols Nerd Font")
+    //    AND AppleSymbols stays registered as the 2nd symbol fallback!
+    const hostNerdPayload = makeFakeFontBytes("ttf", "host-symbols-nerd-font-regular");
+    await fs.writeFile(path.join(fontsDir, "SymbolsNerdFont-Regular.ttf"), hostNerdPayload);
+    await fs.writeFile(
+      path.join(fontsDir, "SymbolsNerdFontMono-Regular.ttf"),
+      makeFakeFontBytes("ttf", "host-symbols-nerd-mono"),
+    );
+
+    const hostList = await bundledService.listFonts({ preferredFamily: "JetBrains Mono" });
+    const hostSymbols = hostList.filter((f) => f.kind === "symbol");
+    expect(hostSymbols).toHaveLength(2);
+    expect(hostSymbols[0].id).not.toBe(BUNDLED_NERD_SYMBOLS_FONT_ID);
+    expect(hostSymbols[0].name).toBe("Symbols Nerd Font");
+    expect(hostSymbols[1].name).toBe("AppleSymbols");
+
+    const readHostNerd = await bundledService.readFontById(hostSymbols[0].id, hostSymbols[0].revision);
+    expect(Array.from(readHostNerd)).toEqual(Array.from(hostNerdPayload));
+    await bundledService.dispose();
+  });
 });
 
 describe("pty-adapter", () => {
@@ -4027,11 +4183,18 @@ describe("index.server.ts contribute()", () => {
     context: PluginSubscriptionContext<unknown>,
   ) => void | Promise<void>;
 
+  type AnyHookHandler = (
+    payload: unknown,
+    context: unknown,
+  ) => unknown | Promise<unknown>;
+
   function createMockServerHarness(initialSettings: GhosttySettings) {
     const rpcHandlers = new Map<string, AnyRpcHandler>();
     const subHandlers = new Map<string, AnySubHandler>();
+    const hookHandlers = new Map<string, AnyHookHandler>();
     const registeredSettingsDefs: SettingsDefinition[] = [];
     const unsubscribeSpy = vi.fn(() => {});
+    const hookUnsubscribeSpy = vi.fn(() => {});
     const listeners = new Set<
       (state: PluginSettingsState<typeof ghosttySettings.schema>) => void | Promise<void>
     >();
@@ -4077,14 +4240,23 @@ describe("index.server.ts contribute()", () => {
           rpcHandlers.set(contract.name, handler as AnyRpcHandler);
         }
       },
+      addHook(name: string, handler: AnyHookHandler) {
+        hookHandlers.set(name, handler);
+        return () => {
+          hookHandlers.delete(name);
+          hookUnsubscribeSpy();
+        };
+      },
     } as unknown as PluginServerContext;
 
     return {
       server,
       rpcHandlers,
       subHandlers,
+      hookHandlers,
       registeredSettingsDefs,
       unsubscribeSpy,
+      hookUnsubscribeSpy,
       setSettings(next: GhosttySettings) {
         currentSettings = next;
         revCounter++;
@@ -4104,6 +4276,7 @@ describe("index.server.ts contribute()", () => {
       string,
       { workspaceDirectory?: string; projectRootPath: string } | null
     >,
+    options?: { terminalProfiles?: readonly TerminalProfileInfo[] },
   ): PluginHandlerContext["paseo"] {
     return {
       workspaces: {
@@ -4111,6 +4284,18 @@ describe("index.server.ts contribute()", () => {
           return {
             async refresh() {
               return workspaceMap[workspaceId] ?? null;
+            },
+          };
+        },
+      },
+      config: {
+        async get() {
+          return {
+            requestId: "cfg-1",
+            config: {
+              ...(options?.terminalProfiles !== undefined
+                ? { terminalProfiles: [...options.terminalProfiles] }
+                : {}),
             },
           };
         },
@@ -4128,7 +4313,7 @@ describe("index.server.ts contribute()", () => {
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
-  it("registers all 13 handlers, reads customFontPath strictly from host settings (M3), and validates tmuxAttachTarget (M8)", async () => {
+  it("registers all 16 handlers, reads customFontPath strictly from host settings (M3), and validates tmuxAttachTarget (M8)", async () => {
     const customFont = path.join(tmpDir, "HostOnlyMono.ttf");
     const fontBytes = makeFakeFontBytes("ttf", "host-only-font-data");
     await fs.writeFile(customFont, fontBytes);
@@ -4156,12 +4341,15 @@ describe("index.server.ts contribute()", () => {
           listFontsRpc.name,
           readFontFileRpc.name,
           listTmuxSessionsRpc.name,
+          listTerminalProfilesRpc.name,
+          claimLaunchRequestRpc.name,
         ].sort(),
       );
 
       expect([...mock.subHandlers.keys()].sort()).toEqual(
-        [sessionOutputSub.name, sessionStatusSub.name].sort(),
+        [sessionOutputSub.name, sessionStatusSub.name, launchEventsSub.name].sort(),
       );
+      expect(mock.hookHandlers.has("terminal.create.before")).toBe(true);
 
       const paseo = createMockPaseo({});
       const ackInitialHandler = mock.rpcHandlers.get(ackInitialAttachRpc.name)!;
@@ -4730,5 +4918,334 @@ describe("index.server.ts contribute()", () => {
       releaseBlockAGate();
       await cleanup();
     }
+  });
+
+  it("resolves Paseo terminal profiles, launches profileId securely on daemon, and intercepts terminal.create.before when enabled", async () => {
+    // 1. resolveProfileArgs, resolveCommandExecutable, and buildPtyEnv extraEnv safety
+    expect(
+      resolveProfileArgs(["--model", "opus", "{{{prompt}}}", "--prompt={{{prompt}}}", "hi {{{prompt}}}"]),
+    ).toEqual(["--model", "opus", "hi "]);
+
+    expect(
+      resolveCommandExecutable("/usr/local/bin/claude", {
+        checkExecutable: (p) => p === "/usr/local/bin/claude",
+      }),
+    ).toBe("/usr/local/bin/claude");
+    expect(
+      resolveCommandExecutable("claude", {
+        env: { PATH: "/custom/bin" },
+        checkExecutable: (p) => p === "/custom/bin/claude",
+      }),
+    ).toBe("/custom/bin/claude");
+    expect(
+      resolveCommandExecutable("../evil", { checkExecutable: () => true }),
+    ).toBeNull();
+    expect(
+      resolveCommandExecutable("claude\0evil", { checkExecutable: () => true }),
+    ).toBeNull();
+
+    const mergedEnv = buildPtyEnv({
+      baseEnv: { PATH: "/usr/bin" },
+      extraEnv: {
+        PASEO_PROFILE: "limited",
+        TERM: "dumb",
+        TERM_PROGRAM: "other",
+        "": "drop-empty",
+        "BAD=KEY": "drop-eq",
+        BAD_VAL: "has\0nul",
+      },
+    });
+    expect(mergedEnv.PASEO_PROFILE).toBe("limited");
+    expect(mergedEnv.TERM).toBe("xterm-256color");
+    expect(mergedEnv.COLORTERM).toBe("truecolor");
+    expect(mergedEnv.TERM_PROGRAM).toBe("ghostty");
+    expect(mergedEnv[""]).toBeUndefined();
+    expect(mergedEnv["BAD=KEY"]).toBeUndefined();
+    expect(mergedEnv.BAD_VAL).toBeUndefined();
+
+    // 2. Setup plugin with custom profiles + mock PTY harness
+    const wsDir = path.join(tmpDir, "ws-profiles");
+    await fs.mkdir(wsDir, { recursive: true });
+    const customProfiles: TerminalProfileInfo[] = [
+      {
+        id: "claude-limited",
+        name: "Claude Limited",
+        command: "claude-limited",
+        args: ["--permission-mode", "plan", "{{{prompt}}}"],
+        icon: "claude",
+      },
+      {
+        id: "codex-limited",
+        name: "Codex Limited",
+        command: "codex-limited",
+        args: ["--prompt={{{prompt}}}"],
+        icon: "codex",
+      },
+    ];
+    const paseoWithProfiles = createMockPaseo(
+      { "ws-p": { workspaceDirectory: wsDir, projectRootPath: wsDir } },
+      { terminalProfiles: customProfiles },
+    );
+    const paseoDefaultProfiles = createMockPaseo({
+      "ws-p": { workspaceDirectory: wsDir, projectRootPath: wsDir },
+    });
+
+    const spawnBehavior = { failNext: false };
+    const harness = createMockPtyHarness({
+      autoExitOnKill: true,
+      onSpawn: (controller) => {
+        if (spawnBehavior.failNext) {
+          spawnBehavior.failNext = false;
+          queueMicrotask(() => {
+            controller.emitExit(1);
+          });
+        }
+      },
+    });
+    const manager = new SessionManager({
+      spawner: harness.spawner,
+      detachedSessionTtlMs: Number.POSITIVE_INFINITY,
+    });
+    const mock = createMockServerHarness({
+      ...DEFAULT_GHOSTTY_SETTINGS,
+      tmuxAutoAttach: true,
+      useGhosttyForPaseoTerminal: false,
+    });
+
+    const cleanup = createServerPlugin(mock.server, {
+      sessionManager: manager,
+      resolveTmuxBinary: () => "/usr/bin/tmux",
+      resolveCommandExecutable: (cmd) =>
+        cmd === "claude-limited" || cmd === "codex-limited" ? `/mock/bin/${cmd}` : null,
+    });
+
+    const profilesHandler = mock.rpcHandlers.get(listTerminalProfilesRpc.name)!;
+    const createHandler = mock.rpcHandlers.get(createSessionRpc.name)!;
+    const getHandler = mock.rpcHandlers.get(getSessionRpc.name)!;
+    const listHandler = mock.rpcHandlers.get(listSessionsRpc.name)!;
+    const claimHandler = mock.rpcHandlers.get(claimLaunchRequestRpc.name)!;
+    const launchSubHandler = mock.subHandlers.get(launchEventsSub.name)!;
+    const beforeHook = mock.hookHandlers.get("terminal.create.before")!;
+    expect(beforeHook).toBeDefined();
+
+    try {
+      // 3. ghostty.profiles.list returns daemon profiles & fallback defaults
+      expect(await profilesHandler({}, { paseo: paseoWithProfiles })).toEqual({
+        profiles: customProfiles,
+        useGhosttyForPaseoTerminal: false,
+      });
+      const fallbackResult = (await profilesHandler({}, { paseo: paseoDefaultProfiles })) as {
+        profiles: TerminalProfileInfo[];
+        useGhosttyForPaseoTerminal: boolean;
+      };
+      expect(fallbackResult.profiles).toEqual(DEFAULT_PASEO_TERMINAL_PROFILES);
+
+      // 4. ghostty.session.create with valid profileId launches command directly (skipping tmuxAutoAttach!)
+      const createdProfile = (await createHandler(
+        { workspaceId: "ws-p", cols: 100, rows: 30, profileId: "claude-limited" },
+        { paseo: paseoWithProfiles },
+      )) as { sessionId: string; shell: string; title: string | null; tmuxSession: string | null };
+      expect(createdProfile.shell).toBe("/mock/bin/claude-limited");
+      expect(createdProfile.title).toBe("Claude Limited");
+      expect(createdProfile.tmuxSession).toBeNull();
+      expect(harness.spawned[0].options.command).toBe("/mock/bin/claude-limited");
+      expect(harness.spawned[0].options.args).toEqual(["--permission-mode", "plan"]);
+
+      const sessionInfo = (await getHandler(
+        { sessionId: createdProfile.sessionId },
+        { paseo: paseoWithProfiles },
+      )) as { title: string | null };
+      expect(sessionInfo.title).toBe("Claude Limited");
+
+      const listedSessions = (await listHandler(
+        { workspaceId: "ws-p" },
+        { paseo: paseoWithProfiles },
+      )) as { sessions: Array<{ sessionId: string; title: string | null }> };
+      expect(listedSessions.sessions[0]?.title).toBe("Claude Limited");
+
+      // Unknown profileId rejects cleanly
+      await expect(
+        createHandler(
+          { workspaceId: "ws-p", cols: 80, rows: 24, profileId: "does-not-exist" },
+          { paseo: paseoWithProfiles },
+        ),
+      ).rejects.toThrow(/profile not found/i);
+
+      // 5. terminal.create.before hook: no-op when switch is OFF
+      const baseReq = {
+        workspaceId: "ws-p",
+        cwd: wsDir,
+        source: "client" as const,
+        name: "Claude Limited",
+        command: "claude-limited",
+        args: ["--permission-mode", "plan"],
+        input: "start\n",
+        env: { ANTHROPIC_TIER: "limited" },
+      };
+      expect(
+        await beforeHook({ request: baseReq }, { paseo: paseoWithProfiles }),
+      ).toBeUndefined();
+      expect(harness.spawned).toHaveLength(1);
+
+      // Enable takeover switch!
+      mock.setSettings({
+        ...DEFAULT_GHOSTTY_SETTINGS,
+        useGhosttyForPaseoTerminal: true,
+      });
+
+      // Non-client sources MUST remain no-op even when switch is ON
+      for (const source of ["agent", "script", "worktree"] as const) {
+        expect(
+          await beforeHook(
+            { request: { ...baseReq, source } },
+            { paseo: paseoWithProfiles },
+          ),
+        ).toBeUndefined();
+      }
+      // Existing request.wrap from another plugin MUST remain no-op
+      expect(
+        await beforeHook(
+          { request: { ...baseReq, wrap: ["/usr/bin/env"] } },
+          { paseo: paseoWithProfiles },
+        ),
+      ).toBeUndefined();
+      expect(harness.spawned).toHaveLength(1);
+
+      // Subscribe to launchEventsSub (both global and workspace-filtered)
+      const globalEvents: GhosttyLaunchEvent[] = [];
+      const wsEvents: GhosttyLaunchEvent[] = [];
+      const otherWsEvents: GhosttyLaunchEvent[] = [];
+      const ctrlGlobal = new AbortController();
+      const ctrlWs = new AbortController();
+      const ctrlOther = new AbortController();
+
+      const subGlobal = launchSubHandler(
+        {},
+        {
+          paseo: paseoWithProfiles,
+          push: async (ev) => {
+            globalEvents.push(ev as GhosttyLaunchEvent);
+          },
+          signal: ctrlGlobal.signal,
+        },
+      );
+      const subWs = launchSubHandler(
+        { workspaceId: "ws-p" },
+        {
+          paseo: paseoWithProfiles,
+          push: async (ev) => {
+            wsEvents.push(ev as GhosttyLaunchEvent);
+          },
+          signal: ctrlWs.signal,
+        },
+      );
+      const subOther = launchSubHandler(
+        { workspaceId: "ws-other" },
+        {
+          paseo: paseoWithProfiles,
+          push: async (ev) => {
+            otherWsEvents.push(ev as GhosttyLaunchEvent);
+          },
+          signal: ctrlOther.signal,
+        },
+      );
+
+      // 6. Client launch with switch ON spawns Ghostty PTY, writes initialInput, publishes launch event,
+      //    and returns { ...request, wrap: [process.execPath, "-e", ""] }!
+      const hookResult = (await beforeHook(
+        { request: baseReq },
+        { paseo: paseoWithProfiles },
+      )) as { wrap?: readonly string[]; workspaceId: string; command: string | null } | undefined;
+      expect(hookResult).toBeDefined();
+      expect(hookResult?.wrap).toEqual([process.execPath, "-e", ""]);
+      expect(hookResult?.workspaceId).toBe("ws-p");
+      expect(hookResult?.command).toBe("claude-limited");
+
+      expect(harness.spawned).toHaveLength(2);
+      expect(harness.spawned[1].options.command).toBe("/mock/bin/claude-limited");
+      expect(harness.spawned[1].options.args).toEqual(["--permission-mode", "plan"]);
+      expect(harness.spawned[1].options.extraEnv).toEqual({ ANTHROPIC_TIER: "limited" });
+      expect(harness.spawned[1].writes).toEqual(["start\n"]);
+
+      await flushMicrotasks();
+      expect(globalEvents).toHaveLength(1);
+      expect(wsEvents).toHaveLength(1);
+      expect(otherWsEvents).toHaveLength(0);
+      expect(globalEvents[0]).toMatchObject({
+        workspaceId: "ws-p",
+        title: "Claude Limited",
+        source: "paseo-terminal",
+      });
+
+      // Atomic claim via ghostty.launch.claim succeeds ONCE; second claim returns null
+      const claimed1 = (await claimHandler(
+        { workspaceId: "ws-p", requestId: globalEvents[0].requestId },
+        { paseo: paseoWithProfiles },
+      )) as { launch: GhosttyLaunchEvent | null };
+      expect(claimed1.launch?.sessionId).toBe(globalEvents[0].sessionId);
+      const claimed2 = (await claimHandler(
+        { workspaceId: "ws-p", requestId: globalEvents[0].requestId },
+        { paseo: paseoWithProfiles },
+      )) as { launch: GhosttyLaunchEvent | null };
+      expect(claimed2.launch).toBeNull();
+
+      // 7. Graceful fallback to Paseo's built-in terminal when PTY spawn fails!
+      spawnBehavior.failNext = true;
+      const failedHookResult = await beforeHook(
+        { request: baseReq },
+        { paseo: paseoWithProfiles },
+      );
+      expect(failedHookResult).toBeUndefined();
+      await flushMicrotasks();
+      expect(globalEvents).toHaveLength(1);
+
+      ctrlGlobal.abort();
+      ctrlWs.abort();
+      ctrlOther.abort();
+      await expect(subGlobal).resolves.toBeUndefined();
+      await expect(subWs).resolves.toBeUndefined();
+      await expect(subOther).resolves.toBeUndefined();
+    } finally {
+      await cleanup();
+      expect(mock.hookUnsubscribeSpy).toHaveBeenCalledTimes(1);
+    }
+
+    // 8. LaunchCoordinator TTL expiry, max-pending eviction, and dispose cleanup
+    let clock = 1000;
+    const coord = new LaunchCoordinator({ maxPending: 2, ttlMs: 500, now: () => clock });
+    const makeEv = (id: string, wsId = "ws-a"): GhosttyLaunchEvent => ({
+      requestId: id,
+      workspaceId: wsId,
+      sessionId: `sess-${id}`,
+      title: `Title ${id}`,
+      shell: "/bin/sh",
+      cwd: "/tmp",
+      backend: "node-pty",
+      createdAt: clock,
+      source: "paseo-terminal",
+    });
+
+    coord.publishLaunch(makeEv("r1"));
+    coord.publishLaunch(makeEv("r2"));
+    coord.publishLaunch(makeEv("r3")); // evicts oldest "r1"
+    expect(coord.pendingCount).toBe(2);
+    expect(coord.claimLaunch("ws-a", "r1")).toBeNull();
+    expect(coord.claimLaunch("ws-a")?.requestId).toBe("r2");
+
+    // TTL expires "r3"
+    clock += 600;
+    expect(coord.claimLaunch("ws-a", "r3")).toBeNull();
+    expect(coord.pendingCount).toBe(0);
+
+    // dispose() resolves active subscribers cleanly
+    const activeCtrl = new AbortController();
+    const activeSub = coord.subscribe({
+      push: async () => {},
+      signal: activeCtrl.signal,
+    });
+    expect(coord.subscriberCount).toBe(1);
+    coord.dispose();
+    await expect(activeSub).resolves.toBeUndefined();
+    expect(coord.subscriberCount).toBe(0);
   });
 });
