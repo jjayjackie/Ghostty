@@ -31,12 +31,15 @@ const ALLOWED_RPC_METHODS = new Set([
   "ghostty.tmux.list",
   "ghostty.profiles.list",
   "ghostty.launch.claim",
+  "ghostty.launch.ack",
+  "ghostty.launcher.patch-settings",
 ]);
 
 const ALLOWED_SUB_METHODS = new Set([
   "ghostty.session.output",
   "ghostty.session.status",
   "ghostty.launch.events",
+  "ghostty.sessions.watch",
 ]);
 
 const BUNDLED_NERD_SYMBOLS_FONT_ID = "000000000000000000000001";
@@ -1938,6 +1941,7 @@ async function main() {
   let activeBrowserWs = null;
   let binaryOutputFrameCount = 0;
   let binaryEventFrameCount = 0;
+  const binaryOutputFrames = [];
   const createdSessionIds = [];
   const closedSessionIds = [];
   const writeSessionIds = [];
@@ -2107,6 +2111,7 @@ async function main() {
         } else if (method === "ghostty.fonts.read" && output instanceof Uint8Array) {
           const desc = listedFontsById.get(input?.id);
           loadedFonts.push({
+            requestId,
             id: input?.id,
             name: desc?.name ?? null,
             kind: desc?.kind ?? null,
@@ -2118,7 +2123,29 @@ async function main() {
         if (ws.readyState !== NodeWebSocket.OPEN) return;
         if (output instanceof Uint8Array) {
           binaryOutputFrameCount += 1;
-          ws.send(encodePluginOutputFrame(requestId, output));
+          const wireFrame = encodePluginOutputFrame(requestId, output);
+          const decodedWire = decodePluginFrame(wireFrame);
+          if (
+            !decodedWire ||
+            decodedWire.opcode !== PluginFrameOpcode.Output ||
+            decodedWire.requestId !== requestId ||
+            decodedWire.payload.byteLength !== output.byteLength
+          ) {
+            throw new Error(
+              `Binary 0x21 Output frame encoding verification failed for requestId=${requestId} method=${method}`,
+            );
+          }
+          const desc = method === "ghostty.fonts.read" ? listedFontsById.get(input?.id) : null;
+          binaryOutputFrames.push({
+            requestId: decodedWire.requestId,
+            opcode: decodedWire.opcode,
+            method,
+            id: input?.id ?? null,
+            name: desc?.name ?? null,
+            bytes: decodedWire.payload.byteLength,
+            magicHex: Buffer.from(decodedWire.payload.subarray(0, 4)).toString("hex"),
+          });
+          ws.send(wireFrame);
         } else {
           sendWsSessionMsg(ws, {
             type: "plugin.rpc.invoke.response",
@@ -2882,12 +2909,13 @@ async function main() {
       `Browser E2E Step A passed (default minimalMode=true toolbar hidden, edge-to-edge top=${stepA1xLayout.canvasRect.top}px..bottom=${stepA1xLayout.canvasRect.bottom}px, PTY=${stepA1xLayout.ptyCols}x${stepA1xLayout.ptyRows}, maxTouchPoints=${stepA1xLayout.maxTouchPoints}, 4-edge full-bleed DPR 1x=${stepA1xLayout.canvasWidth}x${stepA1xLayout.canvasHeight} -> 2x=${stepA2xLayout.canvasWidth}x${stepA2xLayout.canvasHeight} -> 1x=${stepABack1xLayout.canvasWidth}x${stepABack1xLayout.canvasHeight} -> 2x=${stepAMinimal2x.canvasWidth}x${stepAMinimal2x.canvasHeight}, rightEdge=rgb(${edgePixels1x.rightRgb.r},${edgePixels1x.rightRgb.g},${edgePixels1x.rightRgb.b}), bottomEdge=rgb(${edgePixels1x.bottomRgb.r},${edgePixels1x.bottomRgb.g},${edgePixels1x.bottomRgb.b}), ${pixelStats.distinctColors}+ RGB colors, ${loadedFonts.length} font(s) / ${totalFontBytes} B over ${binaryOutputFrameCount} binary 0x21 WS frame(s), ${binaryEventFrameCount} binary 0x20 PTY frames, ack-initial ok, keyboard-shortcut WASM Find "browser-e2e-ok" 1/1, zero CDN)`,
     );
 
-    // === Step A2: Powerline Separators & Nerd Fonts Icons Rendering Verification (in default minimalMode=true) ===
+    // === Step A2 (L3): Powerline Separators & Nerd Fonts Icons — Exact requestId 0x21 Correlation + All 7 Individual Glyphs ===
     const nerdBundled = isBundledNerdSymbolsFontEnabled(TARGET_DIR);
     let nerdLoaded = null;
+    let nerdBinaryFrame = null;
     if (nerdBundled) {
-      nerdLoaded = await waitFor(
-        'Step A2: "Symbols Nerd Font" loaded over binary 0x21 WS frame (zero CDN)',
+      const correlated = await waitFor(
+        'Step A2 (L3): "Symbols Nerd Font" exact requestId -> binary 0x21 WS frame (2,440,316 B, zero CDN)',
         STEP_TIMEOUT_MS,
         async () => {
           const found = loadedFonts.find(
@@ -2897,30 +2925,42 @@ async function main() {
                 (f.bytes === BUNDLED_NERD_SYMBOLS_FONT_BYTES && f.magicHex === "00010000")),
           );
           if (!found) return null;
+          const matchedFrame = binaryOutputFrames.find(
+            (frame) =>
+              frame.requestId === found.requestId &&
+              frame.opcode === PluginFrameOpcode.Output &&
+              frame.method === "ghostty.fonts.read" &&
+              frame.id === found.id &&
+              frame.bytes === found.bytes &&
+              frame.magicHex === found.magicHex,
+          );
+          if (!matchedFrame) return null;
           // Wait until client font fetch finishes all listed descriptors so setFonts() commits cleanly.
           if (listedFontsById.size > 0 && loadedFonts.length < listedFontsById.size) {
             return null;
           }
-          return found;
+          return { found, matchedFrame };
         },
         getDiagnostics,
       );
-      if (binaryOutputFrameCount < 1) {
-        throw new Error(
-          `Step A2: expected binary 0x21 WS output frame(s) for Symbols Nerd Font, got ${binaryOutputFrameCount}`,
-        );
-      }
+      nerdLoaded = correlated.found;
+      nerdBinaryFrame = correlated.matchedFrame;
       // Allow restty's serialized setFonts() queue to commit the loaded Nerd Symbols buffer into the text shaper.
       await sleep(350);
     } else {
       nerdLoaded =
         loadedFonts.find((f) => f.name === BUNDLED_NERD_SYMBOLS_FONT_NAME) || null;
+      nerdBinaryFrame = nerdLoaded
+        ? binaryOutputFrames.find((f) => f.requestId === nerdLoaded.requestId) || null
+        : null;
     }
 
-    // Write spaced Powerline pills/triangles + BMP & SMP Nerd Font icons to clean viewport rows (2, 4, 6, 8, 10, 12),
-    // parking the cursor & shell prompt safely down at row 20 so rows 2..12 render cleanly without cursor overlap.
-    const rowPill = "\uE0B6 \uE0B6 \uE0B6 \uE0B6";
-    const rowPowerlineMix = "\uE0B0 \uE0B2 \uE0B4 \uE0B6";
+    // L3: Render ALL 7 individual target codepoints on separate, known terminal rows (2, 4, 6, 8, 10, 12, 14)
+    // plus a combined statusline on row 16, parking the cursor & shell prompt safely down at row 30.
+    const rowLeftPill = "\uE0B6 \uE0B6 \uE0B6 \uE0B6";
+    const rowRightPill = "\uE0B4 \uE0B4 \uE0B4 \uE0B4";
+    const rowRightTri = "\uE0B0 \uE0B0 \uE0B0 \uE0B0";
+    const rowLeftTri = "\uE0B2 \uE0B2 \uE0B2 \uE0B2";
     const rowBmpGithub = "\uF09B \uF09B \uF09B \uF09B";
     const rowBmpBranch = "\uE725 \uE725 \uE725 \uE725";
     const rowSmpFolder = "\u{F024B} \u{F024B} \u{F024B} \u{F024B}";
@@ -2928,7 +2968,7 @@ async function main() {
 
     const powerlineProbeWrite = await invokeWorkerRpc("ghostty.session.write", {
       sessionId: initialSessionId,
-      data: `printf '\\033[2J\\033[2;1H${rowPill}\\033[4;1H${rowPowerlineMix}\\033[6;1H${rowBmpGithub}\\033[8;1H${rowBmpBranch}\\033[10;1H${rowSmpFolder}\\033[12;1H${rowCombinedPrefix} %s-%s\\033[20;1H' pl-nerd ok\n`,
+      data: `printf '\\033[2J\\033[2;1H${rowLeftPill}\\033[4;1H${rowRightPill}\\033[6;1H${rowRightTri}\\033[8;1H${rowLeftTri}\\033[10;1H${rowBmpGithub}\\033[12;1H${rowBmpBranch}\\033[14;1H${rowSmpFolder}\\033[16;1H${rowCombinedPrefix} %s-%s\\033[30;1H' pl-nerd ok\n`,
     });
     if (!powerlineProbeWrite?.ok) {
       throw new Error(`Step A2 Powerline/Nerd probe write failed: ${JSON.stringify(powerlineProbeWrite)}`);
@@ -2948,8 +2988,8 @@ async function main() {
       clip: {
         x: Math.max(0, Math.floor(stepA2Layout.canvasRect.x)),
         y: Math.max(0, Math.floor(stepA2Layout.canvasRect.y)),
-        width: Math.min(Math.floor(stepA2Layout.canvasRect.width), 360),
-        height: Math.min(Math.floor(stepA2Layout.canvasRect.height), 310),
+        width: Math.min(Math.floor(stepA2Layout.canvasRect.width), 380),
+        height: Math.min(Math.floor(stepA2Layout.canvasRect.height), 360),
         scale: 1,
       },
     });
@@ -2963,47 +3003,56 @@ async function main() {
 
     if (nerdBundled || nerdLoaded) {
       const bandReport = analyzeGlyphRowBands(glyphClipBuf);
-      if (bandReport.bands.length < 6) {
+      if (bandReport.bands.length < 8) {
         throw new Error(
-          `Step A2: expected >= 6 rendered glyph bands for Powerline pills/triangles + BMP/SMP Nerd icons, found ${bandReport.bands.length} (bands=${JSON.stringify(bandReport.bands.map((b) => ({ y0: b.y0, y1: b.y1, w: b.width, h: b.height, lit: b.litPixels })))})`,
+          `Step A2 (L3): expected >= 8 rendered glyph bands (7 individual target codepoints + combined statusline), found ${bandReport.bands.length} (bands=${JSON.stringify(bandReport.bands.map((b) => ({ y0: b.y0, y1: b.y1, w: b.width, h: b.height, lit: b.litPixels })))})`,
         );
       }
-      const isolatedSymbolBands = [
-        { name: "U+E0B6-pill", band: bandReport.bands[0] },
-        { name: "U+F09B-github", band: bandReport.bands[2] },
-        { name: "U+E725-branch", band: bandReport.bands[3] },
-        { name: "U+F024B-folder", band: bandReport.bands[4] },
+      const individualGlyphBands = [
+        { name: "U+E0B6-left-pill", band: bandReport.bands[0] },
+        { name: "U+E0B4-right-pill", band: bandReport.bands[1] },
+        { name: "U+E0B0-right-tri", band: bandReport.bands[2] },
+        { name: "U+E0B2-left-tri", band: bandReport.bands[3] },
+        { name: "U+F09B-github", band: bandReport.bands[4] },
+        { name: "U+E725-branch", band: bandReport.bands[5] },
+        { name: "U+F024B-folder", band: bandReport.bands[6] },
       ];
-      for (const entry of isolatedSymbolBands) {
+      for (let idx = 0; idx < individualGlyphBands.length; idx += 1) {
+        const entry = individualGlyphBands[idx];
         if (entry.band.litPixels < 40) {
           throw new Error(
-            `Step A2: glyph row ${entry.name} rendered too few foreground pixels (${entry.band.litPixels} < 40, band=${JSON.stringify({ y0: entry.band.y0, y1: entry.band.y1, w: entry.band.width, h: entry.band.height })})`,
+            `Step A2 (L3): individual codepoint row ${entry.name} rendered too few foreground pixels (${entry.band.litPixels} < 40, band=${JSON.stringify({ y0: entry.band.y0, y1: entry.band.y1, w: entry.band.width, h: entry.band.height })})`,
+          );
+        }
+        if (idx > 0 && entry.band.y0 <= individualGlyphBands[idx - 1].band.y1) {
+          throw new Error(
+            `Step A2 (L3): individual glyph band ${entry.name} overlapped previous band vertically`,
           );
         }
       }
       let minXorDiff = 1;
       const xorPairs = [];
-      for (let i = 0; i < isolatedSymbolBands.length; i += 1) {
-        for (let j = i + 1; j < isolatedSymbolBands.length; j += 1) {
+      for (let i = 0; i < individualGlyphBands.length; i += 1) {
+        for (let j = i + 1; j < individualGlyphBands.length; j += 1) {
           const ratio = computeBitmapXorRatio(
-            isolatedSymbolBands[i].band,
-            isolatedSymbolBands[j].band,
+            individualGlyphBands[i].band,
+            individualGlyphBands[j].band,
           );
           if (ratio < minXorDiff) minXorDiff = ratio;
-          xorPairs.push(`${isolatedSymbolBands[i].name}/${isolatedSymbolBands[j].name}=${ratio.toFixed(2)}`);
+          xorPairs.push(`${individualGlyphBands[i].name}/${individualGlyphBands[j].name}=${ratio.toFixed(2)}`);
         }
       }
       if (minXorDiff < 0.12) {
         throw new Error(
-          `Step A2: Powerline/Nerd glyph rows appear visually identical (possible .notdef tofu fallback! minXorDiff=${minXorDiff.toFixed(3)}, pairs=[${xorPairs.join(", ")}])`,
+          `Step A2 (L3): individual Powerline/Nerd glyph rows appear visually identical across 21 pairs (possible .notdef tofu fallback! minXorDiff=${minXorDiff.toFixed(3)}, pairs=[${xorPairs.join(", ")}])`,
         );
       }
       pass(
-        `Browser E2E Step A2 passed (Powerline U+E0B6/U+E0B4/U+E0B0/U+E0B2 + BMP U+F09B/U+E725 + SMP U+F024B: "${nerdLoaded.name}" ${nerdLoaded.bytes} B loaded over binary 0x21 WS zero-CDN, ${bandReport.bands.length} rendered glyph bands, minPairwiseXorDiff=${minXorDiff.toFixed(2)} proving distinct non-tofu glyphs, ${glyphColorStats.distinctColors}+ RGB colors, WASM Find "pl-nerd-ok" 1/1)`,
+        `Browser E2E Step A2 passed (L3: exact requestId=${nerdBinaryFrame?.requestId ?? "n/a"} -> binary 0x21 WS frame for "${nerdLoaded.name}" ${nerdLoaded.bytes} B zero-CDN; ALL 7 individual codepoints U+E0B6/U+E0B4/U+E0B0/U+E0B2/U+F09B/U+E725/U+F024B rendered on separate rows [${bandReport.bands.length} bands], minPairwiseXorDiff=${minXorDiff.toFixed(2)} across all 21 pairs proving every glyph is non-blank & distinct, ${glyphColorStats.distinctColors}+ RGB colors, WASM Find "pl-nerd-ok" 1/1)`,
       );
     } else {
       pass(
-        `Browser E2E Step A2 passed (pre-sync: BUNDLED_NERD_SYMBOLS_FONT_AVAILABLE=false, Powerline+Nerd probe parsed with ${glyphColorStats.distinctColors}+ RGB colors and WASM Find "pl-nerd-ok" 1/1; strict binary 0x21 + non-tofu glyph bitmap checks activate once sync-nerd-symbols-font.yml runs)`,
+        `Browser E2E Step A2 passed (pre-sync: BUNDLED_NERD_SYMBOLS_FONT_AVAILABLE=false, Powerline+Nerd probe parsed with ${glyphColorStats.distinctColors}+ RGB colors and WASM Find "pl-nerd-ok" 1/1; strict binary 0x21 + 7-codepoint glyph bitmap checks activate once sync-nerd-symbols-font.yml runs)`,
       );
     }
 

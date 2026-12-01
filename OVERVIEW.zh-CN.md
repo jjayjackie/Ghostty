@@ -32,22 +32,23 @@ Ghostty 终端为 Paseo 工作区提供基于 WebAssembly 与 GPU 加速的 Ghos
   - **默认 Shell**：可选指定 Shell 可执行文件路径（默认使用守护进程主机的登录 Shell）
   - **tmux 自动附加** 与 **tmux 会话前缀**：按会话 ID 附加现有 `tmux` 会话，或自动创建并附加防冲突的工作区专属 `tmux` 会话（同时平滑兼容旧版未加哈希的工作区会话名）
   - **macOS Option 作为 Meta 键** 与 **调整尺寸浮层**：控制 Option 键 Meta 转义序列以及缩放时的行列尺寸提示
-  - **精简模式（隐藏顶部工具栏）**（默认开启）：隐藏顶部状态与操作工具栏以提供纯净全屏终端画布；关闭后可显示渲染器状态、网格尺寸、主题、终端配置、`tmux` 与会话操作按钮
-  - **使用 Ghostty 启动 Paseo 终端** 与 **显示工作区顶栏启动菜单**：可选通过 Paseo 官方 `terminal.create.before` 钩子将交互式 Paseo 终端与 `Terminal profiles` 启动请求（仅限 `source === "client"`，不影响智能体、脚本或工作树终端）路由至 Ghostty 终端，并可按需开关顶栏快捷菜单
+  - **精简模式（隐藏顶部工具栏）**（默认开启）：隐藏顶部状态与操作工具栏以提供纯净全屏终端画布；关闭后可显示渲染器状态、网格尺寸、主题、终端配置、`tmux` 与会话操作按钮；即使同时开启精简模式并隐藏顶栏菜单，仍可通过命令中心执行切换精简模式、切换 Paseo 终端接管、结束当前会话和打开插件设置等操作
+  - **使用 Ghostty 启动 Paseo 终端** 与 **显示工作区顶栏启动菜单**：可选通过 Paseo 官方 `terminal.create.before` 钩子，仅在桌面端或网页端渲染器在线时将交互式 Paseo 终端与 `Terminal profiles` 启动请求（仅限 `source === "client"`，不影响智能体、脚本或工作树终端，且 CLI/SDK 调用方可通过 `PASEO_GHOSTTY_BYPASS=1` 绕过）路由至 Ghostty 终端，并可按需开关顶栏快捷菜单
 - 完整支持英文与简体中文（`zh-CN`）双语界面。
 
 ## 本地访问与透明度说明
 
 本插件仅在你的 Paseo 客户端与 Paseo 守护进程主机之间通信，不包含第三方统计，也不会向外部 CDN 请求字体：
 
-- **进程执行**：在目标工作区目录中通过 `node-pty` 或受隔离的系统 `python3`（`-I -S`）PTY 辅助进程启动你配置的 Shell（或在启用时附加 `tmux`），并在查询或附加会话时执行 `tmux list-sessions` / `tmux has-session`。
-- **文件系统读取**：通过流式目录枚举、规范路径约束、`O_NOFOLLOW` / `O_NONBLOCK` 与字体文件头校验扫描守护进程主机的标准系统与用户字体目录（以及主机设置中显式指定的自定义字体文件），向 WebGPU / WebGL2 渲染器提供本地 `.ttf`、`.otf` 和 `.ttc` 字体。客户端仅通过服务端下发的不透明 ID 与修订号读取字体，无法请求任意路径。
+- **进程执行**：在目标工作区目录中通过 `node-pty` 或受隔离的系统 `python3`（`-I -S`）PTY 辅助进程启动你配置的登录 Shell、守护进程配置的 Paseo 终端配置命令（严格在服务端按配置 ID 解析，不接受客户端任意命令）或在启用时附加 `tmux`，并在查询或附加会话时执行 `tmux list-sessions` / `tmux has-session`。
+- **Paseo 守护进程配置读取与可选终端启动接管**：通过 `paseo.config.get()` 读取 Paseo 的 `terminalProfiles` 列表以支持在 Ghostty 终端中启动对应配置。仅当你主动开启 **使用 Ghostty 启动 Paseo 终端**（默认关闭）且 Paseo 桌面端或网页端渲染器在线时，插件才会通过 `terminal.create.before` 钩子拦截交互式 `source === "client"` 终端启动请求，在 Ghostty 中启动工作区默认 Shell 或已配置的终端命令并返回无副作用包装进程让 Paseo 自动关闭临时内置标签页；智能体、脚本与工作树终端绝不会被拦截，CLI 或 SDK 调用方也可通过环境变量 `PASEO_GHOSTTY_BYPASS=1` 按次跳过接管。
+- **文件系统读取**：通过流式目录枚举、规范路径约束、`O_NOFOLLOW` / `O_NONBLOCK` 与字体文件头校验扫描守护进程主机的标准系统与用户字体目录（以及主机设置中显式指定的自定义字体文件），并结合服务端内置的开源 MIT 协议 `Symbols Nerd Font` 字体资源（详见 `THIRD_PARTY_LICENSES.md`）向 WebGPU / WebGL2 渲染器提供本地 `.ttf`、`.otf` 和 `.ttc` 字体。客户端仅通过服务端下发的不透明 ID 与修订号读取字体，无法请求任意路径。
 - **配置存储**：通过 Paseo 内置的主机级设置存储保存插件偏好。
 
 ## 使用限制
 
 - **仅限桌面端与网页端**：WebGPU / WebGL2 画布渲染仅在桌面端和网页端主机上可用；移动端客户端（iOS 与 Android）会显示说明性的回退视图。
-- **与内置终端和平共存**：默认情况下，Paseo 原生的 `Ctrl+Shift+T` 内置终端保持独立，本插件作为额外的工作区面板注册；开启 **使用 Ghostty 启动 Paseo 终端** 后，交互式客户端终端启动（`source === "client"`）会自动在 Ghostty 终端中打开，智能体、脚本与工作树终端不受影响。
+- **与内置终端和平共存**：默认情况下，Paseo 原生的 `Ctrl+Shift+T` 内置终端保持独立，本插件作为额外的工作区面板注册；开启 **使用 Ghostty 启动 Paseo 终端** 后，仅在桌面端或网页端渲染器连接时将交互式客户端终端启动（`source === "client"`）自动在 Ghostty 终端中打开，智能体、脚本与工作树终端不受影响，且可通过 `PASEO_GHOSTTY_BYPASS=1` 绕过。
 - **宿主保留快捷键**：Paseo 与 Electron 的全局快捷键（如 `Cmd+K`、`Cmd+W`、`Cmd+T` 以及 `Cmd+1` 至 `Cmd+9`）仍由宿主应用接管。
 - **POSIX 守护进程主机**：服务端 PTY 会话支持 macOS 与 Linux 守护进程，当前版本暂不支持 Windows 原生 ConPTY。
 

@@ -9,6 +9,7 @@ import {
   type SessionStatusEvent,
   type SessionSummary,
   type StreamSubscribeMode,
+  type WorkspaceSessionsEvent,
   type WriteInputOutput,
 } from "../shared/contracts";
 import {
@@ -110,6 +111,11 @@ export interface SubscribeStatusOptions {
   signal: AbortSignal;
 }
 
+export interface SubscribeWorkspaceSessionsOptions {
+  push: (event: WorkspaceSessionsEvent) => Promise<void>;
+  signal: AbortSignal;
+}
+
 export type RingReadResult =
   | {
       readonly ok: true;
@@ -158,6 +164,18 @@ interface StatusSubscriber {
   closed: boolean;
   settled: boolean;
   push: (event: SessionStatusEvent) => Promise<void>;
+  signal: AbortSignal;
+  onAbort: () => void;
+  resolveLifecycle: () => void;
+}
+
+interface WorkspaceSessionWatcher {
+  readonly workspaceId: string;
+  dirty: boolean;
+  draining: boolean;
+  closed: boolean;
+  settled: boolean;
+  push: (event: WorkspaceSessionsEvent) => Promise<void>;
   signal: AbortSignal;
   onAbort: () => void;
   resolveLifecycle: () => void;
@@ -382,6 +400,7 @@ export class SessionManager {
   private readonly statusCloseDrainMs: number;
   private readonly now: () => number;
   private readonly sessions = new Map<string, ManagedSession>();
+  private readonly workspaceWatchers = new Map<string, Set<WorkspaceSessionWatcher>>();
   private readonly closingProcesses = new Set<ClosingProcessEntry>();
   private readonly disposeWaiters = new Set<() => void>();
   private createAdmissionTail: Promise<void> = Promise.resolve();
@@ -456,6 +475,16 @@ export class SessionManager {
 
   get closingProcessCount(): number {
     return this.closingProcesses.size;
+  }
+
+  getWorkspaceWatcherCount(workspaceId: string): number {
+    const normalized = workspaceId.trim();
+    return this.workspaceWatchers.get(normalized)?.size ?? 0;
+  }
+
+  private isWorkspaceWatched(workspaceId: string): boolean {
+    const watchers = this.workspaceWatchers.get(workspaceId.trim());
+    return watchers !== undefined && watchers.size > 0;
   }
 
   async createSession(params: CreateSessionParams): Promise<CreateSessionOutput> {
@@ -694,7 +723,7 @@ export class SessionManager {
       provisional,
       exitCode: null,
       exitedAt: null,
-      detachedAt: createdAt,
+      detachedAt: this.isWorkspaceWatched(params.workspaceId) ? null : createdAt,
       gcTimer: null,
       detachTimer: null,
       disposeDataListener: () => {},
@@ -758,11 +787,13 @@ export class SessionManager {
       }
 
       this.broadcastStatus(session, { type: "exit", exitCode });
+      this.notifyWorkspaceWatchers(session.workspaceId);
       this.scheduleSessionGc(session);
     });
 
     this.sessions.set(sessionId, session);
     this.scheduleDetachTimer(session);
+    this.notifyWorkspaceWatchers(session.workspaceId);
 
     return {
       session,
@@ -795,6 +826,7 @@ export class SessionManager {
         streamOffset: null,
         replayStartOffset: null,
         title: null,
+        initialAttachCompleted: true,
       };
     }
     return {
@@ -809,6 +841,7 @@ export class SessionManager {
       streamOffset: session.replayBuffer.endOffset,
       replayStartOffset: session.replayBuffer.startOffset,
       title: session.title,
+      initialAttachCompleted: session.initialAttachCompleted,
     };
   }
 
@@ -909,6 +942,7 @@ export class SessionManager {
     }
 
     this.sessions.delete(sessionId);
+    this.notifyWorkspaceWatchers(session.workspaceId);
     this.clearSessionGcTimer(session);
     this.clearDetachTimer(session);
     session.disposeDataListener();
@@ -1265,6 +1299,65 @@ export class SessionManager {
   }
 
   /**
+   * M4: Subscribes to live session-list updates for a workspace while pinning
+   * inactive Session Tabs in that workspace against detached-session TTL and
+   * capacity eviction for as long as at least one watcher stays connected.
+   */
+  subscribeWorkspaceSessions(
+    workspaceId: string,
+    options: SubscribeWorkspaceSessionsOptions,
+  ): Promise<void> {
+    const normalizedWorkspaceId = workspaceId.trim();
+    if (!normalizedWorkspaceId) {
+      throw new Error("Workspace ID is required");
+    }
+    if (this.disposed || options.signal.aborted) {
+      return Promise.resolve();
+    }
+
+    let resolveLifecycle!: () => void;
+    const lifecyclePromise = new Promise<void>((resolve) => {
+      resolveLifecycle = resolve;
+    });
+
+    const watcher: WorkspaceSessionWatcher = {
+      workspaceId: normalizedWorkspaceId,
+      dirty: true,
+      draining: false,
+      closed: false,
+      settled: false,
+      push: options.push,
+      signal: options.signal,
+      onAbort: () => {
+        this.detachWorkspaceWatcher(watcher);
+      },
+      resolveLifecycle,
+    };
+
+    let watcherSet = this.workspaceWatchers.get(normalizedWorkspaceId);
+    const wasWatched = watcherSet !== undefined && watcherSet.size > 0;
+    if (!watcherSet) {
+      watcherSet = new Set();
+      this.workspaceWatchers.set(normalizedWorkspaceId, watcherSet);
+    }
+    watcherSet.add(watcher);
+
+    // Pin all live sessions in this workspace while at least one watcher is active.
+    if (!wasWatched) {
+      for (const session of this.sessions.values()) {
+        if (session.workspaceId.trim() === normalizedWorkspaceId && session.alive) {
+          session.detachedAt = null;
+          this.clearDetachTimer(session);
+        }
+      }
+    }
+
+    options.signal.addEventListener("abort", watcher.onAbort, { once: true });
+    void this.drainWorkspaceWatcher(watcher);
+    return lifecyclePromise;
+  }
+
+  /**
    * Synchronously marks the manager as disposed (blocking all late creates),
    * escalates all active and already-closing PTYs to SIGTERM (+ SIGKILL fallback),
    * and awaits confirmed exit up to `timeoutMs`. Any process that has not yet
@@ -1277,6 +1370,13 @@ export class SessionManager {
       wake();
     }
     this.disposeWaiters.clear();
+
+    for (const watcherSet of [...this.workspaceWatchers.values()]) {
+      for (const watcher of [...watcherSet]) {
+        this.detachWorkspaceWatcher(watcher);
+      }
+    }
+    this.workspaceWatchers.clear();
 
     for (const session of this.sessions.values()) {
       this.clearSessionGcTimer(session);
@@ -1356,6 +1456,7 @@ export class SessionManager {
   private terminateLateOrOrphanedSession(session: ManagedSession): void {
     if (this.sessions.get(session.sessionId) === session) {
       this.sessions.delete(session.sessionId);
+      this.notifyWorkspaceWatchers(session.workspaceId);
     }
     this.clearSessionGcTimer(session);
     this.clearDetachTimer(session);
@@ -1461,7 +1562,8 @@ export class SessionManager {
     }
 
     // 4. Select a single eligible detached victim (older than minDetachedEvictionAgeMs,
-    //    non-provisional, detached, and not the replaceSessionId handover source).
+    //    non-provisional, detached, not tab-pinned by a workspace watcher, and not the
+    //    replaceSessionId handover source).
     const now = this.now();
     let oldestDetached: ManagedSession | null = null;
     for (const candidate of this.sessions.values()) {
@@ -1469,6 +1571,7 @@ export class SessionManager {
         candidate.alive &&
         !candidate.provisional &&
         candidate.outputSubscribers.size === 0 &&
+        !this.isWorkspaceWatched(candidate.workspaceId) &&
         candidate.detachedAt !== null &&
         now - candidate.detachedAt >= this.minDetachedEvictionAgeMs &&
         candidate.sessionId !== replaceSessionId
@@ -1640,7 +1743,11 @@ export class SessionManager {
 
   private scheduleDetachTimer(session: ManagedSession): void {
     this.clearDetachTimer(session);
-    if (!session.alive || session.outputSubscribers.size > 0) {
+    if (
+      !session.alive ||
+      session.outputSubscribers.size > 0 ||
+      this.isWorkspaceWatched(session.workspaceId)
+    ) {
       return;
     }
     if (!Number.isFinite(this.detachedSessionTtlMs)) {
@@ -1651,7 +1758,8 @@ export class SessionManager {
       if (
         this.sessions.get(session.sessionId) === session &&
         session.alive &&
-        session.outputSubscribers.size === 0
+        session.outputSubscribers.size === 0 &&
+        !this.isWorkspaceWatched(session.workspaceId)
       ) {
         this.close(session.sessionId);
       }
@@ -1690,13 +1798,16 @@ export class SessionManager {
   }
 
   private purgeSession(session: ManagedSession): void {
-    this.sessions.delete(session.sessionId);
+    const existed = this.sessions.delete(session.sessionId);
     this.clearSessionGcTimer(session);
     this.clearDetachTimer(session);
     this.detachAllSubscribers(session);
     session.disposeDataListener();
     session.disposeExitListener();
     session.replayBuffer.clear();
+    if (existed) {
+      this.notifyWorkspaceWatchers(session.workspaceId);
+    }
   }
 
   private armSubscriberCloseFlushTimer(
@@ -1968,8 +2079,88 @@ export class SessionManager {
       session.alive &&
       session.outputSubscribers.size === 0
     ) {
-      session.detachedAt = this.now();
-      this.scheduleDetachTimer(session);
+      if (this.isWorkspaceWatched(session.workspaceId)) {
+        session.detachedAt = null;
+        this.clearDetachTimer(session);
+      } else {
+        session.detachedAt = this.now();
+        this.scheduleDetachTimer(session);
+      }
+    }
+  }
+
+  private notifyWorkspaceWatchers(workspaceId: string): void {
+    if (this.disposed) return;
+    const normalized = workspaceId.trim();
+    const watcherSet = this.workspaceWatchers.get(normalized);
+    if (!watcherSet || watcherSet.size === 0) return;
+
+    for (const watcher of [...watcherSet]) {
+      if (watcher.closed || watcher.signal.aborted) continue;
+      watcher.dirty = true;
+      if (!watcher.draining) {
+        void this.drainWorkspaceWatcher(watcher);
+      }
+    }
+  }
+
+  private async drainWorkspaceWatcher(watcher: WorkspaceSessionWatcher): Promise<void> {
+    if (watcher.draining) return;
+    watcher.draining = true;
+
+    try {
+      while (!watcher.closed && !watcher.signal.aborted && watcher.dirty) {
+        watcher.dirty = false;
+        const snapshot: WorkspaceSessionsEvent = {
+          sessions: this.listSessions(watcher.workspaceId),
+        };
+        try {
+          await watcher.push(snapshot);
+        } catch {
+          this.detachWorkspaceWatcher(watcher);
+          return;
+        }
+      }
+    } finally {
+      watcher.draining = false;
+    }
+
+    if (!watcher.closed && !watcher.signal.aborted && watcher.dirty) {
+      void this.drainWorkspaceWatcher(watcher);
+    }
+  }
+
+  private detachWorkspaceWatcher(watcher: WorkspaceSessionWatcher): void {
+    if (watcher.closed) return;
+    watcher.closed = true;
+    watcher.dirty = false;
+    watcher.signal.removeEventListener("abort", watcher.onAbort);
+
+    const watcherSet = this.workspaceWatchers.get(watcher.workspaceId);
+    if (watcherSet) {
+      watcherSet.delete(watcher);
+      if (watcherSet.size === 0) {
+        this.workspaceWatchers.delete(watcher.workspaceId);
+      }
+    }
+
+    if (!watcher.settled) {
+      watcher.settled = true;
+      watcher.resolveLifecycle();
+    }
+
+    if (!this.disposed && !this.isWorkspaceWatched(watcher.workspaceId)) {
+      const now = this.now();
+      for (const session of this.sessions.values()) {
+        if (
+          session.workspaceId.trim() === watcher.workspaceId &&
+          session.alive &&
+          session.outputSubscribers.size === 0
+        ) {
+          session.detachedAt = now;
+          this.scheduleDetachTimer(session);
+        }
+      }
     }
   }
 

@@ -27,6 +27,7 @@
     "OVERVIEW.*.md",
     "README.md",
     "LICENSE",
+    "THIRD_PARTY_LICENSES.md",
     "assets/",
     "index.client.tsx",
     "index.server.ts",

@@ -4,28 +4,34 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: sync-nerd-symbols-font
   cancel-in-progress: false
 
 jobs:
-  sync-nerd-symbols-font:
-    name: Download, verify, compress, and embed Symbols Nerd Font v3.4.0
+  prepare-and-verify:
+    name: Download, verify, compress, and test Symbols Nerd Font v3.4.0
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.diff.outputs.changed }}
+      font_module_sha256: ${{ steps.diff.outputs.font_module_sha256 }}
+      licenses_sha256: ${{ steps.diff.outputs.licenses_sha256 }}
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
 
-      - name: Download, verify, Brotli-compress, and embed SymbolsNerdFont-Regular.ttf
+      - name: Download, stream-cap, verify, Brotli-compress, and embed SymbolsNerdFont-Regular.ttf
         shell: bash
         run: |
           set -euo pipefail
@@ -41,21 +47,59 @@ jobs:
           const LICENSE_URL =
             "https://raw.githubusercontent.com/ryanoasis/nerd-fonts/v3.4.0/patched-fonts/NerdFontsSymbolsOnly/LICENSE";
 
+          const MAX_DOWNLOAD_BYTES = 4 * 1024 * 1024;
           const EXPECTED_FONT_BYTES = 2440316;
           const EXPECTED_FONT_GIT_BLOB_SHA1 = "38c24fbbac296e834655a2888017d027684ff6d8";
+          const EXPECTED_FONT_SHA256 =
+            "71db104aa66567d0efe0b98758f9dfc1895573a453fe85fb53d1c38544a55106";
           const EXPECTED_LICENSE_BYTES = 1082;
           const EXPECTED_LICENSE_GIT_BLOB_SHA1 = "06eb073d6b545f7f505919a52e6af903f913d4b8";
 
-          async function fetchVerifiedBytes(url, label) {
-            const res = await fetch(url);
+          async function fetchVerifiedBytes(url, label, maxBytes = MAX_DOWNLOAD_BYTES) {
+            const controller = new AbortController();
+            const res = await fetch(url, { signal: controller.signal });
             if (!res.ok) {
               throw new Error(`Failed to fetch ${label} (${res.status} ${res.statusText}): ${url}`);
             }
             const finalUrl = new URL(res.url);
             if (finalUrl.protocol !== "https:") {
+              controller.abort();
               throw new Error(`Refusing non-HTTPS response URL for ${label}: ${res.url}`);
             }
-            return Buffer.from(await res.arrayBuffer());
+            const contentLengthHeader = res.headers.get("content-length");
+            if (contentLengthHeader !== null) {
+              const declaredBytes = Number(contentLengthHeader);
+              if (Number.isFinite(declaredBytes) && declaredBytes > maxBytes) {
+                controller.abort();
+                throw new Error(
+                  `Refusing ${label}: declared Content-Length ${declaredBytes} exceeds cap ${maxBytes}`,
+                );
+              }
+            }
+            if (!res.body) {
+              throw new Error(`Response body missing for ${label}`);
+            }
+            const reader = res.body.getReader();
+            const chunks = [];
+            let totalBytes = 0;
+            try {
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (!(value instanceof Uint8Array) || value.byteLength === 0) continue;
+                totalBytes += value.byteLength;
+                if (totalBytes > maxBytes) {
+                  controller.abort();
+                  throw new Error(
+                    `Aborted ${label} download: streamed bytes (${totalBytes}) exceeded cap (${maxBytes})`,
+                  );
+                }
+                chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+              }
+            } finally {
+              reader.releaseLock();
+            }
+            return Buffer.concat(chunks, totalBytes);
           }
 
           function computeGitBlobSha1(buf) {
@@ -67,7 +111,9 @@ jobs:
           }
 
           function replaceOnce(source, pattern, replacement, label) {
-            const matches = source.match(new RegExp(pattern.source, pattern.flags.includes("g") ? pattern.flags : `${pattern.flags}g`));
+            const matches = source.match(
+              new RegExp(pattern.source, pattern.flags.includes("g") ? pattern.flags : `${pattern.flags}g`),
+            );
             if (!matches || matches.length !== 1) {
               throw new Error(
                 `Expected exactly 1 match for ${label} in server/bundled-nerd-symbols-font.ts, found ${matches ? matches.length : 0}`,
@@ -76,7 +122,11 @@ jobs:
             return source.replace(pattern, replacement);
           }
 
-          const rawFont = await fetchVerifiedBytes(FONT_URL, "SymbolsNerdFont-Regular.ttf");
+          const rawFont = await fetchVerifiedBytes(
+            FONT_URL,
+            "SymbolsNerdFont-Regular.ttf",
+            MAX_DOWNLOAD_BYTES,
+          );
           if (rawFont.byteLength !== EXPECTED_FONT_BYTES) {
             throw new Error(
               `SymbolsNerdFont-Regular.ttf byte length mismatch: expected ${EXPECTED_FONT_BYTES}, got ${rawFont.byteLength}`,
@@ -100,9 +150,18 @@ jobs:
           }
 
           const fontSha256 = crypto.createHash("sha256").update(rawFont).digest("hex");
+          if (fontSha256 !== EXPECTED_FONT_SHA256) {
+            throw new Error(
+              `SymbolsNerdFont-Regular.ttf SHA-256 mismatch: expected ${EXPECTED_FONT_SHA256}, got ${fontSha256}`,
+            );
+          }
           const fontRevision = fontSha256.slice(0, 16);
 
-          const rawLicense = await fetchVerifiedBytes(LICENSE_URL, "Nerd Fonts LICENSE");
+          const rawLicense = await fetchVerifiedBytes(
+            LICENSE_URL,
+            "Nerd Fonts LICENSE",
+            MAX_DOWNLOAD_BYTES,
+          );
           if (rawLicense.byteLength !== EXPECTED_LICENSE_BYTES) {
             throw new Error(
               `Nerd Fonts LICENSE byte length mismatch: expected ${EXPECTED_LICENSE_BYTES}, got ${rawLicense.byteLength}`,
@@ -239,7 +298,7 @@ jobs:
           FIXTURE_DIR="/tmp/paseo-prod-fixture"
           rm -rf "$FIXTURE_DIR"
           mkdir -p "$FIXTURE_DIR/scripts"
-          cp paseo-plugin.json package.json package-lock.json OVERVIEW.md OVERVIEW.*.md README.md LICENSE index.client.tsx index.server.ts "$FIXTURE_DIR/"
+          cp paseo-plugin.json package.json package-lock.json OVERVIEW.md OVERVIEW.*.md README.md LICENSE THIRD_PARTY_LICENSES.md index.client.tsx index.server.ts "$FIXTURE_DIR/"
           cp scripts/patch-restty-types.mjs "$FIXTURE_DIR/scripts/"
           cp -R assets client server shared "$FIXTURE_DIR/"
           (
@@ -251,9 +310,70 @@ jobs:
           node scripts/verify-browser-e2e.mjs --target "$FIXTURE_DIR"
           rm -rf "$FIXTURE_DIR"
 
-      - name: Commit bundled Symbols Nerd Font and THIRD_PARTY_LICENSES.md
+      - name: Check changes and record verified file digests
+        id: diff
         shell: bash
         run: |
+          set -euo pipefail
+          FONT_SHA="$(sha256sum server/bundled-nerd-symbols-font.ts | awk '{print $1}')"
+          LIC_SHA="$(sha256sum THIRD_PARTY_LICENSES.md | awk '{print $1}')"
+          echo "font_module_sha256=${FONT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "licenses_sha256=${LIC_SHA}" >> "$GITHUB_OUTPUT"
+          if [ -n "$(git status --porcelain server/bundled-nerd-symbols-font.ts THIRD_PARTY_LICENSES.md)" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Bundled Symbols Nerd Font and THIRD_PARTY_LICENSES.md are already up to date."
+          fi
+
+      - name: Upload verified generated files for publish job
+        if: steps.diff.outputs.changed == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bundled-nerd-symbols-font
+          retention-days: 1
+          path: |
+            server/bundled-nerd-symbols-font.ts
+            THIRD_PARTY_LICENSES.md
+
+  publish:
+    name: Commit verified bundled Symbols Nerd Font
+    needs: [prepare-and-verify]
+    if: needs.prepare-and-verify.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Download verified generated files
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: bundled-nerd-symbols-font
+          path: /tmp/bundled-nerd-symbols-font
+
+      - name: Verify artifact SHA-256 digests and commit
+        shell: bash
+        env:
+          EXPECTED_FONT_MODULE_SHA256: ${{ needs.prepare-and-verify.outputs.font_module_sha256 }}
+          EXPECTED_LICENSES_SHA256: ${{ needs.prepare-and-verify.outputs.licenses_sha256 }}
+        run: |
+          set -euo pipefail
+          ACTUAL_FONT_SHA="$(sha256sum /tmp/bundled-nerd-symbols-font/server/bundled-nerd-symbols-font.ts | awk '{print $1}')"
+          ACTUAL_LIC_SHA="$(sha256sum /tmp/bundled-nerd-symbols-font/THIRD_PARTY_LICENSES.md | awk '{print $1}')"
+          if [ "$ACTUAL_FONT_SHA" != "$EXPECTED_FONT_MODULE_SHA256" ]; then
+            echo "::error::Artifact server/bundled-nerd-symbols-font.ts SHA-256 mismatch"
+            exit 1
+          fi
+          if [ "$ACTUAL_LIC_SHA" != "$EXPECTED_LICENSES_SHA256" ]; then
+            echo "::error::Artifact THIRD_PARTY_LICENSES.md SHA-256 mismatch"
+            exit 1
+          fi
+          cp /tmp/bundled-nerd-symbols-font/server/bundled-nerd-symbols-font.ts server/bundled-nerd-symbols-font.ts
+          cp /tmp/bundled-nerd-symbols-font/THIRD_PARTY_LICENSES.md THIRD_PARTY_LICENSES.md
           if [ -n "$(git status --porcelain server/bundled-nerd-symbols-font.ts THIRD_PARTY_LICENSES.md)" ]; then
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

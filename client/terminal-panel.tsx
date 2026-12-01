@@ -14,6 +14,7 @@ import {
   DEFAULT_GHOSTTY_TAB_STATE,
   GhosttyTabStateSchema,
   ackInitialAttachRpc,
+  ackLaunchRequestRpc,
   claimLaunchRequestRpc,
   closeSessionRpc,
   confirmHandoverRpc,
@@ -31,6 +32,7 @@ import {
   resizeSessionRpc,
   sessionOutputSub,
   sessionStatusSub,
+  workspaceSessionsSub,
   writeInputRpc,
   type GhosttyLaunchEvent,
   type GhosttyRenderer,
@@ -43,6 +45,7 @@ import {
   type StreamSubscribeMode,
   type TerminalProfileInfo,
   type TmuxSessionInfo,
+  type WorkspaceSessionsEvent,
 } from "../shared/contracts";
 import {
   computeStartupReplyKey,
@@ -54,12 +57,13 @@ import { CURATED_GHOSTTY_THEMES } from "../shared/themes";
 import { useGhosttyTranslation } from "./i18n";
 import { GHOSTTY_PLUGIN_ICON } from "./icon";
 import {
-  consumePendingClientLaunch,
+  ackPendingClientLaunch,
+  claimPendingClientLaunch,
   publishGhosttyLauncherSettings,
   subscribePendingClientLaunch,
   unregisterMinimalModeToggle,
   unregisterTakeoverToggle,
-  type GhosttyPendingClientLaunch,
+  type LeasedPendingClientLaunch,
 } from "./settings-screen";
 import {
   GhosttyWebTerminalCanvas,
@@ -1086,6 +1090,13 @@ function SlotSessionSubscriber({
   );
 }
 
+interface PendingLaunchLease {
+  readonly requestId: string;
+  readonly sessionId: string;
+  readonly sessionGen: number;
+  readonly source: "server" | "client";
+}
+
 interface WorkspaceLaunchSubscriberProps {
   readonly workspaceId: string;
   readonly onLaunchEvent: (event: GhosttyLaunchEvent) => void;
@@ -1098,13 +1109,44 @@ function WorkspaceLaunchSubscriber({
   const onLaunchEventRef = useRef(onLaunchEvent);
   onLaunchEventRef.current = onLaunchEvent;
 
-  const launchInput = useMemo(() => ({ workspaceId }), [workspaceId]);
+  const launchInput = useMemo(
+    () => ({
+      workspaceId,
+      clientPlatform: "web" as const,
+      desktopRenderer: true,
+    }),
+    [workspaceId],
+  );
 
   const handleEvent = useCallback((event: GhosttyLaunchEvent) => {
     onLaunchEventRef.current(event);
   }, []);
 
   useSubscription(launchEventsSub, launchInput, handleEvent);
+  return null;
+}
+
+interface WorkspaceSessionsWatcherProps {
+  readonly workspaceId: string;
+  readonly onSessionsUpdate: (sessions: readonly SessionSummary[]) => void;
+}
+
+function WorkspaceSessionsWatcher({
+  workspaceId,
+  onSessionsUpdate,
+}: WorkspaceSessionsWatcherProps) {
+  const onSessionsUpdateRef = useRef(onSessionsUpdate);
+  onSessionsUpdateRef.current = onSessionsUpdate;
+
+  const watchInput = useMemo(() => ({ workspaceId }), [workspaceId]);
+
+  const handleEvent = useCallback((event: WorkspaceSessionsEvent) => {
+    if (Array.isArray(event?.sessions)) {
+      onSessionsUpdateRef.current(event.sessions);
+    }
+  }, []);
+
+  useSubscription(workspaceSessionsSub, watchInput, handleEvent);
   return null;
 }
 
@@ -1190,6 +1232,7 @@ export function GhosttyTerminalPanel({
   const listTmuxSessions = useRpc(listTmuxSessionsRpc);
   const listTerminalProfiles = useRpc(listTerminalProfilesRpc);
   const claimLaunchRequest = useRpc(claimLaunchRequestRpc);
+  const ackLaunchRequest = useRpc(ackLaunchRequestRpc);
 
   const webSupported =
     layout.platform === "web" && Platform.OS === "web" && isWebHost();
@@ -1348,6 +1391,11 @@ export function GhosttyTerminalPanel({
   const [workspaceSessions, setWorkspaceSessions] = useState<
     readonly SessionSummary[]
   >([]);
+  const workspaceSessionsRef =
+    useRef<readonly SessionSummary[]>(workspaceSessions);
+  workspaceSessionsRef.current = workspaceSessions;
+  const sessionSelectionSeqRef = useRef<number>(0);
+  const pendingLaunchLeaseRef = useRef<PendingLaunchLease | null>(null);
   const [sessionTitle, setSessionTitle] = useState<string | null>(null);
   const [togglingTakeover, setTogglingTakeover] = useState<boolean>(false);
 
@@ -1695,6 +1743,65 @@ export function GhosttyTerminalPanel({
     }
   }, [abortProvisionalHandover]);
 
+  const settleLaunchLease = useCallback(
+    (
+      lease: {
+        readonly requestId: string;
+        readonly source: "server" | "client";
+      },
+      outcome: "attached" | "release",
+    ) => {
+      if (lease.source === "server") {
+        void ackLaunchRequest({
+          workspaceId,
+          requestId: lease.requestId,
+          outcome,
+        }).catch(() => undefined);
+      } else {
+        ackPendingClientLaunch(workspaceId, lease.requestId, outcome);
+      }
+    },
+    [ackLaunchRequest, workspaceId],
+  );
+
+  const releasePendingLaunchLease = useCallback(() => {
+    const activeLease = pendingLaunchLeaseRef.current;
+    if (!activeLease) {
+      return;
+    }
+    pendingLaunchLeaseRef.current = null;
+    settleLaunchLease(activeLease, "release");
+  }, [settleLaunchLease]);
+
+  const releasePendingLaunchLeaseRef = useRef(releasePendingLaunchLease);
+  releasePendingLaunchLeaseRef.current = releasePendingLaunchLease;
+
+  const confirmPendingLaunchLease = useCallback(
+    (sessionId: string, sessionGen: number) => {
+      const activeLease = pendingLaunchLeaseRef.current;
+      if (
+        !activeLease ||
+        activeLease.sessionId !== sessionId ||
+        activeLease.sessionGen !== sessionGen
+      ) {
+        return;
+      }
+      pendingLaunchLeaseRef.current = null;
+      settleLaunchLease(activeLease, "attached");
+    },
+    [settleLaunchLease],
+  );
+
+  const handleWorkspaceSessionsUpdate = useCallback(
+    (sessions: readonly SessionSummary[]) => {
+      if (unmountedRef.current) {
+        return;
+      }
+      setWorkspaceSessions(sessions.filter((session) => session.alive));
+    },
+    [],
+  );
+
   const refreshWorkspaceSessions = useCallback(async () => {
     if (unmountedRef.current) {
       return;
@@ -1723,29 +1830,65 @@ export function GhosttyTerminalPanel({
         readonly mode: StreamSubscribeMode;
         readonly titleHint?: string | null;
         readonly toastMessage?: string;
+        readonly outerBootstrapAttempt?: number;
+        readonly launchLease?: {
+          readonly requestId: string;
+          readonly source: "server" | "client";
+        };
       },
     ): Promise<boolean> => {
+      const releaseLeaseOnAbort = () => {
+        if (opts.launchLease) {
+          settleLaunchLease(opts.launchLease, "release");
+        }
+      };
+
       if (unmountedRef.current || !targetSessionId) {
+        releaseLeaseOnAbort();
         return false;
       }
       cancelActiveProvisionalHandover();
-      const attempt = ++bootstrapAttemptRef.current;
+      const attempt =
+        opts.outerBootstrapAttempt !== undefined
+          ? opts.outerBootstrapAttempt
+          : ++bootstrapAttemptRef.current;
+      if (opts.outerBootstrapAttempt === undefined) {
+        sessionSelectionSeqRef.current += 1;
+      }
       const cols = clampInt(gridSizeRef.current.cols, 10, 500);
       const rows = clampInt(gridSizeRef.current.rows, 4, 200);
 
       try {
         const existing = await getSession({ sessionId: targetSessionId });
         if (unmountedRef.current || attempt !== bootstrapAttemptRef.current) {
+          releaseLeaseOnAbort();
           return false;
         }
         if (!existing.exists || !existing.alive) {
+          releaseLeaseOnAbort();
           void refreshWorkspaceSessions();
           return false;
         }
 
-        const isInitial = opts.mode === "initial";
+        // M3: Honor daemon initialAttachCompleted on every attach (including
+        // Session Tab switches) so un-acknowledged sessions answer startup queries.
+        const needsInitialAttach = existing.initialAttachCompleted === false;
+        const effectiveMode: StreamSubscribeMode = needsInitialAttach
+          ? "initial"
+          : opts.mode;
+        const isInitial = effectiveMode === "initial";
         const startOffset = isInitial ? 0 : (existing.replayStartOffset ?? 0);
         const nextGen = ++nextSessionGenRef.current;
+
+        releasePendingLaunchLease();
+        if (opts.launchLease) {
+          pendingLaunchLeaseRef.current = {
+            requestId: opts.launchLease.requestId,
+            sessionId: targetSessionId,
+            sessionGen: nextGen,
+            source: opts.launchLease.source,
+          };
+        }
 
         terminalRef.current?.setAllowAutoReplies(false);
         terminalRef.current?.resetForReplay();
@@ -1782,7 +1925,7 @@ export function GhosttyTerminalPanel({
         setStatusMessage(null);
         setActiveSessionGen(nextGen);
         setStreamFromOffset(startOffset);
-        setStreamMode(opts.mode);
+        setStreamMode(effectiveMode);
         activeStatusRetryCountRef.current = 0;
         bumpSubNonce();
         bumpStatusSubNonce();
@@ -1813,6 +1956,7 @@ export function GhosttyTerminalPanel({
         void refreshWorkspaceSessions();
         return true;
       } catch {
+        releaseLeaseOnAbort();
         return false;
       }
     },
@@ -1823,9 +1967,11 @@ export function GhosttyTerminalPanel({
       flushDesiredResize,
       getSession,
       refreshWorkspaceSessions,
+      releasePendingLaunchLease,
       resetActiveStartupDelivery,
       resetResizeSync,
       setTabState,
+      settleLaunchLease,
       tab,
       toast,
     ],
@@ -1870,6 +2016,7 @@ export function GhosttyTerminalPanel({
     return () => {
       unmountedRef.current = true;
       bootstrapAttemptRef.current += 1;
+      releasePendingLaunchLeaseRef.current();
       clearResizeRetryTimer();
       for (const timer of pendingRetryTimersRef.current) {
         clearTimeout(timer);
@@ -1933,6 +2080,7 @@ export function GhosttyTerminalPanel({
           return {
             data: cached.data.slice(),
             name: descriptor.name,
+            kind: descriptor.kind,
           };
         }
 
@@ -1947,6 +2095,7 @@ export function GhosttyTerminalPanel({
         return {
           data: bytes.slice(),
           name: descriptor.name,
+          kind: descriptor.kind,
         };
       },
     );
@@ -2175,6 +2324,7 @@ export function GhosttyTerminalPanel({
   const bootstrapSession = useCallback(
     async (initialSize: GridDimensions) => {
       const attempt = ++bootstrapAttemptRef.current;
+      sessionSelectionSeqRef.current += 1;
       const cols = clampInt(initialSize.cols, 10, 500);
       const rows = clampInt(initialSize.rows, 4, 200);
       gridSizeRef.current = { cols, rows };
@@ -2190,8 +2340,8 @@ export function GhosttyTerminalPanel({
       setIsResyncing(false);
 
       try {
-        // 1. Attach any pending client launch created by the Workspace Header launcher.
-        const pendingClientLaunch = consumePendingClientLaunch(workspaceId);
+        // 1. Claim & attach any queued client launch created by the Workspace Header launcher.
+        const pendingClientLaunch = claimPendingClientLaunch(workspaceId);
         if (pendingClientLaunch) {
           const attachedClientLaunch = await attachExistingSession(
             pendingClientLaunch.sessionId,
@@ -2203,6 +2353,11 @@ export function GhosttyTerminalPanel({
                     name: pendingClientLaunch.title,
                   })
                 : undefined,
+              outerBootstrapAttempt: attempt,
+              launchLease: {
+                requestId: pendingClientLaunch.id,
+                source: "client",
+              },
             },
           );
           if (attachedClientLaunch || attempt !== bootstrapAttemptRef.current) {
@@ -2215,6 +2370,12 @@ export function GhosttyTerminalPanel({
           () => null,
         );
         if (attempt !== bootstrapAttemptRef.current) {
+          if (claimed?.launch) {
+            settleLaunchLease(
+              { requestId: claimed.launch.requestId, source: "server" },
+              "release",
+            );
+          }
           return;
         }
         if (claimed?.launch) {
@@ -2226,6 +2387,11 @@ export function GhosttyTerminalPanel({
               toastMessage: t("status.launchedFromPaseo", {
                 name: claimed.launch.title,
               }),
+              outerBootstrapAttempt: attempt,
+              launchLease: {
+                requestId: claimed.launch.requestId,
+                source: "server",
+              },
             },
           );
           if (attachedClaimed || attempt !== bootstrapAttemptRef.current) {
@@ -2241,16 +2407,24 @@ export function GhosttyTerminalPanel({
               return;
             }
             if (existing.exists && existing.alive) {
-              const startOffset = existing.replayStartOffset ?? 0;
+              const needsInitialAttach =
+                existing.initialAttachCompleted === false;
+              const restoreMode: StreamSubscribeMode = needsInitialAttach
+                ? "initial"
+                : "reconstruct";
+              const startOffset = needsInitialAttach
+                ? 0
+                : (existing.replayStartOffset ?? 0);
               const nextGen = ++nextSessionGenRef.current;
 
+              releasePendingLaunchLease();
               activeSessionIdRef.current = savedSessionId;
               activeSessionGenRef.current = nextGen;
               appliedOffsetRef.current = startOffset;
               resyncTrackerRef.current.reset(startOffset);
               isReconstructingRef.current = true;
-              activeInitialAttachRequestedRef.current = false;
-              activeInitialAttachCompletedRef.current = true;
+              activeInitialAttachRequestedRef.current = needsInitialAttach;
+              activeInitialAttachCompletedRef.current = !needsInitialAttach;
               resetActiveStartupDelivery(savedSessionId, nextGen);
               connectionStatusRef.current = "connected";
               terminalRef.current?.setAllowAutoReplies(false);
@@ -2268,7 +2442,7 @@ export function GhosttyTerminalPanel({
 
               setActiveSessionGen(nextGen);
               setStreamFromOffset(startOffset);
-              setStreamMode("reconstruct");
+              setStreamMode(restoreMode);
               activeStatusRetryCountRef.current = 0;
               bumpSubNonce();
               bumpStatusSubNonce();
@@ -2388,9 +2562,11 @@ export function GhosttyTerminalPanel({
       flushDesiredResize,
       getSession,
       refreshWorkspaceSessions,
+      releasePendingLaunchLease,
       resetActiveStartupDelivery,
       resetResizeSync,
       setTabState,
+      settleLaunchLease,
       t,
       tab,
       workspaceId,
@@ -3133,6 +3309,8 @@ export function GhosttyTerminalPanel({
    */
   const markSessionTerminallyEnded = useCallback(() => {
     bootstrapAttemptRef.current += 1;
+    sessionSelectionSeqRef.current += 1;
+    releasePendingLaunchLease();
     activeSessionGenRef.current = ++nextSessionGenRef.current;
     activeSessionIdRef.current = null;
     resetResizeSync(null);
@@ -3164,6 +3342,7 @@ export function GhosttyTerminalPanel({
     terminalRef.current?.notifyDisconnected();
     toast.show(t("status.sessionEnded"), { variant: "info" });
   }, [
+    releasePendingLaunchLease,
     resetActiveStartupDelivery,
     resetResizeSync,
     setTabState,
@@ -3383,6 +3562,10 @@ export function GhosttyTerminalPanel({
         isInitial: reconciled.isInitial,
       });
 
+      if (reconciled.isReplayEnd || (!reconciled.isReplay && !reconciled.isCatchup)) {
+        confirmPendingLaunchLease(sessionId, sessionGen);
+      }
+
       if (reconciled.isReplayEnd) {
         isReconstructingRef.current = false;
         terminalRef.current?.setAllowAutoReplies(reconciled.isPrimaryViewer);
@@ -3428,6 +3611,7 @@ export function GhosttyTerminalPanel({
     },
     [
       clearResizeRetryTimer,
+      confirmPendingLaunchLease,
       finalizeActiveStartupAck,
       flushDesiredResize,
       resetActiveStartupDelivery,
@@ -4721,6 +4905,8 @@ export function GhosttyTerminalPanel({
         }
 
         cancelActiveProvisionalHandover();
+        releasePendingLaunchLease();
+        sessionSelectionSeqRef.current += 1;
         const nextGen = ++nextSessionGenRef.current;
         terminalRef.current?.setAllowAutoReplies(false);
         terminalRef.current?.resetForReplay();
@@ -4792,6 +4978,7 @@ export function GhosttyTerminalPanel({
       gpuBackend,
       isSwitchingSession,
       refreshWorkspaceSessions,
+      releasePendingLaunchLease,
       rendererError,
       resetActiveStartupDelivery,
       resetResizeSync,
@@ -4808,42 +4995,110 @@ export function GhosttyTerminalPanel({
       if (!targetSessionId || isSwitchingSession || endingSession) {
         return;
       }
-      if (targetSessionId === activeSessionIdRef.current) {
-        const fallbackSession = workspaceSessions.find(
+      const isClosingActive = targetSessionId === activeSessionIdRef.current;
+      if (isClosingActive) {
+        const currentFallback = workspaceSessionsRef.current.find(
           (session) => session.alive && session.sessionId !== targetSessionId,
         );
-        if (!fallbackSession) {
+        if (!currentFallback) {
           await handleEndSession();
           return;
         }
-        setEndingSession(true);
-        try {
-          await closeSession({ sessionId: targetSessionId }).catch(
-            () => undefined,
-          );
-          await attachExistingSession(fallbackSession.sessionId, {
-            mode: "reconstruct",
-            titleHint: fallbackSession.title,
-          });
-        } finally {
-          if (!unmountedRef.current) {
-            setEndingSession(false);
-          }
-        }
-        return;
       }
 
-      await closeSession({ sessionId: targetSessionId }).catch(() => undefined);
-      void refreshWorkspaceSessions();
+      const selectionSeqAtStart = sessionSelectionSeqRef.current;
+      if (isClosingActive) {
+        setEndingSession(true);
+      }
+
+      // M5: Acknowledged & convergent close-and-confirm pattern (matches
+      // handleEndSession): never switch away or drop a tab if close fails and
+      // the session still exists on the daemon.
+      let confirmedClosed = false;
+      let failureMessage = "";
+      try {
+        try {
+          const result = await closeSession({ sessionId: targetSessionId });
+          if (result.ok) {
+            confirmedClosed = true;
+          } else {
+            failureMessage = "Session close rejected by daemon";
+          }
+        } catch (err) {
+          failureMessage = err instanceof Error ? err.message : String(err);
+        }
+
+        if (!confirmedClosed) {
+          try {
+            const check = await getSession({ sessionId: targetSessionId });
+            if (!check.exists) {
+              confirmedClosed = true;
+            }
+          } catch (checkErr) {
+            if (!failureMessage) {
+              failureMessage =
+                checkErr instanceof Error ? checkErr.message : String(checkErr);
+            }
+          }
+        }
+
+        if (unmountedRef.current) {
+          return;
+        }
+
+        if (!confirmedClosed) {
+          toast.error(
+            t("status.endFailed", {
+              message: failureMessage || "Session is still active",
+            }),
+          );
+          return;
+        }
+
+        setWorkspaceSessions((prev) =>
+          prev.filter((session) => session.sessionId !== targetSessionId),
+        );
+
+        if (isClosingActive) {
+          // Only auto-select a fallback tab if no newer user/event action
+          // already switched away while closeSession was in flight.
+          if (
+            sessionSelectionSeqRef.current === selectionSeqAtStart &&
+            activeSessionIdRef.current === targetSessionId
+          ) {
+            const liveFallback = workspaceSessionsRef.current.find(
+              (session) =>
+                session.alive && session.sessionId !== targetSessionId,
+            );
+            if (liveFallback) {
+              await attachExistingSession(liveFallback.sessionId, {
+                mode: "reconstruct",
+                titleHint: liveFallback.title,
+              });
+            } else {
+              markSessionTerminallyEnded();
+            }
+          }
+        }
+
+        void refreshWorkspaceSessions();
+      } finally {
+        if (isClosingActive && !unmountedRef.current) {
+          setEndingSession(false);
+        }
+      }
     },
     [
       attachExistingSession,
       closeSession,
       endingSession,
+      getSession,
       handleEndSession,
       isSwitchingSession,
+      markSessionTerminallyEnded,
       refreshWorkspaceSessions,
-      workspaceSessions,
+      t,
+      toast,
     ],
   );
 
@@ -4857,7 +5112,14 @@ export function GhosttyTerminalPanel({
         requestId: event.requestId,
       })
         .then((res) => {
-          if (unmountedRef.current || !res.launch) {
+          if (!res.launch) {
+            return;
+          }
+          if (unmountedRef.current) {
+            settleLaunchLease(
+              { requestId: res.launch.requestId, source: "server" },
+              "release",
+            );
             return;
           }
           void attachExistingSession(res.launch.sessionId, {
@@ -4866,11 +5128,21 @@ export function GhosttyTerminalPanel({
             toastMessage: t("status.launchedFromPaseo", {
               name: res.launch.title,
             }),
+            launchLease: {
+              requestId: res.launch.requestId,
+              source: "server",
+            },
           });
         })
         .catch(() => undefined);
     },
-    [attachExistingSession, claimLaunchRequest, t, workspaceId],
+    [
+      attachExistingSession,
+      claimLaunchRequest,
+      settleLaunchLease,
+      t,
+      workspaceId,
+    ],
   );
 
   useEffect(() => {
@@ -4879,16 +5151,24 @@ export function GhosttyTerminalPanel({
     }
     return subscribePendingClientLaunch(
       workspaceId,
-      (launch: GhosttyPendingClientLaunch) => {
+      (launch: LeasedPendingClientLaunch) => {
         if (unmountedRef.current) {
           return;
         }
-        void attachExistingSession(launch.sessionId, {
+        const leased = claimPendingClientLaunch(workspaceId, launch.id);
+        if (!leased) {
+          return;
+        }
+        void attachExistingSession(leased.sessionId, {
           mode: "initial",
-          titleHint: launch.title,
-          toastMessage: launch.title
-            ? t("status.profileLaunched", { name: launch.title })
+          titleHint: leased.title,
+          toastMessage: leased.title
+            ? t("status.profileLaunched", { name: leased.title })
             : undefined,
+          launchLease: {
+            requestId: leased.id,
+            source: "client",
+          },
         });
       },
     );
@@ -5130,6 +5410,11 @@ export function GhosttyTerminalPanel({
       <WorkspaceLaunchSubscriber
         workspaceId={workspaceId}
         onLaunchEvent={handleLaunchEvent}
+      />
+
+      <WorkspaceSessionsWatcher
+        workspaceId={workspaceId}
+        onSessionsUpdate={handleWorkspaceSessionsUpdate}
       />
 
       {!isMinimalMode ? (

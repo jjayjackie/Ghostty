@@ -268,6 +268,7 @@ export const getSessionRpc = defineRpc({
     streamOffset: z.number().int().min(0).nullable(),
     replayStartOffset: z.number().int().min(0).nullable(),
     title: z.string().nullable().default(null),
+    initialAttachCompleted: z.boolean().default(true),
   }),
 });
 
@@ -400,6 +401,23 @@ export const listTerminalProfilesRpc = defineRpc({
   output: z.object({
     profiles: z.array(TerminalProfileInfoSchema),
     useGhosttyForPaseoTerminal: z.boolean(),
+    showHeaderLauncher: z.boolean().default(true),
+    minimalMode: z.boolean().default(true),
+  }),
+});
+
+export const patchLauncherSettingsRpc = defineRpc({
+  name: "ghostty.launcher.patch-settings",
+  input: z.object({
+    useGhosttyForPaseoTerminal: z.boolean().optional(),
+    showHeaderLauncher: z.boolean().optional(),
+    minimalMode: z.boolean().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    useGhosttyForPaseoTerminal: z.boolean(),
+    showHeaderLauncher: z.boolean(),
+    minimalMode: z.boolean(),
   }),
 });
 
@@ -414,12 +432,36 @@ export const claimLaunchRequestRpc = defineRpc({
   }),
 });
 
+export const ackLaunchRequestRpc = defineRpc({
+  name: "ghostty.launch.ack",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    requestId: z.string().min(1),
+    outcome: z.enum(["attached", "release"]),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+  }),
+});
+
 export const launchEventsSub = defineSubscription({
   name: "ghostty.launch.events",
   input: z.object({
     workspaceId: z.string().min(1).optional(),
+    clientPlatform: z.enum(["web", "native", "unknown"]).default("unknown"),
+    desktopRenderer: z.boolean().default(false),
   }),
   event: GhosttyLaunchEventSchema,
+});
+
+export const workspaceSessionsSub = defineSubscription({
+  name: "ghostty.sessions.watch",
+  input: z.object({
+    workspaceId: z.string().min(1),
+  }),
+  event: z.object({
+    sessions: z.array(SessionSummarySchema),
+  }),
 });
 
 export type CreateSessionInput = RpcInput<typeof createSessionRpc>;
@@ -453,7 +495,21 @@ export type ListTerminalProfilesInput = RpcInput<
 export type ListTerminalProfilesOutput = RpcOutput<
   typeof listTerminalProfilesRpc
 >;
+export type PatchLauncherSettingsInput = RpcInput<
+  typeof patchLauncherSettingsRpc
+>;
+export type PatchLauncherSettingsOutput = RpcOutput<
+  typeof patchLauncherSettingsRpc
+>;
 export type ClaimLaunchRequestInput = RpcInput<typeof claimLaunchRequestRpc>;
 export type ClaimLaunchRequestOutput = RpcOutput<typeof claimLaunchRequestRpc>;
+export type AckLaunchRequestInput = RpcInput<typeof ackLaunchRequestRpc>;
+export type AckLaunchRequestOutput = RpcOutput<typeof ackLaunchRequestRpc>;
 export type LaunchEventsInput = SubscriptionInput<typeof launchEventsSub>;
 export type LaunchEventsEvent = SubscriptionEvent<typeof launchEventsSub>;
+export type WorkspaceSessionsInput = SubscriptionInput<
+  typeof workspaceSessionsSub
+>;
+export type WorkspaceSessionsEvent = SubscriptionEvent<
+  typeof workspaceSessionsSub
+>;

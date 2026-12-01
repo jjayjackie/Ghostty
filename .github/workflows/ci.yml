@@ -89,7 +89,7 @@ jobs:
           FIXTURE_DIR="/tmp/paseo-prod-fixture"
           rm -rf "$FIXTURE_DIR"
           mkdir -p "$FIXTURE_DIR/scripts"
-          cp paseo-plugin.json package.json package-lock.json OVERVIEW.md OVERVIEW.*.md README.md LICENSE index.client.tsx index.server.ts "$FIXTURE_DIR/"
+          cp paseo-plugin.json package.json package-lock.json OVERVIEW.md OVERVIEW.*.md README.md LICENSE THIRD_PARTY_LICENSES.md index.client.tsx index.server.ts "$FIXTURE_DIR/"
           cp scripts/patch-restty-types.mjs "$FIXTURE_DIR/scripts/"
           cp -R assets client server shared "$FIXTURE_DIR/"
           (
@@ -148,7 +148,7 @@ jobs:
           FIXTURE_DIR="/tmp/paseo-prod-fixture"
           rm -rf "$FIXTURE_DIR"
           mkdir -p "$FIXTURE_DIR/scripts"
-          cp paseo-plugin.json package.json package-lock.json OVERVIEW.md OVERVIEW.*.md README.md LICENSE index.client.tsx index.server.ts "$FIXTURE_DIR/"
+          cp paseo-plugin.json package.json package-lock.json OVERVIEW.md OVERVIEW.*.md README.md LICENSE THIRD_PARTY_LICENSES.md index.client.tsx index.server.ts "$FIXTURE_DIR/"
           cp scripts/patch-restty-types.mjs "$FIXTURE_DIR/scripts/"
           cp -R assets client server shared "$FIXTURE_DIR/"
           (

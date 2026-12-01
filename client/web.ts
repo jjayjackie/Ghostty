@@ -25,7 +25,7 @@ import {
   getDefaultResttyRuntimeSession,
   type ResttyRuntimeSession,
 } from "restty/internal/runtime";
-import type { GhosttySettings } from "../shared/contracts";
+import type { FontKind, GhosttySettings } from "../shared/contracts";
 import {
   buildPaseoGhosttyThemeText,
   type PaseoThemePaletteInput,
@@ -228,6 +228,7 @@ interface PendingOutputEntry {
 export interface LocalFontBuffer {
   readonly data: Uint8Array;
   readonly name: string;
+  readonly kind?: FontKind;
 }
 
 export interface TerminalConnectInfo {
@@ -279,6 +280,7 @@ export interface ContainerVisibilitySnapshot {
   readonly rectWidth: number;
   readonly rectHeight: number;
   readonly hasObservedNonZeroSize?: boolean;
+  readonly fontSize?: number;
 }
 
 export type ContainerVisibilityResult =
@@ -460,6 +462,25 @@ export function ghosttyColorToHex(
 }
 
 /**
+ * M2: Minimum grid-capable container size (at least 10 columns x 4 rows) for a
+ * given fontSize so undersized panes (e.g. 16x16) never pass the startup gate
+ * or force a collapsed PTY grid.
+ */
+export function computeMinRenderableSize(fontSize: number): {
+  readonly minWidth: number;
+  readonly minHeight: number;
+} {
+  const safeFontSize =
+    typeof fontSize === "number" && Number.isFinite(fontSize) && fontSize > 0
+      ? fontSize
+      : 14;
+  return {
+    minWidth: Math.max(80, Math.ceil(safeFontSize * 0.55 * 10)),
+    minHeight: Math.max(48, Math.ceil(safeFontSize * 1.15 * 4)),
+  };
+}
+
+/**
  * Pure, happy-dom-safe container visibility evaluator used to gate WebGPU/WebGL
  * rendering and terminal sizing across Paseo's `<RetainedPanel display: none>`,
  * background tabs (`document.visibilityState`), and collapsed split layouts.
@@ -477,11 +498,14 @@ export function evaluateContainerVisibility(
   if (snapshot.hasDisplayNoneAncestor) {
     return { visible: false, reason: "display-none" };
   }
+  const { minWidth, minHeight } = computeMinRenderableSize(
+    snapshot.fontSize ?? 14,
+  );
   if (
     !Number.isFinite(snapshot.rectWidth) ||
     !Number.isFinite(snapshot.rectHeight) ||
-    snapshot.rectWidth < MIN_RENDERABLE_CONTAINER_PX ||
-    snapshot.rectHeight < MIN_RENDERABLE_CONTAINER_PX
+    snapshot.rectWidth < minWidth ||
+    snapshot.rectHeight < minHeight
   ) {
     return { visible: false, reason: "collapsed" };
   }
@@ -1090,6 +1114,57 @@ export const CANONICAL_NERD_SYMBOLS_FONT_NAME = "Symbols Nerd Font";
 const NERD_SYMBOLS_FONT_NAME_RE =
   /symbols\s*nerd|nerd\s*fonts?\s*symbols|symbolsnerd/i;
 
+export interface SynchronizedOutputState {
+  readonly active: boolean;
+  readonly sinceMs: number;
+  readonly tail: string;
+}
+
+export const INITIAL_SYNC_OUTPUT_STATE: SynchronizedOutputState = {
+  active: false,
+  sinceMs: 0,
+  tail: "",
+};
+
+export const SYNC_OUTPUT_HOLD_MAX_MS = 1_250;
+
+/**
+ * M1: Tracks DEC private mode 2026 synchronized output (`\x1b[?2026h` enable,
+ * `\x1b[?2026l` disable, `\x1bc` RIS reset) across arbitrary chunk splits using
+ * a 16-char unmatched tail buffer so the frame-progress watchdog never false-fires
+ * while an app holds rendering for synchronized redraws.
+ */
+export function updateSynchronizedOutputState(
+  prev: SynchronizedOutputState,
+  chunk: string,
+  nowMs: number,
+): SynchronizedOutputState {
+  if (!chunk) {
+    return prev;
+  }
+  const combined = prev.tail + chunk;
+  let active = prev.active;
+  let sinceMs = prev.sinceMs;
+  let lastMatchEnd = 0;
+  const re = /\x1b\[\?2026([hl])|\x1bc/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(combined)) !== null) {
+    lastMatchEnd = match.index + match[0].length;
+    if (match[1] === "h") {
+      if (!active) {
+        sinceMs = nowMs;
+      }
+      active = true;
+    } else {
+      active = false;
+      sinceMs = 0;
+    }
+  }
+  const remainder = lastMatchEnd > 0 ? combined.slice(lastMatchEnd) : combined;
+  const tail = remainder.length > 16 ? remainder.slice(-16) : remainder;
+  return { active, sinceMs, tail };
+}
+
 export function normalizeLocalFontName(name: string): string {
   const trimmed = name.trim();
   if (NERD_SYMBOLS_FONT_NAME_RE.test(trimmed)) {
@@ -1098,18 +1173,61 @@ export function normalizeLocalFontName(name: string): string {
   return trimmed;
 }
 
+export function hasPrimaryLocalFont(
+  loadedFonts: readonly LocalFontBuffer[],
+): boolean {
+  return loadedFonts.some(
+    (font) =>
+      font.kind === "primary" ||
+      (font.kind === undefined && !NERD_SYMBOLS_FONT_NAME_RE.test(font.name)),
+  );
+}
+
+function fontSortRank(font: LocalFontBuffer): number {
+  if (font.kind === "primary") {
+    return 0;
+  }
+  if (NERD_SYMBOLS_FONT_NAME_RE.test(font.name)) {
+    return 1;
+  }
+  if (font.kind === "symbol") {
+    return 2;
+  }
+  if (font.kind === "cjk") {
+    return 3;
+  }
+  if (font.kind === "emoji") {
+    return 4;
+  }
+  return 0;
+}
+
 export function ensureLocalOnlyFonts(
   loadedFonts: readonly LocalFontBuffer[],
   preferredFamily: string,
 ): ResttyFontInput[] {
-  if (loadedFonts.length > 0) {
-    return loadedFonts.map((font) => ({
-      data: font.data,
-      name: normalizeLocalFontName(font.name),
-    }));
-  }
   const family = preferredFamily.trim() || "monospace";
-  return [{ family, local: "require" }];
+  if (loadedFonts.length === 0) {
+    return [{ family, local: "require" }];
+  }
+
+  const hasExplicitKinds = loadedFonts.some((font) => font.kind !== undefined);
+  const orderedFonts = hasExplicitKinds
+    ? loadedFonts
+        .map((font, index) => ({ font, index, rank: fontSortRank(font) }))
+        .sort((a, b) => a.rank - b.rank || a.index - b.index)
+        .map((entry) => entry.font)
+    : loadedFonts;
+
+  const entries: ResttyFontInput[] = orderedFonts.map((font) => ({
+    data: font.data,
+    name: normalizeLocalFontName(font.name),
+  }));
+
+  if (!hasPrimaryLocalFont(loadedFonts)) {
+    entries.unshift({ family, local: "require" });
+  }
+  return entries;
 }
 
 function hasClassToken(className: string | undefined, token: string): boolean {
@@ -1317,6 +1435,10 @@ export const GhosttyWebTerminalCanvas = forwardRef<
   const suppressRepliesForCurrentChunkRef = useRef<boolean>(false);
   const allowAutoRepliesRef = useRef<boolean>(true);
   const decoderRef = useRef<Utf8StreamDecoder>(createUtf8StreamDecoder());
+  const syncOutputStateRef = useRef<SynchronizedOutputState>(
+    INITIAL_SYNC_OUTPUT_STATE,
+  );
+  const pendingConnectDeferralRef = useRef<boolean>(false);
   const pendingChunksRef = useRef<PendingOutputEntry[]>([]);
   const pendingBytesRef = useRef<number>(0);
   const pendingShellRef = useRef<string | null>(null);
@@ -1463,6 +1585,11 @@ export const GhosttyWebTerminalCanvas = forwardRef<
     if (decoded.length === 0) {
       return;
     }
+    syncOutputStateRef.current = updateSynchronizedOutputState(
+      syncOutputStateRef.current,
+      decoded,
+      Date.now(),
+    );
     const prevSuppress = suppressRepliesForCurrentChunkRef.current;
     processingOutputDepthRef.current += 1;
     suppressRepliesForCurrentChunkRef.current = prevSuppress || suppressReplies;
@@ -1562,10 +1689,12 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       },
       resetDecoder(): void {
         decoderRef.current.reset();
+        syncOutputStateRef.current = INITIAL_SYNC_OUTPUT_STATE;
         clearPendingOutput();
       },
       resetForReplay(): void {
         decoderRef.current.reset();
+        syncOutputStateRef.current = INITIAL_SYNC_OUTPUT_STATE;
         clearPendingOutput();
         const callbacks = ptyCallbacksRef.current;
         if (callbacks?.onData) {
@@ -1728,6 +1857,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         hasDisplayNoneAncestor: hasDisplayNoneAncestor(container),
         rectWidth: rect.width,
         rectHeight: rect.height,
+        fontSize: settingsRef.current.fontSize,
       });
       return { result, rect };
     };
@@ -1831,12 +1961,12 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       return true;
     };
 
-    const reconcileHiddenMetrics = (instance: Restty) => {
+    const reconcileHiddenMetrics = (instance: Restty): boolean => {
       if (!hiddenMetricsDirtyRef.current) {
-        return;
+        return true;
       }
       if (!evaluateCurrentVisibility().result.visible) {
-        return;
+        return false;
       }
       hiddenMetricsDirtyRef.current = false;
       observedTermSizeRef.current = null;
@@ -1845,7 +1975,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       } catch {
         // Ignore font size re-application errors during teardown.
       }
-      safeUpdateSize(true);
+      return safeUpdateSize(true);
     };
 
     const reconcileVisibleGridIfChanged = () => {
@@ -1956,6 +2086,23 @@ export const GhosttyWebTerminalCanvas = forwardRef<
           return;
         }
         if (paneHealth.drawFrameSeq === seqBefore) {
+          // M1: Do not false-trigger stall recovery while DEC mode 2026
+          // synchronized output (`\x1b[?2026h`) is legitimately holding draws.
+          const syncState = syncOutputStateRef.current;
+          const now = Date.now();
+          if (
+            syncState.active &&
+            now - syncState.sinceMs < SYNC_OUTPUT_HOLD_MAX_MS
+          ) {
+            const remainingMs = Math.max(
+              50,
+              SYNC_OUTPUT_HOLD_MAX_MS - (now - syncState.sinceMs) + 25,
+            );
+            scheduleTrackedTimer(remainingMs, () => {
+              probeFrameProgress(reason);
+            });
+            return;
+          }
           invalidateAcquiredCore();
           triggerAutoRecovery(`Terminal render loop stalled after ${reason}`);
         }
@@ -2539,7 +2686,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       }
 
       const validFonts = filterValidLocalFonts(loadedFonts);
-      onFontWarningRef.current?.(validFonts.length === 0);
+      onFontWarningRef.current?.(!hasPrimaryLocalFont(validFonts));
 
       const initialSettings = settingsRef.current;
       const resolvedFonts = ensureLocalOnlyFonts(
@@ -2570,6 +2717,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
           ptyCallbacksRef.current = options.callbacks;
           ptyConnectedRef.current = true;
           decoderRef.current.reset();
+          syncOutputStateRef.current = INITIAL_SYNC_OUTPUT_STATE;
 
           if (pendingShellRef.current !== null) {
             const shell = pendingShellRef.current;
@@ -2580,14 +2728,39 @@ export const GhosttyWebTerminalCanvas = forwardRef<
 
           flushPendingOutput();
 
-          const initialCols =
-            typeof options.cols === "number" && options.cols > 0
+          const rawCols =
+            typeof options.cols === "number" && Number.isFinite(options.cols)
               ? Math.round(options.cols)
-              : 120;
-          const initialRows =
-            typeof options.rows === "number" && options.rows > 0
+              : null;
+          const rawRows =
+            typeof options.rows === "number" && Number.isFinite(options.rows)
               ? Math.round(options.rows)
-              : 36;
+              : null;
+          // M2: Never forward undersized (<10x4) initial grids to the PTY.
+          if (
+            (rawCols !== null && rawCols < 10) ||
+            (rawRows !== null && rawRows < 4)
+          ) {
+            const fallbackGrid =
+              observedTermSizeRef.current ?? lastReportedGridRef.current;
+            if (
+              fallbackGrid &&
+              fallbackGrid.cols >= 10 &&
+              fallbackGrid.rows >= 4
+            ) {
+              pendingConnectDeferralRef.current = false;
+              lastReportedGridRef.current = fallbackGrid;
+              pendingRejectedGridRef.current = null;
+              onConnectRef.current(fallbackGrid);
+            } else {
+              pendingConnectDeferralRef.current = true;
+            }
+            return;
+          }
+
+          const initialCols = rawCols ?? 120;
+          const initialRows = rawRows ?? 36;
+          pendingConnectDeferralRef.current = false;
           lastReportedGridRef.current = {
             cols: initialCols,
             rows: initialRows,
@@ -2631,15 +2804,16 @@ export const GhosttyWebTerminalCanvas = forwardRef<
           }
           const roundedCols = Math.round(cols);
           const roundedRows = Math.round(rows);
+          if (roundedCols < 10 || roundedRows < 4) {
+            return false;
+          }
           if (!isContainerRenderable()) {
             // BR1-M2: Remember valid non-collapsed grid changes (e.g. fontSize
             // or font family updates while hidden) so restore reconciles PTY.
-            if (roundedCols >= 10 && roundedRows >= 4) {
-              pendingRejectedGridRef.current = {
-                cols: roundedCols,
-                rows: roundedRows,
-              };
-            }
+            pendingRejectedGridRef.current = {
+              cols: roundedCols,
+              rows: roundedRows,
+            };
             return false;
           }
           pendingRejectedGridRef.current = null;
@@ -2647,6 +2821,11 @@ export const GhosttyWebTerminalCanvas = forwardRef<
             cols: roundedCols,
             rows: roundedRows,
           };
+          if (pendingConnectDeferralRef.current) {
+            pendingConnectDeferralRef.current = false;
+            onConnectRef.current({ cols: roundedCols, rows: roundedRows });
+            return true;
+          }
           onResizeRef.current(roundedCols, roundedRows);
           return true;
         },
@@ -2729,7 +2908,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
             return;
           }
           const nextValid = filterValidLocalFonts(nextLoadedFonts);
-          onFontWarningRef.current?.(nextValid.length === 0);
+          onFontWarningRef.current?.(!hasPrimaryLocalFont(nextValid));
           await restty.setFonts(
             ensureLocalOnlyFonts(nextValid, settingsRef.current.fontFamily),
           );
@@ -2816,17 +2995,43 @@ export const GhosttyWebTerminalCanvas = forwardRef<
             if (nextCols >= 10 && nextRows >= 4) {
               observedTermSizeRef.current = { cols: nextCols, rows: nextRows };
               if (isContainerRenderable()) {
-                reconcileVisibleGridIfChanged();
+                if (pendingConnectDeferralRef.current) {
+                  pendingConnectDeferralRef.current = false;
+                  lastReportedGridRef.current = {
+                    cols: nextCols,
+                    rows: nextRows,
+                  };
+                  onConnectRef.current({ cols: nextCols, rows: nextRows });
+                } else {
+                  reconcileVisibleGridIfChanged();
+                }
               }
             }
           }
         },
       );
 
-      // BR1-H2: Wait until container is genuinely visible & measurable
-      // (>= 16x16, !display-none, visibilityState === "visible") before
-      // calling lifecycle.init() so a hidden/collapsed tab never initializes
-      // a 0x0 WebGPU swapchain or publishes 10x4 to the PTY.
+      const triggerOrDeferInitRecovery = async (
+        reason: string,
+      ): Promise<void> => {
+        invalidateAcquiredCore();
+        if (triggerAutoRecovery(reason)) {
+          return;
+        }
+        // H4: Container became hidden during async lifecycle.init(); keep a
+        // cancellable visibility waiter armed so recovery fires as soon as the
+        // pane returns to view instead of stranding this slot.
+        const visibleAgain = await waitUntilContainerVisible();
+        if (!visibleAgain || disposed || resttyRef.current !== restty) {
+          return;
+        }
+        triggerAutoRecovery(pendingRecoveryReason ?? reason);
+      };
+
+      // BR1-H2 + M2: Wait until container is genuinely visible & grid-capable
+      // (>= 10 cols x 4 rows, !display-none, visibilityState === "visible")
+      // before calling lifecycle.init() so a hidden/collapsed tab never
+      // initializes a 0x0 WebGPU swapchain or publishes 10x4 to the PTY.
       const becameVisible = await waitUntilContainerVisible();
       if (!becameVisible || disposed || resttyRef.current !== restty) {
         return;
@@ -2844,8 +3049,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
           lostReason !== null ||
           RECOVERABLE_GPU_INIT_ERROR_RE.test(message)
         ) {
-          invalidateAcquiredCore();
-          triggerAutoRecovery(lostReason ?? message);
+          await triggerOrDeferInitRecovery(lostReason ?? message);
           return;
         }
         const failedBackend = (restty.getBackend() ?? "").trim() || "none";
@@ -2859,12 +3063,12 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         return;
       }
 
-      // BR1-H3: If this pane's WebGPU core generation was lost during async
-      // init(), invalidate strictly that generation and trigger auto-recovery.
+      // BR1-H3 + H4: If this pane's WebGPU core generation was lost during
+      // async init(), invalidate strictly that generation and recover now or
+      // upon becoming visible again.
       const lostDuringInitReason = getCurrentCoreLostReason();
       if (lostDuringInitReason !== null) {
-        invalidateAcquiredCore();
-        triggerAutoRecovery(lostDuringInitReason);
+        await triggerOrDeferInitRecovery(lostDuringInitReason);
         return;
       }
 
@@ -2887,8 +3091,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         }
         const postWaitLostReason = getCurrentCoreLostReason();
         if (postWaitLostReason !== null) {
-          invalidateAcquiredCore();
-          triggerAutoRecovery(postWaitLostReason);
+          await triggerOrDeferInitRecovery(postWaitLostReason);
           return;
         }
       }
@@ -2972,10 +3175,20 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       }, WAKE_DRIFT_POLL_MS);
 
       try {
-        if (hiddenMetricsDirtyRef.current) {
-          reconcileHiddenMetrics(restty);
-        } else {
-          safeUpdateSize(false);
+        let sized = hiddenMetricsDirtyRef.current
+          ? reconcileHiddenMetrics(restty)
+          : safeUpdateSize(false);
+        if (!sized) {
+          const visibleForSize = await waitUntilContainerVisible();
+          if (!visibleForSize || disposed || resttyRef.current !== restty) {
+            return;
+          }
+          sized = hiddenMetricsDirtyRef.current
+            ? reconcileHiddenMetrics(restty)
+            : safeUpdateSize(false);
+        }
+        if (!sized || disposed || resttyRef.current !== restty) {
+          return;
         }
         restty.connectPty("");
         mountInitialized = true;
@@ -3014,6 +3227,8 @@ export const GhosttyWebTerminalCanvas = forwardRef<
     return () => {
       disposed = true;
       mountInitialized = false;
+      pendingConnectDeferralRef.current = false;
+      syncOutputStateRef.current = INITIAL_SYNC_OUTPUT_STATE;
       safeUpdateSizeRef.current = () => false;
       stopFrameProbe();
       cancelVisibilityWait?.();

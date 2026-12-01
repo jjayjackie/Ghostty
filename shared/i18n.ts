@@ -34,6 +34,10 @@ export const TRANSLATION_RESOURCES = {
     command: {
       openGhostty: "Open Ghostty Terminal",
       launchDefaultShell: "Launch default shell in Ghostty",
+      toggleMinimalMode: "Toggle Ghostty Minimal Mode",
+      togglePaseoTakeover: "Toggle Paseo Terminal -> Ghostty",
+      endActiveSession: "End Active Ghostty Session",
+      openSettings: "Open Ghostty Terminal Settings",
     },
     status: {
       connecting: "Connecting to shell...",
@@ -86,7 +90,7 @@ export const TRANSLATION_RESOURCES = {
       reloadFailed: "Failed to reload settings.",
       useGhosttyForPaseoTerminal: "Use Ghostty for Paseo Terminal",
       useGhosttyForPaseoTerminalDesc:
-        "Redirect Paseo Terminal and Terminal profile launches into Ghostty Terminal instead of the built-in xterm.",
+        "Redirect Paseo Terminal and Terminal profile launches into Ghostty Terminal instead of the built-in xterm. Activates only while a Paseo Desktop or Web renderer is connected; CLI and SDK callers can set PASEO_GHOSTTY_BYPASS=1 to opt out.",
       showHeaderLauncher: "Show header launcher",
       showHeaderLauncherDesc:
         "Show the Ghostty Terminal profiles menu button in the workspace header.",
@@ -220,6 +224,10 @@ export const TRANSLATION_RESOURCES = {
     command: {
       openGhostty: "打开 Ghostty 终端",
       launchDefaultShell: "在 Ghostty 中启动默认 Shell",
+      toggleMinimalMode: "切换 Ghostty 精简模式",
+      togglePaseoTakeover: "切换 Paseo 终端 -> Ghostty",
+      endActiveSession: "结束当前 Ghostty 会话",
+      openSettings: "打开 Ghostty 终端设置",
     },
     status: {
       connecting: "正在连接终端...",
@@ -270,7 +278,7 @@ export const TRANSLATION_RESOURCES = {
       reloadFailed: "重新加载设置失败。",
       useGhosttyForPaseoTerminal: "使用 Ghostty 替代 Paseo 终端",
       useGhosttyForPaseoTerminalDesc:
-        "将 Paseo 终端与终端配置档启动重定向至 Ghostty 终端，替代内置 xterm。",
+        "将 Paseo 终端与终端配置档启动重定向至 Ghostty 终端，替代内置 xterm。仅在 Paseo 桌面端或网页端渲染器连接时生效；CLI 与 SDK 调用方可设置 PASEO_GHOSTTY_BYPASS=1 跳过接管。",
       showHeaderLauncher: "显示顶部启动按钮",
       showHeaderLauncherDesc:
         "在工作区顶部栏显示 Ghostty 终端配置档快速启动菜单。",

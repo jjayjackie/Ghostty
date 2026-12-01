@@ -60,12 +60,20 @@ vi.mock("restty/internal/runtime", () => {
   };
 });
 
-import contribute from "../index.client";
+import contribute, { sanitizeButtonMenuId } from "../index.client";
 import { GHOSTTY_PLUGIN_ICON, GHOSTTY_SVG } from "../client/icon";
 import {
+  ackPendingClientLaunch,
+  claimPendingClientLaunch,
   createReloadCoordinator,
   createTextDraft,
   detectSettingsFieldConflicts,
+  publishGhosttyLauncherSettings,
+  publishPendingClientLaunch,
+  requestToggleMinimalMode,
+  requestTogglePaseoTakeover,
+  unregisterMinimalModeToggle,
+  unregisterTakeoverToggle,
 } from "../client/settings-screen";
 import {
   AUTO_GPU_RECOVERY_WINDOW_MS,
@@ -82,6 +90,7 @@ import {
 } from "../client/terminal-panel";
 import {
   CANONICAL_NERD_SYMBOLS_FONT_NAME,
+  computeMinRenderableSize,
   createFontReconciler,
   createLatestOnlySerializer,
   ensureLocalOnlyFonts,
@@ -89,7 +98,9 @@ import {
   filterValidLocalFonts,
   getAvailableBuiltinGhosttyThemes,
   ghosttyColorToHex,
+  hasPrimaryLocalFont,
   hasValidFontMagicBytes,
+  INITIAL_SYNC_OUTPUT_STATE,
   isTerminalAutoReply,
   isTerminalKeyTarget,
   isWebHost,
@@ -98,6 +109,7 @@ import {
   MIN_RENDERABLE_CONTAINER_PX,
   normalizeLocalFontName,
   resolveGhosttyTheme,
+  updateSynchronizedOutputState,
   VT_FULL_RESET_SEQUENCE,
   type LocalFontBuffer,
   type WebElementLike,
@@ -492,6 +504,59 @@ describe("client/web.ts pure helpers", () => {
         rectHeight: 400,
       }),
     ).toEqual({ visible: false, reason: "collapsed" });
+
+    // M2: 16x16 container MUST be rejected at fontSize=14 (requires >= 10x4 grid area)
+    expect(computeMinRenderableSize(14)).toEqual({
+      minWidth: 80,
+      minHeight: 65,
+    });
+    expect(
+      evaluateContainerVisibility({
+        documentVisibilityState: "visible",
+        hasDisplayNoneAncestor: false,
+        rectWidth: 16,
+        rectHeight: 16,
+        fontSize: 14,
+      }),
+    ).toEqual({ visible: false, reason: "collapsed" });
+    expect(
+      evaluateContainerVisibility({
+        documentVisibilityState: "visible",
+        hasDisplayNoneAncestor: false,
+        rectWidth: 80,
+        rectHeight: 65,
+        fontSize: 14,
+      }),
+    ).toEqual({ visible: true, reason: "visible" });
+  });
+
+  it("M1: tracks DEC mode 2026 synchronized output across chunk-split escape sequences and RIS resets", () => {
+    let state = INITIAL_SYNC_OUTPUT_STATE;
+    // Split "\x1b[?2026h" across two chunks
+    state = updateSynchronizedOutputState(state, "prompt$ \x1b[?20", 1000);
+    expect(state.active).toBe(false);
+
+    state = updateSynchronizedOutputState(state, "26hframe-body", 1020);
+    expect(state.active).toBe(true);
+    expect(state.sinceMs).toBe(1020);
+
+    // Subsequent normal output preserves original sinceMs without resetting hold clock
+    state = updateSynchronizedOutputState(state, "more-cells", 1300);
+    expect(state.active).toBe(true);
+    expect(state.sinceMs).toBe(1020);
+
+    // Split "\x1b[?2026l" disables synchronized hold cleanly
+    state = updateSynchronizedOutputState(state, "\x1b[?202", 1350);
+    expect(state.active).toBe(true);
+    state = updateSynchronizedOutputState(state, "6l", 1360);
+    expect(state.active).toBe(false);
+    expect(state.sinceMs).toBe(0);
+
+    // RIS (\x1bc) also clears active DEC 2026 hold
+    state = updateSynchronizedOutputState(state, "\x1b[?2026h", 2000);
+    expect(state.active).toBe(true);
+    state = updateSynchronizedOutputState(state, "\x1bc", 2010);
+    expect(state.active).toBe(false);
   });
 
   it("normalizes Ghostty RGB/hex colors via ghosttyColorToHex and extracts background from resolved themes", () => {
@@ -625,6 +690,48 @@ describe("client/web.ts pure helpers", () => {
     ]);
     expect(ensureLocalOnlyFonts([], "   ")).toEqual([
       { family: "monospace", local: "require" },
+    ]);
+
+    // M7: Symbol-only daemon (e.g. only bundled Symbols Nerd Font) MUST prepend
+    // a local monospace primary at index 0 and report hasPrimaryLocalFont === false
+    const symbolOnly: LocalFontBuffer[] = [
+      { name: "Symbols Nerd Font", kind: "symbol", data: ttf },
+    ];
+    expect(hasPrimaryLocalFont(symbolOnly)).toBe(false);
+    const symbolOnlyResolved = ensureLocalOnlyFonts(
+      symbolOnly,
+      "JetBrains Mono",
+    );
+    expect(symbolOnlyResolved[0]).toEqual({
+      family: "JetBrains Mono",
+      local: "require",
+    });
+    expect(symbolOnlyResolved[1]).toEqual({
+      data: ttf,
+      name: "Symbols Nerd Font",
+    });
+
+    // M7: Explicit kinds are sorted strictly: primary -> Symbols Nerd Font -> symbol -> cjk -> emoji
+    const unsortedTyped: LocalFontBuffer[] = [
+      { name: "Apple Color Emoji.ttc", kind: "emoji", data: ttf },
+      { name: "PingFang.ttc", kind: "cjk", data: ttf },
+      { name: "Apple Symbols.ttf", kind: "symbol", data: ttf },
+      { name: "SymbolsNerdFont-Regular.ttf", kind: "symbol", data: ttf },
+      { name: "JetBrainsMono-Regular.ttf", kind: "primary", data: ttf },
+    ];
+    expect(hasPrimaryLocalFont(unsortedTyped)).toBe(true);
+    expect(
+      ensureLocalOnlyFonts(unsortedTyped, "JetBrains Mono").map((entry) =>
+        typeof entry === "object" && entry !== null && "name" in entry
+          ? entry.name
+          : "",
+      ),
+    ).toEqual([
+      "JetBrainsMono-Regular.ttf",
+      "Symbols Nerd Font",
+      "Apple Symbols.ttf",
+      "PingFang.ttc",
+      "Apple Color Emoji.ttc",
     ]);
   });
 
@@ -1776,7 +1883,35 @@ describe("client/settings-screen.tsx conflict detection and reload coordination"
 });
 
 describe("index.client.tsx registration contract", () => {
-  it("registers workspace panel, command center item, and settings screen, and unregisters all on cleanup", () => {
+  it("H3: sanitizes header menu item IDs strictly to Paseo's /^[a-z][a-z0-9-]*$/ regex with deterministic collision handling", () => {
+    const PASEO_ID_RE = /^[a-z][a-z0-9-]*$/;
+    const used = new Set<string>();
+    const ids = [
+      sanitizeButtonMenuId("profile", "Claude:Limited", used),
+      sanitizeButtonMenuId("profile", "123", used),
+      sanitizeButtonMenuId("profile", "foo_bar", used),
+      sanitizeButtonMenuId("profile", "foo-bar", used),
+      sanitizeButtonMenuId("profile", "FOO BAR!!!", used),
+      sanitizeButtonMenuId("profile", "___", used),
+      sanitizeButtonMenuId("123", "abc", used),
+    ];
+
+    expect(ids).toEqual([
+      "profile-claude-limited",
+      "profile-123",
+      "profile-foo-bar",
+      "profile-foo-bar-2",
+      "profile-foo-bar-3",
+      "profile",
+      "item-123-abc",
+    ]);
+    expect(new Set(ids).size).toBe(ids.length);
+    for (const id of ids) {
+      expect(PASEO_ID_RE.test(id)).toBe(true);
+    }
+  });
+
+  it("registers workspace panel, all 4 workspace command center items, and settings screen, and unregisters all on cleanup", () => {
     const removePanel = vi.fn();
     const removeCommand = vi.fn();
     const removeSettings = vi.fn();
@@ -1810,24 +1945,34 @@ describe("index.client.tsx registration contract", () => {
     expect(panelRegistration.locations).toEqual(["workspace"]);
     expect(typeof panelRegistration.Component).toBe("function");
 
-    expect(addCommandCenterItem).toHaveBeenCalledTimes(1);
-    const commandRegistration = (
-      addCommandCenterItem.mock.calls as unknown[][]
-    )[0][0] as {
-      id: string;
-      title: unknown;
-      icon: unknown;
-      context: string;
-      onSelect: (ctx: { openPanel: (id: string) => void }) => void;
-    };
-    expect(commandRegistration.id).toBe("open-ghostty-terminal");
-    expect(commandRegistration.title).toBeDefined();
-    expect(commandRegistration.icon).toBe(GHOSTTY_PLUGIN_ICON);
-    expect(commandRegistration.context).toBe("workspace");
+    expect(addCommandCenterItem).toHaveBeenCalledTimes(4);
+    const commands = (addCommandCenterItem.mock.calls as unknown[][]).map(
+      (call) =>
+        call[0] as {
+          id: string;
+          title: unknown;
+          icon: unknown;
+          context: string;
+          onSelect: (ctx: {
+            openPanel: (id: string) => void;
+            openSettings: (id: string) => void;
+          }) => void | Promise<void>;
+        },
+    );
+    expect(commands.map((c) => c.id)).toEqual([
+      "open-ghostty-terminal",
+      "toggle-ghostty-minimal-mode",
+      "toggle-paseo-terminal-ghostty",
+      "open-ghostty-settings",
+    ]);
+    expect(commands.every((c) => c.context === "workspace")).toBe(true);
 
     const openPanel = vi.fn();
-    commandRegistration.onSelect({ openPanel });
+    const openSettings = vi.fn();
+    void commands[0].onSelect({ openPanel, openSettings });
     expect(openPanel).toHaveBeenCalledWith("terminal");
+    void commands[3].onSelect({ openPanel, openSettings });
+    expect(openSettings).toHaveBeenCalledWith("settings");
 
     expect(addSettingsScreen).toHaveBeenCalledTimes(1);
     const settingsRegistration = (
@@ -1850,7 +1995,7 @@ describe("index.client.tsx registration contract", () => {
     void cleanup();
 
     expect(removePanel).toHaveBeenCalledTimes(1);
-    expect(removeCommand).toHaveBeenCalledTimes(1);
+    expect(removeCommand).toHaveBeenCalledTimes(4);
     expect(removeSettings).toHaveBeenCalledTimes(1);
   });
 
@@ -1898,6 +2043,23 @@ describe("index.client.tsx registration contract", () => {
               },
             ],
             useGhosttyForPaseoTerminal: true,
+            showHeaderLauncher: true,
+            minimalMode: true,
+          };
+        }
+        if (contract.name === "ghostty.launcher.patch-settings") {
+          return {
+            ok: true,
+            useGhosttyForPaseoTerminal:
+              typeof input.useGhosttyForPaseoTerminal === "boolean"
+                ? input.useGhosttyForPaseoTerminal
+                : true,
+            showHeaderLauncher:
+              typeof input.showHeaderLauncher === "boolean"
+                ? input.showHeaderLauncher
+                : true,
+            minimalMode:
+              typeof input.minimalMode === "boolean" ? input.minimalMode : true,
           };
         }
         if (contract.name === "ghostty.session.create") {
@@ -2009,7 +2171,7 @@ describe("index.client.tsx registration contract", () => {
     };
     expect(ws1Button?.behavior?.kind).toBe("menu");
     const claudeItem = ws1Button?.behavior?.items?.find(
-      (item) => item.id === "profile:claude-limited",
+      (item) => item.id === "profile-claude-limited",
     );
     expect(claudeItem).toBeDefined();
     expect(claudeItem?.title).toBe("Claude Limited");
@@ -2040,7 +2202,270 @@ describe("index.client.tsx registration contract", () => {
     expect(headerButtonRemoves.get("ws-1")).toHaveBeenCalledTimes(1);
     expect(headerButtonRemoves.get("ws-42")).toHaveBeenCalledTimes(1);
     expect(removePanel).toHaveBeenCalledTimes(1);
-    expect(removeCommand).toHaveBeenCalledTimes(1);
+    expect(removeCommand).toHaveBeenCalledTimes(4);
     expect(removeSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it("M6 & H2: hydrates showHeaderLauncher:false on cold start without flashing, persists toggles via patchLauncherSettingsRpc with zero panels mounted, and declares platform capabilities", async () => {
+    const PASEO_ID_RE = /^[a-z][a-z0-9-]*$/;
+    const visibilityHistory: boolean[] = [];
+    const captured: {
+      input: Record<string, unknown> | null;
+      latestWs1Button: Record<string, unknown> | null;
+    } = {
+      input: null,
+      latestWs1Button: null,
+    };
+    const serverFlags = {
+      useGhosttyForPaseoTerminal: false,
+      showHeaderLauncher: false,
+      minimalMode: true,
+    };
+
+    const rpc = vi.fn(
+      async (
+        contract: { name: string },
+        input: Record<string, unknown>,
+      ): Promise<unknown> => {
+        if (contract.name === "ghostty.profiles.list") {
+          return {
+            profiles: [
+              {
+                id: "Claude:Limited",
+                name: "Claude Limited",
+                command: "claude",
+                args: [],
+                icon: null,
+              },
+              {
+                id: "123",
+                name: "Numeric Profile",
+                command: "sh",
+                args: [],
+                icon: null,
+              },
+              {
+                id: "foo_bar",
+                name: "Foo Underscore",
+                command: "sh",
+                args: [],
+                icon: null,
+              },
+              {
+                id: "foo-bar",
+                name: "Foo Dash",
+                command: "sh",
+                args: [],
+                icon: null,
+              },
+            ],
+            ...serverFlags,
+          };
+        }
+        if (contract.name === "ghostty.launcher.patch-settings") {
+          if (typeof input.useGhosttyForPaseoTerminal === "boolean") {
+            serverFlags.useGhosttyForPaseoTerminal =
+              input.useGhosttyForPaseoTerminal;
+          }
+          if (typeof input.showHeaderLauncher === "boolean") {
+            serverFlags.showHeaderLauncher = input.showHeaderLauncher;
+          }
+          if (typeof input.minimalMode === "boolean") {
+            serverFlags.minimalMode = input.minimalMode;
+          }
+          return { ok: true, ...serverFlags };
+        }
+        throw new Error(`Unexpected RPC: ${contract.name}`);
+      },
+    );
+
+    const addHeaderButton = vi.fn(
+      (contrib: { workspaceId: string; button: Record<string, unknown> }) => {
+        captured.latestWs1Button = contrib.button;
+        visibilityHistory.push(Boolean(contrib.button.visible));
+        return {
+          update: vi.fn((patch: Record<string, unknown>) => {
+            captured.latestWs1Button = {
+              ...(captured.latestWs1Button ?? {}),
+              ...patch,
+            };
+            visibilityHistory.push(Boolean(captured.latestWs1Button.visible));
+          }),
+          remove: vi.fn(),
+        };
+      },
+    );
+
+    const addCommandCenterItem = vi.fn(() => vi.fn());
+    const subscribe = vi.fn(
+      (_contract: { name: string }, input: Record<string, unknown>) => {
+        captured.input = input;
+        return Object.assign(vi.fn(), {
+          ready: Promise.resolve(),
+          release: async () => undefined,
+        });
+      },
+    );
+
+    // 1. Mobile (non-web) host must declare clientPlatform="native", desktopRenderer=false
+    mockPlatform.OS = "ios";
+    Reflect.deleteProperty(globalThis, "document");
+
+    const mockClient = {
+      addWorkspacePanel: vi.fn(() => vi.fn()),
+      addCommandCenterItem,
+      addSettingsScreen: vi.fn(() => vi.fn()),
+      addHeaderButton,
+      openPanel: vi.fn(),
+      openSettings: vi.fn(),
+      subscribe,
+      rpc,
+      paseo: {
+        workspaces: {
+          list: vi.fn(async () => ({
+            entries: [{ id: "ws-cold", archivedAt: null }],
+          })),
+          subscribe: vi.fn(() => vi.fn()),
+        },
+      },
+    } as unknown as PluginClientContext;
+
+    const cleanupMobile = contribute(mockClient);
+    for (let i = 0; i < 8; i += 1) {
+      await Promise.resolve();
+    }
+
+    expect(captured.input).toEqual({
+      clientPlatform: "native",
+      desktopRenderer: false,
+    });
+    // showHeaderLauncher: false stayed hidden from initial render through hydration (never flashed true!)
+    expect(visibilityHistory.length).toBeGreaterThan(0);
+    expect(visibilityHistory.every((v) => v === false)).toBe(true);
+
+    // All menu IDs strictly match Paseo's /^[a-z][a-z0-9-]*$/ with zero collisions
+    const menuItems =
+      (
+        captured.latestWs1Button as {
+          behavior?: { items?: Array<{ id: string }> };
+        } | null
+      )?.behavior?.items ?? [];
+    const itemIds = menuItems.map((item) => item.id);
+    expect(new Set(itemIds).size).toBe(itemIds.length);
+    for (const id of itemIds) {
+      expect(PASEO_ID_RE.test(id)).toBe(true);
+    }
+
+    // Command Center toggles persist via patchLauncherSettingsRpc with zero panels mounted
+    const toggleMinimalCmd = (
+      addCommandCenterItem.mock.calls as unknown[][]
+    )
+      .map(
+        (call) =>
+          call[0] as { id: string; onSelect: () => void | Promise<void> },
+      )
+      .find((cmd) => cmd.id === "toggle-ghostty-minimal-mode");
+    expect(toggleMinimalCmd).toBeDefined();
+    await toggleMinimalCmd!.onSelect();
+    expect(serverFlags.minimalMode).toBe(false);
+
+    const toggleTakeoverCmd = (
+      addCommandCenterItem.mock.calls as unknown[][]
+    )
+      .map(
+        (call) =>
+          call[0] as { id: string; onSelect: () => void | Promise<void> },
+      )
+      .find((cmd) => cmd.id === "toggle-paseo-terminal-ghostty");
+    expect(toggleTakeoverCmd).toBeDefined();
+    await toggleTakeoverCmd!.onSelect();
+    expect(serverFlags.useGhosttyForPaseoTerminal).toBe(true);
+
+    void cleanupMobile();
+
+    // 2. Desktop web host declares clientPlatform="web", desktopRenderer=true
+    mockPlatform.OS = "web";
+    Reflect.set(globalThis, "document", {});
+    const cleanupWeb = contribute(mockClient);
+    expect(captured.input).toEqual({
+      clientPlatform: "web",
+      desktopRenderer: true,
+    });
+    void cleanupWeb();
+  });
+
+  it("M6 & H5: supports multi-subscriber launcher toggle handlers and FIFO leased client launch queue", async () => {
+    const handlerA = vi.fn(async () => true);
+    const handlerB = vi.fn(async () => true);
+    const minA = vi.fn(async () => true);
+    const minB = vi.fn(async () => true);
+
+    publishGhosttyLauncherSettings(
+      {
+        useGhosttyForPaseoTerminal: false,
+        showHeaderLauncher: true,
+        minimalMode: true,
+      },
+      handlerA,
+      minA,
+    );
+    publishGhosttyLauncherSettings(
+      {
+        useGhosttyForPaseoTerminal: false,
+        showHeaderLauncher: true,
+        minimalMode: true,
+      },
+      handlerB,
+      minB,
+    );
+
+    // Unmounting A must NOT wipe still-mounted B
+    unregisterTakeoverToggle(handlerA);
+    unregisterMinimalModeToggle(minA);
+
+    expect(await requestTogglePaseoTakeover()).toBe(true);
+    expect(handlerB).toHaveBeenCalledTimes(1);
+    expect(handlerA).not.toHaveBeenCalled();
+
+    expect(await requestToggleMinimalMode()).toBe(true);
+    expect(minB).toHaveBeenCalledTimes(1);
+    expect(minA).not.toHaveBeenCalled();
+
+    unregisterTakeoverToggle(handlerB);
+    unregisterMinimalModeToggle(minB);
+
+    // FIFO per-workspace pending launch queue with lease + release + ack
+    const first = publishPendingClientLaunch({
+      workspaceId: "ws-fifo",
+      sessionId: "sess-fifo-1",
+      title: "First",
+      shell: "/bin/zsh",
+      cwd: "/tmp",
+      backend: "node-pty",
+      streamOffset: 0,
+    });
+    const second = publishPendingClientLaunch({
+      workspaceId: "ws-fifo",
+      sessionId: "sess-fifo-2",
+      title: "Second",
+      shell: "/bin/zsh",
+      cwd: "/tmp",
+      backend: "node-pty",
+      streamOffset: 0,
+    });
+
+    const claimed1 = claimPendingClientLaunch("ws-fifo");
+    expect(claimed1?.id).toBe(first.id);
+    // While first is leased, next claim gets second (never duplicates first)
+    const claimed2 = claimPendingClientLaunch("ws-fifo");
+    expect(claimed2?.id).toBe(second.id);
+    // Releasing first makes it re-claimable immediately
+    expect(ackPendingClientLaunch("ws-fifo", first.id, "release")).toBe(true);
+    const reclaimed1 = claimPendingClientLaunch("ws-fifo");
+    expect(reclaimed1?.id).toBe(first.id);
+    // Attaching removes both permanently
+    expect(ackPendingClientLaunch("ws-fifo", first.id, "attached")).toBe(true);
+    expect(ackPendingClientLaunch("ws-fifo", second.id, "attached")).toBe(true);
+    expect(claimPendingClientLaunch("ws-fifo")).toBeNull();
   });
 });

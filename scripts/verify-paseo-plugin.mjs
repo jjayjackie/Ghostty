@@ -39,12 +39,15 @@ const EXPECTED_RPC_METHODS = [
   "ghostty.tmux.list",
   "ghostty.profiles.list",
   "ghostty.launch.claim",
+  "ghostty.launch.ack",
+  "ghostty.launcher.patch-settings",
 ];
 
 const EXPECTED_SUBSCRIPTIONS = [
   "ghostty.session.output",
   "ghostty.session.status",
   "ghostty.launch.events",
+  "ghostty.sessions.watch",
 ];
 
 const BUNDLED_NERD_SYMBOLS_FONT_ID = "000000000000000000000001";
@@ -425,7 +428,38 @@ function verifyClientStaticAudit() {
   }
 }
 
-function verifyOverviewFile(relPath) {
+function fallbackPluginOverviewUrl(value) {
+  if (!value || !/^https:\/\/[^/?#]/i.test(value) || /[\u0000-\u0020\u007f\\]/.test(value)) {
+    return undefined;
+  }
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== "https:" || !parsed.hostname || parsed.username || parsed.password) {
+      return undefined;
+    }
+    return value;
+  } catch {
+    return undefined;
+  }
+}
+
+async function loadPaseoOverviewUrlValidator() {
+  try {
+    const req = createRequire(import.meta.url);
+    const serverEntry = req.resolve("@getpaseo/server");
+    const serverReq = createRequire(serverEntry);
+    const modPath = serverReq.resolve("@getpaseo/protocol/plugin-overview");
+    const mod = await import(pathToFileURL(modPath).href);
+    if (typeof mod.pluginOverviewUrl === "function") {
+      return { validateUrl: mod.pluginOverviewUrl, source: "@getpaseo/protocol/plugin-overview" };
+    }
+  } catch {
+    // Fall back to exact 1:1 mirror below.
+  }
+  return { validateUrl: fallbackPluginOverviewUrl, source: "builtin-parity" };
+}
+
+function verifyOverviewFile(relPath, validateOverviewUrl = fallbackPluginOverviewUrl) {
   const fullPath = path.join(TARGET_DIR, relPath);
   if (!fs.existsSync(fullPath)) {
     fail(`${relPath} is missing`);
@@ -462,6 +496,15 @@ function verifyOverviewFile(relPath) {
     issues++;
   }
 
+  // Validate autolinks (<https://...>) using Paseo's exact pluginOverviewUrl rules before stripping.
+  for (const match of prose.matchAll(/<(https?:\/\/[^>\s]+)>/gi)) {
+    const target = match[1];
+    if (!validateOverviewUrl(target)) {
+      fail(`${relPath}:${lineNumberAt(prose, match.index)} has invalid Paseo overview autolink "${target}"`);
+      issues++;
+    }
+  }
+
   const proseWithoutAutolinks = prose.replace(/<https:\/\/[^>\s]+>/g, (m) => " ".repeat(m.length));
   const rawHtmlMatch = /<\/?[a-zA-Z][a-zA-Z0-9-]*(?:\s[^>]*)?\/?>/.exec(proseWithoutAutolinks);
   if (rawHtmlMatch) {
@@ -479,15 +522,8 @@ function verifyOverviewFile(relPath) {
   for (const match of prose.matchAll(inlineLinkRegex)) {
     const rawTarget = match[1].trim();
     const firstToken = rawTarget.split(/\s+/)[0].replace(/^<|>$/g, "");
-    let validHttps = false;
-    try {
-      const parsed = new URL(firstToken);
-      validHttps = parsed.protocol === "https:";
-    } catch {
-      validHttps = false;
-    }
-    if (!validHttps) {
-      fail(`${relPath}:${lineNumberAt(prose, match.index)} has non-HTTPS or relative link target "${firstToken}"`);
+    if (!validateOverviewUrl(firstToken)) {
+      fail(`${relPath}:${lineNumberAt(prose, match.index)} has invalid Paseo overview link target "${firstToken}"`);
       issues++;
     }
   }
@@ -495,15 +531,8 @@ function verifyOverviewFile(relPath) {
   const refLinkRegex = /^\s*\[[^\]]+\]:\s*(\S+)/gm;
   for (const match of prose.matchAll(refLinkRegex)) {
     const target = match[1].trim().replace(/^<|>$/g, "");
-    let validHttps = false;
-    try {
-      const parsed = new URL(target);
-      validHttps = parsed.protocol === "https:";
-    } catch {
-      validHttps = false;
-    }
-    if (!validHttps) {
-      fail(`${relPath}:${lineNumberAt(prose, match.index)} has non-HTTPS or relative reference link "${target}"`);
+    if (!validateOverviewUrl(target)) {
+      fail(`${relPath}:${lineNumberAt(prose, match.index)} has invalid Paseo overview reference link "${target}"`);
       issues++;
     }
   }
@@ -576,6 +605,23 @@ function verifyMetadataConsistency() {
       }
       if (transIssues === 0) {
         pass(`paseo-plugin.json translations valid (${Object.keys(manifest.translations).join(", ")})`);
+      }
+    }
+  }
+
+  // L1: Verify THIRD_PARTY_LICENSES.md ships alongside bundled Symbols Nerd Font.
+  if (isBundledNerdSymbolsFontEnabled(TARGET_DIR)) {
+    const thirdPartyPath = path.join(TARGET_DIR, "THIRD_PARTY_LICENSES.md");
+    if (!fs.existsSync(thirdPartyPath)) {
+      fail("THIRD_PARTY_LICENSES.md is missing while BUNDLED_NERD_SYMBOLS_FONT_AVAILABLE=true");
+    } else {
+      const licContent = fs.readFileSync(thirdPartyPath, "utf8");
+      if (!licContent.includes("The MIT License (MIT)") || !licContent.includes("SymbolsNerdFont-Regular.ttf")) {
+        fail("THIRD_PARTY_LICENSES.md is missing MIT License attribution for SymbolsNerdFont-Regular.ttf");
+      } else if (!Array.isArray(pkg.files) || !pkg.files.includes("THIRD_PARTY_LICENSES.md")) {
+        fail('package.json#files must include "THIRD_PARTY_LICENSES.md" when bundled font is enabled');
+      } else {
+        pass("THIRD_PARTY_LICENSES.md present alongside bundled Symbols Nerd Font and included in package.json#files");
       }
     }
   }
@@ -840,12 +886,15 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
       }
     }
 
-    // 0a. Verify Paseo Terminal profiles RPC (ghostty.profiles.list) & empty launch claim (ghostty.launch.claim).
+    // 0a. Verify Paseo Terminal profiles RPC (ghostty.profiles.list), launcher settings patch,
+    //     empty launch claim (ghostty.launch.claim), and launch ack (ghostty.launch.ack).
     const profilesRes = await invokeRpc("ghostty.profiles.list", {});
     if (
       !profilesRes ||
       !Array.isArray(profilesRes.profiles) ||
-      profilesRes.useGhosttyForPaseoTerminal !== false
+      profilesRes.useGhosttyForPaseoTerminal !== false ||
+      profilesRes.showHeaderLauncher !== true ||
+      profilesRes.minimalMode !== true
     ) {
       throw new Error(`Unexpected worker ghostty.profiles.list output: ${JSON.stringify(profilesRes)}`);
     }
@@ -861,9 +910,32 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
       );
     }
 
+    const patchOff = await invokeRpc("ghostty.launcher.patch-settings", { minimalMode: false });
+    if (!patchOff?.ok || patchOff.minimalMode !== false) {
+      throw new Error(`Expected ghostty.launcher.patch-settings minimalMode=false to succeed, got ${JSON.stringify(patchOff)}`);
+    }
+    const profilesAfterPatch = await invokeRpc("ghostty.profiles.list", {});
+    if (profilesAfterPatch?.minimalMode !== false) {
+      throw new Error(
+        `Expected ghostty.profiles.list to reflect patched minimalMode=false, got ${JSON.stringify(profilesAfterPatch)}`,
+      );
+    }
+    const patchRestore = await invokeRpc("ghostty.launcher.patch-settings", { minimalMode: true });
+    if (!patchRestore?.ok || patchRestore.minimalMode !== true) {
+      throw new Error(`Expected ghostty.launcher.patch-settings restore minimalMode=true to succeed, got ${JSON.stringify(patchRestore)}`);
+    }
+
     const emptyClaim = await invokeRpc("ghostty.launch.claim", { workspaceId: "ws-ipc-smoke" });
     if (!emptyClaim || emptyClaim.launch !== null) {
       throw new Error(`Expected empty worker ghostty.launch.claim to return { launch: null }, got ${JSON.stringify(emptyClaim)}`);
+    }
+    const missingAck = await invokeRpc("ghostty.launch.ack", {
+      workspaceId: "ws-ipc-smoke",
+      requestId: "nonexistent-launch-req",
+      outcome: "release",
+    });
+    if (!missingAck || missingAck.ok !== false) {
+      throw new Error(`Expected unknown worker ghostty.launch.ack to return { ok: false }, got ${JSON.stringify(missingAck)}`);
     }
 
     // 0b. Verify ghostty.fonts.list / ghostty.fonts.read returning "Symbols Nerd Font" (2,440,316 B valid TTF once bundled!).
@@ -938,6 +1010,54 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
       nerdFontSummary = `host ${BUNDLED_NERD_SYMBOLS_FONT_NAME} ${nerdBytes.byteLength} B valid SFNT ok`;
     }
 
+    // 0c. Subscribe to ghostty.sessions.watch (M4) and verify live empty -> created updates.
+    let watchedInitialEmpty = false;
+    let resolveWatchInitial;
+    let rejectWatchSub;
+    const watchInitialPromise = new Promise((resolve, reject) => {
+      resolveWatchInitial = resolve;
+      rejectWatchSub = reject;
+    });
+    let expectedCreatedSessionId = null;
+    let resolveWatchCreated;
+    const watchCreatedPromise = new Promise((resolve, reject) => {
+      resolveWatchCreated = resolve;
+      const prevReject = rejectWatchSub;
+      rejectWatchSub = (err) => {
+        prevReject(err);
+        reject(err);
+      };
+    });
+    const subWatchSessions = await openSubscription(
+      "ghostty.sessions.watch",
+      { workspaceId: "ws-ipc-smoke" },
+      {
+        onEvent(event) {
+          try {
+            if (!event || !Array.isArray(event.sessions)) {
+              throw new Error(`Unexpected ghostty.sessions.watch event: ${JSON.stringify(event)}`);
+            }
+            if (!watchedInitialEmpty && event.sessions.length === 0) {
+              watchedInitialEmpty = true;
+              resolveWatchInitial();
+            }
+            if (
+              expectedCreatedSessionId &&
+              event.sessions.some((s) => s?.sessionId === expectedCreatedSessionId && s?.alive === true)
+            ) {
+              resolveWatchCreated();
+            }
+          } catch (err) {
+            rejectWatchSub(err);
+          }
+        },
+        onClosed(error) {
+          if (error) rejectWatchSub(new Error(`Worker ghostty.sessions.watch closed with error: ${error}`));
+        },
+      },
+    );
+    await withTimeout(watchInitialPromise, RUNTIME_SMOKE_TIMEOUT_MS, "worker IPC ghostty.sessions.watch initial empty list");
+
     // 1. Real worker IPC create -> first attach with mode: "initial" -> verify
     //    INITIAL | REPLAY_END | SESSION_ALIVE | PRIMARY_VIEWER boundary -> write ASCII & UTF-8 markers.
     const created = await invokeRpc("ghostty.session.create", {
@@ -946,8 +1066,20 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
       rows: 24,
     });
     if (!created?.ready || created.streamOffset !== 0 || created.cwd !== tmpWorkspaceDir) {
+      subWatchSessions.unsubscribe();
       throw new Error(
         `Unexpected worker createSession output: ${JSON.stringify(created)} (expected cwd=${tmpWorkspaceDir})`,
+      );
+    }
+    expectedCreatedSessionId = created.sessionId;
+    await withTimeout(watchCreatedPromise, RUNTIME_SMOKE_TIMEOUT_MS, "worker IPC ghostty.sessions.watch live session create update");
+    subWatchSessions.unsubscribe();
+
+    // M3: Before ack-initial, ghostty.session.get MUST report initialAttachCompleted=false.
+    const sessionBeforeAck = await invokeRpc("ghostty.session.get", { sessionId: created.sessionId });
+    if (!sessionBeforeAck?.exists || sessionBeforeAck.initialAttachCompleted !== false) {
+      throw new Error(
+        `Expected ghostty.session.get before ack-initial to report initialAttachCompleted=false, got ${JSON.stringify(sessionBeforeAck)}`,
       );
     }
 
@@ -1363,6 +1495,16 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
       subPreAck.unsubscribe();
       subPreAckStatus.unsubscribe();
       throw new Error(`Expected valid ghostty.session.ack-initial to return ok=true, got ${JSON.stringify(validAck)}`);
+    }
+
+    // M3: After ack-initial, ghostty.session.get MUST report initialAttachCompleted=true.
+    const sessionAfterAck = await invokeRpc("ghostty.session.get", { sessionId: created.sessionId });
+    if (!sessionAfterAck?.exists || sessionAfterAck.initialAttachCompleted !== true) {
+      subPreAck.unsubscribe();
+      subPreAckStatus.unsubscribe();
+      throw new Error(
+        `Expected ghostty.session.get after ack-initial to report initialAttachCompleted=true, got ${JSON.stringify(sessionAfterAck)}`,
+      );
     }
 
     const confirmReady = await invokeRpc("ghostty.session.confirm-handover", {
@@ -1933,7 +2075,7 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
     }
 
     pass(
-      `Real Paseo plugin-process.js worker IPC smoke passed (${created.backend}, profiles.list ${profilesRes.profiles.length} ok, launch.claim ok, ${nerdFontSummary}, ${ipcFrames} frames, replyId dedup ok, resize ok/error ok, unacked startup-probe promotion ok, pre-ack initial retry + confirm-handover + ack-initial + post-ack downgrade ok, ${droppedOverlapBytes}/${postAckBaseOffset} reconnect bytes deduplicated, split UTF-8 "中文🚀-utf8-ok" STREAM_FLAG_CATCHUP ok, natural & shared-PTY explicit close STREAM_FLAG_SESSION_EXITED + status exit/auto-closed ok, idempotent close ok, exit code 0)`,
+      `Real Paseo plugin-process.js worker IPC smoke passed (${created.backend}, profiles.list ${profilesRes.profiles.length} ok, launcher.patch-settings ok, launch.claim/ack ok, sessions.watch ok, getSession.initialAttachCompleted false->true ok, ${nerdFontSummary}, ${ipcFrames} frames, replyId dedup ok, resize ok/error ok, unacked startup-probe promotion ok, pre-ack initial retry + confirm-handover + ack-initial + post-ack downgrade ok, ${droppedOverlapBytes}/${postAckBaseOffset} reconnect bytes deduplicated, split UTF-8 "中文🚀-utf8-ok" STREAM_FLAG_CATCHUP ok, natural & shared-PTY explicit close STREAM_FLAG_SESSION_EXITED + status exit/auto-closed ok, idempotent close ok, exit code 0)`,
     );
   } finally {
     if (child.exitCode === null && child.signalCode === null) {
@@ -2594,9 +2736,84 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
   const panels = new Map();
   const commands = new Map();
   const settingsScreens = new Map();
+  const headerButtons = new Map();
   const removedPanels = [];
   const removedCommands = [];
   const removedSettings = [];
+  const removedHeaderButtons = [];
+  const openedPanelsByClient = [];
+  const openedSettingsByClient = [];
+  let workspaceSubCallback = null;
+  let workspaceSubRemoved = false;
+  let launchSubCallback = null;
+  let launchSubInput = null;
+  let launchSubRemoved = false;
+
+  // M8: Real Paseo 0.18.2 strict button & menu validation (mod 4009: ^[a-z][a-z0-9-]*$ + duplicate ID rejection).
+  const PASEO_BUTTON_ID_RE = /^[a-z][a-z0-9-]*$/;
+  const isValidPluginText = (value) =>
+    (typeof value === "string" && value.trim().length > 0) ||
+    Boolean(value && typeof value === "object" && typeof value.__paseoMessageKey === "string");
+  const validateMenuEntries = (items, contextLabel) => {
+    if (!Array.isArray(items)) {
+      throw new Error(`${contextLabel}: menu items must be an array`);
+    }
+    const seenIds = new Set();
+    for (const entry of items) {
+      if (!entry || typeof entry !== "object") {
+        throw new Error(`${contextLabel}: menu entry must be an object`);
+      }
+      if (entry.kind !== "item" && entry.kind !== "separator") {
+        throw new Error(`${contextLabel}: invalid menu entry kind "${String(entry.kind)}"`);
+      }
+      if (typeof entry.id !== "string" || !PASEO_BUTTON_ID_RE.test(entry.id)) {
+        throw new Error(
+          `${contextLabel}: invalid Paseo button menu item id "${String(entry.id)}" (must match ${PASEO_BUTTON_ID_RE})`,
+        );
+      }
+      if (seenIds.has(entry.id)) {
+        throw new Error(`Duplicate plugin button menu item: ${entry.id}`);
+      }
+      seenIds.add(entry.id);
+      if (entry.kind === "item") {
+        if (!isValidPluginText(entry.title)) {
+          throw new Error(`${contextLabel}: menu item "${entry.id}" has invalid title`);
+        }
+        if (entry.behavior?.kind === "menu") {
+          validateMenuEntries(entry.behavior.items, `${contextLabel}/${entry.id}`);
+        }
+      }
+    }
+  };
+  const validatePaseoButton = (button, contextLabel) => {
+    if (!button || typeof button !== "object") {
+      throw new Error(`${contextLabel}: button definition must be an object`);
+    }
+    if (!isValidPluginText(button.title)) {
+      throw new Error(`${contextLabel}: button.title must be a non-empty string or PluginMessage`);
+    }
+    if (button.visible !== undefined && typeof button.visible !== "boolean") {
+      throw new Error(`${contextLabel}: button.visible must be boolean`);
+    }
+    if (button.disabled !== undefined && typeof button.disabled !== "boolean") {
+      throw new Error(`${contextLabel}: button.disabled must be boolean`);
+    }
+    if (button.icon && typeof button.icon === "object" && typeof pluginSharedNs.findSvgIconProblem === "function") {
+      const problem = pluginSharedNs.findSvgIconProblem(button.icon.svg ?? "");
+      if (problem) {
+        throw new Error(`${contextLabel}: button.icon failed findSvgIconProblem: ${problem}`);
+      }
+    }
+    if (button.behavior?.kind === "menu") {
+      validateMenuEntries(button.behavior.items, contextLabel);
+    }
+  };
+
+  let mockLauncherState = {
+    useGhosttyForPaseoTerminal: false,
+    showHeaderLauncher: true,
+    minimalMode: true,
+  };
 
   const mockClient = {
     addWorkspacePanel(def) {
@@ -2617,11 +2834,153 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
         removedSettings.push(def.id);
       };
     },
+    addHeaderButton(def) {
+      if (!def || typeof def.id !== "string" || !PASEO_BUTTON_ID_RE.test(def.id)) {
+        throw new Error(`Invalid Paseo header button id "${String(def?.id)}" (must match ${PASEO_BUTTON_ID_RE})`);
+      }
+      if (typeof def.workspaceId !== "string" || def.workspaceId.trim().length === 0) {
+        throw new Error("Plugin button needs a workspace");
+      }
+      const key = `${def.id}:${def.workspaceId}`;
+      if (headerButtons.has(key)) {
+        throw new Error(`Duplicate header button registration: ${key}`);
+      }
+      validatePaseoButton(def.button, `headerButton(${key})`);
+      let current = { ...def.button };
+      headerButtons.set(key, { workspaceId: def.workspaceId, id: def.id, get button() { return current; } });
+      return {
+        update(patch) {
+          current = { ...current, ...patch };
+          validatePaseoButton(current, `headerButton.update(${key})`);
+        },
+        remove() {
+          headerButtons.delete(key);
+          removedHeaderButtons.push(key);
+        },
+      };
+    },
+    openPanel(panelId, opts) {
+      openedPanelsByClient.push({ panelId, opts: opts ?? null });
+    },
+    openSettings(settingsId) {
+      openedSettingsByClient.push(settingsId);
+    },
+    async rpc(contract, input) {
+      if (contract?.name === "ghostty.profiles.list") {
+        return {
+          profiles: [
+            { id: "Claude:Limited", name: "Claude Limited", command: "claude", args: [], icon: null },
+            { id: "codex_limited", name: "Codex Limited", command: "codex", args: [], icon: null },
+            { id: "codex-limited", name: "Codex Duplicate Slug", command: "codex", args: [], icon: null },
+            { id: "123", name: "Numeric Profile", command: "/bin/sh", args: [], icon: null },
+          ],
+          ...mockLauncherState,
+        };
+      }
+      if (contract?.name === "ghostty.launcher.patch-settings") {
+        mockLauncherState = {
+          ...mockLauncherState,
+          ...(typeof input?.useGhosttyForPaseoTerminal === "boolean"
+            ? { useGhosttyForPaseoTerminal: input.useGhosttyForPaseoTerminal }
+            : {}),
+          ...(typeof input?.showHeaderLauncher === "boolean"
+            ? { showHeaderLauncher: input.showHeaderLauncher }
+            : {}),
+          ...(typeof input?.minimalMode === "boolean" ? { minimalMode: input.minimalMode } : {}),
+        };
+        return { ok: true, ...mockLauncherState };
+      }
+      throw new Error(`Unexpected clientBundle sandbox RPC call: ${String(contract?.name)}`);
+    },
+    subscribe(contract, input, onEvent) {
+      if (contract?.name === "ghostty.launch.events") {
+        launchSubInput = input;
+        launchSubCallback = onEvent;
+      }
+      return () => {
+        if (contract?.name === "ghostty.launch.events") {
+          launchSubRemoved = true;
+          launchSubCallback = null;
+        }
+      };
+    },
+    paseo: {
+      workspaces: {
+        async list() {
+          return {
+            entries: [
+              { id: "ws-sandbox-1", archivedAt: null },
+              { id: "ws-sandbox-2", archivedAt: null },
+            ],
+          };
+        },
+        subscribe(cb) {
+          workspaceSubCallback = cb;
+          return () => {
+            workspaceSubRemoved = true;
+            workspaceSubCallback = null;
+          };
+        },
+      },
+    },
   };
 
   const cleanup = contribute(mockClient);
   if (typeof cleanup !== "function") {
     throw new Error(`Compiled clientBundle contribute(client) returned ${typeof cleanup}, expected cleanup function`);
+  }
+
+  // Wait for cold-start async hydration (listTerminalProfilesRpc + paseo.workspaces.list).
+  for (let i = 0; i < 20 && headerButtons.size < 2; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  if (headerButtons.size !== 2) {
+    throw new Error(
+      `Expected compiled clientBundle to register 2 validated workspace header buttons, got ${headerButtons.size} (${JSON.stringify([...headerButtons.keys()])})`,
+    );
+  }
+  for (const [key, entry] of headerButtons) {
+    const items = entry.button.behavior?.items ?? [];
+    const profileTitles = items.filter((it) => it.kind === "item").map((it) => it.title);
+    if (!profileTitles.includes("Claude Limited") || !profileTitles.includes("Codex Limited") || !profileTitles.includes("Numeric Profile")) {
+      throw new Error(`Header button ${key} missing hydrated daemon profiles: ${JSON.stringify(profileTitles)}`);
+    }
+  }
+
+  // Workspace removal must remove ws-sandbox-1's button while keeping ws-sandbox-2 intact.
+  if (typeof workspaceSubCallback !== "function") {
+    throw new Error("Compiled clientBundle did not subscribe to paseo.workspaces");
+  }
+  workspaceSubCallback({ kind: "remove", workspace: { id: "ws-sandbox-1" } });
+  if (headerButtons.size !== 1 || !headerButtons.has("ghostty-terminal-launcher:ws-sandbox-2")) {
+    throw new Error(
+      `Workspace removal did not update header buttons cleanly (remaining=${JSON.stringify([...headerButtons.keys()])})`,
+    );
+  }
+
+  // Launch event on ghostty.launch.events must open workspace panel "terminal".
+  if (typeof launchSubCallback !== "function") {
+    throw new Error("Compiled clientBundle did not subscribe to ghostty.launch.events");
+  }
+  launchSubCallback({
+    requestId: "req-sandbox-1",
+    workspaceId: "ws-sandbox-2",
+    sessionId: "sess-sandbox-1",
+    title: "Claude Limited",
+    shell: "/bin/sh",
+    cwd: "/tmp",
+    backend: "node-pty",
+    createdAt: Date.now(),
+    source: "paseo-terminal",
+  });
+  if (
+    openedPanelsByClient.length !== 1 ||
+    openedPanelsByClient[0].panelId !== "terminal" ||
+    openedPanelsByClient[0].opts?.workspaceId !== "ws-sandbox-2"
+  ) {
+    throw new Error(
+      `launchEventsSub did not open "terminal" for ws-sandbox-2 (opened=${JSON.stringify(openedPanelsByClient)})`,
+    );
   }
 
   const terminalPanel = panels.get("terminal");
@@ -2663,15 +3022,18 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
   if (
     !removedPanels.includes("terminal") ||
     !removedCommands.includes("open-ghostty-terminal") ||
-    !removedSettings.includes("settings")
+    !removedSettings.includes("settings") ||
+    headerButtons.size !== 0 ||
+    !workspaceSubRemoved ||
+    !launchSubRemoved
   ) {
     throw new Error(
-      `Compiled clientBundle cleanup did not dispose all contributions (panels=${JSON.stringify(removedPanels)}, commands=${JSON.stringify(removedCommands)}, settings=${JSON.stringify(removedSettings)})`,
+      `Compiled clientBundle cleanup did not dispose all contributions (panels=${JSON.stringify(removedPanels)}, commands=${JSON.stringify(removedCommands)}, settings=${JSON.stringify(removedSettings)}, remainingHeaderButtons=${headerButtons.size}, wsSubRemoved=${workspaceSubRemoved}, launchSubRemoved=${launchSubRemoved})`,
     );
   }
 
   pass(
-    `Compiled clientBundle evaluated cleanly in 9-module Paseo sandbox (${requiredSpecifiers.size} allowlisted modules required, registered "terminal", "open-ghostty-terminal", "settings", cleanup ok)`,
+    `Compiled clientBundle evaluated cleanly in 9-module Paseo sandbox (${requiredSpecifiers.size} allowlisted modules required, registered "terminal", ${commands.size} command(s), "settings", strict Paseo validateButton ^[a-z][a-z0-9-]*$ + hostile profile slugs ok across 2 workspaces + removal, launchEventsSub auto-open ok, cleanup ok)`,
   );
 }
 
@@ -2737,10 +3099,11 @@ async function verifyPaseoCompiler() {
 async function main() {
   console.log(`=== Paseo Ghostty Terminal Plugin Verification (target=${TARGET_DIR}) ===`);
 
+  const { validateUrl: validateOverviewUrl } = await loadPaseoOverviewUrlValidator();
   verifyMetadataConsistency();
   verifyClientStaticAudit();
-  verifyOverviewFile("OVERVIEW.md");
-  verifyOverviewFile("OVERVIEW.zh-CN.md");
+  verifyOverviewFile("OVERVIEW.md", validateOverviewUrl);
+  verifyOverviewFile("OVERVIEW.zh-CN.md", validateOverviewUrl);
 
   try {
     await verifyPaseoCompiler();

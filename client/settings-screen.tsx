@@ -36,6 +36,7 @@ export interface GhosttyLauncherSettingsSnapshot {
 }
 
 export interface GhosttyPendingClientLaunch {
+  readonly id?: string;
   readonly workspaceId: string;
   readonly sessionId: string;
   readonly title: string | null;
@@ -45,21 +46,38 @@ export interface GhosttyPendingClientLaunch {
   readonly streamOffset: number;
 }
 
+export interface LeasedPendingClientLaunch extends GhosttyPendingClientLaunch {
+  readonly id: string;
+}
+
+interface PendingClientLaunchQueueEntry {
+  readonly launch: LeasedPendingClientLaunch;
+  leased: boolean;
+  leasedAt: number;
+}
+
+const MAX_PENDING_CLIENT_LAUNCHES_PER_WORKSPACE = 32;
+const CLIENT_LAUNCH_LEASE_TTL_MS = 15_000;
+
+let nextPendingClientLaunchSeq = 1;
 let launcherSettingsSnapshot: GhosttyLauncherSettingsSnapshot = {
   useGhosttyForPaseoTerminal:
     DEFAULT_GHOSTTY_SETTINGS.useGhosttyForPaseoTerminal,
   showHeaderLauncher: DEFAULT_GHOSTTY_SETTINGS.showHeaderLauncher,
   minimalMode: DEFAULT_GHOSTTY_SETTINGS.minimalMode,
 };
-let activeTakeoverToggleFn: (() => Promise<boolean>) | null = null;
-let activeMinimalModeToggleFn: (() => Promise<boolean>) | null = null;
+const takeoverToggleHandlers = new Set<() => Promise<boolean>>();
+const minimalModeToggleHandlers = new Set<() => Promise<boolean>>();
 const launcherSettingsListeners = new Set<
   (snapshot: GhosttyLauncherSettingsSnapshot) => void
 >();
-const pendingClientLaunches = new Map<string, GhosttyPendingClientLaunch>();
+const pendingClientLaunchQueues = new Map<
+  string,
+  PendingClientLaunchQueueEntry[]
+>();
 const pendingClientLaunchListeners = new Map<
   string,
-  Set<(launch: GhosttyPendingClientLaunch) => void>
+  Set<(launch: LeasedPendingClientLaunch) => void>
 >();
 
 export function getGhosttyLauncherSettingsSnapshot(): GhosttyLauncherSettingsSnapshot {
@@ -72,10 +90,12 @@ export function publishGhosttyLauncherSettings(
   toggleMinimalMode?: () => Promise<boolean>,
 ): void {
   if (toggleTakeover) {
-    activeTakeoverToggleFn = toggleTakeover;
+    takeoverToggleHandlers.delete(toggleTakeover);
+    takeoverToggleHandlers.add(toggleTakeover);
   }
   if (toggleMinimalMode) {
-    activeMinimalModeToggleFn = toggleMinimalMode;
+    minimalModeToggleHandlers.delete(toggleMinimalMode);
+    minimalModeToggleHandlers.add(toggleMinimalMode);
   }
   const changed =
     launcherSettingsSnapshot.useGhosttyForPaseoTerminal !==
@@ -102,39 +122,38 @@ export function publishGhosttyLauncherSettings(
 export function unregisterTakeoverToggle(
   toggleTakeover: () => Promise<boolean>,
 ): void {
-  if (activeTakeoverToggleFn === toggleTakeover) {
-    activeTakeoverToggleFn = null;
-  }
+  takeoverToggleHandlers.delete(toggleTakeover);
 }
 
 export function unregisterMinimalModeToggle(
   toggleMinimalMode: () => Promise<boolean>,
 ): void {
-  if (activeMinimalModeToggleFn === toggleMinimalMode) {
-    activeMinimalModeToggleFn = null;
+  minimalModeToggleHandlers.delete(toggleMinimalMode);
+}
+
+async function invokeRegisteredToggle(
+  handlers: Set<() => Promise<boolean>>,
+): Promise<boolean> {
+  const ordered = [...handlers].reverse();
+  for (const handler of ordered) {
+    try {
+      const ok = await handler();
+      if (ok) {
+        return true;
+      }
+    } catch {
+      // Try next still-mounted handler.
+    }
   }
+  return false;
 }
 
 export async function requestTogglePaseoTakeover(): Promise<boolean> {
-  if (!activeTakeoverToggleFn) {
-    return false;
-  }
-  try {
-    return await activeTakeoverToggleFn();
-  } catch {
-    return false;
-  }
+  return invokeRegisteredToggle(takeoverToggleHandlers);
 }
 
 export async function requestToggleMinimalMode(): Promise<boolean> {
-  if (!activeMinimalModeToggleFn) {
-    return false;
-  }
-  try {
-    return await activeMinimalModeToggleFn();
-  } catch {
-    return false;
-  }
+  return invokeRegisteredToggle(minimalModeToggleHandlers);
 }
 
 export function subscribeGhosttyLauncherSettings(
@@ -146,40 +165,117 @@ export function subscribeGhosttyLauncherSettings(
   };
 }
 
+function expireStaleClientLaunchLeases(
+  queue: PendingClientLaunchQueueEntry[],
+  now: number,
+): void {
+  for (const entry of queue) {
+    if (entry.leased && now - entry.leasedAt >= CLIENT_LAUNCH_LEASE_TTL_MS) {
+      entry.leased = false;
+      entry.leasedAt = 0;
+    }
+  }
+}
+
 export function publishPendingClientLaunch(
   launch: GhosttyPendingClientLaunch,
-): void {
+): LeasedPendingClientLaunch {
+  const leasedLaunch: LeasedPendingClientLaunch = {
+    ...launch,
+    id: launch.id ?? `client-launch-${nextPendingClientLaunchSeq++}`,
+  };
+  let queue = pendingClientLaunchQueues.get(launch.workspaceId);
+  if (!queue) {
+    queue = [];
+    pendingClientLaunchQueues.set(launch.workspaceId, queue);
+  }
+  while (queue.length >= MAX_PENDING_CLIENT_LAUNCHES_PER_WORKSPACE) {
+    queue.shift();
+  }
+  queue.push({
+    launch: leasedLaunch,
+    leased: false,
+    leasedAt: 0,
+  });
+
   const listeners = pendingClientLaunchListeners.get(launch.workspaceId);
   if (listeners && listeners.size > 0) {
     for (const listener of [...listeners]) {
       try {
-        listener(launch);
-        return;
+        listener(leasedLaunch);
       } catch {
-        // Fall through to next listener or store pending.
+        // Isolate subscriber errors; entry stays queued for claim.
       }
     }
   }
-  pendingClientLaunches.set(launch.workspaceId, launch);
+  return leasedLaunch;
+}
+
+export function claimPendingClientLaunch(
+  workspaceId: string,
+  launchId?: string,
+): LeasedPendingClientLaunch | null {
+  const queue = pendingClientLaunchQueues.get(workspaceId);
+  if (!queue || queue.length === 0) {
+    return null;
+  }
+  const now = Date.now();
+  expireStaleClientLaunchLeases(queue, now);
+  const entry = queue.find(
+    (item) =>
+      !item.leased && (launchId === undefined || item.launch.id === launchId),
+  );
+  if (!entry) {
+    return null;
+  }
+  entry.leased = true;
+  entry.leasedAt = now;
+  return entry.launch;
+}
+
+export function ackPendingClientLaunch(
+  workspaceId: string,
+  launchId: string,
+  outcome: "attached" | "release",
+): boolean {
+  const queue = pendingClientLaunchQueues.get(workspaceId);
+  if (!queue || queue.length === 0) {
+    return false;
+  }
+  const idx = queue.findIndex((item) => item.launch.id === launchId);
+  if (idx < 0) {
+    return false;
+  }
+  if (outcome === "attached") {
+    queue.splice(idx, 1);
+    if (queue.length === 0) {
+      pendingClientLaunchQueues.delete(workspaceId);
+    }
+    return true;
+  }
+  queue[idx].leased = false;
+  queue[idx].leasedAt = 0;
+  return true;
 }
 
 export function consumePendingClientLaunch(
   workspaceId: string,
-): GhosttyPendingClientLaunch | null {
-  const existing = pendingClientLaunches.get(workspaceId) ?? null;
-  if (existing) {
-    pendingClientLaunches.delete(workspaceId);
+): LeasedPendingClientLaunch | null {
+  const claimed = claimPendingClientLaunch(workspaceId);
+  if (!claimed) {
+    return null;
   }
-  return existing;
+  ackPendingClientLaunch(workspaceId, claimed.id, "attached");
+  return claimed;
 }
 
 export function subscribePendingClientLaunch(
   workspaceId: string,
-  listener: (launch: GhosttyPendingClientLaunch) => void,
+  listener: (launch: LeasedPendingClientLaunch) => void,
 ): () => void {
   let set = pendingClientLaunchListeners.get(workspaceId);
   if (!set) {
-    set = new Set<(launch: GhosttyPendingClientLaunch) => void>();
+    set = new Set<(launch: LeasedPendingClientLaunch) => void>();
     pendingClientLaunchListeners.set(workspaceId, set);
   }
   set.add(listener);
