@@ -7,6 +7,7 @@ export const STREAM_FLAG_CATCHUP = 8;
 export const STREAM_FLAG_SESSION_ALIVE = 16;
 export const STREAM_FLAG_SESSION_EXITED = 32;
 export const STREAM_FLAG_PRIMARY_VIEWER = 64;
+export const STREAM_FLAG_INITIAL = 128;
 
 const MAGIC_0 = 0x47; // 'G'
 const MAGIC_1 = 0x54; // 'T'
@@ -31,6 +32,7 @@ export interface DecodedStreamFrame {
   readonly isSessionAlive: boolean;
   readonly isSessionExited: boolean;
   readonly isPrimaryViewer: boolean;
+  readonly isInitial: boolean;
   readonly offset: number;
   readonly streamGeneration: number;
   readonly payload: Uint8Array;
@@ -48,6 +50,7 @@ export type ReconciledStreamFrame =
       readonly isSessionAlive: boolean;
       readonly isSessionExited: boolean;
       readonly isPrimaryViewer: boolean;
+      readonly isInitial: boolean;
     }
   | {
       readonly kind: "gap";
@@ -156,6 +159,7 @@ export function decodeStreamFrame(
     isSessionAlive: (flags & STREAM_FLAG_SESSION_ALIVE) !== 0,
     isSessionExited: (flags & STREAM_FLAG_SESSION_EXITED) !== 0,
     isPrimaryViewer: (flags & STREAM_FLAG_PRIMARY_VIEWER) !== 0,
+    isInitial: (flags & STREAM_FLAG_INITIAL) !== 0,
     offset,
     streamGeneration,
     payload,
@@ -203,6 +207,7 @@ export function reconcileStreamFrame(
         isSessionAlive: frame.isSessionAlive,
         isSessionExited: frame.isSessionExited,
         isPrimaryViewer: frame.isPrimaryViewer,
+        isInitial: frame.isInitial,
       };
     }
     return { kind: "duplicate" };
@@ -223,6 +228,7 @@ export function reconcileStreamFrame(
         isSessionAlive: frame.isSessionAlive,
         isSessionExited: frame.isSessionExited,
         isPrimaryViewer: frame.isPrimaryViewer,
+        isInitial: frame.isInitial,
       };
     }
     return { kind: "duplicate" };
@@ -240,6 +246,7 @@ export function reconcileStreamFrame(
       isSessionAlive: frame.isSessionAlive,
       isSessionExited: frame.isSessionExited,
       isPrimaryViewer: frame.isPrimaryViewer,
+      isInitial: frame.isInitial,
     };
   }
 
@@ -253,5 +260,6 @@ export function reconcileStreamFrame(
     isSessionAlive: frame.isSessionAlive,
     isSessionExited: frame.isSessionExited,
     isPrimaryViewer: frame.isPrimaryViewer,
+    isInitial: frame.isInitial,
   };
 }

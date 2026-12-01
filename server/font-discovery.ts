@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import fs, { type FileHandle } from "node:fs/promises";
@@ -9,6 +9,7 @@ import { resolveTrustedPythonBinary } from "./pty-adapter";
 
 export const ALLOWED_FONT_EXTENSIONS: ReadonlySet<string> = new Set([".ttf", ".otf", ".ttc"]);
 export const MAX_FONT_FILE_BYTES = 24 * 1024 * 1024; // 24 MiB (below Paseo's 32 MiB Relay cap)
+export const MAX_INFLIGHT_FONT_BYTES = 48 * 1024 * 1024; // 48 MiB aggregate in-flight read budget (R5-M5)
 export const MIN_FONT_FILE_BYTES = 12;
 export const DEFAULT_MAX_SCANNED_ENTRIES = 4000;
 export const DEFAULT_MAX_SCAN_DURATION_MS = 3000;
@@ -16,6 +17,7 @@ export const DEFAULT_SCAN_CACHE_TTL_MS = 15_000;
 
 const DEFAULT_MAX_SCAN_DEPTH = 4;
 const DEFAULT_MAX_ALLOWLIST_ENTRIES = 256;
+const DEFAULT_FONT_DISPOSE_TIMEOUT_MS = 2000;
 const PYTHON_READ_TIMEOUT_MS = 15_000;
 const PYTHON_SCAN_MAX_STDOUT_BYTES = 8 * 1024 * 1024;
 const FORBIDDEN_PATH_CHAR_PATTERN = /[\0\r\n]/;
@@ -24,17 +26,14 @@ const OPEN_NOFOLLOW_FLAGS =
   fsConstants.O_RDONLY |
   (fsConstants.O_NOFOLLOW ?? 0) |
   (fsConstants.O_NONBLOCK ?? 0);
-const OPEN_DIR_FLAGS =
-  fsConstants.O_RDONLY |
-  (fsConstants.O_DIRECTORY ?? 0) |
-  (fsConstants.O_NONBLOCK ?? 0);
 const OPEN_DIR_NOFOLLOW_FLAGS =
   fsConstants.O_RDONLY |
   (fsConstants.O_DIRECTORY ?? 0) |
   (fsConstants.O_NOFOLLOW ?? 0) |
   (fsConstants.O_NONBLOCK ?? 0);
 
-export type FontTraversalMode = "linux-proc-dirfd" | "posix-python-dirfd" | "fallback";
+export type FontDescriptorBackend = "linux-proc-dirfd" | "posix-python-dirfd";
+export type FontTraversalMode = FontDescriptorBackend | "unavailable";
 
 interface BigIntFileStat {
   readonly dev: bigint;
@@ -54,11 +53,18 @@ interface PinnedFontRoot {
   readonly inoStr: string;
 }
 
+interface ReadBudgetWaiter {
+  readonly bytes: number;
+  readonly resolve: () => void;
+  readonly reject: (err: Error) => void;
+}
+
 export interface FontDiscoveryOptions {
   fontDirs?: readonly string[];
   platform?: NodeJS.Platform;
   homeDir?: string;
   maxFontBytes?: number;
+  maxInFlightReadBytes?: number;
   maxScanDepth?: number;
   maxScannedEntries?: number;
   maxScanDurationMs?: number;
@@ -66,15 +72,27 @@ export interface FontDiscoveryOptions {
   maxAllowlistEntries?: number;
   now?: () => number;
   /**
-   * Forces use of the trusted `python3 -I -S` `openat(dir_fd)` helper (default:
-   * enabled on macOS, optional on Linux for direct CI verification of the macOS
-   * `dir_fd` code path).
+   * Controls use of the trusted `python3 -I -S` `openat(dir_fd)` helper:
+   * - `true`: force Python `dir_fd` backend (e.g. direct CI verification on Linux)
+   * - `false`: disable Python `dir_fd` backend
+   * - `undefined`: enabled automatically on macOS and as secondary descriptor-relative
+   *   backend on Linux if `/proc/self/fd` is unavailable.
    */
   usePosixDirFdHelper?: boolean;
+  /**
+   * Controls use of the Linux `/proc/self/fd` descriptor-relative backend
+   * (default: enabled on Linux; set `false` in tests to exercise unavailable behavior).
+   */
+  useLinuxProcDirFd?: boolean;
   /**
    * Optional trusted absolute `python3` binary override for tests.
    */
   pythonBinary?: string;
+  /**
+   * Optional test hook invoked after acquiring the aggregate read byte budget
+   * and immediately before executing the underlying file read.
+   */
+  onBeforeFileRead?: (id: string) => Promise<void> | void;
 }
 
 export interface ListFontsOptions {
@@ -96,6 +114,7 @@ export interface ValidatedFontFile {
   readonly mtimeMs: number;
   readonly mtimeNs: string;
   readonly revision: string;
+  readonly backend: FontDescriptorBackend;
   readonly rootPath: string | null;
   readonly rootDev: number | null;
   readonly rootIno: number | null;
@@ -117,6 +136,7 @@ interface RegisteredFont {
   readonly mtimeMs: number;
   readonly mtimeNs: string;
   readonly revision: string;
+  readonly backend: FontDescriptorBackend;
   readonly rootPath: string | null;
   readonly rootDev: number | null;
   readonly rootIno: number | null;
@@ -846,98 +866,11 @@ function parseHelperErrorMessage(stderrText: string, fallback: string): string {
   return fallback;
 }
 
-function runTrustedPythonHelper(options: {
-  pythonBinary: string;
-  script: string;
-  args: readonly string[];
-  maxStdoutBytes: number;
-  timeoutMs: number;
-}): Promise<{ readonly stdout: Uint8Array; readonly stderr: string; readonly exitCode: number }> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(
-      options.pythonBinary,
-      ["-I", "-S", "-u", "-c", options.script, ...options.args],
-      {
-        cwd: "/",
-        env: {
-          PATH: "/usr/bin:/bin",
-          LANG: process.env.LANG && process.env.LANG.trim().length > 0 ? process.env.LANG : "en_US.UTF-8",
-        },
-        stdio: ["ignore", "pipe", "pipe"],
-      },
-    );
-
-    const stdoutChunks: Buffer[] = [];
-    let stdoutBytes = 0;
-    let stderrBuf = "";
-    let settled = false;
-    let exceededCap = false;
-
-    const finishReject = (err: Error): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      reject(err);
-    };
-
-    const finishResolve = (exitCode: number): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      const out = new Uint8Array(stdoutBytes);
-      let offset = 0;
-      for (const chunk of stdoutChunks) {
-        out.set(chunk, offset);
-        offset += chunk.byteLength;
-      }
-      resolve({ stdout: out, stderr: stderrBuf, exitCode });
-    };
-
-    const timer = setTimeout(() => {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // Ignore
-      }
-      finishReject(new Error("Font discovery helper timed out"));
-    }, Math.max(250, options.timeoutMs));
-    timer.unref?.();
-
-    child.stdout?.on("data", (chunk: Buffer) => {
-      if (settled || exceededCap) return;
-      stdoutBytes += chunk.byteLength;
-      if (stdoutBytes > options.maxStdoutBytes) {
-        exceededCap = true;
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // Ignore
-        }
-        finishReject(new Error("Font discovery helper output exceeded maximum size cap"));
-        return;
-      }
-      stdoutChunks.push(chunk);
-    });
-
-    child.stderr?.on("data", (chunk: Buffer | string) => {
-      const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-      stderrBuf = (stderrBuf + text).slice(-4096);
-    });
-
-    child.on("error", (err) => {
-      finishReject(err);
-    });
-
-    child.on("close", (code) => {
-      finishResolve(typeof code === "number" ? code : 1);
-    });
-  });
-}
-
 export class FontDiscoveryService {
   private readonly fontDirs: readonly string[];
   private readonly homeDir: string;
   private readonly maxFontBytes: number;
+  private readonly maxInFlightReadBytes: number;
   private readonly maxScanDepth: number;
   private readonly maxScannedEntries: number;
   private readonly maxScanDurationMs: number;
@@ -945,14 +878,23 @@ export class FontDiscoveryService {
   private readonly maxAllowlistEntries: number;
   private readonly now: () => number;
   private readonly usePosixDirFdHelperOption: boolean | undefined;
+  private readonly useLinuxProcDirFdOption: boolean | undefined;
   private readonly pythonBinaryOverride: string | undefined;
+  private readonly onBeforeFileRead: ((id: string) => Promise<void> | void) | undefined;
   private readonly allowlist = new Map<string, RegisteredFont>();
+  private readonly inFlightReads = new Map<string, Promise<Uint8Array>>();
+  private readonly readBudgetQueue: ReadBudgetWaiter[] = [];
+  private readonly activeHelpers = new Set<ChildProcess>();
+  private readonly helperExitPromises = new Map<ChildProcess, Promise<void>>();
   private inflightScan: Promise<ValidatedFontFile[]> | null = null;
   private cachedScan: { readonly files: ValidatedFontFile[]; readonly expiresAt: number } | null =
     null;
+  private inFlightReadBytes = 0;
   private completedScans = 0;
+  private completedReads = 0;
   private lastScannedEntries = 0;
   private lastMode: FontTraversalMode | null = null;
+  private disposed = false;
 
   constructor(options?: FontDiscoveryOptions) {
     this.homeDir = options?.homeDir ?? os.homedir();
@@ -963,6 +905,10 @@ export class FontDiscoveryService {
     this.maxFontBytes = Math.max(
       MIN_FONT_FILE_BYTES,
       Math.floor(options?.maxFontBytes ?? MAX_FONT_FILE_BYTES),
+    );
+    this.maxInFlightReadBytes = Math.max(
+      1,
+      Math.floor(options?.maxInFlightReadBytes ?? MAX_INFLIGHT_FONT_BYTES),
     );
     this.maxScanDepth = Math.max(0, Math.floor(options?.maxScanDepth ?? DEFAULT_MAX_SCAN_DEPTH));
     this.maxScannedEntries = Math.max(
@@ -983,7 +929,13 @@ export class FontDiscoveryService {
     );
     this.now = options?.now ?? (() => Date.now());
     this.usePosixDirFdHelperOption = options?.usePosixDirFdHelper;
+    this.useLinuxProcDirFdOption = options?.useLinuxProcDirFd;
     this.pythonBinaryOverride = options?.pythonBinary;
+    this.onBeforeFileRead = options?.onBeforeFileRead;
+  }
+
+  get isDisposed(): boolean {
+    return this.disposed;
   }
 
   get allowlistSize(): number {
@@ -992,6 +944,22 @@ export class FontDiscoveryService {
 
   get completedScanCount(): number {
     return this.completedScans;
+  }
+
+  get completedReadCount(): number {
+    return this.completedReads;
+  }
+
+  get activeInFlightReadBytes(): number {
+    return this.inFlightReadBytes;
+  }
+
+  get queuedReadCount(): number {
+    return this.readBudgetQueue.length;
+  }
+
+  get activeHelperCount(): number {
+    return this.activeHelpers.size;
   }
 
   get lastScannedEntryCount(): number {
@@ -1014,8 +982,79 @@ export class FontDiscoveryService {
     this.cachedScan = null;
   }
 
+  /**
+   * R5-M5: Synchronously marks the service disposed (rejecting new/queued reads),
+   * terminates any active Python helper children (`SIGTERM` -> grace -> `SIGKILL`),
+   * and awaits their confirmed exit up to `timeoutMs`.
+   */
+  async dispose(timeoutMs: number = DEFAULT_FONT_DISPOSE_TIMEOUT_MS): Promise<void> {
+    this.disposed = true;
+    this.cachedScan = null;
+    this.allowlist.clear();
+    this.rejectAllQueuedReads(new Error("Font discovery service is disposed"));
+
+    const helpers = [...this.activeHelpers];
+    if (helpers.length === 0) {
+      return;
+    }
+
+    const exitPromises: Promise<void>[] = [];
+    for (const helper of helpers) {
+      const exitPromise = this.helperExitPromises.get(helper);
+      if (exitPromise) {
+        exitPromises.push(exitPromise);
+      }
+      try {
+        helper.kill("SIGTERM");
+      } catch {
+        // Ignore if already exited
+      }
+    }
+
+    const boundedMs = Math.max(0, Math.floor(timeoutMs));
+    const graceMs = Math.min(500, Math.max(50, Math.floor(boundedMs / 2)));
+
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      let graceTimer: ReturnType<typeof setTimeout> | null = null;
+      let hardTimer: ReturnType<typeof setTimeout> | null = null;
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
+        if (graceTimer !== null) {
+          clearTimeout(graceTimer);
+          graceTimer = null;
+        }
+        if (hardTimer !== null) {
+          clearTimeout(hardTimer);
+          hardTimer = null;
+        }
+        resolve();
+      };
+
+      graceTimer = setTimeout(() => {
+        graceTimer = null;
+        for (const helper of helpers) {
+          if (this.activeHelpers.has(helper)) {
+            try {
+              helper.kill("SIGKILL");
+            } catch {
+              // Ignore
+            }
+          }
+        }
+      }, graceMs);
+      graceTimer.unref?.();
+
+      hardTimer = setTimeout(finish, boundedMs);
+      hardTimer.unref?.();
+
+      void Promise.all(exitPromises).then(finish, finish);
+    });
+  }
+
   private tryResolvePythonBinary(): string | null {
-    if (process.platform === "win32") {
+    if (process.platform === "win32" || this.usePosixDirFdHelperOption === false) {
       return null;
     }
     try {
@@ -1027,7 +1066,7 @@ export class FontDiscoveryService {
     }
   }
 
-  private shouldUsePosixPythonDirFd(): string | null {
+  private shouldPreferPosixPythonDirFd(): string | null {
     if (this.usePosixDirFdHelperOption === false) {
       return null;
     }
@@ -1037,18 +1076,202 @@ export class FontDiscoveryService {
     return null;
   }
 
+  private async isLinuxProcFdAvailable(): Promise<boolean> {
+    if (process.platform !== "linux" || this.useLinuxProcDirFdOption === false) {
+      return false;
+    }
+    return fs
+      .access("/proc/self/fd", fsConstants.R_OK)
+      .then(() => true)
+      .catch(() => false);
+  }
+
+  private canGrantReadBudget(bytes: number): boolean {
+    if (this.inFlightReadBytes + bytes <= this.maxInFlightReadBytes) {
+      return true;
+    }
+    // Guarantee forward progress once all prior reads drain if a single file exceeds a tight cap.
+    return this.inFlightReadBytes === 0;
+  }
+
+  private acquireReadBudget(bytes: number): Promise<void> {
+    if (this.disposed) {
+      return Promise.reject(new Error("Font discovery service is disposed"));
+    }
+    const reserveBytes = Math.max(1, bytes);
+    if (this.readBudgetQueue.length === 0 && this.canGrantReadBudget(reserveBytes)) {
+      this.inFlightReadBytes += reserveBytes;
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve, reject) => {
+      this.readBudgetQueue.push({ bytes: reserveBytes, resolve, reject });
+    });
+  }
+
+  private releaseReadBudget(bytes: number): void {
+    const reserveBytes = Math.max(1, bytes);
+    this.inFlightReadBytes = Math.max(0, this.inFlightReadBytes - reserveBytes);
+    this.pumpReadBudgetQueue();
+  }
+
+  private pumpReadBudgetQueue(): void {
+    if (this.disposed) {
+      this.rejectAllQueuedReads(new Error("Font discovery service is disposed"));
+      return;
+    }
+    while (this.readBudgetQueue.length > 0) {
+      const next = this.readBudgetQueue[0];
+      if (!this.canGrantReadBudget(next.bytes)) {
+        break;
+      }
+      this.readBudgetQueue.shift();
+      this.inFlightReadBytes += next.bytes;
+      next.resolve();
+    }
+  }
+
+  private rejectAllQueuedReads(error: Error): void {
+    const queued = this.readBudgetQueue.splice(0, this.readBudgetQueue.length);
+    for (const waiter of queued) {
+      waiter.reject(error);
+    }
+  }
+
+  private runTrackedPythonHelper(options: {
+    pythonBinary: string;
+    script: string;
+    args: readonly string[];
+    maxStdoutBytes: number;
+    timeoutMs: number;
+  }): Promise<{ readonly stdout: Uint8Array; readonly stderr: string; readonly exitCode: number }> {
+    if (this.disposed) {
+      return Promise.reject(new Error("Font discovery service is disposed"));
+    }
+
+    return new Promise((resolve, reject) => {
+      const child = spawn(
+        options.pythonBinary,
+        ["-I", "-S", "-u", "-c", options.script, ...options.args],
+        {
+          cwd: "/",
+          env: {
+            PATH: "/usr/bin:/bin",
+            LANG:
+              process.env.LANG && process.env.LANG.trim().length > 0
+                ? process.env.LANG
+                : "en_US.UTF-8",
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+
+      let resolveExit!: () => void;
+      const exitPromise = new Promise<void>((res) => {
+        resolveExit = res;
+      });
+      this.activeHelpers.add(child);
+      this.helperExitPromises.set(child, exitPromise);
+
+      const untrackChild = (): void => {
+        this.activeHelpers.delete(child);
+        this.helperExitPromises.delete(child);
+        resolveExit();
+      };
+
+      const stdoutChunks: Buffer[] = [];
+      let stdoutBytes = 0;
+      let stderrBuf = "";
+      let settled = false;
+      let exceededCap = false;
+
+      const finishReject = (err: Error): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      };
+
+      const finishResolve = (exitCode: number): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const out = new Uint8Array(stdoutBytes);
+        let offset = 0;
+        for (const chunk of stdoutChunks) {
+          out.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        resolve({ stdout: out, stderr: stderrBuf, exitCode });
+      };
+
+      const timer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Ignore
+        }
+        finishReject(new Error("Font discovery helper timed out"));
+      }, Math.max(250, options.timeoutMs));
+      timer.unref?.();
+
+      child.stdout?.on("data", (chunk: Buffer) => {
+        if (settled || exceededCap) return;
+        stdoutBytes += chunk.byteLength;
+        if (stdoutBytes > options.maxStdoutBytes) {
+          exceededCap = true;
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Ignore
+          }
+          finishReject(new Error("Font discovery helper output exceeded maximum size cap"));
+          return;
+        }
+        stdoutChunks.push(chunk);
+      });
+
+      child.stderr?.on("data", (chunk: Buffer | string) => {
+        const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+        stderrBuf = (stderrBuf + text).slice(-4096);
+      });
+
+      child.on("error", (err) => {
+        untrackChild();
+        finishReject(err);
+      });
+
+      child.on("close", (code) => {
+        untrackChild();
+        if (this.disposed) {
+          finishReject(new Error("Font discovery service is disposed"));
+          return;
+        }
+        finishResolve(typeof code === "number" ? code : 1);
+      });
+    });
+  }
+
   /**
-   * Strictly validates a host-configured custom font path:
-   * - rejects NUL/CR/LF before trimming
-   * - rejects raw `..` segments before `path.join` normalization
-   * - expands leading `~/` to homeDir
-   * - requires an absolute path with `.ttf`/`.otf`/`.ttc` extension on both
-   *   lexical path and resolved `realpath`
-   * - traverses EVERY parent directory component with `O_DIRECTORY | O_NOFOLLOW`
-   *   and opens the file with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, verifying
-   *   regular file status, size bounds, and real font magic header bytes
+   * Discovers validated host font files strictly via a descriptor-relative
+   * backend (Linux `/proc/self/fd` or POSIX `python3 -I -S` `openat(dir_fd)`).
+   * Returns `[]` if neither descriptor-relative backend is available (R5-M4).
+   */
+  async discoverFonts(): Promise<ValidatedFontFile[]> {
+    if (this.disposed) {
+      throw new Error("Font discovery service is disposed");
+    }
+    return this.getScannedCandidates();
+  }
+
+  /**
+   * Strictly validates a host-configured custom font path using a true
+   * descriptor-relative backend (`O_DIRECTORY | O_NOFOLLOW` on every parent
+   * component + `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` on the file).
    */
   async validateCustomFontPath(rawPath: string): Promise<ValidatedFontFile | null> {
+    if (this.disposed) {
+      return null;
+    }
     if (typeof rawPath !== "string" || FORBIDDEN_PATH_CHAR_PATTERN.test(rawPath)) {
       return null;
     }
@@ -1095,31 +1318,35 @@ export class FontDiscoveryService {
       return null;
     }
 
-    const pythonBinary = this.shouldUsePosixPythonDirFd();
-    if (pythonBinary) {
-      const inspected = await this.inspectCustomFontViaPythonDirFd(pythonBinary, canonicalPath);
-      if (inspected !== undefined) {
-        return inspected;
-      }
+    const preferredPython = this.shouldPreferPosixPythonDirFd();
+    if (preferredPython) {
+      return this.inspectCustomFontViaPythonDirFd(preferredPython, canonicalPath);
     }
 
-    if (process.platform === "linux") {
-      const inspected = await this.inspectCustomFontViaLinuxProcFd(canonicalPath);
-      if (inspected !== undefined) {
-        return inspected;
-      }
+    if (await this.isLinuxProcFdAvailable()) {
+      return this.inspectCustomFontViaLinuxProcFd(canonicalPath);
     }
 
-    return this.inspectFontCandidateFallback(canonicalPath, null);
+    const secondaryPython = this.tryResolvePythonBinary();
+    if (secondaryPython) {
+      return this.inspectCustomFontViaPythonDirFd(secondaryPython, canonicalPath);
+    }
+
+    // R5-M4: Never fall back to racy pathname-based opens when no descriptor-relative backend exists.
+    return null;
   }
 
   /**
    * Discovers local fonts across the four roles (`primary`, `symbol`, `cjk`,
    * `emoji`), registers them in the internal opaque-ID allowlist bound to
-   * `(dev, ino, size, mtimeNs, rootPath, relativeSegments, revision)`, and
-   * returns their descriptors without exposing filesystem paths.
+   * `(backend, dev, ino, size, mtimeNs, rootPath, relativeSegments, revision)`,
+   * and returns their descriptors without exposing filesystem paths.
    */
   async listFonts(options?: ListFontsOptions): Promise<FontDescriptor[]> {
+    if (this.disposed) {
+      throw new Error("Font discovery service is disposed");
+    }
+
     const candidates = await this.getScannedCandidates();
     const selectedPaths = new Set<string>();
     const descriptors: FontDescriptor[] = [];
@@ -1139,6 +1366,7 @@ export class FontDiscoveryService {
         mtimeMs: file.mtimeMs,
         mtimeNs: file.mtimeNs,
         revision: file.revision,
+        backend: file.backend,
         rootPath: file.rootPath,
         rootDev: file.rootDev,
         rootIno: file.rootIno,
@@ -1228,12 +1456,17 @@ export class FontDiscoveryService {
 
   /**
    * Reads raw font bytes strictly for a previously discovered, allowlisted
-   * opaque font ID via component-by-component `dir_fd` `O_NOFOLLOW` traversal
-   * (on macOS via trusted `python3 -I -S` `openat(dir_fd)`, on Linux via
-   * `/proc/self/fd`), verifying `fstat()` identity `(dev, ino, size, mtimeNs)`,
-   * optional `expectedRevision`, size cap, post-read `fstat()`, and magic header.
+   * opaque font ID via the exact descriptor-relative backend that registered it
+   * (NEVER falling back to pathname-based opening — R5-M4):
+   * - coalesces concurrent reads by `${id}\0${expectedRevision ?? ""}` and returns
+   *   a fresh `.slice()` copy to each caller (R5-M5)
+   * - enforces an aggregate in-flight byte budget (`MAX_INFLIGHT_FONT_BYTES`)
+   *   via a FIFO async queue around actual file reads (R5-M5)
    */
   async readFontById(id: string, expectedRevision?: string): Promise<Uint8Array> {
+    if (this.disposed) {
+      throw new Error("Font discovery service is disposed");
+    }
     if (typeof id !== "string" || !OPAQUE_FONT_ID_PATTERN.test(id)) {
       throw new Error("Invalid font identifier");
     }
@@ -1253,29 +1486,69 @@ export class FontDiscoveryService {
       throw new Error("Registered font has a disallowed extension");
     }
 
-    const pythonBinary = this.shouldUsePosixPythonDirFd();
-    if (pythonBinary && entry.relativeSegments.length > 0) {
-      return this.readFontByIdViaPythonDirFd(pythonBinary, id, entry);
+    const coalesceKey = `${id}\0${expectedRevision ?? ""}`;
+    let sharedPromise = this.inFlightReads.get(coalesceKey);
+    if (!sharedPromise) {
+      const created = this.executeBudgetedRead(id, entry).finally(() => {
+        if (this.inFlightReads.get(coalesceKey) === created) {
+          this.inFlightReads.delete(coalesceKey);
+        }
+      });
+      this.inFlightReads.set(coalesceKey, created);
+      sharedPromise = created;
     }
 
-    if (process.platform === "linux" && entry.relativeSegments.length > 0) {
-      const procAvailable = await fs
-        .access("/proc/self/fd", fsConstants.R_OK)
-        .then(() => true)
-        .catch(() => false);
-      if (procAvailable) {
-        return this.readFontByIdViaLinuxProcFd(id, entry);
-      }
-      const fallbackPython = this.tryResolvePythonBinary();
-      if (fallbackPython) {
-        return this.readFontByIdViaPythonDirFd(fallbackPython, id, entry);
-      }
-    }
+    const bytes = await sharedPromise;
+    return bytes.slice();
+  }
 
-    return this.readFontByIdFallback(id, entry);
+  private async executeBudgetedRead(id: string, entry: RegisteredFont): Promise<Uint8Array> {
+    await this.acquireReadBudget(entry.bytes);
+    try {
+      if (this.disposed) {
+        throw new Error("Font discovery service is disposed");
+      }
+
+      if (this.onBeforeFileRead) {
+        await this.onBeforeFileRead(id);
+      }
+
+      if (this.disposed) {
+        throw new Error("Font discovery service is disposed");
+      }
+
+      if (entry.relativeSegments.length === 0) {
+        this.allowlist.delete(id);
+        throw new Error("Invalid registered font path segments");
+      }
+
+      let bytes: Uint8Array;
+      if (entry.backend === "posix-python-dirfd") {
+        const pythonBinary = this.tryResolvePythonBinary();
+        if (!pythonBinary) {
+          this.allowlist.delete(id);
+          throw new Error("Descriptor-relative font reader is unavailable");
+        }
+        bytes = await this.readFontByIdViaPythonDirFd(pythonBinary, id, entry);
+      } else {
+        if (!(await this.isLinuxProcFdAvailable())) {
+          this.allowlist.delete(id);
+          throw new Error("Descriptor-relative font reader is unavailable");
+        }
+        bytes = await this.readFontByIdViaLinuxProcFd(id, entry);
+      }
+
+      this.completedReads++;
+      return bytes;
+    } finally {
+      this.releaseReadBudget(entry.bytes);
+    }
   }
 
   private async getScannedCandidates(): Promise<ValidatedFontFile[]> {
+    if (this.disposed) {
+      throw new Error("Font discovery service is disposed");
+    }
     const now = this.now();
     if (this.scanCacheTtlMs > 0 && this.cachedScan && now < this.cachedScan.expiresAt) {
       return this.cachedScan.files;
@@ -1286,12 +1559,14 @@ export class FontDiscoveryService {
 
     const scanPromise = this.scanFontDirectories()
       .then((files) => {
-        this.completedScans++;
-        if (this.scanCacheTtlMs > 0) {
-          this.cachedScan = {
-            files,
-            expiresAt: this.now() + this.scanCacheTtlMs,
-          };
+        if (!this.disposed) {
+          this.completedScans++;
+          if (this.scanCacheTtlMs > 0) {
+            this.cachedScan = {
+              files,
+              expiresAt: this.now() + this.scanCacheTtlMs,
+            };
+          }
         }
         return files;
       })
@@ -1306,6 +1581,7 @@ export class FontDiscoveryService {
   }
 
   private registerAllowlistEntry(entry: RegisteredFont): void {
+    if (this.disposed) return;
     if (this.allowlist.has(entry.id)) {
       this.allowlist.delete(entry.id);
     }
@@ -1318,47 +1594,72 @@ export class FontDiscoveryService {
     }
   }
 
+  /**
+   * R5-M4: Strictly requires a true descriptor-relative backend (Linux `/proc/self/fd`
+   * or POSIX `python3 -I -S` `openat(dir_fd)`). If neither is available or the scan
+   * fails, returns `[]` rather than falling back to racy pathname traversal.
+   */
   private async scanFontDirectories(): Promise<ValidatedFontFile[]> {
-    const pythonBinary = this.shouldUsePosixPythonDirFd();
-    if (pythonBinary) {
+    if (this.disposed) {
+      throw new Error("Font discovery service is disposed");
+    }
+
+    const preferredPython = this.shouldPreferPosixPythonDirFd();
+    if (preferredPython) {
       try {
-        const result = await this.scanFontDirectoriesViaPythonDirFd(pythonBinary);
+        const result = await this.scanFontDirectoriesViaPythonDirFd(preferredPython);
         this.lastMode = "posix-python-dirfd";
         return result;
-      } catch {
-        // Fall through to Linux procfs or fallback if helper execution fails unexpectedly
-      }
-    }
-
-    if (process.platform === "linux") {
-      const procAvailable = await fs
-        .access("/proc/self/fd", fsConstants.R_OK)
-        .then(() => true)
-        .catch(() => false);
-      if (procAvailable) {
-        this.lastMode = "linux-proc-dirfd";
-        return this.scanFontDirectoriesViaLinuxProcFd();
-      }
-      const fallbackPython = this.tryResolvePythonBinary();
-      if (fallbackPython) {
-        try {
-          const result = await this.scanFontDirectoriesViaPythonDirFd(fallbackPython);
-          this.lastMode = "posix-python-dirfd";
-          return result;
-        } catch {
-          // Fall through to generic Node fs fallback
+      } catch (err) {
+        if (this.disposed) {
+          throw err;
         }
+        this.lastMode = "unavailable";
+        this.lastScannedEntries = 0;
+        return [];
       }
     }
 
-    this.lastMode = "fallback";
-    return this.scanFontDirectoriesFallback();
+    if (await this.isLinuxProcFdAvailable()) {
+      try {
+        const result = await this.scanFontDirectoriesViaLinuxProcFd();
+        this.lastMode = "linux-proc-dirfd";
+        return result;
+      } catch (err) {
+        if (this.disposed) {
+          throw err;
+        }
+        this.lastMode = "unavailable";
+        this.lastScannedEntries = 0;
+        return [];
+      }
+    }
+
+    const secondaryPython = this.tryResolvePythonBinary();
+    if (secondaryPython) {
+      try {
+        const result = await this.scanFontDirectoriesViaPythonDirFd(secondaryPython);
+        this.lastMode = "posix-python-dirfd";
+        return result;
+      } catch (err) {
+        if (this.disposed) {
+          throw err;
+        }
+        this.lastMode = "unavailable";
+        this.lastScannedEntries = 0;
+        return [];
+      }
+    }
+
+    this.lastMode = "unavailable";
+    this.lastScannedEntries = 0;
+    return [];
   }
 
   private async scanFontDirectoriesViaPythonDirFd(
     pythonBinary: string,
   ): Promise<ValidatedFontFile[]> {
-    const result = await runTrustedPythonHelper({
+    const result = await this.runTrackedPythonHelper({
       pythonBinary,
       script: PYTHON_FONT_SCAN_HELPER,
       args: [
@@ -1441,6 +1742,7 @@ export class FontDiscoveryService {
         mtimeMs: Math.trunc(item.mtimeMs),
         mtimeNs,
         revision: createFontRevision(devStr, inoStr, item.bytes, mtimeNs),
+        backend: "posix-python-dirfd",
         rootPath: item.rootPath,
         rootDev: Number(rootDevStr),
         rootIno: Number(rootInoStr),
@@ -1456,9 +1758,9 @@ export class FontDiscoveryService {
   private async inspectCustomFontViaPythonDirFd(
     pythonBinary: string,
     canonicalPath: string,
-  ): Promise<ValidatedFontFile | null | undefined> {
+  ): Promise<ValidatedFontFile | null> {
     try {
-      const result = await runTrustedPythonHelper({
+      const result = await this.runTrackedPythonHelper({
         pythonBinary,
         script: PYTHON_FONT_INSPECT_HELPER,
         args: [canonicalPath, String(this.maxFontBytes)],
@@ -1510,6 +1812,7 @@ export class FontDiscoveryService {
         mtimeMs: Math.trunc(parsed.mtimeMs ?? 0),
         mtimeNs,
         revision: createFontRevision(devStr, inoStr, parsed.bytes, mtimeNs),
+        backend: "posix-python-dirfd",
         rootPath: null,
         rootDev: null,
         rootIno: null,
@@ -1518,7 +1821,7 @@ export class FontDiscoveryService {
         relativeSegments: [...parsed.relativeSegments],
       };
     } catch {
-      return undefined;
+      return null;
     }
   }
 
@@ -1541,7 +1844,7 @@ export class FontDiscoveryService {
 
     let result: { readonly stdout: Uint8Array; readonly stderr: string; readonly exitCode: number };
     try {
-      result = await runTrustedPythonHelper({
+      result = await this.runTrackedPythonHelper({
         pythonBinary,
         script: PYTHON_FONT_READ_HELPER,
         args: [requestPayload],
@@ -1627,18 +1930,10 @@ export class FontDiscoveryService {
 
   private async inspectCustomFontViaLinuxProcFd(
     canonicalPath: string,
-  ): Promise<ValidatedFontFile | null | undefined> {
+  ): Promise<ValidatedFontFile | null> {
     const segments = splitPosixSegments(canonicalPath);
     if (segments === null || segments.length === 0) {
       return null;
-    }
-
-    const procAvailable = await fs
-      .access("/proc/self/fd", fsConstants.R_OK)
-      .then(() => true)
-      .catch(() => false);
-    if (!procAvailable) {
-      return undefined;
     }
 
     let curHandle: FileHandle;
@@ -1704,6 +1999,7 @@ export class FontDiscoveryService {
         mtimeMs,
         mtimeNs,
         revision: createFontRevision(devStr, inoStr, size, mtimeNs),
+        backend: "linux-proc-dirfd",
         rootPath: null,
         rootDev: null,
         rootIno: null,
@@ -1730,6 +2026,7 @@ export class FontDiscoveryService {
     let scannedEntries = 0;
 
     const budgetExhausted = (): boolean =>
+      this.disposed ||
       scannedEntries >= this.maxScannedEntries ||
       this.now() - startedAt >= this.maxScanDurationMs;
 
@@ -1869,6 +2166,7 @@ export class FontDiscoveryService {
               mtimeMs,
               mtimeNs,
               revision: createFontRevision(devStr, inoStr, size, mtimeNs),
+              backend: "linux-proc-dirfd",
               rootPath: pinnedRoot.canonicalRoot,
               rootDev: pinnedRoot.dev,
               rootIno: pinnedRoot.ino,
@@ -1924,6 +2222,10 @@ export class FontDiscoveryService {
       } finally {
         await openedRoot.handle.close().catch(() => {});
       }
+    }
+
+    if (this.disposed) {
+      throw new Error("Font discovery service is disposed");
     }
 
     this.lastScannedEntries = scannedEntries;
@@ -2085,267 +2387,5 @@ export class FontDiscoveryService {
     }
 
     return out;
-  }
-
-  private async readFontByIdFallback(id: string, entry: RegisteredFont): Promise<Uint8Array> {
-    let handle: FileHandle;
-    try {
-      handle = await fs.open(entry.path, OPEN_NOFOLLOW_FLAGS);
-    } catch {
-      this.allowlist.delete(id);
-      throw new Error("Registered font file is no longer accessible");
-    }
-
-    try {
-      return await this.readVerifiedFileHandle(id, entry, handle);
-    } finally {
-      await handle.close().catch(() => {});
-    }
-  }
-
-  private async verifyStepwiseContainment(
-    candidatePath: string,
-    canonicalRoot: string,
-  ): Promise<string | null> {
-    const relative = path.relative(canonicalRoot, candidatePath);
-    if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) {
-      return null;
-    }
-
-    const parts = relative.split(path.sep).filter((part) => part.length > 0);
-    let current = canonicalRoot;
-    for (let i = 0; i < parts.length; i++) {
-      const part = parts[i];
-      if (part === "." || part === "..") return null;
-      const next = path.join(current, part);
-      const lst = await fs.lstat(next).catch(() => null);
-      if (!lst || lst.isSymbolicLink()) {
-        return null;
-      }
-      const resolved = await fs.realpath(next).catch(() => null);
-      if (!resolved || !isPathInsideRoot(resolved, canonicalRoot)) {
-        return null;
-      }
-      current = resolved;
-    }
-
-    return current;
-  }
-
-  private async inspectFontCandidateFallback(
-    candidatePath: string,
-    pinnedRoot: PinnedFontRoot | null,
-  ): Promise<ValidatedFontFile | null> {
-    let realPath: string;
-    if (pinnedRoot !== null) {
-      const contained = await this.verifyStepwiseContainment(
-        candidatePath,
-        pinnedRoot.canonicalRoot,
-      );
-      if (!contained) {
-        return null;
-      }
-      realPath = contained;
-    } else {
-      try {
-        realPath = await fs.realpath(candidatePath);
-      } catch {
-        return null;
-      }
-    }
-
-    const realExt = path.extname(realPath).toLowerCase();
-    if (!ALLOWED_FONT_EXTENSIONS.has(realExt)) {
-      return null;
-    }
-
-    let handle: FileHandle;
-    try {
-      handle = await fs.open(realPath, OPEN_NOFOLLOW_FLAGS);
-    } catch {
-      return null;
-    }
-
-    try {
-      const stat = await handle.stat({ bigint: true });
-      const size = Number(stat.size);
-      if (!stat.isFile() || size < MIN_FONT_FILE_BYTES || size > this.maxFontBytes) {
-        return null;
-      }
-
-      const header = new Uint8Array(MIN_FONT_FILE_BYTES);
-      const { bytesRead } = await handle.read(header, 0, MIN_FONT_FILE_BYTES, 0);
-      if (bytesRead < MIN_FONT_FILE_BYTES || !hasValidFontMagicHeader(header)) {
-        return null;
-      }
-
-      const baseName = path.basename(realPath, path.extname(realPath));
-      const normalizedName = normalizeFontToken(baseName);
-      if (normalizedName.length === 0) {
-        return null;
-      }
-
-      const devStr = stat.dev.toString();
-      const inoStr = stat.ino.toString();
-      const mtimeNs = stat.mtimeNs.toString();
-      const mtimeMs = Number(stat.mtimeMs);
-      const relativeSegments =
-        pinnedRoot !== null
-          ? path
-              .relative(pinnedRoot.canonicalRoot, realPath)
-              .split(path.sep)
-              .filter((part) => part.length > 0)
-          : splitPosixSegments(realPath) ?? [];
-
-      return {
-        id: createOpaqueFontId(realPath),
-        path: realPath,
-        name: baseName,
-        normalizedName,
-        extension: realExt,
-        bytes: size,
-        dev: Number(stat.dev),
-        ino: Number(stat.ino),
-        devStr,
-        inoStr,
-        mtimeMs,
-        mtimeNs,
-        revision: createFontRevision(devStr, inoStr, size, mtimeNs),
-        rootPath: pinnedRoot?.canonicalRoot ?? null,
-        rootDev: pinnedRoot?.dev ?? null,
-        rootIno: pinnedRoot?.ino ?? null,
-        rootDevStr: pinnedRoot?.devStr ?? null,
-        rootInoStr: pinnedRoot?.inoStr ?? null,
-        relativeSegments,
-      };
-    } catch {
-      return null;
-    } finally {
-      await handle.close().catch(() => {});
-    }
-  }
-
-  private async scanFontDirectoriesFallback(): Promise<ValidatedFontFile[]> {
-    const startedAt = this.now();
-    const visitedDirs = new Set<string>();
-    const seenFiles = new Set<string>();
-    const discovered: ValidatedFontFile[] = [];
-    let scannedEntries = 0;
-
-    const budgetExhausted = (): boolean =>
-      scannedEntries >= this.maxScannedEntries ||
-      this.now() - startedAt >= this.maxScanDurationMs;
-
-    const walk = async (
-      dirPath: string,
-      pinnedRoot: PinnedFontRoot,
-      depth: number,
-    ): Promise<void> => {
-      if (depth > this.maxScanDepth || budgetExhausted()) {
-        return;
-      }
-
-      const canonicalRoot = pinnedRoot.canonicalRoot;
-      let realDir: string;
-      if (dirPath === canonicalRoot) {
-        realDir = canonicalRoot;
-      } else {
-        const contained = await this.verifyStepwiseContainment(dirPath, canonicalRoot);
-        if (!contained) {
-          return;
-        }
-        realDir = contained;
-      }
-
-      if (visitedDirs.has(realDir)) {
-        return;
-      }
-      visitedDirs.add(realDir);
-
-      const dirHandle = await fs.opendir(realDir).catch(() => null);
-      if (!dirHandle) {
-        return;
-      }
-
-      const childDirs: string[] = [];
-      try {
-        for await (const entry of dirHandle) {
-          if (budgetExhausted()) {
-            break;
-          }
-          scannedEntries++;
-
-          if (entry.name.startsWith(".") || !isSafePathSegment(entry.name)) continue;
-
-          const fullPath = path.join(realDir, entry.name);
-
-          if (entry.isSymbolicLink()) {
-            continue;
-          }
-
-          if (entry.isDirectory()) {
-            childDirs.push(fullPath);
-            continue;
-          }
-
-          if (!entry.isFile()) {
-            continue;
-          }
-
-          const ext = path.extname(entry.name).toLowerCase();
-          if (!ALLOWED_FONT_EXTENSIONS.has(ext)) continue;
-
-          const validated = await this.inspectFontCandidateFallback(fullPath, pinnedRoot);
-          if (!validated || seenFiles.has(validated.path)) continue;
-          seenFiles.add(validated.path);
-          discovered.push(validated);
-        }
-      } catch {
-        // Ignore mid-scan permission or transient directory errors
-      }
-
-      childDirs.sort((a, b) => a.localeCompare(b));
-      for (const subdir of childDirs) {
-        if (budgetExhausted()) {
-          break;
-        }
-        await walk(subdir, pinnedRoot, depth + 1);
-      }
-    };
-
-    for (const dir of this.fontDirs) {
-      if (budgetExhausted()) break;
-      let canonicalRoot: string;
-      try {
-        canonicalRoot = await fs.realpath(dir);
-      } catch {
-        continue;
-      }
-      let rootHandle: FileHandle;
-      try {
-        rootHandle = await fs.open(canonicalRoot, OPEN_DIR_FLAGS);
-      } catch {
-        continue;
-      }
-      try {
-        const rootStat = await rootHandle.stat({ bigint: true });
-        if (!rootStat.isDirectory()) {
-          continue;
-        }
-        const pinnedRoot: PinnedFontRoot = {
-          canonicalRoot,
-          dev: Number(rootStat.dev),
-          ino: Number(rootStat.ino),
-          devStr: rootStat.dev.toString(),
-          inoStr: rootStat.ino.toString(),
-        };
-        await walk(canonicalRoot, pinnedRoot, 0);
-      } finally {
-        await rootHandle.close().catch(() => {});
-      }
-    }
-
-    this.lastScannedEntries = scannedEntries;
-    return discovered;
   }
 }

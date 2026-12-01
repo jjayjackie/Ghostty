@@ -28,6 +28,7 @@ import {
   reconcileStreamFrame,
   STREAM_FLAG_CATCHUP,
   STREAM_FLAG_GAP_RESET,
+  STREAM_FLAG_INITIAL,
   STREAM_FLAG_PRIMARY_VIEWER,
   STREAM_FLAG_REPLAY,
   STREAM_FLAG_REPLAY_END,
@@ -384,6 +385,17 @@ describe("shared/contracts", () => {
     expect(
       sessionOutputSub.input.parse({
         sessionId: "s-1",
+        fromOffset: 0,
+        mode: "initial",
+      }),
+    ).toEqual({
+      sessionId: "s-1",
+      fromOffset: 0,
+      mode: "initial",
+    });
+    expect(
+      sessionOutputSub.input.parse({
+        sessionId: "s-1",
         fromOffset: 2048,
         mode: "continue",
       }),
@@ -520,7 +532,8 @@ describe("shared/stream-frame", () => {
       STREAM_FLAG_CATCHUP |
       STREAM_FLAG_SESSION_ALIVE |
       STREAM_FLAG_SESSION_EXITED |
-      STREAM_FLAG_PRIMARY_VIEWER;
+      STREAM_FLAG_PRIMARY_VIEWER |
+      STREAM_FLAG_INITIAL;
 
     const encoded = encodeStreamFrame({
       flags,
@@ -550,6 +563,7 @@ describe("shared/stream-frame", () => {
     expect(decoded?.isSessionAlive).toBe(true);
     expect(decoded?.isSessionExited).toBe(true);
     expect(decoded?.isPrimaryViewer).toBe(true);
+    expect(decoded?.isInitial).toBe(true);
     expect(decoded?.offset).toBe(largeOffset);
     expect(decoded?.streamGeneration).toBe(42);
     expect(Array.from(decoded?.payload ?? [])).toEqual(Array.from(payload));
@@ -654,8 +668,11 @@ describe("shared/stream-frame", () => {
       return decoded;
     };
 
-    // Exact continuation from 0 -> 5
-    const r1 = reconcileStreamFrame(0, makeDecoded(0, "hello", 0));
+    // Exact continuation from 0 -> 5 (initial startup output with STREAM_FLAG_INITIAL)
+    const r1 = reconcileStreamFrame(
+      0,
+      makeDecoded(0, "hello", STREAM_FLAG_INITIAL | STREAM_FLAG_PRIMARY_VIEWER),
+    );
     expect(r1.kind).toBe("apply");
     if (r1.kind === "apply") {
       expect(decoder.decode(r1.bytes)).toBe("hello");
@@ -663,6 +680,8 @@ describe("shared/stream-frame", () => {
       expect(r1.isReplay).toBe(false);
       expect(r1.isReplayEnd).toBe(false);
       expect(r1.isCatchup).toBe(false);
+      expect(r1.isInitial).toBe(true);
+      expect(r1.isPrimaryViewer).toBe(true);
     }
 
     // Full duplicate (e.g. transparent reconnect re-sending 0..5)

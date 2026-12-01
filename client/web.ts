@@ -120,6 +120,7 @@ export interface FeedFrameOptions {
   readonly isReplay?: boolean;
   readonly isCatchup?: boolean;
   readonly isReplayEnd?: boolean;
+  readonly isInitial?: boolean;
 }
 
 export interface GhosttyWebTerminalHandle {
@@ -142,6 +143,7 @@ export interface GhosttyWebTerminalHandle {
 }
 
 export interface GhosttyWebTerminalCanvasProps {
+  readonly autoFocus?: boolean;
   readonly settings: GhosttySettings;
   readonly paseoThemeColors: PaseoThemePaletteInput;
   readonly themeOverride?: string | null;
@@ -671,6 +673,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
   GhosttyWebTerminalCanvasProps
 >(function GhosttyWebTerminalCanvas(props, ref) {
   const {
+    autoFocus = true,
     settings,
     paseoThemeColors,
     themeOverride,
@@ -691,7 +694,8 @@ export const GhosttyWebTerminalCanvas = forwardRef<
   const resttyRef = useRef<Restty | null>(null);
   const ptyCallbacksRef = useRef<PtyCallbacks | null>(null);
   const ptyConnectedRef = useRef<boolean>(false);
-  const applyingReplayChunkRef = useRef<boolean>(false);
+  const processingOutputDepthRef = useRef<number>(0);
+  const suppressRepliesForCurrentChunkRef = useRef<boolean>(false);
   const allowAutoRepliesRef = useRef<boolean>(true);
   const decoderRef = useRef<Utf8StreamDecoder>(createUtf8StreamDecoder());
   const pendingChunksRef = useRef<PendingOutputEntry[]>([]);
@@ -701,6 +705,9 @@ export const GhosttyWebTerminalCanvas = forwardRef<
     null,
   );
   const lastReportedBackendRef = useRef<string>("");
+
+  const autoFocusRef = useRef<boolean>(autoFocus);
+  autoFocusRef.current = autoFocus;
 
   const settingsRef = useRef<GhosttySettings>(settings);
   settingsRef.current = settings;
@@ -793,16 +800,18 @@ export const GhosttyWebTerminalCanvas = forwardRef<
     if (decoded.length === 0) {
       return;
     }
-    if (suppressReplies) {
-      applyingReplayChunkRef.current = true;
-      try {
-        callbacks.onData(decoded);
-      } finally {
-        applyingReplayChunkRef.current = false;
-      }
-      return;
+    const prevSuppress = suppressRepliesForCurrentChunkRef.current;
+    processingOutputDepthRef.current += 1;
+    suppressRepliesForCurrentChunkRef.current = prevSuppress || suppressReplies;
+    try {
+      callbacks.onData(decoded);
+    } finally {
+      processingOutputDepthRef.current = Math.max(
+        0,
+        processingOutputDepthRef.current - 1,
+      );
+      suppressRepliesForCurrentChunkRef.current = prevSuppress;
     }
-    callbacks.onData(decoded);
   };
 
   const flushPendingOutput = () => {
@@ -819,14 +828,15 @@ export const GhosttyWebTerminalCanvas = forwardRef<
   };
 
   /**
-   * R4-M1: Explicit reply suppression derived from renderer reconstruction state
-   * and server primary-viewer ownership (falling back to isReplay && !isCatchup).
+   * R4-M1 + R5-M1: Explicit reply suppression derived from renderer
+   * reconstruction state, initial-attach flag, and server primary-viewer
+   * ownership (falling back to isReplay && !isCatchup && !isInitial).
    */
   const applyFrame = (payload: Uint8Array, opts: FeedFrameOptions) => {
     const suppressReplies =
       opts.suppressReplies !== undefined
         ? opts.suppressReplies
-        : Boolean(opts.isReplay && !opts.isCatchup);
+        : Boolean(opts.isReplay && !opts.isCatchup && !opts.isInitial);
     const callbacks = ptyCallbacksRef.current;
     if (!callbacks?.onData) {
       if (payload.byteLength > 0) {
@@ -896,11 +906,17 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         clearPendingOutput();
         const callbacks = ptyCallbacksRef.current;
         if (callbacks?.onData) {
-          applyingReplayChunkRef.current = true;
+          const prevSuppress = suppressRepliesForCurrentChunkRef.current;
+          processingOutputDepthRef.current += 1;
+          suppressRepliesForCurrentChunkRef.current = true;
           try {
             callbacks.onData(VT_FULL_RESET_SEQUENCE);
           } finally {
-            applyingReplayChunkRef.current = false;
+            processingOutputDepthRef.current = Math.max(
+              0,
+              processingOutputDepthRef.current - 1,
+            );
+            suppressRepliesForCurrentChunkRef.current = prevSuppress;
           }
         }
         try {
@@ -1058,11 +1074,16 @@ export const GhosttyWebTerminalCanvas = forwardRef<
           if (!data) {
             return false;
           }
-          if (applyingReplayChunkRef.current) {
-            return false;
-          }
-          if (!allowAutoRepliesRef.current && isTerminalAutoReply(data)) {
-            return false;
+          // R5-M2: Scope reply suppression strictly to emulator writes produced
+          // while processing PTY output (processingOutputDepthRef > 0). User
+          // keyboard/paste input (depth === 0) is NEVER dropped by prefix checks.
+          if (processingOutputDepthRef.current > 0) {
+            if (
+              suppressRepliesForCurrentChunkRef.current ||
+              !allowAutoRepliesRef.current
+            ) {
+              return false;
+            }
           }
           return onSendInputRef.current(data);
         },
@@ -1090,7 +1111,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       const config: ResttyConfig = {
         root: container as unknown as ResttyConfig["root"],
         surface: {
-          createInitialPane: { focus: true },
+          createInitialPane: { focus: autoFocusRef.current },
           autoInit: false,
           shortcuts: false,
           searchUi: {
@@ -1305,7 +1326,8 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       resttyRef.current = null;
       ptyCallbacksRef.current = null;
       ptyConnectedRef.current = false;
-      applyingReplayChunkRef.current = false;
+      processingOutputDepthRef.current = 0;
+      suppressRepliesForCurrentChunkRef.current = false;
       clearPendingOutput();
 
       if (activeInstance) {

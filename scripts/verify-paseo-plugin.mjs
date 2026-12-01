@@ -22,6 +22,7 @@ const STREAM_FLAG_CATCHUP = 8;
 const STREAM_FLAG_SESSION_ALIVE = 16;
 const STREAM_FLAG_SESSION_EXITED = 32;
 const STREAM_FLAG_PRIMARY_VIEWER = 64;
+const STREAM_FLAG_INITIAL = 128;
 
 const EXPECTED_RPC_METHODS = [
   "ghostty.session.create",
@@ -221,6 +222,7 @@ function decodeStreamFrame(bytes) {
     isSessionAlive: (flags & STREAM_FLAG_SESSION_ALIVE) !== 0,
     isSessionExited: (flags & STREAM_FLAG_SESSION_EXITED) !== 0,
     isPrimaryViewer: (flags & STREAM_FLAG_PRIMARY_VIEWER) !== 0,
+    isInitial: (flags & STREAM_FLAG_INITIAL) !== 0,
     offset,
     streamGeneration,
     payload: payloadLength > 0 ? bytes.slice(STREAM_FRAME_HEADER_BYTES) : new Uint8Array(0),
@@ -256,6 +258,7 @@ function reconcileStreamFrame(appliedOffset, frame) {
         isSessionAlive: frame.isSessionAlive,
         isSessionExited: frame.isSessionExited,
         isPrimaryViewer: frame.isPrimaryViewer,
+        isInitial: frame.isInitial,
       };
     }
     return { kind: "duplicate" };
@@ -272,6 +275,7 @@ function reconcileStreamFrame(appliedOffset, frame) {
         isSessionAlive: frame.isSessionAlive,
         isSessionExited: frame.isSessionExited,
         isPrimaryViewer: frame.isPrimaryViewer,
+        isInitial: frame.isInitial,
       };
     }
     return { kind: "duplicate" };
@@ -287,6 +291,7 @@ function reconcileStreamFrame(appliedOffset, frame) {
       isSessionAlive: frame.isSessionAlive,
       isSessionExited: frame.isSessionExited,
       isPrimaryViewer: frame.isPrimaryViewer,
+      isInitial: frame.isInitial,
     };
   }
   return {
@@ -299,6 +304,7 @@ function reconcileStreamFrame(appliedOffset, frame) {
     isSessionAlive: frame.isSessionAlive,
     isSessionExited: frame.isSessionExited,
     isPrimaryViewer: frame.isPrimaryViewer,
+    isInitial: frame.isInitial,
   };
 }
 
@@ -749,8 +755,8 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
       }
     }
 
-    // 1. Real worker IPC create -> subscribe (mode: "reconstruct") -> verify initial
-    //    REPLAY_END | SESSION_ALIVE | PRIMARY_VIEWER boundary -> write ASCII & multi-byte UTF-8 markers.
+    // 1. Real worker IPC create -> first attach with mode: "initial" -> verify
+    //    INITIAL | REPLAY_END | SESSION_ALIVE | PRIMARY_VIEWER boundary -> write ASCII & UTF-8 markers.
     const created = await invokeRpc("ghostty.session.create", {
       workspaceId: "ws-ipc-smoke",
       cols: 80,
@@ -786,7 +792,7 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
 
     const sub1 = await openSubscription(
       "ghostty.session.output",
-      { sessionId: created.sessionId, fromOffset: 0, mode: "reconstruct" },
+      { sessionId: created.sessionId, fromOffset: 0, mode: "initial" },
       {
         onEvent(event) {
           try {
@@ -812,6 +818,9 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
               appliedOffset = reconciled.nextOffset;
               if (reconciled.isReplayEnd && !sub1Boundary) {
                 sub1Boundary = {
+                  isInitial: reconciled.isInitial,
+                  isReplay: reconciled.isReplay,
+                  isCatchup: reconciled.isCatchup,
                   isReplayEnd: reconciled.isReplayEnd,
                   isSessionAlive: reconciled.isSessionAlive,
                   isSessionExited: reconciled.isSessionExited,
@@ -855,6 +864,9 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
 
     if (
       !sub1Boundary ||
+      !sub1Boundary.isInitial ||
+      sub1Boundary.isReplay ||
+      sub1Boundary.isCatchup ||
       !sub1Boundary.isReplayEnd ||
       !sub1Boundary.isSessionAlive ||
       sub1Boundary.isSessionExited ||
@@ -962,10 +974,12 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
     }
     subSecondary.unsubscribe();
 
-    // 2a. Reconnect deduplication over real worker IPC (fromOffset: 0, mode: "reconstruct" against preReconnectOffset).
+    // 2a. Second "initial" attach must downgrade safely to STREAM_FLAG_REPLAY (R5-M1)
+    //     while deduplicating every already-applied byte against preReconnectOffset.
     let reconnectOffset = preReconnectOffset;
     let droppedOverlapBytes = 0;
     let sawReconnectReplayFlag = false;
+    let sawReconnectInitialFlag = false;
     let sawReconnectCatchupFlag = false;
     let reconnectBoundary = null;
     let resolveReconnectDone;
@@ -977,13 +991,14 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
 
     const sub2 = await openSubscription(
       "ghostty.session.output",
-      { sessionId: created.sessionId, fromOffset: 0, mode: "reconstruct" },
+      { sessionId: created.sessionId, fromOffset: 0, mode: "initial" },
       {
         onEvent(event) {
           try {
             const gtf = decodeStreamFrame(event);
             if (!gtf) throw new Error("Worker reconnect event failed GTF\\x01 decoding");
             if (gtf.isReplay) sawReconnectReplayFlag = true;
+            if (gtf.isInitial) sawReconnectInitialFlag = true;
             if (gtf.isCatchup) sawReconnectCatchupFlag = true;
             const before = reconnectOffset;
             const reconciled = reconcileStreamFrame(before, gtf);
@@ -1000,6 +1015,8 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
             reconnectOffset = reconciled.nextOffset;
             if (reconciled.isReplayEnd) {
               reconnectBoundary = {
+                isInitial: reconciled.isInitial,
+                isReplay: reconciled.isReplay,
                 isReplayEnd: reconciled.isReplayEnd,
                 isSessionAlive: reconciled.isSessionAlive,
                 isSessionExited: reconciled.isSessionExited,
@@ -1022,13 +1039,16 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
     if (
       droppedOverlapBytes !== preReconnectOffset ||
       !sawReconnectReplayFlag ||
+      sawReconnectInitialFlag ||
       sawReconnectCatchupFlag ||
-      !reconnectBoundary?.isSessionAlive ||
+      !reconnectBoundary?.isReplay ||
+      reconnectBoundary.isInitial ||
+      !reconnectBoundary.isSessionAlive ||
       reconnectBoundary.isSessionExited ||
       !reconnectBoundary.isPrimaryViewer
     ) {
       throw new Error(
-        `Worker reconnect deduplication failed (droppedOverlapBytes=${droppedOverlapBytes}/${preReconnectOffset}, isReplay=${sawReconnectReplayFlag}, isCatchup=${sawReconnectCatchupFlag}, boundary=${JSON.stringify(reconnectBoundary)})`,
+        `Worker second-initial downgrade & reconnect dedup failed (droppedOverlapBytes=${droppedOverlapBytes}/${preReconnectOffset}, isReplay=${sawReconnectReplayFlag}, isInitial=${sawReconnectInitialFlag}, isCatchup=${sawReconnectCatchupFlag}, boundary=${JSON.stringify(reconnectBoundary)})`,
       );
     }
 
@@ -1265,7 +1285,169 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
       throw new Error(`Worker post-exit boundary mismatch: ${JSON.stringify(postExitBoundary)}`);
     }
 
-    // 3. Idempotent close (R3-L1) + clean worker shutdown with exit code 0.
+    // 3. Explicit shared-PTY close delivers ordered STREAM_FLAG_SESSION_EXITED to BOTH viewers (R5-M3).
+    const sharedCreated = await invokeRpc("ghostty.session.create", {
+      workspaceId: "ws-ipc-smoke",
+      cols: 80,
+      rows: 24,
+    });
+    if (!sharedCreated?.ready) {
+      throw new Error(`Unexpected worker sharedCreated output: ${JSON.stringify(sharedCreated)}`);
+    }
+
+    let sharedACursor = 0;
+    let sharedABoundary = null;
+    let sharedASawExited = false;
+    let resolveSharedABoundary;
+    let rejectSharedA;
+    const sharedABoundaryPromise = new Promise((resolve, reject) => {
+      resolveSharedABoundary = resolve;
+      rejectSharedA = reject;
+    });
+    let resolveSharedAExited;
+    const sharedAExitedPromise = new Promise((resolve, reject) => {
+      resolveSharedAExited = resolve;
+      const prevReject = rejectSharedA;
+      rejectSharedA = (err) => {
+        prevReject(err);
+        reject(err);
+      };
+    });
+
+    const sharedSubA = await openSubscription(
+      "ghostty.session.output",
+      { sessionId: sharedCreated.sessionId, fromOffset: 0, mode: "initial" },
+      {
+        onEvent(event) {
+          try {
+            const gtf = decodeStreamFrame(event);
+            if (!gtf) throw new Error("Worker sharedSubA event failed GTF\\x01 decoding");
+            const reconciled = reconcileStreamFrame(sharedACursor, gtf);
+            if (reconciled.kind === "gap") {
+              throw new Error(`Unexpected gap on sharedSubA: expected=${reconciled.expectedOffset}, actual=${reconciled.actualOffset}`);
+            }
+            if (reconciled.kind === "apply") {
+              sharedACursor = reconciled.nextOffset;
+              if (reconciled.isReplayEnd && !sharedABoundary) {
+                sharedABoundary = {
+                  isInitial: reconciled.isInitial,
+                  isReplayEnd: reconciled.isReplayEnd,
+                  isSessionAlive: reconciled.isSessionAlive,
+                  isSessionExited: reconciled.isSessionExited,
+                  isPrimaryViewer: reconciled.isPrimaryViewer,
+                };
+                resolveSharedABoundary();
+              }
+              if (reconciled.isSessionExited) {
+                sharedASawExited = true;
+                resolveSharedAExited();
+              }
+            }
+          } catch (err) {
+            rejectSharedA(err);
+          }
+        },
+        onClosed(error) {
+          if (error) rejectSharedA(new Error(`Worker sharedSubA closed with error: ${error}`));
+        },
+      },
+    );
+
+    let sharedBCursor = 0;
+    let sharedBBoundary = null;
+    let sharedBSawExited = false;
+    let resolveSharedBBoundary;
+    let rejectSharedB;
+    const sharedBBoundaryPromise = new Promise((resolve, reject) => {
+      resolveSharedBBoundary = resolve;
+      rejectSharedB = reject;
+    });
+    let resolveSharedBExited;
+    const sharedBExitedPromise = new Promise((resolve, reject) => {
+      resolveSharedBExited = resolve;
+      const prevReject = rejectSharedB;
+      rejectSharedB = (err) => {
+        prevReject(err);
+        reject(err);
+      };
+    });
+
+    const sharedSubB = await openSubscription(
+      "ghostty.session.output",
+      { sessionId: sharedCreated.sessionId, fromOffset: 0, mode: "reconstruct" },
+      {
+        onEvent(event) {
+          try {
+            const gtf = decodeStreamFrame(event);
+            if (!gtf) throw new Error("Worker sharedSubB event failed GTF\\x01 decoding");
+            const reconciled = reconcileStreamFrame(sharedBCursor, gtf);
+            if (reconciled.kind === "gap") {
+              throw new Error(`Unexpected gap on sharedSubB: expected=${reconciled.expectedOffset}, actual=${reconciled.actualOffset}`);
+            }
+            if (reconciled.kind === "apply") {
+              sharedBCursor = reconciled.nextOffset;
+              if (reconciled.isReplayEnd && !sharedBBoundary) {
+                sharedBBoundary = {
+                  isInitial: reconciled.isInitial,
+                  isReplay: reconciled.isReplay,
+                  isReplayEnd: reconciled.isReplayEnd,
+                  isSessionAlive: reconciled.isSessionAlive,
+                  isSessionExited: reconciled.isSessionExited,
+                  isPrimaryViewer: reconciled.isPrimaryViewer,
+                };
+                resolveSharedBBoundary();
+              }
+              if (reconciled.isSessionExited) {
+                sharedBSawExited = true;
+                resolveSharedBExited();
+              }
+            }
+          } catch (err) {
+            rejectSharedB(err);
+          }
+        },
+        onClosed(error) {
+          if (error) rejectSharedB(new Error(`Worker sharedSubB closed with error: ${error}`));
+        },
+      },
+    );
+
+    await withTimeout(
+      Promise.all([sharedABoundaryPromise, sharedBBoundaryPromise]),
+      RUNTIME_SMOKE_TIMEOUT_MS,
+      "worker IPC shared-PTY dual viewer boundaries",
+    );
+    if (
+      !sharedABoundary?.isInitial ||
+      !sharedABoundary.isSessionAlive ||
+      !sharedABoundary.isPrimaryViewer ||
+      !sharedBBoundary?.isReplay ||
+      sharedBBoundary.isInitial ||
+      !sharedBBoundary.isSessionAlive ||
+      sharedBBoundary.isPrimaryViewer
+    ) {
+      throw new Error(
+        `Worker shared-PTY dual viewer boundary mismatch (A=${JSON.stringify(sharedABoundary)}, B=${JSON.stringify(sharedBBoundary)})`,
+      );
+    }
+
+    const sharedClose1 = await invokeRpc("ghostty.session.close", { sessionId: sharedCreated.sessionId });
+    await withTimeout(
+      Promise.all([sharedAExitedPromise, sharedBExitedPromise]),
+      RUNTIME_SMOKE_TIMEOUT_MS,
+      "worker IPC explicit close STREAM_FLAG_SESSION_EXITED on both viewers",
+    );
+    sharedSubA.unsubscribe();
+    sharedSubB.unsubscribe();
+
+    const sharedClose2 = await invokeRpc("ghostty.session.close", { sessionId: sharedCreated.sessionId });
+    if (!sharedClose1?.ok || !sharedClose2?.ok || !sharedASawExited || !sharedBSawExited) {
+      throw new Error(
+        `Worker shared-PTY explicit close check failed (close1=${JSON.stringify(sharedClose1)}, close2=${JSON.stringify(sharedClose2)}, A=${sharedASawExited}, B=${sharedBSawExited})`,
+      );
+    }
+
+    // 4. Idempotent close on first session (R3-L1) + clean worker shutdown with exit code 0.
     const close1 = await invokeRpc("ghostty.session.close", { sessionId: created.sessionId });
     const close2 = await invokeRpc("ghostty.session.close", { sessionId: created.sessionId });
     if (!close1?.ok || !close2?.ok) {
@@ -1281,7 +1463,7 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
     }
 
     pass(
-      `Real Paseo plugin-process.js worker IPC smoke passed (${created.backend}, ${ipcFrames} frames, REPLAY_END|SESSION_ALIVE|PRIMARY_VIEWER ok, primary promotion ok, ${droppedOverlapBytes}/${preReconnectOffset} reconnect bytes deduplicated, split UTF-8 "中文🚀-utf8-ok" STREAM_FLAG_CATCHUP ok, ordered STREAM_FLAG_SESSION_EXITED ok, idempotent close ok, exit code 0)`,
+      `Real Paseo plugin-process.js worker IPC smoke passed (${created.backend}, ${ipcFrames} frames, mode="initial" STREAM_FLAG_INITIAL + downgrade ok, primary promotion ok, ${droppedOverlapBytes}/${preReconnectOffset} reconnect bytes deduplicated, split UTF-8 "中文🚀-utf8-ok" STREAM_FLAG_CATCHUP ok, natural & shared-PTY explicit close STREAM_FLAG_SESSION_EXITED ok, idempotent close ok, exit code 0)`,
     );
   } finally {
     if (child.exitCode === null && child.signalCode === null) {
@@ -1800,6 +1982,212 @@ async function runLiveBinaryPtySmoke(serverEntryFn, protocolBinary) {
   }
 }
 
+/**
+ * Smoke-evaluates the compiled production clientBundle inside a strict sandbox
+ * matching Paseo's 9-module client external allowlist, invokes contribute(client),
+ * asserts registration of "terminal", "open-ghostty-terminal", and "settings",
+ * verifies command selection + inline SVG icon validity, and confirms clean disposal.
+ */
+async function runClientBundleSmoke(clientBundle, req, serverReq) {
+  const pluginSharedNs = await import(pathToFileURL(req.resolve("@getpaseo/plugin")).href);
+  const zodNs = await import(pathToFileURL(serverReq.resolve("zod")).href);
+  const reactMod = req("react");
+  const reactJsxRuntimeMod = req("react/jsx-runtime");
+
+  const clientModules = new Map([
+    ["@getpaseo/plugin", { ...pluginSharedNs }],
+    [
+      "@getpaseo/plugin/client",
+      {
+        defineTranslations(definition) {
+          const en = definition?.resources?.en;
+          if (!en || typeof en !== "object" || Array.isArray(en)) {
+            throw new Error("defineTranslations requires an English resource object");
+          }
+          const flatKeys = new Set();
+          const walk = (obj, prefix) => {
+            for (const [k, v] of Object.entries(obj)) {
+              const key = prefix ? `${prefix}.${k}` : k;
+              if (typeof v === "string") {
+                flatKeys.add(key);
+              } else if (v && typeof v === "object" && !Array.isArray(v)) {
+                walk(v, key);
+              }
+            }
+          };
+          walk(en, "");
+          return {
+            resources: definition.resources,
+            message(key) {
+              if (!flatKeys.has(key)) {
+                throw new Error(`Unknown translation message key: "${key}"`);
+              }
+              return Object.freeze({ __paseoMessageKey: key });
+            },
+          };
+        },
+        useTranslation() {
+          return { locale: "en", t: (key) => String(key) };
+        },
+        useRpc() {
+          throw new Error("useRpc invoked outside React render");
+        },
+        useSettings() {
+          throw new Error("useSettings invoked outside React render");
+        },
+        useSubscription() {
+          throw new Error("useSubscription invoked outside React render");
+        },
+        useTabState() {
+          throw new Error("useTabState invoked outside React render");
+        },
+        useWorkspace() {
+          throw new Error("useWorkspace invoked outside React render");
+        },
+      },
+    ],
+    [
+      "@getpaseo/plugin/client/ui",
+      {
+        Icon: () => null,
+        Loading: () => null,
+        ScrollView: () => null,
+        SettingsAction: () => null,
+        SettingsCard: () => null,
+        SettingsInput: () => null,
+        SettingsRow: () => null,
+        SettingsSection: () => null,
+        SettingsSelect: () => null,
+        SettingsSwitch: () => null,
+        useToast: () => ({ show: () => {} }),
+      },
+    ],
+    ["@getpaseo/plugin/client/react-native", {}],
+    ["react", reactMod],
+    ["react/jsx-runtime", reactJsxRuntimeMod],
+    [
+      "react-native",
+      {
+        Platform: { OS: "web", select: (opts) => opts?.web ?? opts?.default },
+        StyleSheet: { create: (styles) => styles },
+        Pressable: () => null,
+        Text: () => null,
+        View: () => null,
+      },
+    ],
+    ["@tanstack/react-query", {}],
+    ["zod", { ...(zodNs.default ?? {}), ...zodNs }],
+  ]);
+
+  const requiredSpecifiers = new Set();
+  function clientRequire(specifier) {
+    if (!clientModules.has(specifier)) {
+      throw new Error(
+        `Compiled clientBundle required disallowed external module "${specifier}" (outside Paseo 9-module client allowlist)`,
+      );
+    }
+    requiredSpecifiers.add(specifier);
+    return clientModules.get(specifier);
+  }
+
+  const evaluate = globalThis.eval;
+  const factory = evaluate(clientBundle);
+  if (typeof factory !== "function") {
+    throw new Error("Compiled clientBundle did not evaluate to a factory function");
+  }
+  const exportsObj = factory(clientRequire);
+  const contribute =
+    exportsObj !== null && typeof exportsObj === "object"
+      ? Reflect.get(exportsObj, "default")
+      : undefined;
+  if (typeof contribute !== "function") {
+    throw new Error(`Compiled clientBundle default export is ${typeof contribute}, expected function`);
+  }
+
+  const panels = new Map();
+  const commands = new Map();
+  const settingsScreens = new Map();
+  const removedPanels = [];
+  const removedCommands = [];
+  const removedSettings = [];
+
+  const mockClient = {
+    addWorkspacePanel(def) {
+      panels.set(def.id, def);
+      return () => {
+        removedPanels.push(def.id);
+      };
+    },
+    addCommandCenterItem(def) {
+      commands.set(def.id, def);
+      return () => {
+        removedCommands.push(def.id);
+      };
+    },
+    addSettingsScreen(def) {
+      settingsScreens.set(def.id, def);
+      return () => {
+        removedSettings.push(def.id);
+      };
+    },
+  };
+
+  const cleanup = contribute(mockClient);
+  if (typeof cleanup !== "function") {
+    throw new Error(`Compiled clientBundle contribute(client) returned ${typeof cleanup}, expected cleanup function`);
+  }
+
+  const terminalPanel = panels.get("terminal");
+  if (!terminalPanel || typeof terminalPanel.Component !== "function") {
+    throw new Error('Compiled clientBundle did not register workspace panel "terminal" with a Component');
+  }
+  if (!Array.isArray(terminalPanel.locations) || !terminalPanel.locations.includes("workspace")) {
+    throw new Error(`Workspace panel "terminal" has unexpected locations: ${JSON.stringify(terminalPanel.locations)}`);
+  }
+  if (typeof pluginSharedNs.findSvgIconProblem === "function") {
+    const svgProblem = pluginSharedNs.findSvgIconProblem(terminalPanel.icon?.svg ?? "");
+    if (svgProblem) {
+      throw new Error(`Registered panel icon failed Paseo findSvgIconProblem: ${svgProblem}`);
+    }
+  }
+
+  const openCommand = commands.get("open-ghostty-terminal");
+  if (!openCommand || typeof openCommand.onSelect !== "function") {
+    throw new Error('Compiled clientBundle did not register command "open-ghostty-terminal" with onSelect()');
+  }
+  const openedPanels = [];
+  openCommand.onSelect({
+    openPanel(id) {
+      openedPanels.push(id);
+    },
+  });
+  if (openedPanels.length !== 1 || openedPanels[0] !== "terminal") {
+    throw new Error(
+      `Command "open-ghostty-terminal" opened unexpected panel(s): ${JSON.stringify(openedPanels)}`,
+    );
+  }
+
+  const settingsScreen = settingsScreens.get("settings");
+  if (!settingsScreen || typeof settingsScreen.Component !== "function") {
+    throw new Error('Compiled clientBundle did not register settings screen "settings" with a Component');
+  }
+
+  await cleanup();
+  if (
+    !removedPanels.includes("terminal") ||
+    !removedCommands.includes("open-ghostty-terminal") ||
+    !removedSettings.includes("settings")
+  ) {
+    throw new Error(
+      `Compiled clientBundle cleanup did not dispose all contributions (panels=${JSON.stringify(removedPanels)}, commands=${JSON.stringify(removedCommands)}, settings=${JSON.stringify(removedSettings)})`,
+    );
+  }
+
+  pass(
+    `Compiled clientBundle evaluated cleanly in 9-module Paseo sandbox (${requiredSpecifiers.size} allowlisted modules required, registered "terminal", "open-ghostty-terminal", "settings", cleanup ok)`,
+  );
+}
+
 async function verifyPaseoCompiler() {
   const req = createRequire(import.meta.url);
   const serverEntry = req.resolve("@getpaseo/server");
@@ -1833,6 +2221,9 @@ async function verifyPaseoCompiler() {
       fail(`clientBundle is ${clientMiB} MiB (${clientBytes} bytes), exceeding 24 MiB safety budget (Relay cap: 32 MiB)`);
     } else {
       pass(`clientBundle compiled cleanly: ${clientMiB} MiB (${clientBytes} bytes, Relay cap: 32.00 MiB)`);
+      if (RUN_RUNTIME_SMOKE) {
+        await runClientBundleSmoke(clientBundle, req, serverReq);
+      }
     }
   }
 

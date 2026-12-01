@@ -160,6 +160,124 @@ function validateScanlineFilters(
   }
 }
 
+function paethPredictor(a, b, c) {
+  const p = a + b - c;
+  const pa = Math.abs(p - a);
+  const pb = Math.abs(p - b);
+  const pc = Math.abs(p - c);
+  if (pa <= pb && pa <= pc) return a;
+  if (pb <= pc) return b;
+  return c;
+}
+
+function unfilterAndValidateIndexedPass(
+  inflated,
+  startOffset,
+  passW,
+  passH,
+  bitDepth,
+  paletteEntries,
+  passLabel,
+  labelPrefix,
+) {
+  const rawRowBytes = Math.ceil((passW * bitDepth) / 8);
+  const scanlineBytes = 1 + rawRowBytes;
+  const pixelsPerByte = 8 / bitDepth;
+  const pixelMask = (1 << bitDepth) - 1;
+  let prevRow = new Uint8Array(rawRowBytes);
+  let currRow = new Uint8Array(rawRowBytes);
+
+  for (let y = 0; y < passH; y += 1) {
+    const rowOffset = startOffset + y * scanlineBytes;
+    const filterType = inflated[rowOffset];
+    // For indexed PNGs (colorType=3, channels=1, bitDepth in {1,2,4,8}), PNG filter bpp is always 1 byte.
+    for (let x = 0; x < rawRowBytes; x += 1) {
+      const raw = inflated[rowOffset + 1 + x];
+      const a = x >= 1 ? currRow[x - 1] : 0;
+      const b = prevRow[x];
+      const c = x >= 1 ? prevRow[x - 1] : 0;
+      let val;
+      if (filterType === 0) {
+        val = raw;
+      } else if (filterType === 1) {
+        val = (raw + a) & 0xff;
+      } else if (filterType === 2) {
+        val = (raw + b) & 0xff;
+      } else if (filterType === 3) {
+        val = (raw + ((a + b) >> 1)) & 0xff;
+      } else if (filterType === 4) {
+        val = (raw + paethPredictor(a, b, c)) & 0xff;
+      } else {
+        throw new Error(`${labelPrefix}Invalid PNG scanline filter byte ${filterType} at ${passLabel}row ${y}`);
+      }
+      currRow[x] = val;
+    }
+
+    // Unpack MSB-first pixel indices strictly up to passW (ignoring trailing row padding bits).
+    for (let px = 0; px < passW; px += 1) {
+      const byteIdx = Math.floor(px / pixelsPerByte);
+      const subIdx = px % pixelsPerByte;
+      const shift = 8 - bitDepth * (subIdx + 1);
+      const pixelIndex = (currRow[byteIdx] >>> shift) & pixelMask;
+      if (pixelIndex >= paletteEntries) {
+        throw new Error(
+          `${labelPrefix}Indexed PNG pixel at ${passLabel}row ${y} col ${px} references out-of-range palette index ${pixelIndex} (palette has ${paletteEntries} ${paletteEntries === 1 ? "entry" : "entries"})`,
+        );
+      }
+    }
+
+    const tmp = prevRow;
+    prevRow = currRow;
+    currRow = tmp;
+  }
+
+  return passH * scanlineBytes;
+}
+
+function validateIndexedPaletteBounds(
+  inflated,
+  width,
+  height,
+  bitDepth,
+  interlace,
+  paletteEntries,
+  labelPrefix = "",
+) {
+  if (interlace === 0) {
+    unfilterAndValidateIndexedPass(
+      inflated,
+      0,
+      width,
+      height,
+      bitDepth,
+      paletteEntries,
+      "",
+      labelPrefix,
+    );
+    return;
+  }
+
+  let cursor = 0;
+  for (let passIdx = 0; passIdx < ADAM7_PASSES.length; passIdx += 1) {
+    const [x0, y0, dx, dy] = ADAM7_PASSES[passIdx];
+    const passW = width > x0 ? Math.ceil((width - x0) / dx) : 0;
+    const passH = height > y0 ? Math.ceil((height - y0) / dy) : 0;
+    if (passW === 0 || passH === 0) {
+      continue;
+    }
+    cursor += unfilterAndValidateIndexedPass(
+      inflated,
+      cursor,
+      passW,
+      passH,
+      bitDepth,
+      paletteEntries,
+      `Adam7 pass ${passIdx} `,
+      labelPrefix,
+    );
+  }
+}
+
 function isAsciiLetterByte(byte) {
   return (byte >= 0x41 && byte <= 0x5a) || (byte >= 0x61 && byte <= 0x7a);
 }
@@ -201,6 +319,7 @@ export function validatePngBuffer(input, rules = {}) {
   let expectedBytes = 0;
   let sawIhdr = false;
   let sawPlte = false;
+  let paletteEntries = 0;
   let sawIdat = false;
   let idatClosed = false;
   let sawIend = false;
@@ -312,6 +431,7 @@ export function validatePngBuffer(input, rules = {}) {
           );
         }
       }
+      paletteEntries = length / 3;
       sawPlte = true;
     } else if (type === "IDAT") {
       if (idatClosed) {
@@ -358,6 +478,17 @@ export function validatePngBuffer(input, rules = {}) {
   }
 
   validateScanlineFilters(inflated, width, height, bitDepth, colorType, interlace, labelPrefix);
+  if (colorType === 3) {
+    validateIndexedPaletteBounds(
+      inflated,
+      width,
+      height,
+      bitDepth,
+      interlace,
+      paletteEntries,
+      labelPrefix,
+    );
+  }
 
   return {
     format: "png",

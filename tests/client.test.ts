@@ -56,6 +56,8 @@ import {
   computeSuppressReplies,
   createResyncTracker,
   createStagedHandoverBuffer,
+  mapWithConcurrencyLimit,
+  MAX_CONCURRENT_FONT_FETCHES,
   MAX_STAGED_HANDOVER_BYTES,
 } from "../client/terminal-panel";
 import {
@@ -82,6 +84,7 @@ import {
   encodeStreamFrame,
   reconcileStreamFrame,
   STREAM_FLAG_CATCHUP,
+  STREAM_FLAG_INITIAL,
   STREAM_FLAG_PRIMARY_VIEWER,
   STREAM_FLAG_REPLAY,
   STREAM_FLAG_REPLAY_END,
@@ -806,12 +809,24 @@ describe("client/web.ts pure helpers", () => {
   });
 });
 
-describe("client/terminal-panel.tsx Round 3/4 coordinators and UTF-8 reconnect dedup", () => {
-  it("computes reply suppression from reconstruction state and primary-viewer ownership, and exports VT_FULL_RESET_SEQUENCE", () => {
+describe("client/terminal-panel.tsx Round 3/4/5 coordinators and UTF-8 reconnect dedup", () => {
+  it("computes reply suppression from reconstruction state, primary-viewer ownership, and initial-attach flag, and exports VT_FULL_RESET_SEQUENCE", () => {
+    // Default (isInitial = false): historical reconstruction suppresses replies even on primary viewer
     expect(computeSuppressReplies(true, true)).toBe(true);
+    expect(computeSuppressReplies(true, true, false)).toBe(true);
     expect(computeSuppressReplies(true, false)).toBe(true);
+    expect(computeSuppressReplies(true, false, false)).toBe(true);
     expect(computeSuppressReplies(false, false)).toBe(true);
+    expect(computeSuppressReplies(false, false, false)).toBe(true);
     expect(computeSuppressReplies(false, true)).toBe(false);
+    expect(computeSuppressReplies(false, true, false)).toBe(false);
+
+    // R5-M1 (isInitial = true): allow startup terminal replies on primary viewer's first attach,
+    // while continuing to suppress replies on secondary viewers
+    expect(computeSuppressReplies(true, true, true)).toBe(false);
+    expect(computeSuppressReplies(false, true, true)).toBe(false);
+    expect(computeSuppressReplies(true, false, true)).toBe(true);
+    expect(computeSuppressReplies(false, false, true)).toBe(true);
 
     expect(VT_FULL_RESET_SEQUENCE.startsWith("\x1bc")).toBe(true);
     expect(VT_FULL_RESET_SEQUENCE).toContain("\x1b[?1049l");
@@ -820,6 +835,94 @@ describe("client/terminal-panel.tsx Round 3/4 coordinators and UTF-8 reconnect d
     expect(VT_FULL_RESET_SEQUENCE).toContain("\x1b[?1003l");
     expect(VT_FULL_RESET_SEQUENCE).toContain("\x1b[?1006l");
     expect(VT_FULL_RESET_SEQUENCE).toContain("\x1b[?2004l");
+  });
+
+  it("bounds concurrent font fetches in mapWithConcurrencyLimit to <= 2 while preserving input order and isolating failures", async () => {
+    expect(MAX_CONCURRENT_FONT_FETCHES).toBe(2);
+    expect(
+      await mapWithConcurrencyLimit([], MAX_CONCURRENT_FONT_FETCHES, async () => "x"),
+    ).toEqual([]);
+
+    const items = [0, 1, 2, 3, 4, 5] as const;
+    const gates = items.map(() => {
+      let resolveGate!: () => void;
+      const promise = new Promise<void>((resolve) => {
+        resolveGate = resolve;
+      });
+      return { promise, resolve: resolveGate };
+    });
+
+    const started: number[] = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+
+    const resultPromise = mapWithConcurrencyLimit<number, string>(
+      items,
+      MAX_CONCURRENT_FONT_FETCHES,
+      async (item) => {
+        started.push(item);
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        try {
+          await gates[item].promise;
+          if (item === 2) {
+            throw new Error("corrupt font read");
+          }
+          if (item === 3) {
+            return null;
+          }
+          return `font-${item}`;
+        } finally {
+          inFlight -= 1;
+        }
+      },
+    );
+
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 6; i += 1) {
+        await Promise.resolve();
+      }
+    };
+
+    await flushMicrotasks();
+    // Only 2 workers start initially
+    expect(started).toEqual([0, 1]);
+    expect(inFlight).toBe(2);
+    expect(maxInFlight).toBe(2);
+
+    // Complete item 1 BEFORE item 0 -> starts item 2 while keeping concurrency <= 2
+    gates[1].resolve();
+    await flushMicrotasks();
+    expect(started).toEqual([0, 1, 2]);
+    expect(inFlight).toBe(2);
+    expect(maxInFlight).toBe(2);
+
+    // Item 2 throws -> isolated and replaced by item 3
+    gates[2].resolve();
+    await flushMicrotasks();
+    expect(started).toEqual([0, 1, 2, 3]);
+    expect(inFlight).toBe(2);
+    expect(maxInFlight).toBe(2);
+
+    // Item 3 returns null -> omitted and replaced by item 4
+    gates[3].resolve();
+    await flushMicrotasks();
+    expect(started).toEqual([0, 1, 2, 3, 4]);
+    expect(inFlight).toBe(2);
+    expect(maxInFlight).toBe(2);
+
+    // Complete item 4 before item 0, then item 0, then item 5 (deliberately out of order)
+    gates[4].resolve();
+    await flushMicrotasks();
+    expect(started).toEqual([0, 1, 2, 3, 4, 5]);
+    expect(maxInFlight).toBe(2);
+
+    gates[0].resolve();
+    gates[5].resolve();
+
+    const results = await resultPromise;
+    expect(maxInFlight).toBeLessThanOrEqual(2);
+    expect(results).toEqual(["font-0", "font-1", "font-4", "font-5"]);
   });
 
   it("stages GTF\\x01 frames in createStagedHandoverBuffer, requires SESSION_ALIVE on REPLAY_END, handles SESSION_EXITED, enforces MAX_STAGED_HANDOVER_BYTES, and isolates aborts", () => {
@@ -833,7 +936,10 @@ describe("client/terminal-panel.tsx Round 3/4 coordinators and UTF-8 reconnect d
     expect(
       buf.pushRawFrame(
         encodeStreamFrame({
-          flags: STREAM_FLAG_REPLAY | STREAM_FLAG_PRIMARY_VIEWER,
+          flags:
+            STREAM_FLAG_REPLAY |
+            STREAM_FLAG_INITIAL |
+            STREAM_FLAG_PRIMARY_VIEWER,
           offset: 0,
           streamGeneration: 1,
           payload: enc.encode("prompt$ "),
@@ -899,6 +1005,7 @@ describe("client/terminal-panel.tsx Round 3/4 coordinators and UTF-8 reconnect d
       "prompt$ ",
       "ok\n",
     ]);
+    expect(drained.frames.map((f) => f.isInitial)).toEqual([true, false]);
     expect(buf.drain().frames).toEqual([]);
 
     // REPLAY_END without SESSION_ALIVE (or explicit SESSION_EXITED) returns kind="exited" and blocks commit

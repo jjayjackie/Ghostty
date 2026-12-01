@@ -507,4 +507,121 @@ describe("assets PNG integrity, CRC32, IDAT decode, filters, and dimensions", ()
       }),
     ).toThrow(/custom dimension rule failed \(1x1\)/i);
   });
+
+  it("unfilters indexed PNG scanlines (non-interlaced & Adam7) and rejects out-of-range palette indices", () => {
+    const iend = buildPngChunk("IEND", Buffer.alloc(0));
+    const plte1 = buildPngChunk("PLTE", Buffer.from([0xff, 0x00, 0x00])); // 1 entry: index 0 only
+    const plte2 = buildPngChunk(
+      "PLTE",
+      Buffer.from([0xff, 0x00, 0x00, 0x00, 0xff, 0x00]),
+    ); // 2 entries: indices 0..1
+
+    // 1. Non-interlaced 8-bit indexed PNG with 1-entry PLTE and pixel index 1 -> rejected.
+    const indexed8OutOfRange = Buffer.concat([
+      PNG_SIGNATURE,
+      buildPngChunk("IHDR", buildIhdrData(1, 1, 8, 3, 0)),
+      plte1,
+      buildPngChunk("IDAT", zlib.deflateSync(Buffer.from([0, 1]))),
+      iend,
+    ]);
+    expect(() =>
+      validatePngBuffer(indexed8OutOfRange, { label: "indexed-8-oob.png" }),
+    ).toThrow(/out-of-range palette index 1/i);
+
+    // 2. Sub-filtered 8-bit indexed PNG (2x1, 2-entry PLTE): raw bytes [1, 1] are < 2,
+    //    but unfiltered bytes become [1, 2] -> index 2 exceeds palette size 2!
+    const indexedSubOob = Buffer.concat([
+      PNG_SIGNATURE,
+      buildPngChunk("IHDR", buildIhdrData(2, 1, 8, 3, 0)),
+      plte2,
+      buildPngChunk("IDAT", zlib.deflateSync(Buffer.from([1, 1, 1]))),
+      iend,
+    ]);
+    expect(() =>
+      validatePngBuffer(indexedSubOob, { label: "indexed-sub-oob.png" }),
+    ).toThrow(/out-of-range palette index 2/i);
+
+    // 3. Up-filtered 4-bit packed indexed PNG (3x2, 2-entry PLTE):
+    //    row 0 (None): [0x10, 0x1f] -> pixels 1, 0, 1 (trailing pad nibble 0xf ignored)
+    //    row 1 (Up):   [0x10, 0x00] -> unfiltered byte 0 is 0x20 -> col 0 pixel index 2 >= 2!
+    const indexed4BitUpOob = Buffer.concat([
+      PNG_SIGNATURE,
+      buildPngChunk("IHDR", buildIhdrData(3, 2, 4, 3, 0)),
+      plte2,
+      buildPngChunk(
+        "IDAT",
+        zlib.deflateSync(Buffer.from([0, 0x10, 0x1f, 2, 0x10, 0x00])),
+      ),
+      iend,
+    ]);
+    expect(() =>
+      validatePngBuffer(indexed4BitUpOob, { label: "indexed-4bit-up-oob.png" }),
+    ).toThrow(/row 1 col 0.*out-of-range palette index 2/i);
+
+    // 4. Valid 4-bit packed indexed PNG with non-zero trailing pad nibble (0xf) -> accepted!
+    const indexed4BitValid = Buffer.concat([
+      PNG_SIGNATURE,
+      buildPngChunk("IHDR", buildIhdrData(3, 1, 4, 3, 0)),
+      plte2,
+      buildPngChunk("IDAT", zlib.deflateSync(Buffer.from([0, 0x01, 0x1f]))),
+      iend,
+    ]);
+    expect(
+      validatePngBuffer(indexed4BitValid, { label: "indexed-4bit-valid.png" }),
+    ).toMatchObject({ width: 3, height: 1, bitDepth: 4, colorType: 3 });
+
+    // 5. Valid 1-bit packed indexed PNG (1x1, 1-entry PLTE) with MSB=0 and 7 trailing 1 pad bits (0x7f) -> accepted,
+    //    while MSB=1 (0x80) -> rejected!
+    const indexed1BitValid = Buffer.concat([
+      PNG_SIGNATURE,
+      buildPngChunk("IHDR", buildIhdrData(1, 1, 1, 3, 0)),
+      plte1,
+      buildPngChunk("IDAT", zlib.deflateSync(Buffer.from([0, 0x7f]))),
+      iend,
+    ]);
+    expect(
+      validatePngBuffer(indexed1BitValid, { label: "indexed-1bit-valid.png" }),
+    ).toMatchObject({ width: 1, height: 1, bitDepth: 1, colorType: 3 });
+
+    const indexed1BitOob = Buffer.concat([
+      PNG_SIGNATURE,
+      buildPngChunk("IHDR", buildIhdrData(1, 1, 1, 3, 0)),
+      plte1,
+      buildPngChunk("IDAT", zlib.deflateSync(Buffer.from([0, 0x80]))),
+      iend,
+    ]);
+    expect(() =>
+      validatePngBuffer(indexed1BitOob, { label: "indexed-1bit-oob.png" }),
+    ).toThrow(/out-of-range palette index 1/i);
+
+    // 6. Adam7 interlaced 2x2 8-bit indexed PNG (passes 0: 1x1, 5: 1x1, 6: 2x1; 2-entry PLTE):
+    //    valid passes -> accepted; Sub-filtered out-of-range pixel in pass 6 -> rejected!
+    const adam7Valid = Buffer.concat([
+      PNG_SIGNATURE,
+      buildPngChunk("IHDR", buildIhdrData(2, 2, 8, 3, 1)),
+      plte2,
+      buildPngChunk(
+        "IDAT",
+        zlib.deflateSync(Buffer.from([0, 0, 0, 1, 0, 1, 0])),
+      ),
+      iend,
+    ]);
+    expect(
+      validatePngBuffer(adam7Valid, { label: "adam7-valid.png" }),
+    ).toMatchObject({ width: 2, height: 2, bitDepth: 8, colorType: 3 });
+
+    const adam7Oob = Buffer.concat([
+      PNG_SIGNATURE,
+      buildPngChunk("IHDR", buildIhdrData(2, 2, 8, 3, 1)),
+      plte2,
+      buildPngChunk(
+        "IDAT",
+        zlib.deflateSync(Buffer.from([0, 0, 0, 1, 1, 1, 1])),
+      ),
+      iend,
+    ]);
+    expect(() =>
+      validatePngBuffer(adam7Oob, { label: "adam7-oob.png" }),
+    ).toThrow(/Adam7 pass 6.*out-of-range palette index 2/i);
+  });
 });

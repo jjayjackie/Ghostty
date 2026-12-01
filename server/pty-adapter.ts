@@ -115,9 +115,11 @@ const textEncoder = new TextEncoder();
 
 const DEFAULT_SHELL_CANDIDATES = ["/bin/zsh", "/bin/bash", "/bin/sh"] as const;
 const SIMPLE_COMMAND_NAME_PATTERN = /^[a-zA-Z0-9._-]+$/;
-const TMUX_SESSION_NAME_PATTERN = /^[a-zA-Z0-9._-]+$/;
+const TMUX_SESSION_NAME_INPUT_PATTERN = /^[a-zA-Z0-9._:-]+$/;
 const TMUX_SESSION_ID_PATTERN = /^\$[0-9]+$/;
 const TMUX_ATTACH_TARGET_PATTERN = /^(\$[0-9]+|[a-zA-Z0-9._-]+)$/;
+const TMUX_OPTION_NAME_PATTERN = /^@?[a-zA-Z0-9_-]+$/;
+const SUFFIXED_TMUX_INDEX_PATTERN = /^-([2-9]|[1-9][0-9]+)$/;
 const MAX_TMUX_SESSION_NAME_LENGTH = 128;
 const FORBIDDEN_PATH_CHAR_PATTERN = /[\0\r\n]/;
 
@@ -710,8 +712,18 @@ export function buildTmuxControlEnv(baseEnv?: NodeJS.ProcessEnv): Record<string,
 }
 
 /**
- * Validates a tmux session name against a strict allowlist to prevent
- * argument or shell injection when creating tmux sessions.
+ * Canonicalizes a tmux session name by replacing `.` and `:` with `_`
+ * (matching tmux's own `session.c` normalization so created names match
+ * `list-sessions` output verbatim).
+ */
+export function canonicalizeTmuxSessionName(name: string): string {
+  return name.replace(/[.:]/g, "_");
+}
+
+/**
+ * Validates and canonicalizes a tmux session name against a strict allowlist
+ * (replacing `.` and `:` with `_`) to prevent argument/shell injection and
+ * tmux name-normalization drift when creating or matching tmux sessions.
  */
 export function sanitizeTmuxSessionName(name: string): string | null {
   if (FORBIDDEN_PATH_CHAR_PATTERN.test(name)) {
@@ -721,11 +733,11 @@ export function sanitizeTmuxSessionName(name: string): string | null {
   if (
     trimmed.length === 0 ||
     trimmed.length > MAX_TMUX_SESSION_NAME_LENGTH ||
-    !TMUX_SESSION_NAME_PATTERN.test(trimmed)
+    !TMUX_SESSION_NAME_INPUT_PATTERN.test(trimmed)
   ) {
     return null;
   }
-  return trimmed;
+  return canonicalizeTmuxSessionName(trimmed);
 }
 
 /**
@@ -748,9 +760,8 @@ export function sanitizeTmuxAttachTarget(target: string): string | null {
 }
 
 function normalizeTmuxSegment(raw: string, fallback: string, maxLen: number): string {
-  const cleaned = raw
-    .trim()
-    .replace(/[^a-zA-Z0-9._-]+/g, "-")
+  const cleaned = canonicalizeTmuxSessionName(raw.trim())
+    .replace(/[^a-zA-Z0-9_-]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, maxLen);
   return cleaned.length > 0 ? cleaned : fallback;
@@ -769,7 +780,7 @@ export function buildLegacyAutoTmuxSessionName(prefix: string, workspaceId: stri
 
 /**
  * Builds a deterministic, collision-resistant tmux session name for
- * `tmuxAutoAttach` by combining the sanitized prefix, a workspace slug,
+ * `tmuxAutoAttach` by combining the canonicalized prefix, a workspace slug,
  * and an 8-hex SHA-256 hash of the full `workspaceId`.
  */
 export function buildAutoTmuxSessionName(prefix: string, workspaceId: string): string {
@@ -781,12 +792,61 @@ export function buildAutoTmuxSessionName(prefix: string, workspaceId: string): s
 }
 
 /**
+ * Formats a canonical suffixed tmux session name (`<base>-<index>`, `index >= 2`)
+ * respecting `MAX_TMUX_SESSION_NAME_LENGTH`. Shared by both name allocation and
+ * candidate matching so `-2`..`-9`, `-10`..`-19`, `-100`, etc. stay 100% consistent.
+ */
+export function formatSuffixedTmuxName(baseName: string, index: number): string {
+  if (!Number.isSafeInteger(index) || index < 2) {
+    throw new RangeError(`Suffixed tmux session index must be an integer >= 2, got ${index}`);
+  }
+  const canonicalBase = canonicalizeTmuxSessionName(baseName);
+  const suffixText = `-${index}`;
+  const truncatedBase = canonicalBase.slice(
+    0,
+    Math.max(1, MAX_TMUX_SESSION_NAME_LENGTH - suffixText.length),
+  );
+  return `${truncatedBase}${suffixText}`;
+}
+
+/**
+ * Parses a candidate tmux session name against `baseName` using `/^-([2-9]|[1-9][0-9]+)$/`
+ * and exact `formatSuffixedTmuxName` round-trip verification. Returns the suffix
+ * integer (`>= 2`) or `null` if it does not match.
+ */
+export function parseSuffixedTmuxNameIndex(
+  candidateName: string,
+  baseName: string,
+): number | null {
+  const canonicalCandidate = canonicalizeTmuxSessionName(candidateName);
+  const canonicalBase = canonicalizeTmuxSessionName(baseName);
+  const dashIdx = canonicalCandidate.lastIndexOf("-");
+  if (dashIdx <= 0) {
+    return null;
+  }
+  const suffixPart = canonicalCandidate.slice(dashIdx);
+  const match = SUFFIXED_TMUX_INDEX_PATTERN.exec(suffixPart);
+  if (!match) {
+    return null;
+  }
+  const index = Number.parseInt(match[1], 10);
+  if (!Number.isSafeInteger(index) || index < 2) {
+    return null;
+  }
+  return formatSuffixedTmuxName(canonicalBase, index) === canonicalCandidate ? index : null;
+}
+
+export function matchesSuffixedTmuxName(candidateName: string, baseName: string): boolean {
+  return parseSuffixedTmuxNameIndex(candidateName, baseName) !== null;
+}
+
+/**
  * Builds tmux argv for an auto-tmux action resolved by `resolveAutoTmuxSession`:
  * - `"attach"` attaches strictly by immutable `$N` session ID (`attach-session -t $N`)
  *   without mutating or retagging the session.
- * - `"create"` launches create-only `new-session -s <name>` (NO `-A` flag!) and
- *   tags the newly created session with `@paseo_workspace_id`, preventing silent
- *   attachment or retagging of a colliding foreign session.
+ * - `"create"` launches create-only `new-session -s <canonicalName>` (NO `-A` flag!)
+ *   and sets session-local `@paseo_workspace_id`, preventing silent attachment or
+ *   retagging of a colliding foreign session.
  */
 export function buildAutoTmuxLaunchArgs(
   action: AutoTmuxSessionAction,
@@ -806,7 +866,7 @@ export function buildAutoTmuxLaunchArgs(
   }
 
   const sanitizedName = sanitizeTmuxSessionName(action.sessionName);
-  if (!sanitizedName || sanitizedName !== action.sessionName) {
+  if (!sanitizedName) {
     throw new Error(`Invalid tmux session name for create: ${action.sessionName}`);
   }
 
@@ -834,27 +894,24 @@ function getAutoTmuxCandidates(
   existingSessions: readonly TmuxSessionInfo[],
 ): RankedAutoTmuxCandidate[] {
   const candidates: RankedAutoTmuxCandidate[] = [];
-  const suffixPrefix = `${hashedName}-`;
+  const canonicalHashed = canonicalizeTmuxSessionName(hashedName);
+  const canonicalLegacy = canonicalizeTmuxSessionName(legacyName);
 
   for (const session of existingSessions) {
     if (!TMUX_SESSION_ID_PATTERN.test(session.id)) {
       continue;
     }
-    if (session.name === hashedName) {
+    const canonicalName = canonicalizeTmuxSessionName(session.name);
+    if (canonicalName === canonicalHashed) {
       candidates.push({ session, priority: 0, suffixNum: 1 });
       continue;
     }
-    if (session.name.startsWith(suffixPrefix)) {
-      const rest = session.name.slice(suffixPrefix.length);
-      if (/^[2-9][0-9]*$/.test(rest)) {
-        const suffixNum = Number.parseInt(rest, 10);
-        if (Number.isSafeInteger(suffixNum) && suffixNum >= 2) {
-          candidates.push({ session, priority: 1, suffixNum });
-          continue;
-        }
-      }
+    const suffixNum = parseSuffixedTmuxNameIndex(canonicalName, canonicalHashed);
+    if (suffixNum !== null) {
+      candidates.push({ session, priority: 1, suffixNum });
+      continue;
     }
-    if (legacyName !== hashedName && session.name === legacyName) {
+    if (canonicalLegacy !== canonicalHashed && canonicalName === canonicalLegacy) {
       candidates.push({ session, priority: 2, suffixNum: 0 });
     }
   }
@@ -872,35 +929,33 @@ function pickAvailableAutoTmuxSessionName(
   hashedName: string,
   existingSessions: readonly TmuxSessionInfo[],
 ): string {
-  const usedNames = new Set(existingSessions.map((session) => session.name));
-  if (!usedNames.has(hashedName)) {
-    return hashedName;
+  const canonicalHashed = canonicalizeTmuxSessionName(hashedName);
+  const usedNames = new Set(
+    existingSessions.map((session) => canonicalizeTmuxSessionName(session.name)),
+  );
+  if (!usedNames.has(canonicalHashed)) {
+    return canonicalHashed;
   }
 
   for (let suffix = 2; suffix < 10_000; suffix++) {
-    const suffixText = `-${suffix}`;
-    const base = hashedName.slice(
-      0,
-      Math.max(1, MAX_TMUX_SESSION_NAME_LENGTH - suffixText.length),
-    );
-    const candidate = `${base}${suffixText}`;
+    const candidate = formatSuffixedTmuxName(canonicalHashed, suffix);
     if (!usedNames.has(candidate)) {
       return candidate;
     }
   }
 
   const fallbackSuffix = `-${crypto.randomBytes(4).toString("hex")}`;
-  return `${hashedName.slice(0, Math.max(1, MAX_TMUX_SESSION_NAME_LENGTH - fallbackSuffix.length))}${fallbackSuffix}`;
+  return `${canonicalHashed.slice(0, Math.max(1, MAX_TMUX_SESSION_NAME_LENGTH - fallbackSuffix.length))}${fallbackSuffix}`;
 }
 
 /**
  * Pure decision function for auto-tmux ownership:
- * 1. Inspects all existing sessions matching the hashed name, suffixed hashed
- *    names (`<hashed>-2`, ...), or legacy unhashed name (in priority order).
- * 2. If any candidate's `@paseo_workspace_id` matches `workspaceId` exactly,
- *    returns `{ mode: "attach", sessionId, sessionName }` (immutable `$N` ID).
- * 3. Otherwise picks the first unused session name (`<hashed>`, `<hashed>-2`, ...)
- *    and returns `{ mode: "create", sessionName }` for create-only launch.
+ * 1. Inspects all existing sessions matching the canonical hashed name, suffixed
+ *    hashed names (`<hashed>-2`, ..., `<hashed>-10`, ...), or legacy unhashed name.
+ * 2. If any candidate's session-local `@paseo_workspace_id` matches `workspaceId`
+ *    exactly, returns `{ mode: "attach", sessionId, sessionName }` (immutable `$N` ID).
+ * 3. Otherwise picks the first unused canonical session name (`<hashed>`,
+ *    `<hashed>-2`, ...) and returns `{ mode: "create", sessionName }` for create-only launch.
  */
 export function selectAutoTmuxSession(
   prefix: string,
@@ -941,8 +996,10 @@ export function selectAutoTmuxSession(
 }
 
 /**
- * Queries a tmux session option (e.g. `@paseo_workspace_id`) for an existing
- * session target via `tmux display-message -p`.
+ * Queries a strict session-local tmux option (e.g. `@paseo_workspace_id`) via
+ * `tmux show-options -qv -t <id> <optionName>` (WITHOUT `-A` and WITHOUT `-g`
+ * so inherited global/window options are NEVER returned).
+ * Treats non-zero exit or empty output cleanly as `null` (untagged).
  */
 export async function getTmuxSessionOption(
   target: string,
@@ -951,7 +1008,9 @@ export async function getTmuxSessionOption(
   options?: ListTmuxSessionsOptions,
 ): Promise<string | null> {
   const sanitized = sanitizeTmuxAttachTarget(target);
-  if (!sanitized) return null;
+  if (!sanitized || !TMUX_OPTION_NAME_PATTERN.test(optionName)) {
+    return null;
+  }
 
   const exec = options?.exec ?? execCommand;
   const env = options?.env ?? process.env;
@@ -967,7 +1026,7 @@ export async function getTmuxSessionOption(
   try {
     const { stdout } = await exec(
       tmuxBinary,
-      ["display-message", "-p", "-t", sanitized, `#{${optionName}}`],
+      ["show-options", "-qv", "-t", sanitized, optionName],
       { cwd, timeout: 3000, env: buildTmuxControlEnv(env) },
     );
     const trimmed = stdout.trim();

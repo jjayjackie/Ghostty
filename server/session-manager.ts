@@ -11,6 +11,7 @@ import {
 } from "../shared/contracts";
 import {
   STREAM_FLAG_CATCHUP,
+  STREAM_FLAG_INITIAL,
   STREAM_FLAG_PRIMARY_VIEWER,
   STREAM_FLAG_REPLAY,
   STREAM_FLAG_REPLAY_END,
@@ -39,6 +40,7 @@ export const DEFAULT_CLOSE_SIGTERM_DELAY_MS = 1500;
 export const DEFAULT_CLOSE_SIGKILL_DELAY_MS = 1500;
 export const DEFAULT_DISPOSE_TIMEOUT_MS = 5000;
 const DISPOSE_SIGKILL_DELAY_MS = 1000;
+const CLOSE_SUBSCRIBER_FLUSH_TIMEOUT_MS = 1000;
 const REPLAY_COALESCE_THRESHOLD = 64;
 const REPLAY_COALESCE_CHUNK_BYTES = 32 * 1024;
 
@@ -119,6 +121,8 @@ interface OutputSubscriber {
   lastDeliveredOffset: number;
   enqueuedEndOffset: number;
   initializing: boolean;
+  closingAfterDrain: boolean;
+  closeFlushTimer: ReturnType<typeof setTimeout> | null;
   draining: boolean;
   closed: boolean;
   settled: boolean;
@@ -131,6 +135,7 @@ interface OutputSubscriber {
 
 interface StatusSubscriber {
   queue: SessionStatusEvent[];
+  closingAfterDrain: boolean;
   draining: boolean;
   closed: boolean;
   push: (event: SessionStatusEvent) => Promise<void>;
@@ -161,6 +166,7 @@ interface ManagedSession {
   readonly outputSubscribers: Set<OutputSubscriber>;
   readonly statusSubscribers: Set<StatusSubscriber>;
   primarySubscriberId: number | null;
+  hasDeliveredInitialAttach: boolean;
   cols: number;
   rows: number;
   alive: boolean;
@@ -594,6 +600,7 @@ export class SessionManager {
       outputSubscribers: new Set(),
       statusSubscribers: new Set(),
       primarySubscriberId: null,
+      hasDeliveredInitialAttach: false,
       cols,
       rows,
       alive: true,
@@ -651,11 +658,16 @@ export class SessionManager {
           streamGeneration: subscriber.streamGeneration,
           payload: new Uint8Array(0),
         });
-        this.enqueueOutputFrame(session, subscriber, {
-          frame: exitFrame,
-          payloadBytes: 0,
-          endOffset: exitOffset,
-        });
+        this.enqueueOutputFrame(
+          session,
+          subscriber,
+          {
+            frame: exitFrame,
+            payloadBytes: 0,
+            endOffset: exitOffset,
+          },
+          true,
+        );
       }
 
       this.broadcastStatus(session, { type: "exit", exitCode });
@@ -773,18 +785,71 @@ export class SessionManager {
     const session = this.sessions.get(sessionId);
     if (!session) return undefined;
 
+    const wasAlive = session.alive;
+    if (wasAlive) {
+      session.alive = false;
+      session.exitCode = session.exitCode ?? 0;
+      session.exitedAt = this.now();
+      session.detachedAt = null;
+    }
+
     this.sessions.delete(sessionId);
     this.clearSessionGcTimer(session);
     this.clearDetachTimer(session);
-    this.detachAllSubscribers(session);
     session.disposeDataListener();
     session.disposeExitListener();
 
-    if (session.alive) {
-      session.alive = false;
+    // R5-M3: Explicit close on a live session emits ordered STREAM_FLAG_SESSION_EXITED
+    // + status exit to ALL attached viewers and lets them drain the final frame cleanly
+    // before resolving their lifecycle promises.
+    if (wasAlive) {
+      const exitCode = session.exitCode ?? 0;
+      const activeOutputSubs = [...session.outputSubscribers];
+      const activeStatusSubs = [...session.statusSubscribers];
+      const primaryId = session.primarySubscriberId;
+      // Clear primary owner before draining/detaching so zero promotion frames fire.
+      session.primarySubscriberId = null;
+
+      for (const subscriber of activeOutputSubs) {
+        if (subscriber.closed || subscriber.signal.aborted) continue;
+        subscriber.closingAfterDrain = true;
+        const primaryFlag = primaryId === subscriber.id ? STREAM_FLAG_PRIMARY_VIEWER : 0;
+        const offset = subscriber.enqueuedEndOffset;
+        const exitFrame = encodeStreamFrame({
+          flags: STREAM_FLAG_SESSION_EXITED | primaryFlag,
+          offset,
+          streamGeneration: subscriber.streamGeneration,
+          payload: new Uint8Array(0),
+        });
+        this.enqueueOutputFrame(
+          session,
+          subscriber,
+          {
+            frame: exitFrame,
+            payloadBytes: 0,
+            endOffset: offset,
+          },
+          true,
+        );
+        this.armSubscriberCloseFlushTimer(session, subscriber);
+      }
+
+      for (const subscriber of activeStatusSubs) {
+        if (subscriber.closed || subscriber.signal.aborted) continue;
+        subscriber.closingAfterDrain = true;
+        if (subscriber.queue.length >= 64) {
+          subscriber.queue.shift();
+        }
+        subscriber.queue.push({ type: "exit", exitCode });
+        if (!subscriber.draining) {
+          void this.drainStatusSubscriber(session, subscriber);
+        }
+      }
+
       return this.beginProcessShutdown(session.pty, false);
     }
 
+    this.detachAllSubscribers(session);
     return null;
   }
 
@@ -795,10 +860,16 @@ export class SessionManager {
    * - Throws synchronously if the session does not exist or `fromOffset` is out
    *   of `[startOffset, endOffset]` (`ERR_OFFSET_GAP:<startOffset>`), refusing
    *   the subscription immediately.
-   * - Honors explicit `mode` (`"reconstruct"` -> `STREAM_FLAG_REPLAY`;
-   *   `"continue"` -> `STREAM_FLAG_CATCHUP`), followed unconditionally by a
-   *   0-byte `STREAM_FLAG_REPLAY_END` boundary frame carrying ordered
-   *   `STREAM_FLAG_SESSION_ALIVE` or `STREAM_FLAG_SESSION_EXITED` (R4-H1).
+   * - Honors explicit `mode`:
+   *   - `"initial"` (only on first attach at `fromOffset === 0`): marks buffered
+   *     startup output and boundary with `STREAM_FLAG_INITIAL` so the primary
+   *     viewer can answer startup terminal queries without stalling (R5-M1);
+   *     subsequent `"initial"` attaches or `fromOffset > 0` safely downgrade to
+   *     `STREAM_FLAG_REPLAY`.
+   *   - `"reconstruct"` -> `STREAM_FLAG_REPLAY`.
+   *   - `"continue"` -> `STREAM_FLAG_CATCHUP`.
+   * - Emits a deterministic 0-byte `STREAM_FLAG_REPLAY_END` boundary frame
+   *   carrying ordered `STREAM_FLAG_SESSION_ALIVE` or `STREAM_FLAG_SESSION_EXITED` (R4-H1).
    * - Designates a single primary reply-owning viewer per PTY via
    *   `STREAM_FLAG_PRIMARY_VIEWER`, automatically promoting the next active
    *   subscriber with a 0-byte promotion frame on primary detach/overflow (R4-M1).
@@ -843,6 +914,8 @@ export class SessionManager {
       lastDeliveredOffset: options.fromOffset,
       enqueuedEndOffset: options.fromOffset,
       initializing: true,
+      closingAfterDrain: false,
+      closeFlushTimer: null,
       draining: false,
       closed: false,
       settled: false,
@@ -861,8 +934,22 @@ export class SessionManager {
     }
     options.signal.addEventListener("abort", subscriber.onAbort, { once: true });
 
-    // R4-M1: Honor explicit mode regardless of fromOffset (0 vs > 0).
-    const bufferedFlag = mode === "continue" ? STREAM_FLAG_CATCHUP : STREAM_FLAG_REPLAY;
+    // R5-M1 & R4-M1: Honor explicit mode; grant STREAM_FLAG_INITIAL strictly once
+    // on the first attach at fromOffset === 0, downgrading later "initial" attaches
+    // or nonzero offsets safely to STREAM_FLAG_REPLAY.
+    let bufferedFlag: number;
+    if (
+      mode === "initial" &&
+      options.fromOffset === 0 &&
+      !session.hasDeliveredInitialAttach
+    ) {
+      bufferedFlag = STREAM_FLAG_INITIAL;
+    } else if (mode === "continue") {
+      bufferedFlag = STREAM_FLAG_CATCHUP;
+    } else {
+      bufferedFlag = STREAM_FLAG_REPLAY;
+    }
+    session.hasDeliveredInitialAttach = true;
 
     const replayChunks = coalesceReplayChunks(ringRead.chunks);
     let cursor = options.fromOffset;
@@ -923,6 +1010,7 @@ export class SessionManager {
 
     const subscriber: StatusSubscriber = {
       queue: [],
+      closingAfterDrain: false,
       draining: false,
       closed: false,
       push: options.push,
@@ -1386,19 +1474,35 @@ export class SessionManager {
     session.replayBuffer.clear();
   }
 
+  private armSubscriberCloseFlushTimer(
+    session: ManagedSession,
+    subscriber: OutputSubscriber,
+  ): void {
+    if (subscriber.closed || subscriber.closeFlushTimer !== null) return;
+    const timer = setTimeout(() => {
+      subscriber.closeFlushTimer = null;
+      if (!subscriber.closed) {
+        this.detachOutputSubscriber(session, subscriber, null);
+      }
+    }, CLOSE_SUBSCRIBER_FLUSH_TIMEOUT_MS);
+    timer.unref?.();
+    subscriber.closeFlushTimer = timer;
+  }
+
   private enqueueOutputFrame(
     session: ManagedSession,
     subscriber: OutputSubscriber,
     item: QueuedStreamFrame,
+    allowTerminalControl = false,
   ): void {
     if (subscriber.closed || subscriber.signal.aborted) return;
 
     // Isolated per-subscriber bounded queue: on overflow, NEVER silently drop
     // bytes and NEVER broadcast a session-wide status error to healthy viewers.
-    if (
+    const exceedsBudget =
       subscriber.queue.length + 1 > this.maxSubscriberQueueChunks ||
-      subscriber.queuedBytes + item.payloadBytes > this.maxSubscriberQueueBytes
-    ) {
+      subscriber.queuedBytes + item.payloadBytes > this.maxSubscriberQueueBytes;
+    if (exceedsBudget && !(allowTerminalControl && item.payloadBytes === 0)) {
       const recoveryMessage = formatStreamRecoveryError(
         "overflow",
         subscriber.lastDeliveredOffset,
@@ -1442,6 +1546,11 @@ export class SessionManager {
 
     if (!subscriber.closed && !subscriber.signal.aborted && subscriber.queue.length > 0) {
       void this.drainOutputSubscriber(session, subscriber);
+      return;
+    }
+
+    if (!subscriber.closed && subscriber.closingAfterDrain && subscriber.queue.length === 0) {
+      this.detachOutputSubscriber(session, subscriber, null);
     }
   }
 
@@ -1482,6 +1591,11 @@ export class SessionManager {
 
     if (!subscriber.closed && !subscriber.signal.aborted && subscriber.queue.length > 0) {
       void this.drainStatusSubscriber(session, subscriber);
+      return;
+    }
+
+    if (!subscriber.closed && subscriber.closingAfterDrain && subscriber.queue.length === 0) {
+      this.detachStatusSubscriber(session, subscriber);
     }
   }
 
@@ -1519,6 +1633,10 @@ export class SessionManager {
   ): void {
     if (subscriber.closed) return;
     subscriber.closed = true;
+    if (subscriber.closeFlushTimer !== null) {
+      clearTimeout(subscriber.closeFlushTimer);
+      subscriber.closeFlushTimer = null;
+    }
     subscriber.queue.length = 0;
     subscriber.queuedBytes = 0;
     session.outputSubscribers.delete(subscriber);

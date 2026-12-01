@@ -45,6 +45,7 @@ import {
   ALLOWED_FONT_EXTENSIONS,
   FontDiscoveryService,
   MAX_FONT_FILE_BYTES,
+  MAX_INFLIGHT_FONT_BYTES,
   getDefaultFontDirectories,
   hasValidFontMagicHeader,
   normalizeFontToken,
@@ -57,10 +58,15 @@ import {
   buildAutoTmuxSessionName,
   buildLegacyAutoTmuxSessionName,
   buildPtyEnv,
+  canonicalizeTmuxSessionName,
+  formatSuffixedTmuxName,
   getNodePtyQueuedWriteBytes,
+  getTmuxSessionOption,
   hasTmuxSession,
   listTmuxSessions,
   loadNodePty,
+  matchesSuffixedTmuxName,
+  parseSuffixedTmuxNameIndex,
   resolveAutoTmuxSession,
   resolveShell,
   resolveTrustedPythonBinary,
@@ -1354,6 +1360,223 @@ describe("SessionManager", () => {
     harness3.spawned[0].emitExit(143);
     expect(await dispose3).toEqual({ closed: 1, timedOut: 0 });
   });
+
+  it("emits STREAM_FLAG_INITIAL once on first initial attach at offset 0 and downgrades subsequent initial attaches to STREAM_FLAG_REPLAY (R5-M1)", async () => {
+    const harness = createMockPtyHarness({ autoExitOnKill: true });
+    const manager = new SessionManager({
+      spawner: harness.spawner,
+      detachedSessionTtlMs: Number.POSITIVE_INFINITY,
+    });
+
+    const created = await manager.createSession({
+      workspaceId: "ws-init",
+      cwd: "/tmp",
+      shell: "/bin/sh",
+      cols: 80,
+      rows: 24,
+    });
+    harness.spawned[0].emitData("\x1b[c"); // startup DA1 query emitted before first attach
+
+    const firstFrames: DecodedStreamFrame[] = [];
+    const ctrl1 = new AbortController();
+    const done1 = manager.subscribeOutput(created.sessionId, {
+      fromOffset: 0,
+      mode: "initial",
+      signal: ctrl1.signal,
+      push: async (raw) => {
+        firstFrames.push(decodeStreamFrame(raw)!);
+      },
+    });
+    await flushMicrotasks();
+
+    expect(
+      firstFrames.map((f) => ({
+        initial: f.isInitial,
+        replay: f.isReplay,
+        catchup: f.isCatchup,
+        end: f.isReplayEnd,
+        alive: f.isSessionAlive,
+        primary: f.isPrimaryViewer,
+        len: f.payload.byteLength,
+      })),
+    ).toEqual([
+      { initial: true, replay: false, catchup: false, end: false, alive: false, primary: true, len: 3 },
+      { initial: true, replay: false, catchup: false, end: true, alive: true, primary: true, len: 0 },
+    ]);
+
+    // Second subscriber requesting mode="initial" (e.g. reconnect or second tab) MUST downgrade to STREAM_FLAG_REPLAY
+    const secondFrames: DecodedStreamFrame[] = [];
+    const ctrl2 = new AbortController();
+    const done2 = manager.subscribeOutput(created.sessionId, {
+      fromOffset: 0,
+      mode: "initial",
+      signal: ctrl2.signal,
+      push: async (raw) => {
+        secondFrames.push(decodeStreamFrame(raw)!);
+      },
+    });
+    await flushMicrotasks();
+
+    expect(
+      secondFrames.map((f) => ({
+        initial: f.isInitial,
+        replay: f.isReplay,
+        end: f.isReplayEnd,
+        alive: f.isSessionAlive,
+        primary: f.isPrimaryViewer,
+        len: f.payload.byteLength,
+      })),
+    ).toEqual([
+      { initial: false, replay: true, end: false, alive: false, primary: false, len: 3 },
+      { initial: false, replay: true, end: true, alive: true, primary: false, len: 0 },
+    ]);
+
+    // Brand-new session requesting mode="initial" with fromOffset > 0 MUST ALSO downgrade to STREAM_FLAG_REPLAY
+    const created2 = await manager.createSession({
+      workspaceId: "ws-init-2",
+      cwd: "/tmp",
+      shell: "/bin/sh",
+      cols: 80,
+      rows: 24,
+    });
+    harness.spawned[1].emitData("abcdef");
+    const nonzeroFrames: DecodedStreamFrame[] = [];
+    const ctrl3 = new AbortController();
+    const done3 = manager.subscribeOutput(created2.sessionId, {
+      fromOffset: 3,
+      mode: "initial",
+      signal: ctrl3.signal,
+      push: async (raw) => {
+        nonzeroFrames.push(decodeStreamFrame(raw)!);
+      },
+    });
+    await flushMicrotasks();
+
+    expect(nonzeroFrames[0].isInitial).toBe(false);
+    expect(nonzeroFrames[0].isReplay).toBe(true);
+    expect(nonzeroFrames[1].isInitial).toBe(false);
+    expect(nonzeroFrames[1].isReplay).toBe(true);
+    expect(nonzeroFrames[1].isReplayEnd).toBe(true);
+
+    ctrl1.abort();
+    ctrl2.abort();
+    ctrl3.abort();
+    await expect(done1).resolves.toBeUndefined();
+    await expect(done2).resolves.toBeUndefined();
+    await expect(done3).resolves.toBeUndefined();
+    await manager.disposeAll();
+  });
+
+  it("delivers ordered STREAM_FLAG_SESSION_EXITED and status exit to ALL viewers on explicit close() before resolving streams (R5-M3)", async () => {
+    const harness = createMockPtyHarness({ autoExitOnKill: true });
+    const manager = new SessionManager({
+      spawner: harness.spawner,
+      detachedSessionTtlMs: Number.POSITIVE_INFINITY,
+    });
+
+    const created = await manager.createSession({
+      workspaceId: "ws-shared",
+      cwd: "/tmp",
+      shell: "/bin/sh",
+      cols: 80,
+      rows: 24,
+    });
+    const proc = harness.spawned[0];
+
+    const v1Events: string[] = [];
+    const v2Events: string[] = [];
+    const v2Frames: DecodedStreamFrame[] = [];
+    const v1Status: SessionStatusEvent[] = [];
+    const v2Status: SessionStatusEvent[] = [];
+    const v2State = { appliedOffset: 0 };
+
+    const ctrl1 = new AbortController();
+    const ctrl2 = new AbortController();
+    const statusCtrl1 = new AbortController();
+    const statusCtrl2 = new AbortController();
+
+    manager.subscribeStatus(created.sessionId, {
+      signal: statusCtrl1.signal,
+      push: async (ev) => {
+        v1Status.push(ev);
+      },
+    });
+    manager.subscribeStatus(created.sessionId, {
+      signal: statusCtrl2.signal,
+      push: async (ev) => {
+        v2Status.push(ev);
+      },
+    });
+
+    const done1 = manager
+      .subscribeOutput(created.sessionId, {
+        fromOffset: 0,
+        mode: "initial",
+        signal: ctrl1.signal,
+        push: async (raw) => {
+          const decoded = decodeStreamFrame(raw)!;
+          if (decoded.isSessionExited) v1Events.push("exited-frame");
+        },
+      })
+      .then(() => {
+        v1Events.push("stream-resolved");
+      });
+
+    const done2 = manager
+      .subscribeOutput(created.sessionId, {
+        fromOffset: 0,
+        mode: "reconstruct",
+        signal: ctrl2.signal,
+        push: async (raw) => {
+          const decoded = decodeStreamFrame(raw)!;
+          const reconciled = reconcileStreamFrame(v2State.appliedOffset, decoded);
+          expect(reconciled.kind).toBe("apply");
+          if (reconciled.kind === "apply") {
+            v2State.appliedOffset = reconciled.nextOffset;
+          }
+          v2Frames.push(decoded);
+          if (decoded.payload.byteLength > 0) {
+            v2Events.push(`data:${textDecoder.decode(decoded.payload)}`);
+          }
+          if (decoded.isSessionExited) {
+            v2Events.push("exited-frame");
+          }
+        },
+      })
+      .then(() => {
+        v2Events.push("stream-resolved");
+      });
+
+    await flushMicrotasks();
+    proc.emitData("hello-shared");
+    await flushMicrotasks();
+
+    // Viewer 1 explicitly closes the shared session
+    expect(manager.close(created.sessionId)).toBe(true);
+    expect(manager.getSession(created.sessionId).exists).toBe(false);
+
+    // BOTH output streams drain STREAM_FLAG_SESSION_EXITED strictly BEFORE resolving!
+    await expect(done1).resolves.toBeUndefined();
+    await expect(done2).resolves.toBeUndefined();
+    await flushMicrotasks();
+
+    expect(v1Events).toEqual(["exited-frame", "stream-resolved"]);
+    expect(v2Events).toEqual(["data:hello-shared", "exited-frame", "stream-resolved"]);
+
+    const v2Last = v2Frames[v2Frames.length - 1];
+    expect(v2Last.payload.byteLength).toBe(0);
+    expect(v2Last.offset).toBe(12);
+    expect(v2Last.isSessionExited).toBe(true);
+    expect(v2Last.isPrimaryViewer).toBe(false); // No spurious promotion during explicit close!
+
+    // BOTH status subscribers received { type: "exit", exitCode: 0 }
+    expect(v1Status[v1Status.length - 1]).toEqual({ type: "exit", exitCode: 0 });
+    expect(v2Status[v2Status.length - 1]).toEqual({ type: "exit", exitCode: 0 });
+
+    statusCtrl1.abort();
+    statusCtrl2.abort();
+    await manager.disposeAll();
+  });
 });
 
 describe("FontDiscoveryService", () => {
@@ -1680,6 +1903,191 @@ describe("FontDiscoveryService", () => {
     },
     15000,
   );
+
+  it.skipIf(process.platform === "win32")(
+    "returns [] without pathname fallback when descriptor-relative backends are unavailable, coalesces reads, enforces aggregate byte budget, and reaps helper children on dispose (R5-M4, R5-M5)",
+    async () => {
+      const fontAPayload = makeFakeFontBytes("ttf", "alpha-mono-font-bytes-0001"); // 38 bytes
+      const fontBPayload = makeFakeFontBytes("otf", "beta-symbol-font-bytes-002"); // 38 bytes
+      await fs.writeFile(path.join(fontsDir, "JetBrainsMono-Regular.ttf"), fontAPayload);
+      await fs.writeFile(path.join(fontsDir, "SymbolsNerdFont-Regular.otf"), fontBPayload);
+
+      // 1. R5-M4: When neither Linux /proc/self/fd nor Python dir_fd is available,
+      //    discoverFonts() & listFonts() return [] (NEVER falling back to pathname scan!).
+      const noDirFdService = new FontDiscoveryService({
+        fontDirs: [fontsDir],
+        homeDir,
+        scanCacheTtlMs: 0,
+        useLinuxProcDirFd: false,
+        usePosixDirFdHelper: false,
+      });
+      expect(await noDirFdService.discoverFonts()).toEqual([]);
+      expect(noDirFdService.lastTraversalMode).toBe("unavailable");
+      expect(await noDirFdService.listFonts()).toEqual([]);
+      expect(
+        await noDirFdService.validateCustomFontPath(
+          path.join(fontsDir, "JetBrainsMono-Regular.ttf"),
+        ),
+      ).toBeNull();
+
+      // 2. R5-M5: Coalescing concurrent reads for identical (id, revision) performs 1 underlying read
+      //    and returns independent .slice() buffers to every caller.
+      expect(MAX_INFLIGHT_FONT_BYTES).toBe(48 * 1024 * 1024);
+      let releaseCoalesceGate!: () => void;
+      const coalesceGate = new Promise<void>((resolve) => {
+        releaseCoalesceGate = resolve;
+      });
+      const coalesceReadsStarted: string[] = [];
+      const coalesceService = new FontDiscoveryService({
+        fontDirs: [fontsDir],
+        homeDir,
+        scanCacheTtlMs: 0,
+        onBeforeFileRead: async (id) => {
+          coalesceReadsStarted.push(id);
+          await coalesceGate;
+        },
+      });
+      const listedCoalesce = await coalesceService.listFonts({ preferredFamily: "JetBrains Mono" });
+      const primaryDesc = listedCoalesce.find((f) => f.kind === "primary")!;
+
+      const p1 = coalesceService.readFontById(primaryDesc.id, primaryDesc.revision);
+      const p2 = coalesceService.readFontById(primaryDesc.id, primaryDesc.revision);
+      const p3 = coalesceService.readFontById(primaryDesc.id, primaryDesc.revision);
+      await flushMicrotasks();
+
+      // All 3 concurrent callers share ONE underlying read!
+      expect(coalesceReadsStarted).toEqual([primaryDesc.id]);
+      expect(coalesceService.activeInFlightReadBytes).toBe(primaryDesc.bytes);
+
+      releaseCoalesceGate();
+      const [buf1, buf2, buf3] = await Promise.all([p1, p2, p3]);
+      expect(coalesceService.completedReadCount).toBe(1);
+      expect(coalesceService.activeInFlightReadBytes).toBe(0);
+      expect(Array.from(buf1)).toEqual(Array.from(fontAPayload));
+      expect(Array.from(buf2)).toEqual(Array.from(fontAPayload));
+      expect(Array.from(buf3)).toEqual(Array.from(fontAPayload));
+
+      // Mutating caller 1's buffer MUST NOT mutate caller 2 or 3's independent copies!
+      buf1[0] = 0xff;
+      expect(buf2[0]).toBe(fontAPayload[0]);
+      expect(buf3[0]).toBe(fontAPayload[0]);
+      await coalesceService.dispose();
+
+      // 3. R5-M5: Aggregate in-flight byte budget serializes distinct concurrent font reads FIFO,
+      //    and dispose() rejects queued reads immediately!
+      let releaseFirstRead!: () => void;
+      const firstReadGate = new Promise<void>((resolve) => {
+        releaseFirstRead = resolve;
+      });
+      const budgetOrder: string[] = [];
+      const budgetService = new FontDiscoveryService({
+        fontDirs: [fontsDir],
+        homeDir,
+        scanCacheTtlMs: 0,
+        // Fits 1 font (38 bytes), blocks 2nd concurrent font (38 + 38 = 76 > 50)
+        maxInFlightReadBytes: 50,
+        onBeforeFileRead: async (id) => {
+          budgetOrder.push(id);
+          if (budgetOrder.length === 1) {
+            await firstReadGate;
+          }
+        },
+      });
+      const listedBudget = await budgetService.listFonts({ preferredFamily: "JetBrains Mono" });
+      const fontA = listedBudget.find((f) => f.kind === "primary")!;
+      const fontB = listedBudget.find((f) => f.kind === "symbol")!;
+
+      const readA = budgetService.readFontById(fontA.id, fontA.revision);
+      const readB = budgetService.readFontById(fontB.id, fontB.revision);
+      await flushMicrotasks();
+
+      expect(budgetOrder).toEqual([fontA.id]);
+      expect(budgetService.activeInFlightReadBytes).toBe(fontA.bytes);
+      expect(budgetService.queuedReadCount).toBe(1);
+
+      releaseFirstRead();
+      const [bytesA, bytesB] = await Promise.all([readA, readB]);
+      expect(budgetOrder).toEqual([fontA.id, fontB.id]);
+      expect(budgetService.activeInFlightReadBytes).toBe(0);
+      expect(budgetService.queuedReadCount).toBe(0);
+      expect(Array.from(bytesA)).toEqual(Array.from(fontAPayload));
+      expect(Array.from(bytesB)).toEqual(Array.from(fontBPayload));
+
+      // Now verify dispose() rejects a queued read immediately
+      let releaseHold!: () => void;
+      const holdGate = new Promise<void>((resolve) => {
+        releaseHold = resolve;
+      });
+      const disposeBudgetService = new FontDiscoveryService({
+        fontDirs: [fontsDir],
+        homeDir,
+        scanCacheTtlMs: 0,
+        maxInFlightReadBytes: 50,
+        onBeforeFileRead: async () => {
+          await holdGate;
+        },
+      });
+      const dispListed = await disposeBudgetService.listFonts({ preferredFamily: "JetBrains Mono" });
+      const dispA = dispListed.find((f) => f.kind === "primary")!;
+      const dispB = dispListed.find((f) => f.kind === "symbol")!;
+
+      const heldRead = disposeBudgetService
+        .readFontById(dispA.id, dispA.revision)
+        .then(
+          () => ({ rejected: false as const, message: "" }),
+          (err: Error) => ({ rejected: true as const, message: err.message }),
+        );
+      const queuedRead = disposeBudgetService
+        .readFontById(dispB.id, dispB.revision)
+        .then(
+          () => ({ rejected: false as const, message: "" }),
+          (err: Error) => ({ rejected: true as const, message: err.message }),
+        );
+      await flushMicrotasks();
+      expect(disposeBudgetService.queuedReadCount).toBe(1);
+
+      const disposeP = disposeBudgetService.dispose();
+      const queuedOutcome = await queuedRead;
+      expect(queuedOutcome.rejected).toBe(true);
+      expect(queuedOutcome.message).toMatch(/disposed/i);
+      releaseHold();
+      const heldOutcome = await heldRead;
+      expect(heldOutcome.rejected).toBe(true);
+      expect(heldOutcome.message).toMatch(/disposed/i);
+      await disposeP;
+      expect(disposeBudgetService.isDisposed).toBe(true);
+      await expect(disposeBudgetService.readFontById(dispA.id)).rejects.toThrow(/disposed/i);
+      await expect(disposeBudgetService.discoverFonts()).rejects.toThrow(/disposed/i);
+
+      // 4. R5-M5: dispose() sends SIGTERM/SIGKILL to active Python helper child processes and awaits exit!
+      const slowHelperPath = path.join(tmpRoot, "slow-python-helper.sh");
+      await fs.writeFile(slowHelperPath, "#!/bin/sh\nsleep 30\n", { mode: 0o755 });
+      await fs.chmod(slowHelperPath, 0o755);
+
+      const helperService = new FontDiscoveryService({
+        fontDirs: [fontsDir],
+        homeDir,
+        scanCacheTtlMs: 0,
+        usePosixDirFdHelper: true,
+        pythonBinary: slowHelperPath,
+      });
+
+      const scanOutcomePromise = helperService.discoverFonts().then(
+        () => ({ rejected: false as const, message: "" }),
+        (err: Error) => ({ rejected: true as const, message: err.message }),
+      );
+      // Give child process a brief tick to spawn and register in activeHelpers
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(helperService.activeHelperCount).toBe(1);
+
+      await helperService.dispose(2000);
+      expect(helperService.activeHelperCount).toBe(0);
+      const scanOutcome = await scanOutcomePromise;
+      expect(scanOutcome.rejected).toBe(true);
+      expect(scanOutcome.message).toMatch(/disposed/i);
+    },
+    15000,
+  );
 });
 
 describe("pty-adapter", () => {
@@ -1736,10 +2144,25 @@ describe("pty-adapter", () => {
     ).toBe(4096);
   });
 
-  it("sanitizes tmux targets, checks ownership on hashed & legacy candidates, attaches strictly by $N ID, and creates without -A (R2-H1, R4-M7)", async () => {
-    expect(sanitizeTmuxSessionName("paseo-main_1.0")).toBe("paseo-main_1.0");
+  it("sanitizes & canonicalizes tmux names (./: -> _), verifies session-local show-options -qv, matches -10+ suffixes, attaches strictly by $N ID, and creates without -A (R2-H1, R4-M7, R5-M6, R5-M7)", async () => {
+    // R5-M7: `.` and `:` canonicalize to `_` matching tmux session.c
+    expect(canonicalizeTmuxSessionName("team.dev:1")).toBe("team_dev_1");
+    expect(sanitizeTmuxSessionName("paseo-main_1.0")).toBe("paseo-main_1_0");
+    expect(sanitizeTmuxSessionName("team.dev:main")).toBe("team_dev_main");
     expect(sanitizeTmuxSessionName("foo; rm -rf /")).toBeNull();
     expect(sanitizeTmuxSessionName("valid\n")).toBeNull();
+
+    // R5-M7: Unified suffix formatting & parsing covers -2..-9, -10..-19, -100+ and rejects -0/-1/-02
+    expect(formatSuffixedTmuxName("team.dev-ws", 2)).toBe("team_dev-ws-2");
+    expect(formatSuffixedTmuxName("team.dev-ws", 10)).toBe("team_dev-ws-10");
+    expect(parseSuffixedTmuxNameIndex("team_dev-ws-2", "team.dev-ws")).toBe(2);
+    expect(parseSuffixedTmuxNameIndex("team_dev-ws-10", "team.dev-ws")).toBe(10);
+    expect(parseSuffixedTmuxNameIndex("team_dev-ws-19", "team.dev-ws")).toBe(19);
+    expect(parseSuffixedTmuxNameIndex("team_dev-ws-100", "team.dev-ws")).toBe(100);
+    expect(matchesSuffixedTmuxName("team_dev-ws-10", "team.dev-ws")).toBe(true);
+    expect(parseSuffixedTmuxNameIndex("team_dev-ws-1", "team.dev-ws")).toBeNull();
+    expect(parseSuffixedTmuxNameIndex("team_dev-ws-0", "team.dev-ws")).toBeNull();
+    expect(parseSuffixedTmuxNameIndex("team_dev-ws-02", "team.dev-ws")).toBeNull();
 
     expect(sanitizeTmuxAttachTarget("$0")).toBe("$0");
     expect(sanitizeTmuxAttachTarget("$42")).toBe("$42");
@@ -1748,10 +2171,14 @@ describe("pty-adapter", () => {
     expect(sanitizeTmuxAttachTarget("foo; rm -rf /")).toBeNull();
     expect(sanitizeTmuxAttachTarget("$0\n")).toBeNull();
 
-    // Collision-resistant hashed auto-attach names
+    // Collision-resistant hashed auto-attach names (canonicalized with zero `.` or `:`)
     const hashedA = buildAutoTmuxSessionName("paseo", "workspace/alpha");
     const hashedB = buildAutoTmuxSessionName("paseo", "workspace:alpha");
     expect(hashedA).not.toBe(hashedB);
+    expect(hashedB).not.toContain(":");
+    const dottedHashed = buildAutoTmuxSessionName("team.dev", "app.v1");
+    expect(dottedHashed.startsWith("team_dev-app_v1-")).toBe(true);
+    expect(dottedHashed).not.toContain(".");
 
     const legacyName = buildLegacyAutoTmuxSessionName("paseo", "ws-one");
     const hashedName = buildAutoTmuxSessionName("paseo", "ws-one");
@@ -1831,7 +2258,7 @@ describe("pty-adapter", () => {
       sessionName: `${hashedName}-3`,
     });
 
-    // 5. Verified hashed (or suffixed hashed) session attaches strictly by its immutable $N ID
+    // 5. Verified hashed, dotted-prefix, AND `-10` suffixed sessions attach strictly by immutable $N ID (R5-M7)
     expect(
       selectAutoTmuxSession(
         "paseo",
@@ -1850,22 +2277,39 @@ describe("pty-adapter", () => {
 
     expect(
       selectAutoTmuxSession(
+        "team.dev",
+        "app.v1",
+        [{ id: "$4", name: dottedHashed, windows: 1, attached: false }],
+        { $4: "app.v1" },
+      ),
+    ).toEqual({
+      mode: "attach",
+      sessionId: "$4",
+      sessionName: dottedHashed,
+    });
+
+    // Owned `-10` suffixed session MUST be rediscovered and attached by $10!
+    expect(
+      selectAutoTmuxSession(
         "paseo",
         "ws-one",
         [
           { id: "$1", name: hashedName, windows: 1, attached: false },
-          { id: "$2", name: `${hashedName}-2`, windows: 1, attached: false },
+          { id: "$10", name: `${hashedName}-10`, windows: 1, attached: false },
         ],
-        { $1: "ws-foreign", $2: "ws-one" },
+        { $1: "ws-foreign", $10: "ws-one" },
       ),
     ).toEqual({
       mode: "attach",
-      sessionId: "$2",
-      sessionName: `${hashedName}-2`,
+      sessionId: "$10",
+      sessionName: `${hashedName}-10`,
     });
 
-    // 6. resolveAutoTmuxSession queries @paseo_workspace_id on BOTH hashed AND legacy candidates
+    // 6. R5-M6: getTmuxSessionOption & resolveAutoTmuxSession strictly invoke
+    //    `show-options -qv -t $N @paseo_workspace_id` (NO display-message, NO -A, NO -g!)
+    const capturedOptionArgvs: string[][] = [];
     const execVerifiedHashed: ExecCommandLike = vi.fn(async (_cmd, args) => {
+      capturedOptionArgvs.push(args);
       const target = args[3];
       return { stdout: target === "$7" ? "ws-one\n" : "\n", stderr: "" };
     });
@@ -1884,9 +2328,40 @@ describe("pty-adapter", () => {
     });
     expect(execVerifiedHashed).toHaveBeenCalledWith(
       "/usr/bin/tmux",
-      ["display-message", "-p", "-t", "$7", `#{${PASEO_TMUX_WORKSPACE_OPTION}}`],
+      ["show-options", "-qv", "-t", "$7", PASEO_TMUX_WORKSPACE_OPTION],
       expect.objectContaining({ cwd: "/workspace", timeout: 3000 }),
     );
+    expect(capturedOptionArgvs[0][0]).toBe("show-options");
+    expect(capturedOptionArgvs[0]).not.toContain("display-message");
+    expect(capturedOptionArgvs[0]).not.toContain("-A");
+    expect(capturedOptionArgvs[0]).not.toContain("-g");
+
+    // R5-M6: Session with ONLY a global option returns empty/non-zero under `show-options -qv`,
+    // so getTmuxSessionOption returns null and colliding session is NOT attached!
+    const execGlobalOnly: ExecCommandLike = vi.fn(async (_cmd, args) => {
+      if (args.includes("-A") || args.includes("-g") || args[0] === "display-message") {
+        return { stdout: "ws-one\n", stderr: "" };
+      }
+      throw new Error("invalid option");
+    });
+    expect(
+      await getTmuxSessionOption("$7", PASEO_TMUX_WORKSPACE_OPTION, "/workspace", {
+        exec: execGlobalOnly,
+        tmuxBinary: "/usr/bin/tmux",
+      }),
+    ).toBeNull();
+    expect(
+      await resolveAutoTmuxSession(
+        "paseo",
+        "ws-one",
+        "/workspace",
+        [{ id: "$7", name: hashedName, windows: 1, attached: false }],
+        { exec: execGlobalOnly, tmuxBinary: "/usr/bin/tmux" },
+      ),
+    ).toEqual({
+      mode: "create",
+      sessionName: `${hashedName}-2`,
+    });
 
     const execForeignHashed: ExecCommandLike = vi.fn(async () => ({
       stdout: "ws-other\n",
@@ -1923,7 +2398,7 @@ describe("pty-adapter", () => {
       sessionName: legacyName,
     });
 
-    // 7. buildAutoTmuxLaunchArgs: attach uses immutable $N without retagging; create omits -A!
+    // 7. buildAutoTmuxLaunchArgs: attach uses immutable $N without retagging; create omits -A and canonicalizes!
     expect(
       buildAutoTmuxLaunchArgs(
         { mode: "attach", sessionId: "$7", sessionName: hashedName },
@@ -2617,10 +3092,12 @@ describe("index.server.ts contribute()", () => {
         });
         expect(mock.unsubscribeSpy).toHaveBeenCalledTimes(1);
 
-        // R4-M4: createSessionRpc after cleanup() rejects synchronously at the disposal boundary
+        // R4-M4 & R5-M5: createSessionRpc and listFontsRpc after cleanup() reject immediately
         await expect(
           createHandler({ workspaceId: "ws-direct", cols: 80, rows: 24 }, { paseo }),
         ).rejects.toThrow(/shutting down/i);
+        const listFontsHandler = mock.rpcHandlers.get(listFontsRpc.name)!;
+        await expect(listFontsHandler({}, { paseo })).rejects.toThrow(/disposed/i);
       } catch (err) {
         await cleanup();
         throw err;

@@ -76,7 +76,11 @@ export type PtyBackend = z.output<typeof PtyBackendSchema>;
 export const FontKindSchema = z.enum(["primary", "symbol", "cjk", "emoji"]);
 export type FontKind = z.output<typeof FontKindSchema>;
 
-export const StreamSubscribeModeSchema = z.enum(["reconstruct", "continue"]);
+export const StreamSubscribeModeSchema = z.enum([
+  "initial",
+  "reconstruct",
+  "continue",
+]);
 export type StreamSubscribeMode = z.output<typeof StreamSubscribeModeSchema>;
 
 export const GhosttySettingsSchema = z.object({

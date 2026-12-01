@@ -252,6 +252,9 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
 
   // Security (M3): `customFontPath` is read EXCLUSIVELY from host settings, never RPC input.
   server.handle(listFontsRpc, async (input) => {
+    if (fontDiscovery.isDisposed) {
+      throw new Error("Font discovery service is disposed");
+    }
     const settings = await readCurrentSettings();
     const fonts = await fontDiscovery.listFonts({
       preferredFamily: input.preferredFamily ?? settings.fontFamily,
@@ -270,13 +273,15 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
   });
 
   return async () => {
-    // R4-M4: Initiate disposeAll() synchronously BEFORE awaiting unsubscribeSettings()
-    // so `sessionManager.isDisposed` immediately blocks any concurrent `createSessionRpc`.
-    const disposePromise = sessionManager.disposeAll();
+    // R4-M4 & R5-M5: Initiate session & font disposal synchronously BEFORE awaiting
+    // unsubscribeSettings() so both managers immediately block late creates/reads
+    // and reap active helper children cleanly.
+    const sessionDispose = sessionManager.disposeAll();
+    const fontDispose = fontDiscovery.dispose();
     try {
       await unsubscribeSettings();
     } finally {
-      await disposePromise;
+      await Promise.allSettled([sessionDispose, fontDispose]);
     }
   };
 }
