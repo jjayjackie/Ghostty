@@ -89,6 +89,7 @@ interface DomElementLike {
 }
 
 interface DomDocumentLike {
+  readonly activeElement?: unknown;
   readonly body: DomElementLike;
   readonly visibilityState?: string;
   createElement(tag: string): DomElementLike;
@@ -337,6 +338,14 @@ const { harness } = vi.hoisted(() => {
               const length = Number(input.length ?? validTtfBytes.byteLength);
               return validTtfBytes.slice(offset, offset + length);
             }
+            case "ghostty.fonts.stat":
+              return {
+                id: String(input.id ?? "font-1"),
+                revision: String(input.revision ?? "font-rev-1"),
+                sizeBytes: validTtfBytes.byteLength,
+                sha256: createHash("sha256").update(validTtfBytes).digest("hex"),
+                sourceFormat: "sfnt",
+              };
             case "ghostty.attachment.upload-chunk": {
               const raw = input as unknown;
               if (
@@ -1177,6 +1186,7 @@ import {
   setLaunchTargetPanel,
   subscribePanelOccupancyChange,
   wakeMountedPanelForNewShell,
+  wakeMountedPanelForTakeover,
 } from "../client/panel-registry";
 import {
   ackPendingClientLaunch,
@@ -1443,6 +1453,8 @@ function createPanelHarness(
     readonly minimalMode?: boolean;
     readonly initialized?: boolean;
     readonly panelId?: string;
+    readonly hostId?: string;
+    readonly hostLabel?: string;
     readonly onOpenNewTab?: (
       workspaceId: string,
       profileId?: string,
@@ -1494,7 +1506,8 @@ function createPanelHarness(
     }),
   };
 
-  const hostId = `host-test-${hostCounter++}`;
+  const hostId = options.hostId ?? `host-test-${hostCounter++}`;
+  const hostLabel = options.hostLabel ?? "Local Daemon";
   let revisionCounter = 1;
   let currentTheme = DARK_THEME;
   const buildProps = (): GhosttyTerminalPanelProps => ({
@@ -1504,7 +1517,7 @@ function createPanelHarness(
     revision: revisionCounter,
     tab,
     theme: currentTheme,
-    host: { id: hostId, label: "Local Daemon" },
+    host: { id: hostId, label: hostLabel },
     layout: { compact: false, platform: "web" },
     ...(options.panelId !== undefined ? { panelId: options.panelId } : {}),
     ...(options.onOpenNewTab !== undefined
@@ -5869,7 +5882,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     const liveSub = requireActiveOutputSub("sess-live-1");
     expect(panel.getTabState().sessionId).toBe("sess-live-1");
     expect(panel.getTabState().initialized).toBe(true);
-    // Confirmed "attached" immediately on bind (before REPLAY_END) with exact claimId!
+    // R4-H2 Phase 1: Confirmed "confirm" before bind with exact claimId!
     expect(
       harness.rpcCalls.filter(
         (c) =>
@@ -5877,12 +5890,12 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
           c.input.workspaceId === "ws-1" &&
           c.input.requestId === "req-live-1" &&
           c.input.claimId === "claim-live-1" &&
-          c.input.outcome === "attached",
+          c.input.outcome === "confirm",
       ),
     ).toHaveLength(1);
     expect(harness.toastShow).not.toHaveBeenCalled();
 
-    // Arriving REPLAY_END afterwards must not send a duplicate ack
+    // R4-H2 Phase 3: Reaching live + REPLAY_END settles idempotent "attached" once (never duplicate)
     await act(async () => {
       liveSub.setState({ status: "live" });
       liveSub.onEventRef.current(
@@ -6459,6 +6472,9 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       const entry = serverEntries.get(reqId);
       if (!entry || entry.claimId !== claimId) {
         return { ok: false };
+      }
+      if (outcome === "confirm") {
+        return { ok: true };
       }
       if (outcome === "attached") {
         serverEntries.delete(reqId);
@@ -7042,6 +7058,20 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     const panelPostBind = createPanelHarness(null, { initialized: false });
     await panelPostBind.mount();
     expect(panelPostBind.getTabState().sessionId).toBe("sess-postbind-close");
+    // R4-H2 Phase 1 confirmed lease before binding tabState
+    expect(
+      harness.rpcCalls.filter(
+        (c) =>
+          c.method === "ghostty.launch.ack" &&
+          c.input.requestId === "req-postbind-close" &&
+          c.input.claimId === "claim-postbind-close" &&
+          c.input.outcome === "confirm",
+      ),
+    ).toHaveLength(1);
+
+    // Immediately close/unmount panel BEFORE any REPLAY_END arrives -> settles "attached" and NEVER "release"!
+    await panelPostBind.unmount();
+
     expect(
       harness.rpcCalls.filter(
         (c) =>
@@ -7051,10 +7081,6 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
           c.input.outcome === "attached",
       ),
     ).toHaveLength(1);
-
-    // Immediately close/unmount panel BEFORE any REPLAY_END arrives!
-    await panelPostBind.unmount();
-
     expect(
       harness.rpcCalls.filter(
         (c) =>
@@ -7507,7 +7533,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     });
     await panel.mount();
 
-    // While ghostty.launch.ack is still in flight, panel MUST NOT subscribe to sess-stale-ack or persist tabState!
+    // While ghostty.launch.ack (R4-H2 Phase 1: "confirm") is still in flight, panel MUST NOT subscribe to sess-stale-ack or persist tabState!
     const ackCalls = harness.rpcCalls.filter(
       (c) => c.method === "ghostty.launch.ack",
     );
@@ -7518,7 +7544,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
           workspaceId: "ws-1",
           requestId: "req-stale-ack",
           claimId: "claim-stale-ack",
-          outcome: "attached",
+          outcome: "confirm",
           ownerPanelId: "terminal-2",
         },
       },
@@ -8222,6 +8248,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
                 size: 128,
                 type: "image/png",
                 path: "/Users/dev/my diagram.png",
+                arrayBuffer: async () => new Uint8Array(128).fill(7).buffer,
               }),
             },
           ],
@@ -8862,6 +8889,547 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       expect(harness.toastError).not.toHaveBeenCalled();
 
       await macPanel.unmount();
+    } finally {
+      if (prevNavDesc) {
+        Object.defineProperty(globalThis, "navigator", prevNavDesc);
+      } else {
+        Reflect.deleteProperty(globalThis, "navigator");
+      }
+    }
+  });
+
+  it("R4-H1 & R4-M1: busy takeover preserves displaced live PTY in bounded stack with Return/End/Dismiss banner, evicts oldest past cap via closeSessionRpc, and preserves targeted takeover across transient getSession backoff retries", async () => {
+    const liveSessions = new Map<
+      string,
+      { readonly title: string; readonly shell: string; alive: boolean }
+    >();
+    liveSessions.set("sess-1", { title: "zsh", shell: "/bin/zsh", alive: true });
+    liveSessions.set("sess-takeover-1", {
+      title: "Codex Job 1",
+      shell: "/usr/local/bin/codex",
+      alive: true,
+    });
+    liveSessions.set("sess-takeover-2", {
+      title: "Codex Job 2",
+      shell: "/usr/local/bin/codex",
+      alive: true,
+    });
+    liveSessions.set("sess-takeover-3", {
+      title: "Codex Job 3",
+      shell: "/usr/local/bin/codex",
+      alive: true,
+    });
+    liveSessions.set("sess-takeover-4", {
+      title: "Codex Job 4",
+      shell: "/usr/local/bin/codex",
+      alive: true,
+    });
+
+    const pendingServerLaunches = new Map<string, GhosttyLaunchEvent>();
+    let transientGetFailCount = 1;
+
+    harness.customRpcHandlers.set("ghostty.launch.claim", (input) => {
+      const reqId = typeof input.requestId === "string" ? input.requestId : "";
+      const launch = reqId ? pendingServerLaunches.get(reqId) ?? null : null;
+      if (!launch) {
+        return { launch: null, claimId: null, hasActiveLeasedForWorkspace: false };
+      }
+      return {
+        launch,
+        claimId: `claim-${launch.requestId}`,
+        hasActiveLeasedForWorkspace: false,
+      };
+    });
+    harness.customRpcHandlers.set("ghostty.launch.ack", (input) => {
+      if (input.outcome === "attached" && typeof input.requestId === "string") {
+        pendingServerLaunches.delete(input.requestId);
+      }
+      return { ok: true };
+    });
+    harness.customRpcHandlers.set("ghostty.session.get", (input) => {
+      const sid = String(input.sessionId ?? "");
+      if (sid === "sess-takeover-1" && transientGetFailCount > 0) {
+        transientGetFailCount -= 1;
+        throw new Error("transient getSession failure");
+      }
+      const meta = liveSessions.get(sid);
+      return {
+        exists: Boolean(meta),
+        alive: Boolean(meta?.alive),
+        exitCode: meta?.alive ? null : 0,
+        cwd: "/workspace/demo",
+        shell: meta?.shell ?? "/bin/zsh",
+        cols: 120,
+        rows: 36,
+        backend: "node-pty",
+        title: meta?.title ?? null,
+        streamOffset: 0,
+        replayStartOffset: 0,
+        initialAttachCompleted: false,
+      };
+    });
+    harness.customRpcHandlers.set("ghostty.session.close", (input) => {
+      const sid = String(input.sessionId ?? "");
+      const meta = liveSessions.get(sid);
+      if (meta) {
+        meta.alive = false;
+      }
+      return { ok: true };
+    });
+
+    const panel = createPanelHarness(null, { minimalMode: true, panelId: "terminal" });
+    await panel.mount();
+    expect(panel.getTabState().sessionId).toBe("sess-1");
+
+    // 1. R4-M1: Busy takeover with transient getSession failure retries with
+    // preferredRequestId AND allowReplaceBusy: true until attached!
+    const launch1: GhosttyLaunchEvent = {
+      requestId: "req-takeover-1",
+      workspaceId: "ws-1",
+      sessionId: "sess-takeover-1",
+      title: "Codex Job 1",
+      shell: "/usr/local/bin/codex",
+      cwd: "/workspace/demo",
+      backend: "node-pty",
+      createdAt: Date.now(),
+      source: "paseo-terminal",
+      reason: "launch",
+    };
+    pendingServerLaunches.set(launch1.requestId, launch1);
+    setLaunchTargetPanel(launch1.requestId, "terminal", "ws-1", { takeover: true });
+    await act(async () => {
+      wakeMountedPanelForTakeover("ws-1", launch1.requestId, "terminal");
+    });
+
+    // Wait for backoff retry (~250ms) to succeed automatically while busy!
+    await waitForCondition(
+      () => panel.getTabState().sessionId === "sess-takeover-1",
+      2000,
+    );
+
+    // R4-H1: Displaced banner shows Switched to Codex Job 1 with Return / End / Dismiss
+    expect(panel.container.textContent ?? "").toContain("Switched to Codex Job 1");
+    expect(panel.container.textContent ?? "").toContain("Return to");
+    expect(panel.container.textContent ?? "").toContain("End");
+
+    // Clicking Return switches back to sess-1 AND saves sess-takeover-1 as displaced!
+    await act(async () => {
+      findButton(panel.container, "Return to zsh").click();
+    });
+    await flushAsync(16);
+    expect(panel.getTabState().sessionId).toBe("sess-1");
+    expect(panel.container.textContent ?? "").toContain("Return to Codex Job 1");
+
+    // Clicking End on displaced Codex Job 1 calls closeSessionRpc and clears banner!
+    harness.rpcCalls.length = 0;
+    await act(async () => {
+      findButton(panel.container, "End Codex Job 1").click();
+    });
+    await flushAsync(12);
+    expect(
+      harness.rpcCalls.some(
+        (c) =>
+          c.method === "ghostty.session.close" &&
+          c.input.sessionId === "sess-takeover-1",
+      ),
+    ).toBe(true);
+    expect(panel.container.textContent ?? "").not.toContain("Return to Codex Job 1");
+
+    // 2. R4-H1 Bounded cap (max 3 displaced): 4 sequential takeovers evict & close oldest (sess-1)!
+    liveSessions.get("sess-takeover-1")!.alive = true;
+    for (const num of [1, 2, 3, 4] as const) {
+      const reqId = `req-cap-${num}`;
+      const sid = `sess-takeover-${num}`;
+      pendingServerLaunches.set(reqId, {
+        requestId: reqId,
+        workspaceId: "ws-1",
+        sessionId: sid,
+        title: `Codex Job ${num}`,
+        shell: "/usr/local/bin/codex",
+        cwd: "/workspace/demo",
+        backend: "node-pty",
+        createdAt: Date.now(),
+        source: "paseo-terminal",
+        reason: "launch",
+      });
+      setLaunchTargetPanel(reqId, "terminal", "ws-1", { takeover: true });
+      await act(async () => {
+        wakeMountedPanelForTakeover("ws-1", reqId, "terminal");
+      });
+      await waitForCondition(
+        () => panel.getTabState().sessionId === sid,
+        1500,
+      );
+    }
+    expect(
+      harness.rpcCalls.some(
+        (c) =>
+          c.method === "ghostty.session.close" &&
+          c.input.sessionId === "sess-1",
+      ),
+    ).toBe(true);
+
+    await panel.unmount();
+  });
+
+  it("R4-H3, R4-M4, R4-M6, R4-L3: session-bound import never writes into a replacement PTY, checks live bracketedPaste & writeInput.ok, sends sampleSha256/sampleBytes, blocks remote URI-only drops, and enforces batch limits", async () => {
+    const globals = getTestGlobals();
+    const EventCtor = (
+      globals as unknown as {
+        readonly Event: new (
+          type: string,
+          init?: { bubbles?: boolean; cancelable?: boolean },
+        ) => Record<string, unknown>;
+      }
+    ).Event;
+
+    const panel = createPanelHarness(null, {
+      minimalMode: false,
+      hostId: "remote-box-1",
+      hostLabel: "Remote SSH Host",
+    });
+    await panel.mount();
+    const surface = panel.container.querySelector?.(
+      '[data-testid="terminal-surface"]',
+    );
+    expect(surface).toBeTruthy();
+
+    // 1. R4-L3 / R4-M6: Batch > 8 files is rejected upfront with ZERO uploads!
+    harness.rpcCalls.length = 0;
+    const tooManyDrop = new EventCtor("drop", { bubbles: true, cancelable: true });
+    Object.defineProperty(tooManyDrop, "dataTransfer", {
+      configurable: true,
+      value: {
+        getData: () => "",
+        items: Array.from({ length: 9 }, (_, i) => ({
+          kind: "file",
+          type: "image/png",
+          getAsFile: () => ({
+            name: `shot-${i}.png`,
+            size: 16,
+            type: "image/png",
+            arrayBuffer: async () => new Uint8Array(16).buffer,
+          }),
+        })),
+      },
+    });
+    await act(async () => {
+      surface!.dispatchEvent(tooManyDrop);
+    });
+    await flushAsync(10);
+    expect(
+      harness.rpcCalls.filter((c) => c.method === "ghostty.attachment.upload-chunk"),
+    ).toEqual([]);
+    expect(panel.container.textContent ?? "").toContain("maximum 8");
+
+    // 2. R4-M4: Remote host URI-only drop without File bytes is rejected without calling verifyLocalFile!
+    harness.rpcCalls.length = 0;
+    const remoteUriDrop = new EventCtor("drop", { bubbles: true, cancelable: true });
+    Object.defineProperty(remoteUriDrop, "dataTransfer", {
+      configurable: true,
+      value: {
+        getData: (fmt: string) =>
+          fmt === "text/uri-list" ? "file:///etc/hosts\n" : "",
+        items: [],
+        files: [],
+      },
+    });
+    await act(async () => {
+      surface!.dispatchEvent(remoteUriDrop);
+    });
+    await flushAsync(10);
+    expect(
+      harness.rpcCalls.filter((c) => c.method === "ghostty.attachment.verify-local"),
+    ).toEqual([]);
+    expect(panel.container.textContent ?? "").toContain("remote host");
+
+    // 3. R4-M4: File with localPath sends sampleSha256 & sampleBytes to verifyLocalFile;
+    // when remote host rejects mismatch ({ exists: false }), falls through to real chunked upload!
+    harness.rpcCalls.length = 0;
+    const verifyInputs: Array<Record<string, unknown>> = [];
+    harness.customRpcHandlers.set("ghostty.attachment.verify-local", (input) => {
+      verifyInputs.push(input);
+      return { exists: false, normalizedPath: null };
+    });
+    const remoteFileBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
+    const remoteFileDrop = new EventCtor("drop", { bubbles: true, cancelable: true });
+    Object.defineProperty(remoteFileDrop, "dataTransfer", {
+      configurable: true,
+      value: {
+        getData: () => "",
+        items: [
+          {
+            kind: "file",
+            type: "image/png",
+            getAsFile: () => ({
+              name: "same-name.png",
+              size: remoteFileBytes.byteLength,
+              type: "image/png",
+              path: "/tmp/same-name.png",
+              arrayBuffer: async () => remoteFileBytes.slice().buffer,
+            }),
+          },
+        ],
+      },
+    });
+    await act(async () => {
+      surface!.dispatchEvent(remoteFileDrop);
+    });
+    await flushAsync(16);
+    expect(verifyInputs.length).toBe(1);
+    expect(verifyInputs[0]!.sampleBytes).toBe(remoteFileBytes.byteLength);
+    expect(String(verifyInputs[0]!.sampleSha256 ?? "")).toMatch(/^[a-f0-9]{64}$/);
+    expect(
+      harness.rpcCalls.some((c) => c.method === "ghostty.attachment.upload-chunk"),
+    ).toBe(true);
+    harness.customRpcHandlers.delete("ghostty.attachment.verify-local");
+
+    // 4. R4-H3: Live bracketedPaste read right before delivery + session switch during upload aborts cleanly!
+    let resolveUpload!: (val: unknown) => void;
+    harness.customRpcHandlers.set(
+      "ghostty.attachment.upload-chunk",
+      () =>
+        new Promise((resolve) => {
+          resolveUpload = resolve;
+        }),
+    );
+    harness.rpcCalls.length = 0;
+    const slowDrop = new EventCtor("drop", { bubbles: true, cancelable: true });
+    Object.defineProperty(slowDrop, "dataTransfer", {
+      configurable: true,
+      value: {
+        getData: () => "",
+        items: [
+          {
+            kind: "file",
+            type: "image/png",
+            getAsFile: () => ({
+              name: "slow.png",
+              size: 8,
+              type: "image/png",
+              arrayBuffer: async () => new Uint8Array(8).buffer,
+            }),
+          },
+        ],
+      },
+    });
+    await act(async () => {
+      surface!.dispatchEvent(slowDrop);
+    });
+    await flushAsync(8);
+
+    // End the origin session while upload is still in-flight!
+    await act(async () => {
+      findButton(panel.container, "End").click();
+    });
+    await flushAsync(10);
+
+    // Resolve upload after session ended -> MUST NOT write into any PTY and shows cancelled notice!
+    await act(async () => {
+      resolveUpload({
+        ok: true,
+        completed: true,
+        path: "/tmp/ghostty-attachments/slow.png",
+        sizeBytes: 8,
+        error: null,
+      });
+    });
+    await flushAsync(12);
+    expect(
+      harness.rpcCalls.filter((c) => c.method === "ghostty.session.write"),
+    ).toEqual([]);
+    expect(panel.container.textContent ?? "").toContain("Import cancelled");
+
+    await panel.unmount();
+  });
+
+  it("R4-M9, R4-M10, R4-M11, R4-M16: matched Kitty keyup tracking, Ctrl+V->paste race dedup via PasteFallbackToken, safe window.focus on Paseo button, and zero redundant font fetch on lineHeight/cellWidth", async () => {
+    const globals = getTestGlobals();
+    const EventCtor = (
+      globals as unknown as {
+        readonly Event: new (
+          type: string,
+          init?: { bubbles?: boolean; cancelable?: boolean },
+        ) => Record<string, unknown>;
+      }
+    ).Event;
+    const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+
+    let resolveSlowClipRead: ((items: unknown[]) => void) | null = null;
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: {
+        platform: "Win32",
+        userAgent: "Mozilla/5.0 Windows NT 10.0",
+        clipboard: {
+          read: vi.fn(
+            () =>
+              new Promise((resolve) => {
+                resolveSlowClipRead = resolve;
+              }),
+          ),
+          readText: vi.fn(async () => ""),
+        },
+      },
+    });
+
+    try {
+      const panel = createPanelHarness(null, { minimalMode: false });
+      await panel.mount();
+      const surface = panel.container.querySelector?.(
+        '[data-testid="terminal-surface"]',
+      );
+      expect(surface).toBeTruthy();
+
+      // 1. R4-M16: Changing lineHeight/cellWidth reuses resident cached fonts (ZERO extra listFontsRpc calls!)
+      const listFontsBefore = harness.rpcCalls.filter(
+        (c) => c.method === "ghostty.fonts.list",
+      ).length;
+      harness.settingsState = {
+        ...harness.settingsState,
+        values: {
+          ...(harness.settingsState.values as Record<string, unknown>),
+          lineHeight: 1.2,
+          cellWidth: 1.1,
+        },
+      };
+      await panel.rerender();
+      await flushAsync(12);
+      const listFontsAfter = harness.rpcCalls.filter(
+        (c) => c.method === "ghostty.fonts.list",
+      ).length;
+      expect(listFontsAfter).toBe(listFontsBefore);
+
+      // 2. R4-M9: Matched Kitty keyup tracking (flags = 3 = disambiguate + report events)
+      const outSub = requireActiveOutputSub("sess-1");
+      await act(async () => {
+        outSub.setState({ status: "live" });
+        outSub.onEventRef.current(
+          makeFrame(
+            0,
+            "\x1b[>3u",
+            STREAM_FLAG_REPLAY_END |
+              STREAM_FLAG_SESSION_ALIVE |
+              STREAM_FLAG_PRIMARY_VIEWER,
+            1,
+          ),
+        );
+      });
+      await flushAsync(8);
+
+      harness.rpcCalls.length = 0;
+      const fireKey = (type: "keydown" | "keyup", props: Record<string, unknown>) => {
+        const evt = new EventCtor(type, { bubbles: true, cancelable: true });
+        Object.assign(evt, {
+          altKey: false,
+          ctrlKey: false,
+          metaKey: false,
+          shiftKey: false,
+          key: "",
+          code: "",
+          isComposing: false,
+          repeat: false,
+          ...props,
+        });
+        surface!.dispatchEvent(evt);
+      };
+
+      // Unmodified 'a' keydown is NOT encoded by Kitty flags=3 -> keyup MUST NOT emit :3!
+      await act(async () => {
+        fireKey("keydown", { key: "a", code: "KeyA" });
+        fireKey("keyup", { key: "a", code: "KeyA" });
+      });
+      await flushAsync(6);
+      expect(
+        harness.rpcCalls.filter((c) => c.method === "ghostty.session.write"),
+      ).toEqual([]);
+
+      // Ctrl+Enter IS encoded by Kitty flags=3 -> keyup MUST emit matched :3 release!
+      await act(async () => {
+        fireKey("keydown", { key: "Enter", code: "Enter", ctrlKey: true });
+        fireKey("keyup", { key: "Enter", code: "Enter", ctrlKey: true });
+      });
+      await flushAsync(8);
+      expect(
+        harness.rpcCalls
+          .filter((c) => c.method === "ghostty.session.write")
+          .map((c) => c.input.data),
+      ).toEqual(["\x1b[13;5u", "\x1b[13;5:3u"]);
+
+      // 3. R4-M10: Real Ctrl+V -> 60ms timer starts slow clipboard.read() -> native paste fires
+      // BEFORE clipboard.read() resolves -> native paste invalidates token -> ZERO double-paste!
+      harness.rpcCalls.length = 0;
+      await act(async () => {
+        fireKey("keydown", { key: "v", code: "KeyV", ctrlKey: true });
+      });
+      // Wait 75ms so the 60ms fallback timer triggers slow navigator.clipboard.read()
+      await act(async () => {
+        await new Promise<void>((r) => setTimeout(r, 75));
+      });
+      expect(resolveSlowClipRead).not.toBeNull();
+
+      // Native paste arrives while clipboard.read() is still pending!
+      const nativePaste = new EventCtor("paste", { bubbles: true, cancelable: true });
+      Object.defineProperty(nativePaste, "clipboardData", {
+        configurable: true,
+        value: {
+          getData: () => "",
+          items: [
+            {
+              kind: "file",
+              type: "image/png",
+              getAsFile: () => ({
+                name: "native-once.png",
+                size: pngBytes.byteLength,
+                type: "image/png",
+                arrayBuffer: async () => pngBytes.slice().buffer,
+              }),
+            },
+          ],
+        },
+      });
+      await act(async () => {
+        surface!.dispatchEvent(nativePaste);
+      });
+      await flushAsync(16);
+
+      // Now slow clipboard.read() resolves -> token.consumed === true -> MUST abort!
+      await act(async () => {
+        resolveSlowClipRead!([
+          {
+            types: ["image/png"],
+            getType: async () => ({
+              size: pngBytes.byteLength,
+              type: "image/png",
+              arrayBuffer: async () => pngBytes.slice().buffer,
+            }),
+          },
+        ]);
+      });
+      await flushAsync(16);
+
+      expect(
+        harness.rpcCalls
+          .filter((c) => c.method === "ghostty.session.write")
+          .map((c) => c.input.data),
+      ).toEqual(["/tmp/ghostty-attachments/native-once.png "]);
+
+      // 4. R4-M11: window.focus MUST NOT steal focus away from a Paseo <button>!
+      const paseoBtn = globals.document.createElement("button");
+      globals.document.body.appendChild(paseoBtn);
+      try {
+        (paseoBtn as unknown as { focus?: () => void }).focus?.();
+        const prevActive = globals.document.activeElement;
+        await act(async () => {
+          globals.dispatchEvent?.(new EventCtor("focus"));
+        });
+        expect(globals.document.activeElement).toBe(prevActive);
+      } finally {
+        paseoBtn.remove();
+      }
+
+      await panel.unmount();
     } finally {
       if (prevNavDesc) {
         Object.defineProperty(globalThis, "navigator", prevNavDesc);

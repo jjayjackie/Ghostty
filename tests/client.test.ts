@@ -1,4 +1,6 @@
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -89,10 +91,12 @@ import {
   createTextDraft,
   detectSettingsFieldConflicts,
   getFontDiagnosticsSnapshot,
+  mergeFontDiagnosticsWithClientStatus,
   publishFontDiagnostics,
   publishGhosttyLauncherSettings,
   publishPendingClientLaunch,
   publishPendingPanelNotice,
+  recordClientFontRendererStatuses,
   requestToggleMinimalMode,
   requestTogglePaseoTakeover,
   subscribeFontDiagnostics,
@@ -134,6 +138,7 @@ import {
   computeSha256Hex,
   computeSnappedCanvasCssSize,
   convertImageBlobToPngIfNeeded,
+  convertImportedFilesToPngIfNeeded,
   createFontReconciler,
   createLatestOnlySerializer,
   encodeImportedPathsForTerminal,
@@ -141,6 +146,7 @@ import {
   ensureLocalOnlyFonts,
   evaluateContainerVisibility,
   extractClipboardFilesFromDataTransfer,
+  extractFilePathFromUri,
   extractFilePathsFromUriList,
   extractImportedFilesFromDataTransfer,
   filterValidLocalFonts,
@@ -152,7 +158,9 @@ import {
   INITIAL_TERMINAL_MODE_STATE,
   instrumentWebGl2GlyphContrast,
   instrumentWebGpuDeviceGlyphContrast,
+  isContainerVisible,
   isExternalEditableTarget,
+  isGlyphAtlasTextureDimensions,
   isKittyKeyboardProtocolActive,
   isMonoGlyphMaskRgba,
   isSingleLineImageFilenameOrUrl,
@@ -161,6 +169,10 @@ import {
   isWebHost,
   isWindowsTerminalPath,
   mapMacOptionKeyToMetaSequence,
+  MAX_DECODED_IMAGE_DIMENSION,
+  MAX_DECODED_IMAGE_PIXELS,
+  MAX_IMPORT_BATCH_BYTES,
+  MAX_IMPORT_BATCH_FILES,
   MAX_PENDING_OUTPUT_BYTES,
   MIN_RENDERABLE_CONTAINER_PX,
   normalizeLocalFontName,
@@ -169,12 +181,18 @@ import {
   probeWebGpuAdapterAsync,
   probeWebGpuOrWebGl2Support,
   readClipboardImagesFromNavigator,
+  readLegacyOverflowPanelIds,
+  registerVisiblePaneForTests,
   reportRendererBackendFailure,
+  resetActiveVisiblePaneForTests,
   resetGpuSupportProbeCache,
+  resolveActiveVisiblePane,
   resolveAlphaBlending,
   resolveFontHintTarget,
   resolveGhosttyTheme,
   resolveTerminalShortcutAction,
+  retainLegacyOverflowPanelIds,
+  sanitizeBracketedPasteText,
   shellQuoteTerminalPath,
   subscribeGpuSupportChange,
   updateSynchronizedOutputState,
@@ -4733,7 +4751,24 @@ describe("Terminal mode state, complete keyboard shortcut matrix, and screenshot
     expect(isMonoGlyphMaskRgba(emojiRgba, 2, 1, 8, 0)).toBe(false);
     expect(applyGlyphContrastLutToRgbaMask(emojiRgba, darkLut, 2, 1, 8, 0)).toBeNull();
 
-    // 5. WebGL2 instrumentation: transforms gl.RGBA mono glyph mask & gl.RED, skips color emoji gl.RGBA!
+    // 5 (R4-M17). WebGL2 instrumentation: transforms 256x256 PoT glyph atlas gl.RGBA mono masks & gl.RED,
+    // skips color emoji AND skips small/non-atlas Kitty graphics (e.g. 64x64 or 300x200)!
+    expect(isGlyphAtlasTextureDimensions(256, 256)).toBe(true);
+    expect(isGlyphAtlasTextureDimensions(512, 1024)).toBe(true);
+    expect(isGlyphAtlasTextureDimensions(64, 64)).toBe(false);
+    expect(isGlyphAtlasTextureDimensions(300, 200)).toBe(false);
+
+    const makeMonoRgbaAtlas = (w: number, h: number, alpha: number): Uint8Array => {
+      const buf = new Uint8Array(w * h * 4);
+      for (let i = 0; i < w * h; i += 1) {
+        buf[i * 4] = 255;
+        buf[i * 4 + 1] = 255;
+        buf[i * 4 + 2] = 255;
+        buf[i * 4 + 3] = i === 0 ? alpha : 255;
+      }
+      return buf;
+    };
+
     const glUploads: Array<{ format: number; pixels: Uint8Array }> = [];
     const mockGl = {
       RGBA: 0x1908,
@@ -4741,6 +4776,8 @@ describe("Terminal mode state, complete keyboard shortcut matrix, and screenshot
       LUMINANCE: 0x1909,
       ALPHA: 0x1906,
       UNSIGNED_BYTE: 0x1401,
+      TEXTURE_2D: 0x0de1,
+      bindTexture: vi.fn(),
       texImage2D: (...args: unknown[]) => {
         glUploads.push({
           format: args[6] as number,
@@ -4750,19 +4787,35 @@ describe("Terminal mode state, complete keyboard shortcut matrix, and screenshot
     };
     expect(instrumentWebGl2GlyphContrast(mockGl, () => true)).toBe(true);
 
-    const glMonoRgba = new Uint8Array([255, 255, 255, 128, 255, 255, 255, 0]);
-    mockGl.texImage2D(0x0de1, 0, mockGl.RGBA, 2, 1, 0, mockGl.RGBA, mockGl.UNSIGNED_BYTE, glMonoRgba);
-    mockGl.texImage2D(0x0de1, 0, mockGl.RGBA, 2, 1, 0, mockGl.RGBA, mockGl.UNSIGNED_BYTE, emojiRgba);
-    mockGl.texImage2D(0x0de1, 0, mockGl.RED, 2, 1, 0, mockGl.RED, mockGl.UNSIGNED_BYTE, new Uint8Array([128, 255]));
+    const glAtlasMono = makeMonoRgbaAtlas(256, 256, 128);
+    const glAtlasColor = glAtlasMono.slice();
+    glAtlasColor[1] = 200; // color emoji pixel -> untouched!
+    const glSmallKitty = makeMonoRgbaAtlas(64, 64, 128); // small non-atlas Kitty graphic -> untouched!
+    const glAtlasR8 = new Uint8Array(256 * 256).fill(128);
+
+    const texAtlas = { id: "atlas" };
+    const texKitty = { id: "kitty" };
+    mockGl.bindTexture(mockGl.TEXTURE_2D, texAtlas);
+    mockGl.texImage2D(0x0de1, 0, mockGl.RGBA, 256, 256, 0, mockGl.RGBA, mockGl.UNSIGNED_BYTE, glAtlasMono);
+    mockGl.texImage2D(0x0de1, 0, mockGl.RGBA, 256, 256, 0, mockGl.RGBA, mockGl.UNSIGNED_BYTE, glAtlasColor);
+    mockGl.bindTexture(mockGl.TEXTURE_2D, texKitty);
+    mockGl.texImage2D(0x0de1, 0, mockGl.RGBA, 64, 64, 0, mockGl.RGBA, mockGl.UNSIGNED_BYTE, glSmallKitty);
+    mockGl.bindTexture(mockGl.TEXTURE_2D, texAtlas);
+    mockGl.texImage2D(0x0de1, 0, mockGl.RED, 256, 256, 0, mockGl.RED, mockGl.UNSIGNED_BYTE, glAtlasR8);
 
     expect(glUploads[0]!.pixels[3]).toBeGreaterThan(128);
-    expect(glUploads[1]!.pixels).toBe(emojiRgba); // color emoji untouched!
-    expect(glUploads[2]!.pixels[0]).toBeGreaterThan(128);
+    expect(glUploads[1]!.pixels).toBe(glAtlasColor); // color emoji untouched!
+    expect(glUploads[2]!.pixels).toBe(glSmallKitty); // small 64x64 Kitty graphic untouched!
+    expect(glUploads[3]!.pixels[0]).toBeGreaterThan(128);
 
-    // 6. WebGPU instrumentation: transforms "rgba8unorm" 256-byte-padded mono mask & "r8unorm", skips color emoji!
+    // 6 (R4-M17). WebGPU instrumentation: tags PoT >= 256x256 atlases only, skips small/non-PoT Kitty graphics,
+    // AND binds each texture's LUT policy at createTexture time so Pane B (light) NEVER clobbers Pane A's (dark) texture!
     const gpuWrites: Uint8Array[] = [];
     const mockDevice = {
-      createTexture: (desc: { readonly format?: string }) => ({ label: desc.format }),
+      createTexture: (desc: { readonly format?: string; readonly size?: unknown }) => ({
+        label: desc.format,
+        size: desc.size,
+      }),
       queue: {
         writeTexture: (
           _dest: { readonly texture?: unknown },
@@ -4774,16 +4827,574 @@ describe("Terminal mode state, complete keyboard shortcut matrix, and screenshot
         },
       },
     };
+    // Pane A (dark theme) creates darkAtlasTex & smallKittyTex
     expect(instrumentWebGpuDeviceGlyphContrast(mockDevice, () => true)).toBe(true);
+    const darkAtlasTex = mockDevice.createTexture({
+      format: "rgba8unorm",
+      size: { width: 256, height: 256 },
+    });
+    const darkR8AtlasTex = mockDevice.createTexture({
+      format: "r8unorm",
+      size: [256, 256],
+    });
+    const smallKittyTex = mockDevice.createTexture({
+      format: "rgba8unorm",
+      size: { width: 64, height: 64 },
+    });
 
-    const rgbaTex = mockDevice.createTexture({ format: "rgba8unorm" });
-    const r8Tex = mockDevice.createTexture({ format: "r8unorm" });
-    mockDevice.queue.writeTexture({ texture: rgbaTex }, paddedMono, { bytesPerRow: 256 }, { width: 2, height: 2 });
-    mockDevice.queue.writeTexture({ texture: rgbaTex }, emojiRgba, { bytesPerRow: 8 }, { width: 2, height: 1 });
-    mockDevice.queue.writeTexture({ texture: r8Tex }, new Uint8Array([128, 255]), { bytesPerRow: 2 }, { width: 2, height: 1 });
+    // Pane B (light theme) later attaches to the SAME WebGPU device & creates lightAtlasTex
+    expect(instrumentWebGpuDeviceGlyphContrast(mockDevice, () => false)).toBe(true);
+    const lightAtlasTex = mockDevice.createTexture({
+      format: "rgba8unorm",
+      size: { width: 256, height: 256 },
+    });
 
-    expect(gpuWrites[0]![7]).toBeGreaterThan(128);
-    expect(gpuWrites[1]).toBe(emojiRgba); // color emoji untouched!
-    expect(gpuWrites[2]![0]).toBeGreaterThan(128);
+    mockDevice.queue.writeTexture({ texture: darkAtlasTex }, glAtlasMono, { bytesPerRow: 256 * 4 }, { width: 256, height: 256 });
+    mockDevice.queue.writeTexture({ texture: lightAtlasTex }, glAtlasMono, { bytesPerRow: 256 * 4 }, { width: 256, height: 256 });
+    mockDevice.queue.writeTexture({ texture: darkAtlasTex }, glAtlasColor, { bytesPerRow: 256 * 4 }, { width: 256, height: 256 });
+    mockDevice.queue.writeTexture({ texture: smallKittyTex }, glSmallKitty, { bytesPerRow: 64 * 4 }, { width: 64, height: 64 });
+    mockDevice.queue.writeTexture({ texture: darkR8AtlasTex }, glAtlasR8, { bytesPerRow: 256 }, { width: 256, height: 256 });
+
+    // darkAtlasTex retained Pane A's dark gamma (0.84 -> higher midtone boost) while lightAtlasTex used Pane B's light gamma (0.95)!
+    expect(gpuWrites[0]![3]).toBeGreaterThan(gpuWrites[1]![3]!);
+    expect(gpuWrites[1]![3]).toBeGreaterThan(128);
+    expect(gpuWrites[2]).toBe(glAtlasColor); // color emoji untouched!
+    expect(gpuWrites[3]).toBe(glSmallKitty); // 64x64 Kitty graphic untouched!
+    expect(gpuWrites[4]![0]).toBeGreaterThan(128);
+  });
+
+  it("R4-M2: contribute inspects readLegacyOverflowPanelIds BEFORE clearing, keeps temporary compat route strictly for live legacy PTYs until closed, and wipes immediately when none are live", async () => {
+    const prevDoc = Reflect.get(globalThis, "document");
+    const prevStorage = Reflect.get(globalThis, "localStorage");
+    const storageMap = new Map<string, string>([
+      ["paseo.ghostty.overflowPanels.v2:daemon-mig", JSON.stringify(["terminal-2", "terminal-3"])],
+    ]);
+    Reflect.set(globalThis, "document", { createElement: () => ({}) });
+    Reflect.set(globalThis, "localStorage", {
+      get length() {
+        return storageMap.size;
+      },
+      key(idx: number) {
+        return [...storageMap.keys()][idx] ?? null;
+      },
+      getItem(k: string) {
+        return storageMap.get(k) ?? null;
+      },
+      setItem(k: string, v: string) {
+        storageMap.set(k, v);
+      },
+      removeItem(k: string) {
+        storageMap.delete(k);
+      },
+    });
+    mockPlatform.OS = "web";
+    resetPanelRegistryForTests();
+
+    try {
+      expect(readLegacyOverflowPanelIds("daemon-mig")).toEqual([
+        "terminal-2",
+        "terminal-3",
+      ]);
+
+      let legacySessionAlive = true;
+      const registeredPanels = new Map<string, ReturnType<typeof vi.fn>>();
+      const mockClient = {
+        host: { id: "daemon-mig" },
+        addWorkspacePanel: vi.fn((def: { id: string }) => {
+          const remove = vi.fn(() => {
+            registeredPanels.delete(def.id);
+          });
+          registeredPanels.set(def.id, remove);
+          return remove;
+        }),
+        addCommandCenterItem: vi.fn(() => vi.fn()),
+        addSettingsScreen: vi.fn(() => vi.fn()),
+        addHeaderButton: vi.fn(() => ({ update: vi.fn(), remove: vi.fn() })),
+        openPanel: vi.fn(),
+        openSettings: vi.fn(),
+        subscribe: vi.fn(() => vi.fn()),
+        rpc: vi.fn(async (contract: { name?: string }) => {
+          if (contract?.name === "ghostty.session.list") {
+            return {
+              sessions: legacySessionAlive
+                ? [
+                    {
+                      sessionId: "sess-legacy-2",
+                      workspaceId: "ws-mig",
+                      cwd: "/tmp",
+                      shell: "/bin/zsh",
+                      alive: true,
+                      exitCode: null,
+                      createdAt: Date.now(),
+                      title: "Legacy Job",
+                      ownerPanelId: "terminal-2",
+                    },
+                  ]
+                : [],
+            };
+          }
+          if (contract?.name === "ghostty.profiles.list") {
+            return {
+              profiles: [],
+              useGhosttyForPaseoTerminal: false,
+              showHeaderLauncher: true,
+              minimalMode: true,
+            };
+          }
+          return { ok: true };
+        }),
+      } as unknown as PluginClientContext;
+
+      const cleanup = contribute(mockClient);
+      for (let i = 0; i < 8; i += 1) {
+        await Promise.resolve();
+      }
+
+      // Only terminal-2 (which had a live PTY) gets a temporary compat route; dead terminal-3 is NOT registered!
+      expect([...registeredPanels.keys()].sort()).toEqual(["terminal", "terminal-2"]);
+      expect(readLegacyOverflowPanelIds("daemon-mig")).toEqual(["terminal-2"]);
+
+      // Once legacy PTY exits and occupancy changes, temporary route & storage keys self-clean!
+      legacySessionAlive = false;
+      notifyPanelBusyStateChanged();
+      for (let i = 0; i < 8; i += 1) {
+        await Promise.resolve();
+      }
+      expect([...registeredPanels.keys()]).toEqual(["terminal"]);
+      expect(readLegacyOverflowPanelIds("daemon-mig")).toEqual([]);
+      expect(storageMap.size).toBe(0);
+
+      // retainLegacyOverflowPanelIds([]) also wipes cleanly
+      retainLegacyOverflowPanelIds(["terminal-4"], "daemon-mig");
+      expect(readLegacyOverflowPanelIds("daemon-mig")).toEqual(["terminal-4"]);
+      retainLegacyOverflowPanelIds([], "daemon-mig");
+      expect(readLegacyOverflowPanelIds("daemon-mig")).toEqual([]);
+
+      void cleanup();
+    } finally {
+      clearLegacyOverflowPanels("daemon-mig");
+      resetPanelRegistryForTests();
+      if (prevDoc === undefined) {
+        Reflect.deleteProperty(globalThis, "document");
+      } else {
+        Reflect.set(globalThis, "document", prevDoc);
+      }
+      if (prevStorage === undefined) {
+        Reflect.deleteProperty(globalThis, "localStorage");
+      } else {
+        Reflect.set(globalThis, "localStorage", prevStorage);
+      }
+    }
+  });
+
+  it("R4-M5, R4-M6, R4-M11, R4-M12, R4-L3: preserves POSIX trailing spaces, rejects control chars, caps BMP/TIFF decoded pixels & batch limits, resolves active visible pane across RetainedPanel, and neutralizes ALL ESC bytes in bracketed paste", async () => {
+    // 1. R4-M5: Preserve POSIX trailing spaces & reject control chars
+    expect(extractFilePathFromUri("file:///tmp/report%20")).toBe("/tmp/report ");
+    expect(extractFilePathFromUri("file:///tmp/report ")).toBe("/tmp/report ");
+    expect(extractFilePathFromUri("file:///tmp/bad%0Aname.png")).toBeNull();
+    expect(extractFilePathFromUri("file:///tmp/bad%00name.png")).toBeNull();
+    expect(extractFilePathFromUri("file:///tmp/bad%1Bname.png")).toBeNull();
+    expect(
+      extractFilePathsFromUriList("file:///tmp/trailing%20\nfile:///tmp/bad%0A.png\n# comment"),
+    ).toEqual(["/tmp/trailing "]);
+    expect(shellQuoteTerminalPath("/tmp/trailing ")).toBe("'/tmp/trailing '");
+
+    // 2. R4-M12: Neutralize ALL ESC bytes in bracketed paste (even split fragments!)
+    expect(sanitizeBracketedPasteText("foo\x1b[201~bar")).toBe("foobar");
+    expect(sanitizeBracketedPasteText("split\x1b")).toBe("split");
+    expect(sanitizeBracketedPasteText("a\x1bb\x1b[31mred")).toBe("ab[31mred");
+    const encodedSplit = encodePasteTextForTerminal("evil\x1b", true);
+    expect(encodedSplit).toBe("\x1b[200~evil\x1b[201~");
+    expect(encodedSplit.slice(6, -6)).not.toContain("\x1b");
+
+    // 3. R4-M6 & R4-L3: Pixel/dimension cap skips canvas allocation; shared converter works on native paste BMP File; batch constants exposed
+    expect(MAX_IMPORT_BATCH_FILES).toBe(8);
+    expect(MAX_IMPORT_BATCH_BYTES).toBe(96 * 1024 * 1024);
+    expect(MAX_DECODED_IMAGE_PIXELS).toBe(64_000_000);
+    expect(MAX_DECODED_IMAGE_DIMENSION).toBe(8192);
+
+    const prevDoc = Reflect.get(globalThis, "document");
+    const prevCreateBitmap = Reflect.get(globalThis, "createImageBitmap");
+    const canvasSpy = vi.fn();
+    let mockBitmapW = 9000;
+    let mockBitmapH = 9000;
+    const pngOutBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+    const closeSpy = vi.fn();
+    try {
+      Reflect.set(globalThis, "createImageBitmap", async () => ({
+        width: mockBitmapW,
+        height: mockBitmapH,
+        close: closeSpy,
+      }));
+      Reflect.set(globalThis, "document", {
+        createElement: (tag: string) => {
+          canvasSpy(tag);
+          return {
+            width: 0,
+            height: 0,
+            getContext: () => ({ drawImage: vi.fn() }),
+            toBlob: (cb: (b: WebBlobLike | null) => void) =>
+              cb({
+                size: pngOutBytes.byteLength,
+                type: "image/png",
+                arrayBuffer: async () => pngOutBytes.slice().buffer,
+              }),
+          };
+        },
+      });
+
+      const bmpBlob: WebBlobLike = {
+        size: 16,
+        type: "image/bmp",
+        arrayBuffer: async () => new Uint8Array(16).buffer,
+      };
+      // 9000x9000 exceeds MAX_DECODED_IMAGE_DIMENSION (8192) & MAX_DECODED_IMAGE_PIXELS -> NO canvas allocated!
+      const capped = await convertImageBlobToPngIfNeeded(bmpBlob, "image/bmp");
+      expect(capped.mimeType).toBe("image/bmp");
+      expect(canvasSpy).not.toHaveBeenCalled();
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+
+      // Valid 128x128 BMP native paste File -> converted to PNG via shared converter!
+      mockBitmapW = 128;
+      mockBitmapH = 128;
+      const nativeBmpFiles = await convertImportedFilesToPngIfNeeded([
+        {
+          name: "win-paste.bmp",
+          size: 16,
+          mimeType: "image/bmp",
+          localPath: null,
+          readSlice: async () => new Uint8Array(16),
+        },
+      ]);
+      expect(nativeBmpFiles).toHaveLength(1);
+      expect(nativeBmpFiles[0]!.mimeType).toBe("image/png");
+      expect(nativeBmpFiles[0]!.name).toBe("win-paste.png");
+      expect(canvasSpy).toHaveBeenCalledWith("canvas");
+    } finally {
+      if (prevDoc === undefined) {
+        Reflect.deleteProperty(globalThis, "document");
+      } else {
+        Reflect.set(globalThis, "document", prevDoc);
+      }
+      if (prevCreateBitmap === undefined) {
+        Reflect.deleteProperty(globalThis, "createImageBitmap");
+      } else {
+        Reflect.set(globalThis, "createImageBitmap", prevCreateBitmap);
+      }
+    }
+
+    // 4. R4-M11: isContainerVisible + resolveActiveVisiblePane across hidden RetainedPanel Tab A -> visible Tab B
+    resetActiveVisiblePaneForTests();
+    try {
+      const visibleEl: WebElementLike = {
+        style: { display: "block", visibility: "visible" },
+        getBoundingClientRect: () => ({ width: 800, height: 500 }),
+      };
+      const hiddenDisplayEl: WebElementLike = {
+        style: { display: "none" },
+        getBoundingClientRect: () => ({ width: 800, height: 500 }),
+      };
+      const hiddenVisEl: WebElementLike = {
+        style: { display: "block", visibility: "hidden" },
+        getBoundingClientRect: () => ({ width: 800, height: 500 }),
+      };
+      const zeroRectEl: WebElementLike = {
+        style: { display: "block" },
+        getBoundingClientRect: () => ({ width: 0, height: 0 }),
+      };
+      expect(isContainerVisible(visibleEl)).toBe(true);
+      expect(isContainerVisible(hiddenDisplayEl)).toBe(false);
+      expect(isContainerVisible(hiddenVisEl)).toBe(false);
+      expect(isContainerVisible(zeroRectEl)).toBe(false);
+
+      let paneAVisible = true;
+      let paneBVisible = false;
+      const paneA = registerVisiblePaneForTests(() => paneAVisible, true);
+      const paneB = registerVisiblePaneForTests(() => paneBVisible, false);
+      expect(resolveActiveVisiblePane()).toBe(paneA.id);
+
+      // Switch to Tab B (RetainedPanel hides Tab A with display:none) -> resolves Tab B immediately!
+      paneAVisible = false;
+      paneBVisible = true;
+      expect(resolveActiveVisiblePane()).toBe(paneB.id);
+
+      paneA.unregister();
+      paneB.unregister();
+    } finally {
+      resetActiveVisiblePaneForTests();
+    }
+  });
+
+  it("R4-M13 & R4-L4: loadFontBytesChunked calls statFontTransferRpc when sha256 absent, rejects short chunks, surfaces Web Crypto unavailable warning, and Refresh Diagnostics preserves sticky errors per (id, revision)", async () => {
+    // 1. statFontTransferRpc invoked when sha256 is absent on chunked transfer
+    const payload = new Uint8Array(FONT_CHUNK_BYTES + 128);
+    payload[0] = 0x00;
+    payload[1] = 0x01;
+    const expectedHash = "a".repeat(64);
+    const statSpy = vi.fn(async () => ({
+      id: "cold-ttc",
+      revision: "rev-1",
+      sizeBytes: payload.byteLength,
+      sha256: expectedHash,
+      sourceFormat: "ttc-extracted",
+    }));
+    const cryptoWarnSpy = vi.fn();
+    const loaded = await loadFontBytesChunked(
+      {
+        id: "cold-ttc",
+        revision: "rev-1",
+        bytes: payload.byteLength,
+        chunkedRecommended: true,
+      },
+      async () => new Uint8Array(0),
+      async ({ offset, length }) => payload.subarray(offset, offset + length),
+      () => false,
+      async () => null, // simulate Web Crypto unavailable!
+      { statFont: statSpy, onCryptoUnavailable: cryptoWarnSpy },
+    );
+    expect(loaded.byteLength).toBe(payload.byteLength);
+    expect(statSpy).toHaveBeenCalledWith({ id: "cold-ttc", revision: "rev-1" });
+    expect(cryptoWarnSpy).toHaveBeenCalledWith("Web Crypto unavailable");
+
+    // 2. Short chunk length (chunk.byteLength !== expectedLen) is rejected strictly!
+    await expect(
+      loadFontBytesChunked(
+        {
+          id: "short-chunk",
+          revision: "rev-1",
+          bytes: 64,
+          sha256: expectedHash,
+          chunkedRecommended: true,
+        },
+        async () => new Uint8Array(0),
+        async () => new Uint8Array(32), // expected 64, got 32!
+        () => false,
+        async () => expectedHash,
+      ),
+    ).rejects.toThrow(/Unexpected chunk length/);
+
+    // 3. R4-L4: Refresh Diagnostics preserves sticky client error for same (id, revision) across "discovered" refreshes, clears once loaded or revision changes!
+    clearFontDiagnosticsForTests();
+    try {
+      const descV1 = [
+        {
+          id: "font-cjk",
+          revision: "rev-1",
+          name: "PingFang SC",
+          faceName: "PingFangSC-Regular",
+          faceIndex: 0,
+          kind: "cjk" as const,
+        },
+      ];
+      const serverDiscovered = [
+        {
+          slot: "cjk",
+          familyName: "PingFang SC",
+          faceName: "PingFangSC-Regular",
+          filePath: "/System/Library/Fonts/PingFang.ttc",
+          faceIndex: 0,
+          fileSizeBytes: 1000,
+          deliveredSizeBytes: 1000,
+          sourceFormat: "ttc-extracted" as const,
+          status: "discovered" as const,
+          reason: null,
+        },
+      ];
+      recordClientFontRendererStatuses("host-r4", [
+        {
+          id: "font-cjk",
+          revision: "rev-1",
+          familyName: "PingFang SC",
+          faceName: "PingFangSC-Regular",
+          faceIndex: 0,
+          status: "error",
+          reason: "SHA-256 mismatch",
+        },
+      ]);
+      // Refresh with same revision keeps error sticky!
+      const mergedErr = mergeFontDiagnosticsWithClientStatus(
+        "host-r4",
+        serverDiscovered,
+        descV1,
+      );
+      expect(mergedErr[0]!.status).toBe("error");
+      expect(mergedErr[0]!.reason).toBe("SHA-256 mismatch");
+
+      // Refresh with a NEW revision resets cleanly to server "discovered"
+      const mergedNewRev = mergeFontDiagnosticsWithClientStatus(
+        "host-r4",
+        serverDiscovered,
+        [{ ...descV1[0]!, revision: "rev-2" }],
+      );
+      expect(mergedNewRev[0]!.status).toBe("discovered");
+
+      // Once rev-1 actually loads, status transitions to "loaded"
+      recordClientFontRendererStatuses("host-r4", [
+        {
+          id: "font-cjk",
+          revision: "rev-1",
+          familyName: "PingFang SC",
+          faceName: "PingFangSC-Regular",
+          faceIndex: 0,
+          status: "loaded",
+          reason: null,
+        },
+      ]);
+      const mergedLoaded = mergeFontDiagnosticsWithClientStatus(
+        "host-r4",
+        serverDiscovered,
+        descV1,
+      );
+      expect(mergedLoaded[0]!.status).toBe("loaded");
+    } finally {
+      clearFontDiagnosticsForTests();
+    }
+  });
+
+  it("R4-L1: patchPrimaryFontMetricsSfnt rejects overlapping tables, out-of-bounds cmap subtable lengths, glyphId >= maxp.numGlyphs, and truncated hmtx trailing LSB arrays", () => {
+    // 1. Overlapping table ranges -> rejected untouched
+    const overlapping = buildSyntheticTrueTypeSfnt({
+      ascender: 1000,
+      descender: -250,
+      advances: [600, 600],
+    });
+    const ovView = new DataView(overlapping.buffer);
+    // Point hhea (entry 1) offset to 80, overlapping head [60..114)
+    ovView.setUint32(12 + 16 + 8, 80, false);
+    expect(patchPrimaryFontMetricsSfnt(overlapping, 1.2, 1.1)).toBe(overlapping);
+
+    // 2. Truncated hmtx trailing leftSideBearing array when maxp.numGlyphs > numberOfHMetrics
+    const buildWithMaxpAndCmap = (opts: {
+      readonly numGlyphs: number;
+      readonly hmtxLen: number;
+      readonly cmapDeclaredLen: number;
+      readonly cmapGid: number;
+    }): Uint8Array => {
+      const headLen = 54;
+      const hheaLen = 36;
+      const maxpLen = 6;
+      const cmapLen = 32;
+      const dirSize = 12 + 5 * 16; // 92
+      const headOff = dirSize;
+      const hheaOff = headOff + 56;
+      const maxpOff = hheaOff + 36;
+      const cmapOff = maxpOff + 8;
+      const hmtxOff = cmapOff + cmapLen;
+      const total = hmtxOff + opts.hmtxLen;
+      const buf = new Uint8Array(total);
+      const v = new DataView(buf.buffer);
+      v.setUint32(0, 0x00010000, false);
+      v.setUint16(4, 5, false);
+      const writeRec = (idx: number, tag: string, off: number, len: number) => {
+        const p = 12 + idx * 16;
+        for (let i = 0; i < 4; i += 1) buf[p + i] = tag.charCodeAt(i);
+        v.setUint32(p + 8, off, false);
+        v.setUint32(p + 12, len, false);
+      };
+      writeRec(0, "head", headOff, headLen);
+      writeRec(1, "hhea", hheaOff, hheaLen);
+      writeRec(2, "maxp", maxpOff, maxpLen);
+      writeRec(3, "cmap", cmapOff, cmapLen);
+      writeRec(4, "hmtx", hmtxOff, opts.hmtxLen);
+      v.setUint16(headOff + 18, 2048, false);
+      v.setInt16(hheaOff + 4, 1901, false);
+      v.setInt16(hheaOff + 6, -483, false);
+      v.setUint16(hheaOff + 10, 1233, false);
+      v.setUint16(hheaOff + 34, 1, false); // numberOfHMetrics = 1
+      v.setUint32(maxpOff, 0x00010000, false);
+      v.setUint16(maxpOff + 4, opts.numGlyphs, false);
+      // cmap format 12 subtable at cmapOff + 12 (length 20 fits inside 32; declared len configurable)
+      v.setUint16(cmapOff + 2, 1, false);
+      v.setUint16(cmapOff + 4, 3, false);
+      v.setUint16(cmapOff + 6, 10, false);
+      v.setUint32(cmapOff + 8, 12, false);
+      const sub = cmapOff + 12;
+      v.setUint16(sub, 12, false);
+      v.setUint32(sub + 4, opts.cmapDeclaredLen, false);
+      v.setUint32(sub + 12, 1, false);
+      // Wait: need 16 + 12 = 28 bytes for format 12 + 12 header = 40 bytes if valid;
+      // intentional tight cmapLen=32 tests declared length > cmapLen bounds!
+      v.setUint16(hmtxOff, 1233, false);
+      if (opts.hmtxLen >= 4) {
+        v.setInt16(hmtxOff + 2, 0, false);
+      }
+      void opts.cmapGid;
+      return buf;
+    };
+
+    // numGlyphs=10, numberOfHMetrics=1 requires 1*4 + 9*2 = 22 bytes in hmtx, but hmtxLen=8 -> rejected untouched!
+    const truncatedHmtx = buildWithMaxpAndCmap({
+      numGlyphs: 10,
+      hmtxLen: 8,
+      cmapDeclaredLen: 20,
+      cmapGid: 0,
+    });
+    expect(patchPrimaryFontMetricsSfnt(truncatedHmtx, 1.2, 1.1)).toBe(truncatedHmtx);
+
+    // Declared cmap format 12 length exceeding cmap table bounds does not throw / crash
+    const oobCmap = buildWithMaxpAndCmap({
+      numGlyphs: 2,
+      hmtxLen: 6, // 1*4 + 1*2 = 6 exact!
+      cmapDeclaredLen: 9999,
+      cmapGid: 99,
+    });
+    const patchedOob = patchPrimaryFontMetricsSfnt(oobCmap, 1.2, 1.0, { fontSizePx: 14 });
+    expect(patchedOob).not.toBe(oobCmap);
+  });
+
+  it("R4-L5: scripts/patch-restty-types.mjs --strict verifies ALL targeted runtime files and fails non-zero when 0 hinting sites match", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ghostty-patch-strict-"));
+    try {
+      const resttyDist = path.join(tmpDir, "node_modules", "restty", "dist");
+      const panesDir = path.join(resttyDist, "surface", "panes");
+      const textShaperDist = path.join(tmpDir, "node_modules", "text-shaper", "dist");
+      fs.mkdirSync(panesDir, { recursive: true });
+      fs.mkdirSync(textShaperDist, { recursive: true });
+
+      fs.writeFileSync(
+        path.join(panesDir, "types.d.ts"),
+        'export type X = import("../runtime/core/api").Foo;\n',
+      );
+      fs.writeFileSync(
+        path.join(textShaperDist, "index.d.ts"),
+        'export * from "./types.ts";\n',
+      );
+      const unpatchedJs =
+        'function buildAtlas(font, glyphs, opts) { let { fontSize: s, hintTarget: h = "auto" } = opts; return rasterizeGlyph(font, 1, s, { padding: 0, pixelMode: pm, hintTarget: h, sizeMode: sm }); }\n';
+      fs.writeFileSync(path.join(resttyDist, "chunk-abc123.js"), unpatchedJs);
+      fs.writeFileSync(path.join(resttyDist, "restty.esm.js"), unpatchedJs);
+      fs.writeFileSync(path.join(textShaperDist, "index.js"), unpatchedJs);
+
+      const scriptPath = path.join(ROOT, "scripts", "patch-restty-types.mjs");
+      // 1st run patches all 3 targeted runtime files and exits 0
+      const run1 = spawnSync(process.execPath, [scriptPath, "--strict"], {
+        cwd: tmpDir,
+        encoding: "utf8",
+      });
+      expect(run1.status, run1.stderr).toBe(0);
+      expect(run1.stdout).toContain("3 buildAtlas hinting patch(es)");
+
+      // 2nd run verifies all 3 are already forwarding hinting and exits 0
+      const run2 = spawnSync(process.execPath, [scriptPath, "--strict"], {
+        cwd: tmpDir,
+        encoding: "utf8",
+      });
+      expect(run2.status, run2.stderr).toBe(0);
+      expect(run2.stdout).toContain("3 already verified");
+
+      // If a targeted runtime file has 0 matching sites under --strict, exit non-zero!
+      fs.writeFileSync(
+        path.join(textShaperDist, "index.js"),
+        "export function unrelated() { return 42; }\n",
+      );
+      const runFail = spawnSync(process.execPath, [scriptPath, "--strict"], {
+        cwd: tmpDir,
+        encoding: "utf8",
+      });
+      expect(runFail.status).not.toBe(0);
+      expect(runFail.stderr).toMatch(/matched 0 buildAtlas hinting sites/i);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

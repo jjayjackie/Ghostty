@@ -172,6 +172,7 @@ export const SessionSummarySchema = z.object({
   exitCode: z.number().nullable(),
   createdAt: z.number(),
   title: z.string().nullable().default(null),
+  ownerPanelId: z.string().nullable().optional(),
 });
 
 export type SessionSummary = z.output<typeof SessionSummarySchema>;
@@ -270,7 +271,7 @@ export const FontDiagnosticEntrySchema = z.object({
   sourceFormat: z
     .enum(["sfnt", "ttc-extracted", "ttc-raw", "woff2", "bundled", "none"])
     .default("none"),
-  status: z.enum(["loaded", "bundled", "skipped", "fallback", "error"]),
+  status: z.enum(["discovered", "loaded", "bundled", "skipped", "fallback", "error"]),
   reason: z.string().nullable().default(null),
 });
 
@@ -455,6 +456,21 @@ export const readFontChunkRpc = defineRpc({
   output: z.instanceof(Uint8Array),
 });
 
+export const statFontTransferRpc = defineRpc({
+  name: "ghostty.fonts.stat",
+  input: z.object({
+    id: z.string().min(1),
+    revision: z.string().min(1).optional(),
+  }),
+  output: z.object({
+    id: z.string(),
+    revision: z.string(),
+    sizeBytes: z.number().int().min(0),
+    sha256: z.string().regex(/^[a-f0-9]{64}$/),
+    sourceFormat: FontSourceFormatSchema,
+  }),
+});
+
 export const UploadAttachmentChunkMetaSchema = z.object({
   uploadId: z.string().min(8).max(64),
   fileName: z.string().min(1).max(255),
@@ -498,6 +514,8 @@ export const verifyLocalFileRpc = defineRpc({
   input: z.object({
     filePath: z.string().min(1).max(4096),
     expectedSize: z.number().int().min(0).optional(),
+    sampleSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+    sampleBytes: z.number().int().min(1).max(65536).optional(),
   }),
   output: z.object({
     exists: z.boolean(),
@@ -562,7 +580,7 @@ export const ackLaunchRequestRpc = defineRpc({
     workspaceId: z.string().min(1),
     requestId: z.string().min(1),
     claimId: z.string().min(1),
-    outcome: z.enum(["attached", "release"]),
+    outcome: z.enum(["confirm", "attached", "release"]),
     ownerPanelId: z.string().min(1).max(64).optional(),
   }),
   output: z.object({
@@ -631,6 +649,8 @@ export type ReadFontFileInput = RpcInput<typeof readFontFileRpc>;
 export type ReadFontFileOutput = RpcOutput<typeof readFontFileRpc>;
 export type ReadFontChunkInput = RpcInput<typeof readFontChunkRpc>;
 export type ReadFontChunkOutput = RpcOutput<typeof readFontChunkRpc>;
+export type StatFontTransferInput = RpcInput<typeof statFontTransferRpc>;
+export type StatFontTransferOutput = RpcOutput<typeof statFontTransferRpc>;
 export type UploadAttachmentChunkInput = RpcInput<typeof uploadAttachmentChunkRpc>;
 export type UploadAttachmentChunkOutput = RpcOutput<typeof uploadAttachmentChunkRpc>;
 export type VerifyLocalFileInput = RpcInput<typeof verifyLocalFileRpc>;

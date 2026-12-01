@@ -920,6 +920,7 @@ export class SessionManager {
         exitCode: session.exitCode,
         createdAt: session.createdAt,
         title: session.title,
+        ownerPanelId: session.ownerPanelId ?? null,
       });
     }
 

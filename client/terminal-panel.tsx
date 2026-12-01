@@ -33,6 +33,7 @@ import {
   resizeSessionRpc,
   sessionOutputSub,
   sessionStatusSub,
+  statFontTransferRpc,
   uploadAttachmentChunkRpc,
   verifyLocalFileRpc,
   writeInputRpc,
@@ -79,17 +80,21 @@ import {
   consumePendingPanelNotice,
   publishFontDiagnostics,
   publishGhosttyLauncherSettings,
+  recordClientFontRendererStatuses,
   subscribePendingClientLaunch,
   subscribePendingLaunchError,
   subscribePendingPanelNotice,
   unregisterMinimalModeToggle,
   unregisterTakeoverToggle,
+  type ClientFontRendererStatusRecord,
   type GhosttyPendingLaunchError,
   type GhosttyPendingPanelNotice,
   type LeasedPendingClientLaunch,
 } from "./settings-screen";
 import {
   GhosttyWebTerminalCanvas,
+  MAX_IMPORT_BATCH_BYTES,
+  MAX_IMPORT_BATCH_FILES,
   clearRendererBackendFailure,
   computeSha256Hex,
   encodeImportedPathsForTerminal,
@@ -339,6 +344,9 @@ export const FONT_CHUNK_BYTES = 2 * 1024 * 1024;
 export const CHUNKED_FONT_THRESHOLD_BYTES = 4 * 1024 * 1024;
 export const MAX_ATTACHMENT_BYTES = 24 * 1024 * 1024;
 export const ATTACHMENT_CHUNK_BYTES = 2 * 1024 * 1024;
+export const MAX_DISPLACED_SESSIONS = 3;
+export const LOCAL_FILE_VERIFY_SAMPLE_BYTES = 65536;
+const PENDING_TAKEOVER_TTL_MS = 60_000;
 const FONT_CACHE_TTL_MS = 5 * 60 * 1000;
 const MAX_CONSECUTIVE_RESYNC_ATTEMPTS = 5;
 const MAX_CONSECUTIVE_STATUS_SUB_RETRIES = 5;
@@ -353,6 +361,49 @@ const INPUT_ERROR_TOAST_COOLDOWN_MS = 3000;
 
 let nextPanelInstanceId = 0;
 let nextAttachmentUploadSeq = 0;
+
+export interface DisplacedSessionEntry {
+  readonly sessionId: string;
+  readonly title: string | null;
+  readonly shell: string;
+  readonly displacedAt: number;
+}
+
+interface PendingTakeoverState {
+  readonly requestId: string;
+  readonly allowReplaceBusy: true;
+  readonly createdAt: number;
+}
+
+export function isLocalDaemonHost(
+  host: { readonly id?: string; readonly label?: string } | null | undefined,
+): boolean {
+  const id = (host?.id ?? "").trim().toLowerCase();
+  if (
+    id === "local" ||
+    id === "localhost" ||
+    id === "127.0.0.1" ||
+    id === "default"
+  ) {
+    return true;
+  }
+  const label = (host?.label ?? "").trim().toLowerCase();
+  return label === "local" || label === "local daemon" || label === "localhost";
+}
+
+export interface LoadFontBytesChunkedOptions {
+  readonly statFont?: (input: {
+    id: string;
+    revision?: string;
+  }) => Promise<{
+    readonly id: string;
+    readonly revision: string;
+    readonly sizeBytes: number;
+    readonly sha256: string;
+    readonly sourceFormat?: string;
+  }>;
+  readonly onCryptoUnavailable?: (reason: string) => void;
+}
 
 export async function loadFontBytesChunked(
   descriptor: Pick<
@@ -371,8 +422,38 @@ export async function loadFontBytesChunked(
   }) => Promise<Uint8Array>,
   shouldAbort: () => boolean = () => false,
   computeHash: (bytes: Uint8Array) => Promise<string | null> = computeSha256Hex,
+  options?: LoadFontBytesChunkedOptions,
 ): Promise<Uint8Array> {
-  const expectedTotal = Math.max(0, Math.floor(descriptor.bytes));
+  if (shouldAbort()) {
+    return new Uint8Array(0);
+  }
+  let expectedTotal = Math.max(0, Math.floor(descriptor.bytes));
+  let expectedSha256 = descriptor.sha256;
+
+  // R4-M13: Call statFontTransferRpc before chunked download whenever
+  // descriptor.sha256 is absent so BOTH cold TTC faces AND raw large fonts get
+  // authoritative SHA-256 verification and exact transfer size!
+  const needsStatForHash =
+    !expectedSha256 &&
+    typeof options?.statFont === "function" &&
+    (descriptor.chunkedRecommended === true ||
+      expectedTotal > CHUNKED_FONT_THRESHOLD_BYTES);
+  if (needsStatForHash) {
+    const stat = await options.statFont!({
+      id: descriptor.id,
+      revision: descriptor.revision,
+    });
+    if (shouldAbort()) {
+      return new Uint8Array(0);
+    }
+    if (stat?.sha256) {
+      expectedSha256 = stat.sha256;
+    }
+    if (typeof stat?.sizeBytes === "number" && stat.sizeBytes > 0) {
+      expectedTotal = Math.floor(stat.sizeBytes);
+    }
+  }
+
   if (expectedTotal <= 0) {
     throw new Error("Font descriptor has zero length");
   }
@@ -414,6 +495,11 @@ export async function loadFontBytesChunked(
           `Unexpected EOF while streaming font chunk at offset ${offset}/${expectedTotal}`,
         );
       }
+      if (chunk.byteLength !== length) {
+        throw new Error(
+          `Unexpected chunk length for font ${descriptor.id} at offset ${offset}: expected ${length}, got ${chunk.byteLength}`,
+        );
+      }
       if (offset + chunk.byteLength > expectedTotal) {
         throw new Error(
           `Chunk overflow for font ${descriptor.id}: ${offset + chunk.byteLength} > ${expectedTotal}`,
@@ -429,17 +515,18 @@ export async function loadFontBytesChunked(
     }
   }
 
-  if (descriptor.sha256) {
+  if (expectedSha256) {
     const actualSha256 = await computeHash(assembled);
     if (shouldAbort()) {
       return new Uint8Array(0);
     }
-    if (
-      actualSha256 !== null &&
-      actualSha256.toLowerCase() !== descriptor.sha256.toLowerCase()
+    if (actualSha256 === null) {
+      options?.onCryptoUnavailable?.("Web Crypto unavailable");
+    } else if (
+      actualSha256.toLowerCase() !== expectedSha256.toLowerCase()
     ) {
       throw new Error(
-        `SHA-256 mismatch for font ${descriptor.id}: expected ${descriptor.sha256.slice(0, 12)}, got ${actualSha256.slice(0, 12)}`,
+        `SHA-256 mismatch for font ${descriptor.id}: expected ${expectedSha256.slice(0, 12)}, got ${actualSha256.slice(0, 12)}`,
       );
     }
   }
@@ -1393,6 +1480,7 @@ export function GhosttyTerminalPanel({
   const listFonts = useRpc(listFontsRpc);
   const readFontFile = useRpc(readFontFileRpc);
   const readFontChunk = useRpc(readFontChunkRpc);
+  const statFontTransfer = useRpc(statFontTransferRpc);
   const uploadAttachmentChunk = useRpc(uploadAttachmentChunkRpc);
   const verifyLocalFile = useRpc(verifyLocalFileRpc);
   const listTmuxSessions = useRpc(listTmuxSessionsRpc);
@@ -1549,6 +1637,8 @@ export function GhosttyTerminalPanel({
   const exitCodeRef = useRef<number | null>(exitCode);
   exitCodeRef.current = exitCode;
   const [shellLabel, setShellLabel] = useState<string>("");
+  const shellLabelRef = useRef<string>(shellLabel);
+  shellLabelRef.current = shellLabel;
   const [cwdLabel, setCwdLabel] = useState<string>("");
   const [ptyBackend, setPtyBackend] = useState<PtyBackend | null>(null);
   const [gpuBackend, setGpuBackend] = useState<string>("");
@@ -1558,6 +1648,7 @@ export function GhosttyTerminalPanel({
   });
   const [panelWidth, setPanelWidth] = useState<number>(0);
   const [fontsLoading, setFontsLoading] = useState<boolean>(true);
+  const fontLoadGenerationRef = useRef<number>(0);
   const [tmuxBarOpen, setTmuxBarOpen] = useState<boolean>(false);
   const [tmuxLoading, setTmuxLoading] = useState<boolean>(false);
   const [tmuxSessions, setTmuxSessions] = useState<readonly TmuxSessionInfo[]>(
@@ -1569,6 +1660,12 @@ export function GhosttyTerminalPanel({
     readonly TerminalProfileInfo[]
   >([]);
   const pendingLaunchLeaseRef = useRef<PendingLaunchLease | null>(null);
+  const pendingFinalAckLeaseRef = useRef<PendingLaunchLease | null>(null);
+  const pendingTakeoverRef = useRef<PendingTakeoverState | null>(null);
+  const [displacedSessions, setDisplacedSessions] = useState<
+    readonly DisplacedSessionEntry[]
+  >([]);
+  const displacedSessionsRef = useRef<readonly DisplacedSessionEntry[]>([]);
   const bootstrapInFlightRef = useRef<boolean>(false);
   const launchDrainInFlightRef = useRef<boolean>(false);
   const launchDrainQueuedRef = useRef<boolean>(false);
@@ -1586,6 +1683,8 @@ export function GhosttyTerminalPanel({
   >(() => undefined);
   const freshTabCleanedRef = useRef<boolean>(false);
   const [sessionTitle, setSessionTitle] = useState<string | null>(null);
+  const sessionTitleRef = useRef<string | null>(sessionTitle);
+  sessionTitleRef.current = sessionTitle;
   const [togglingTakeover, setTogglingTakeover] = useState<boolean>(false);
 
   const isPanelBusy = useCallback((): boolean => {
@@ -1993,6 +2092,18 @@ export function GhosttyTerminalPanel({
     }
   }, []);
 
+  const getActivePendingTakeover = useCallback((): PendingTakeoverState | null => {
+    const current = pendingTakeoverRef.current;
+    if (!current) {
+      return null;
+    }
+    if (Date.now() - current.createdAt >= PENDING_TAKEOVER_TTL_MS) {
+      pendingTakeoverRef.current = null;
+      return null;
+    }
+    return current;
+  }, []);
+
   const scheduleLaunchRetryTimer = useCallback(
     (delayMs: number) => {
       if (unmountedRef.current) {
@@ -2003,11 +2114,18 @@ export function GhosttyTerminalPanel({
       launchRetryTimerRef.current = setTimeout(() => {
         launchRetryTimerRef.current = null;
         if (!unmountedRef.current) {
-          scheduleLaunchDrainRef.current();
+          // R4-M1: Preserve targeted takeover requestId & allowReplaceBusy
+          // across transient getSession failure backoff retries!
+          const pendingTakeover = getActivePendingTakeover();
+          if (pendingTakeover) {
+            scheduleLaunchDrainRef.current(pendingTakeover.requestId, true);
+          } else {
+            scheduleLaunchDrainRef.current();
+          }
         }
       }, clampedDelay);
     },
-    [clearLaunchRetryTimer],
+    [clearLaunchRetryTimer, getActivePendingTakeover],
   );
 
   const isLaunchIneligible = useCallback(
@@ -2078,7 +2196,7 @@ export function GhosttyTerminalPanel({
   const settleLaunchLeaseAsync = useCallback(
     async (
       lease: LaunchLeaseDescriptor,
-      outcome: "attached" | "release",
+      outcome: "confirm" | "attached" | "release",
       ownerPanelId?: string,
     ): Promise<boolean> => {
       const releaseKey = getLaunchAttemptKey(
@@ -2110,7 +2228,8 @@ export function GhosttyTerminalPanel({
             requestId: lease.requestId,
             claimId: lease.claimId,
             outcome,
-            ...(outcome === "attached" && ownerPanelId
+            ...((outcome === "attached" || outcome === "confirm") &&
+            ownerPanelId
               ? { ownerPanelId }
               : {}),
           });
@@ -2150,7 +2269,7 @@ export function GhosttyTerminalPanel({
   const settleLaunchLease = useCallback(
     (
       lease: LaunchLeaseDescriptor,
-      outcome: "attached" | "release",
+      outcome: "confirm" | "attached" | "release",
       ownerPanelId?: string,
     ) => {
       void settleLaunchLeaseAsync(lease, outcome, ownerPanelId);
@@ -2160,18 +2279,52 @@ export function GhosttyTerminalPanel({
 
   const releasePendingLaunchLease = useCallback(() => {
     const activeLease = pendingLaunchLeaseRef.current;
-    if (!activeLease) {
-      return;
+    if (activeLease) {
+      pendingLaunchLeaseRef.current = null;
+      settleLaunchLease(activeLease, "release");
     }
-    pendingLaunchLeaseRef.current = null;
-    settleLaunchLease(activeLease, "release");
   }, [settleLaunchLease]);
 
   const releasePendingLaunchLeaseRef = useRef(releasePendingLaunchLease);
   releasePendingLaunchLeaseRef.current = releasePendingLaunchLease;
 
+  /**
+   * R4-H2: Confirms the final `"attached"` settlement for a phase-1 confirmed
+   * lease once the panel has bound `tabState.sessionId` and its output
+   * subscription reaches `live`, delivers a first frame, or intentionally
+   * unmounts (user closed tab) so a closed tab never re-opens.
+   */
+  const finalizePendingAckLease = useCallback(
+    (expectedSessionId?: string | null, expectedSessionGen?: number) => {
+      const pending = pendingFinalAckLeaseRef.current;
+      if (!pending) {
+        return;
+      }
+      if (
+        expectedSessionId !== undefined &&
+        expectedSessionId !== null &&
+        pending.sessionId !== expectedSessionId
+      ) {
+        return;
+      }
+      if (
+        expectedSessionGen !== undefined &&
+        pending.sessionGen !== expectedSessionGen
+      ) {
+        return;
+      }
+      pendingFinalAckLeaseRef.current = null;
+      settleLaunchLease(pending, "attached", panelId);
+    },
+    [panelId, settleLaunchLease],
+  );
+
+  const finalizePendingAckLeaseRef = useRef(finalizePendingAckLease);
+  finalizePendingAckLeaseRef.current = finalizePendingAckLease;
+
   const confirmPendingLaunchLease = useCallback(
     (sessionId: string, sessionGen: number) => {
+      finalizePendingAckLease(sessionId, sessionGen);
       const activeLease = pendingLaunchLeaseRef.current;
       if (
         !activeLease ||
@@ -2183,11 +2336,12 @@ export function GhosttyTerminalPanel({
       pendingLaunchLeaseRef.current = null;
       settleLaunchLease(activeLease, "attached", panelId);
     },
-    [panelId, settleLaunchLease],
+    [finalizePendingAckLease, panelId, settleLaunchLease],
   );
 
   const consumePendingLaunchLeaseForSession = useCallback(
     (targetSessionId?: string | null) => {
+      finalizePendingAckLease(targetSessionId);
       const activeLease = pendingLaunchLeaseRef.current;
       if (!activeLease) {
         return;
@@ -2202,15 +2356,53 @@ export function GhosttyTerminalPanel({
       pendingLaunchLeaseRef.current = null;
       settleLaunchLease(activeLease, "attached", panelId);
     },
-    [panelId, settleLaunchLease],
+    [finalizePendingAckLease, panelId, settleLaunchLease],
   );
+
+  const pushDisplacedSession = useCallback(
+    (entry: DisplacedSessionEntry) => {
+      const filtered = displacedSessionsRef.current.filter(
+        (item) => item.sessionId !== entry.sessionId,
+      );
+      const next = [...filtered, entry];
+      while (next.length > MAX_DISPLACED_SESSIONS) {
+        const evicted = next.shift();
+        if (evicted) {
+          void closeSession({ sessionId: evicted.sessionId }).catch(
+            () => undefined,
+          );
+        }
+      }
+      displacedSessionsRef.current = next;
+      setDisplacedSessions(next);
+    },
+    [closeSession],
+  );
+
+  const removeDisplacedSession = useCallback((sessionId: string) => {
+    const prev = displacedSessionsRef.current;
+    if (!prev.some((item) => item.sessionId === sessionId)) {
+      return;
+    }
+    const next = prev.filter((item) => item.sessionId !== sessionId);
+    displacedSessionsRef.current = next;
+    setDisplacedSessions(next);
+  }, []);
 
   /**
    * Attaches this 1-to-1 Ghostty terminal panel to an already-running workspace
    * PTY session (e.g. claimed Paseo Terminal takeover or pre-created profile launch).
-   * R3-M9: Awaits launch lease confirmation (`outcome: "attached"`, `ownerPanelId`)
-   * strictly BEFORE mutating activeSessionId, persisting tabState, or subscribing
-   * to the PTY output stream.
+   * R4-H2: Recoverable 2-phase lease ACK:
+   * 1. Calls `settleLaunchLeaseAsync(opts.launchLease, "confirm", panelId)` BEFORE
+   *    binding local state (validating ownership while extending server lease to
+   *    30s WITHOUT deleting the pending launch!).
+   * 2. Binds `activeSessionIdRef`, persists `tabState.sessionId`, mounts
+   *    `sessionOutputSub`, and records `pendingFinalAckLeaseRef.current`.
+   * 3. Finalizes idempotent `"attached"` once `sessionOutputSub` reaches `live`,
+   *    receives its first frame, or intentionally unmounts after binding.
+   * R4-H1: When replacing a live PTY via explicit takeover (`preserveDisplacedSession`),
+   * saves the displaced session into a bounded recoverable stack instead of
+   * silently abandoning/orphaning it!
    */
   const attachExistingSession = useCallback(
     async (
@@ -2221,6 +2413,7 @@ export function GhosttyTerminalPanel({
         readonly outerBootstrapAttempt?: number;
         readonly launchLease?: LaunchLeaseDescriptor;
         readonly deferLeaseRelease?: boolean;
+        readonly preserveDisplacedSession?: boolean;
         readonly onLeaseAckAttempted?: () => void;
         readonly onAttachFailure?: (
           reason: "missing_or_dead" | "rpc_error",
@@ -2262,23 +2455,23 @@ export function GhosttyTerminalPanel({
           return false;
         }
 
-        // R3-M9: Confirm launch lease ownership BEFORE binding activeSessionId,
-        // persisting tabState, or subscribing to the PTY output stream.
+        // R4-H2 Phase 1: Confirm lease ownership & extend 30s lease BEFORE
+        // binding local state (WITHOUT deleting the pending launch on server!).
         if (opts.launchLease) {
           opts.onLeaseAckAttempted?.();
           const confirmed = await settleLaunchLeaseAsync(
             opts.launchLease,
-            "attached",
+            "confirm",
             panelId,
           );
-          if (
-            !confirmed ||
-            unmountedRef.current ||
-            attempt !== bootstrapAttemptRef.current
-          ) {
-            if (!confirmed) {
-              opts.onAttachFailure?.("missing_or_dead");
-            }
+          if (!confirmed) {
+            opts.onAttachFailure?.("missing_or_dead");
+            return false;
+          }
+          if (unmountedRef.current || attempt !== bootstrapAttemptRef.current) {
+            // Aborted before binding tabState -> release immediately so another
+            // panel or reconnect can claim cleanly.
+            settleLaunchLease(opts.launchLease, "release");
             return false;
           }
         }
@@ -2294,6 +2487,28 @@ export function GhosttyTerminalPanel({
         const startOffset = existing.replayStartOffset ?? 0;
         const nextGen = ++nextSessionGenRef.current;
 
+        // R4-H1: Preserve the previous live PTY in our bounded recoverable
+        // displacedSessions stack whenever takeover switches away from a live job!
+        const prevSessionId = activeSessionIdRef.current;
+        if (
+          opts.preserveDisplacedSession === true &&
+          prevSessionId !== null &&
+          prevSessionId !== targetSessionId &&
+          connectionStatusRef.current !== "exited" &&
+          connectionStatusRef.current !== "ended"
+        ) {
+          pushDisplacedSession({
+            sessionId: prevSessionId,
+            title: sessionTitleRef.current,
+            shell: shellLabelRef.current,
+            displacedAt: Date.now(),
+          });
+        }
+        removeDisplacedSession(targetSessionId);
+
+        // Settle any previous bound session's pending final ACK before switching.
+        finalizePendingAckLease();
+
         if (opts.launchLease) {
           clearLaunchAttachFailure(
             opts.launchLease.source,
@@ -2302,6 +2517,12 @@ export function GhosttyTerminalPanel({
           );
           if (opts.launchLease.source === "server") {
             clearLaunchTargetPanel(opts.launchLease.requestId);
+            if (
+              pendingTakeoverRef.current?.requestId ===
+              opts.launchLease.requestId
+            ) {
+              pendingTakeoverRef.current = null;
+            }
           }
         }
         clearPanelSlotReservationForPanel(workspaceId, panelId);
@@ -2363,6 +2584,14 @@ export function GhosttyTerminalPanel({
           title: resolvedTitle,
           initialized: true,
         });
+        // R4-H2 Phase 2: Keep pendingFinalAckLeaseRef armed until outputSub
+        // reaches live / first frame arrives (or intentional tab close unmount).
+        if (opts.launchLease) {
+          pendingFinalAckLeaseRef.current = {
+            ...opts.launchLease,
+            sessionGen: nextGen,
+          };
+        }
         terminalRef.current?.notifyConnected(existing.shell ?? "shell");
         terminalRef.current?.focus();
 
@@ -2384,10 +2613,13 @@ export function GhosttyTerminalPanel({
       cancelActiveProvisionalHandover,
       clearInlineNotice,
       clearLaunchAttachFailure,
+      finalizePendingAckLease,
       flushDesiredResize,
       getSession,
       panelId,
+      pushDisplacedSession,
       releasePendingLaunchLease,
+      removeDisplacedSession,
       resetActiveStartupDelivery,
       resetResizeSync,
       setTabState,
@@ -2396,6 +2628,49 @@ export function GhosttyTerminalPanel({
       tab,
       workspaceId,
     ],
+  );
+
+  const handleReturnToDisplacedSession = useCallback(
+    async (entry: DisplacedSessionEntry) => {
+      if (unmountedRef.current) {
+        return;
+      }
+      const curId = activeSessionIdRef.current;
+      const curAlive =
+        curId !== null &&
+        curId !== entry.sessionId &&
+        connectionStatusRef.current !== "exited" &&
+        connectionStatusRef.current !== "ended";
+      const ok = await attachExistingSession(entry.sessionId, {
+        mode: "reconstruct",
+        titleHint: entry.title,
+        preserveDisplacedSession: curAlive,
+      });
+      if (!ok && !unmountedRef.current) {
+        removeDisplacedSession(entry.sessionId);
+        showInlineNotice(t("status.sessionEnded"), "info");
+      }
+    },
+    [attachExistingSession, removeDisplacedSession, showInlineNotice, t],
+  );
+
+  const handleEndDisplacedSession = useCallback(
+    async (entry: DisplacedSessionEntry) => {
+      removeDisplacedSession(entry.sessionId);
+      try {
+        await closeSession({ sessionId: entry.sessionId });
+      } catch {
+        // Ignore already-closed displaced session errors.
+      }
+    },
+    [closeSession, removeDisplacedSession],
+  );
+
+  const handleDismissDisplacedSession = useCallback(
+    (entry: DisplacedSessionEntry) => {
+      removeDisplacedSession(entry.sessionId);
+    },
+    [removeDisplacedSession],
   );
 
   /**
@@ -2457,6 +2732,11 @@ export function GhosttyTerminalPanel({
     return () => {
       unmountedRef.current = true;
       bootstrapAttemptRef.current += 1;
+      fontLoadGenerationRef.current += 1;
+      // R4-H2: If this panel intentionally unmounts AFTER binding tabState.sessionId
+      // (user closed tab), settle pendingFinalAckLeaseRef as `"attached"` so a
+      // closed tab NEVER re-opens! Any unbound lease still releases cleanly.
+      finalizePendingAckLeaseRef.current();
       releasePendingLaunchLeaseRef.current();
       clearResizeRetryTimer();
       clearLaunchRetryTimer();
@@ -2493,19 +2773,28 @@ export function GhosttyTerminalPanel({
     });
   }, [activeSlotId, settingsState.status, webSupported]);
 
-  const fontReloadKey = `${host.id}\0${effectiveSettings.fontFamily.trim()}\0${effectiveSettings.customFontPath.trim()}\0${effectiveSettings.cjkFontFamily.trim()}\0${effectiveSettings.lineHeight.toFixed(2)}\0${effectiveSettings.cellWidth.toFixed(2)}`;
+  // R4-M16: Key font reloads strictly on font selection identity (host, family,
+  // customFontPath, cjkFontFamily) — NEVER on lineHeight / cellWidth / cjkFontScale
+  // so metric adjustments reuse resident cached font bytes with zero re-downloads!
+  const fontReloadKey = `${host.id}\0${effectiveSettings.fontFamily.trim()}\0${effectiveSettings.customFontPath.trim()}\0${effectiveSettings.cjkFontFamily.trim()}`;
 
   /**
-   * R5-M5 + CJK/TTC 256 MiB Upgrade (Issue 3): Fetch discovered local fonts
-   * with bounded concurrency (MAX_CONCURRENT_FONT_FETCHES = 2), using 2 MiB
-   * chunked transfer (`readFontChunkRpc`) + SHA-256 verification whenever
-   * `chunkedRecommended` or `bytes > 4 MiB`, sharing the 160 MiB LRU cache
-   * across slots, and publishing live merged font diagnostics for Settings.
+   * R5-M5 + CJK/TTC 256 MiB Upgrade + R4-M13 / R4-M16 / R4-L4:
+   * - Tracks `fontLoadGenerationRef` so superseded downloads abort between chunks.
+   * - Calls `statFontTransferRpc` before chunked transfer whenever `sha256` is
+   *   absent so cold TTC faces & large raw fonts get authoritative SHA-256 verification.
+   * - Records distinct client renderer statuses (`"loaded"`, `"fallback"` on Web
+   *   Crypto unavailable, `"error"` sticky per `(id, revision)`) preserved across
+   *   Settings Refresh Diagnostics!
    */
   const loadHostFonts = useCallback(async (): Promise<LocalFontBuffer[]> => {
     if (unmountedRef.current) {
       return [];
     }
+    const generation = ++fontLoadGenerationRef.current;
+    const isSuperseded = () =>
+      unmountedRef.current || fontLoadGenerationRef.current !== generation;
+
     const preferredFamily = effectiveSettings.fontFamily.trim();
     const preferredCjkFamily = effectiveSettings.cjkFontFamily.trim();
 
@@ -2514,7 +2803,7 @@ export function GhosttyTerminalPanel({
       preferredCjkFamily: preferredCjkFamily || undefined,
     }).catch(() => null);
 
-    if (!listed || unmountedRef.current) {
+    if (!listed || isSuperseded()) {
       return [];
     }
 
@@ -2523,10 +2812,10 @@ export function GhosttyTerminalPanel({
     )
       ? listed.diagnostics.map((entry) => ({ ...entry }))
       : [];
-    const clientLoadErrors = new Map<string, string>();
+    const clientStatuses: ClientFontRendererStatusRecord[] = [];
 
     if (listed.fonts.length === 0) {
-      publishFontDiagnostics(host.id, baseDiagnostics);
+      publishFontDiagnostics(host.id, baseDiagnostics, listed.fonts);
       return [];
     }
 
@@ -2534,12 +2823,22 @@ export function GhosttyTerminalPanel({
       listed.fonts,
       MAX_CONCURRENT_FONT_FETCHES,
       async (descriptor): Promise<LocalFontBuffer | null> => {
-        if (unmountedRef.current) {
+        if (isSuperseded()) {
           return null;
         }
         const cacheKey = `${host.id}\0${descriptor.id}\0${descriptor.revision}`;
         const cached = boundedFontCache.get(cacheKey);
         if (cached) {
+          clientStatuses.push({
+            id: descriptor.id,
+            revision: descriptor.revision,
+            familyName: descriptor.name,
+            faceName: descriptor.faceName,
+            faceIndex: descriptor.faceIndex,
+            kind: descriptor.kind,
+            status: "loaded",
+            reason: null,
+          });
           return {
             data: cached.data.slice(),
             name: descriptor.name,
@@ -2549,17 +2848,35 @@ export function GhosttyTerminalPanel({
           };
         }
 
+        let cryptoWarningReason: string | null = null;
         try {
           const bytes = await loadFontBytesChunked(
             descriptor,
             readFontFile,
             readFontChunk,
-            () => unmountedRef.current,
+            isSuperseded,
+            computeSha256Hex,
+            {
+              statFont: statFontTransfer,
+              onCryptoUnavailable: (reason) => {
+                cryptoWarningReason = reason;
+              },
+            },
           );
-          if (unmountedRef.current || bytes.byteLength === 0) {
+          if (isSuperseded() || bytes.byteLength === 0) {
             return null;
           }
           boundedFontCache.set(cacheKey, bytes, descriptor.name);
+          clientStatuses.push({
+            id: descriptor.id,
+            revision: descriptor.revision,
+            familyName: descriptor.name,
+            faceName: descriptor.faceName,
+            faceIndex: descriptor.faceIndex,
+            kind: descriptor.kind,
+            status: cryptoWarningReason !== null ? "fallback" : "loaded",
+            reason: cryptoWarningReason,
+          });
           return {
             data: bytes.slice(),
             name: descriptor.name,
@@ -2568,54 +2885,33 @@ export function GhosttyTerminalPanel({
             metrics: descriptor.metrics,
           };
         } catch (err) {
+          if (isSuperseded()) {
+            return null;
+          }
           const reason = err instanceof Error ? err.message : String(err);
-          clientLoadErrors.set(descriptor.name, reason);
+          clientStatuses.push({
+            id: descriptor.id,
+            revision: descriptor.revision,
+            familyName: descriptor.name,
+            faceName: descriptor.faceName,
+            faceIndex: descriptor.faceIndex,
+            kind: descriptor.kind,
+            status: "error",
+            reason,
+          });
           return null;
         }
       },
     );
 
-    if (unmountedRef.current) {
+    if (isSuperseded()) {
       return [];
     }
 
-    const mergedDiagnostics: FontDiagnosticEntry[] = baseDiagnostics.map(
-      (entry) => {
-        const loadErr =
-          clientLoadErrors.get(entry.familyName) ??
-          (entry.faceName ? clientLoadErrors.get(entry.faceName) : undefined);
-        if (loadErr) {
-          return {
-            ...entry,
-            status: "error",
-            reason: loadErr,
-          };
-        }
-        return entry;
-      },
-    );
-    for (const [fontName, reason] of clientLoadErrors) {
-      const alreadyMatched = mergedDiagnostics.some(
-        (d) =>
-          (d.familyName === fontName || d.faceName === fontName) &&
-          d.status === "error",
-      );
-      if (!alreadyMatched) {
-        mergedDiagnostics.push({
-          slot: "client",
-          familyName: fontName,
-          faceName: null,
-          filePath: "",
-          faceIndex: 0,
-          fileSizeBytes: 0,
-          deliveredSizeBytes: 0,
-          sourceFormat: "none",
-          status: "error",
-          reason,
-        });
-      }
+    if (clientStatuses.length > 0) {
+      recordClientFontRendererStatuses(host.id, clientStatuses);
     }
-    publishFontDiagnostics(host.id, mergedDiagnostics);
+    publishFontDiagnostics(host.id, baseDiagnostics, listed.fonts);
     return buffers;
   }, [
     effectiveSettings.cjkFontFamily,
@@ -2624,6 +2920,7 @@ export function GhosttyTerminalPanel({
     listFonts,
     readFontChunk,
     readFontFile,
+    statFontTransfer,
   ]);
 
   const reportInputFailure = useCallback(
@@ -3048,7 +3345,11 @@ export function GhosttyTerminalPanel({
           }
           if (!claimedServer?.launch) {
             if (reqId) {
-              // Preferred/targeted requestId already claimed or expired; continue to next targeted or generic pass.
+              // Preferred/targeted requestId already claimed or expired; clear
+              // any matching pendingTakeoverRef and continue to next pass.
+              if (pendingTakeoverRef.current?.requestId === reqId) {
+                pendingTakeoverRef.current = null;
+              }
               continue;
             }
             if (
@@ -3117,6 +3418,7 @@ export function GhosttyTerminalPanel({
               outerBootstrapAttempt: opts?.outerBootstrapAttempt,
               launchLease: serverLease,
               deferLeaseRelease: true,
+              preserveDisplacedSession: allowReplaceBusy,
               onLeaseAckAttempted: () => {
                 leaseAckState.attempted = true;
               },
@@ -3128,6 +3430,14 @@ export function GhosttyTerminalPanel({
                 );
                 if (reason === "rpc_error") {
                   recordTransientRetry(failureState);
+                }
+                if (
+                  pendingTakeoverRef.current?.requestId ===
+                    serverLease.requestId &&
+                  (reason === "missing_or_dead" ||
+                    failureState.attempts >= MAX_LAUNCH_ATTACH_ATTEMPTS)
+                ) {
+                  pendingTakeoverRef.current = null;
                 }
               },
             },
@@ -3186,6 +3496,15 @@ export function GhosttyTerminalPanel({
       }
       if (allowReplaceBusy) {
         launchDrainAllowReplaceBusyRef.current = true;
+        // R4-M1: Remember targeted takeover across transient backoff retries &
+        // subscription reconnects until attached or expired!
+        if (preferredRequestId) {
+          pendingTakeoverRef.current = {
+            requestId: preferredRequestId,
+            allowReplaceBusy: true,
+            createdAt: Date.now(),
+          };
+        }
       }
       if (bootstrapInFlightRef.current || launchDrainInFlightRef.current) {
         launchDrainQueuedRef.current = true;
@@ -3629,23 +3948,31 @@ export function GhosttyTerminalPanel({
   );
 
   /**
-   * Screenshot / Image / File Import (`#300`, `#316`):
-   * - Local path fast-path: verifies `file.localPath` (or dropped `file://` URI)
-   *   via `verifyLocalFileRpc` — zero upload overhead on local hosts!
-   * - Remote / clipboard screenshot fallback: enforces 24 MiB cap and streams
-   *   in 2 MiB chunks via `uploadAttachmentChunkRpc` into daemon's bounded temp
-   *   store, then injects shell-escaped paths into the active PTY (honoring
-   *   bracketed paste mode!).
+   * Screenshot / Image / File Import (`#300`, `#316`, `R4-H3`, `R4-M4`, `R4-M6`, `R4-L3`):
+   * - Enforces shared batch limits (`MAX_IMPORT_BATCH_FILES = 8`,
+   *   `MAX_IMPORT_BATCH_BYTES = 96 MiB`) upfront before snapshotting/uploading.
+   * - Session-bound (`R4-H3`): captures `(originSessionId, originSessionGen)` at
+   *   start, re-verifies after EVERY `await` and right before `writeInput`, reads
+   *   live `terminalRef.current?.isBracketedPasteEnabled()` right before delivery,
+   *   and awaits `writeInput` response so files NEVER land in a replacement PTY!
+   * - Local path fast-path (`R4-M4`): computes SHA-256 of first `<= 65536` bytes
+   *   and passes `{ filePath, expectedSize, sampleSha256, sampleBytes }` to
+   *   `verifyLocalFileRpc` so remote files sharing path+size fall through to
+   *   real upload; URI-only drops without a `File` fast-path ONLY on local hosts!
    */
   const handleImportFiles = useCallback(
     async (payload: TerminalImportPayload) => {
-      const sessionId = activeSessionIdRef.current;
-      if (
-        unmountedRef.current ||
-        !sessionId ||
-        connectionStatusRef.current === "exited" ||
-        connectionStatusRef.current === "ended"
-      ) {
+      const originSessionId = activeSessionIdRef.current;
+      const originSessionGen = activeSessionGenRef.current;
+      const isOriginSessionActive = (): boolean =>
+        !unmountedRef.current &&
+        originSessionId !== null &&
+        activeSessionIdRef.current === originSessionId &&
+        activeSessionGenRef.current === originSessionGen &&
+        connectionStatusRef.current !== "exited" &&
+        connectionStatusRef.current !== "ended";
+
+      if (!isOriginSessionActive() || !originSessionId) {
         return;
       }
 
@@ -3657,27 +3984,100 @@ export function GhosttyTerminalPanel({
         return;
       }
 
+      // R4-M6 / R4-L3: Enforce shared batch limits before snapshotting/uploading!
+      if (totalCount > MAX_IMPORT_BATCH_FILES) {
+        showInlineNotice(
+          t("status.importBatchTooMany", { max: MAX_IMPORT_BATCH_FILES }),
+          "error",
+        );
+        return;
+      }
+      if (payload.files.length > 0) {
+        const declaredTotalBytes = payload.files.reduce(
+          (sum, f) =>
+            sum + (Number.isFinite(f.size) && f.size > 0 ? Math.floor(f.size) : 0),
+          0,
+        );
+        if (declaredTotalBytes > MAX_IMPORT_BATCH_BYTES) {
+          showInlineNotice(
+            t("status.importBatchTooLarge", {
+              maxMb: Math.round(MAX_IMPORT_BATCH_BYTES / (1024 * 1024)),
+            }),
+            "error",
+          );
+          return;
+        }
+      }
+
+      const localHost = isLocalDaemonHost(host);
       showInlineNotice(t("status.importingFiles", { count: totalCount }), "info");
       const resolvedPaths: string[] = [];
       let lastErrorMessage: string | null = null;
+      let cumulativeBatchBytes = 0;
+
+      const abortIfSessionSwitched = (): boolean => {
+        if (isOriginSessionActive()) {
+          return false;
+        }
+        if (!unmountedRef.current) {
+          showInlineNotice(t("status.importSessionChanged"), "warning");
+        }
+        return true;
+      };
 
       try {
         if (payload.files.length > 0) {
           for (const file of payload.files) {
-            if (unmountedRef.current) {
+            if (abortIfSessionSwitched()) {
               return;
             }
             if (file.localPath) {
               try {
-                const verified = await verifyLocalFile({
-                  filePath: file.localPath,
-                  ...(file.size > 0 ? { expectedSize: file.size } : {}),
-                });
-                if (verified.exists && verified.normalizedPath) {
-                  resolvedPaths.push(verified.normalizedPath);
-                  continue;
+                let sampleSha256: string | null = null;
+                let sampleBytes = 0;
+                const sampleLen =
+                  file.size > 0
+                    ? Math.min(file.size, LOCAL_FILE_VERIFY_SAMPLE_BYTES)
+                    : LOCAL_FILE_VERIFY_SAMPLE_BYTES;
+                try {
+                  const sampleSlice = await file.readSlice(0, sampleLen);
+                  if (abortIfSessionSwitched()) {
+                    return;
+                  }
+                  if (sampleSlice.byteLength > 0) {
+                    sampleBytes = sampleSlice.byteLength;
+                    sampleSha256 = await computeSha256Hex(sampleSlice);
+                    if (abortIfSessionSwitched()) {
+                      return;
+                    }
+                  }
+                } catch {
+                  if (abortIfSessionSwitched()) {
+                    return;
+                  }
+                  sampleSha256 = null;
+                  sampleBytes = 0;
+                }
+                if (sampleSha256 !== null || localHost) {
+                  const verified = await verifyLocalFile({
+                    filePath: file.localPath,
+                    ...(file.size > 0 ? { expectedSize: file.size } : {}),
+                    ...(sampleSha256 !== null && sampleBytes > 0
+                      ? { sampleSha256, sampleBytes }
+                      : {}),
+                  });
+                  if (abortIfSessionSwitched()) {
+                    return;
+                  }
+                  if (verified.exists && verified.normalizedPath) {
+                    resolvedPaths.push(verified.normalizedPath);
+                    continue;
+                  }
                 }
               } catch {
+                if (abortIfSessionSwitched()) {
+                  return;
+                }
                 // Fall back to chunked upload when daemon cannot access localPath directly.
               }
             }
@@ -3691,6 +4091,9 @@ export function GhosttyTerminalPanel({
               const totalSize = file.size;
               if (totalSize <= 0) {
                 const whole = await file.readSlice(0, MAX_ATTACHMENT_BYTES + 1);
+                if (abortIfSessionSwitched()) {
+                  return;
+                }
                 if (whole.byteLength === 0) {
                   lastErrorMessage = t("status.importFailed", {
                     message: `${file.name} is empty`,
@@ -3703,10 +4106,23 @@ export function GhosttyTerminalPanel({
                   });
                   continue;
                 }
+                if (
+                  cumulativeBatchBytes + whole.byteLength >
+                  MAX_IMPORT_BATCH_BYTES
+                ) {
+                  lastErrorMessage = t("status.importBatchTooLarge", {
+                    maxMb: Math.round(MAX_IMPORT_BATCH_BYTES / (1024 * 1024)),
+                  });
+                  break;
+                }
+                cumulativeBatchBytes += whole.byteLength;
                 const uploadId = `up-${Date.now().toString(36)}-${(++nextAttachmentUploadSeq).toString(36)}`;
                 let uploadedPath: string | null = null;
                 let offset = 0;
                 while (offset < whole.byteLength) {
+                  if (abortIfSessionSwitched()) {
+                    return;
+                  }
                   const end = Math.min(
                     whole.byteLength,
                     offset + ATTACHMENT_CHUNK_BYTES,
@@ -3725,6 +4141,9 @@ export function GhosttyTerminalPanel({
                     chunk,
                   );
                   const res = await uploadAttachmentChunk(frame);
+                  if (abortIfSessionSwitched()) {
+                    return;
+                  }
                   if (!res.ok) {
                     throw new Error(res.error ?? "Upload rejected");
                   }
@@ -3739,11 +4158,19 @@ export function GhosttyTerminalPanel({
                 continue;
               }
 
+              if (cumulativeBatchBytes + totalSize > MAX_IMPORT_BATCH_BYTES) {
+                lastErrorMessage = t("status.importBatchTooLarge", {
+                  maxMb: Math.round(MAX_IMPORT_BATCH_BYTES / (1024 * 1024)),
+                });
+                break;
+              }
+              cumulativeBatchBytes += totalSize;
+
               const uploadId = `up-${Date.now().toString(36)}-${(++nextAttachmentUploadSeq).toString(36)}`;
               let uploadedPath: string | null = null;
               let offset = 0;
               while (offset < totalSize) {
-                if (unmountedRef.current) {
+                if (abortIfSessionSwitched()) {
                   return;
                 }
                 const length = Math.min(
@@ -3751,6 +4178,9 @@ export function GhosttyTerminalPanel({
                   totalSize - offset,
                 );
                 const chunk = await file.readSlice(offset, length);
+                if (abortIfSessionSwitched()) {
+                  return;
+                }
                 if (chunk.byteLength === 0) {
                   throw new Error("Unexpected EOF reading attachment bytes");
                 }
@@ -3768,6 +4198,9 @@ export function GhosttyTerminalPanel({
                   chunk,
                 );
                 const res = await uploadAttachmentChunk(frame);
+                if (abortIfSessionSwitched()) {
+                  return;
+                }
                 if (!res.ok) {
                   throw new Error(res.error ?? "Upload rejected");
                 }
@@ -3780,39 +4213,80 @@ export function GhosttyTerminalPanel({
                 resolvedPaths.push(uploadedPath);
               }
             } catch (err) {
+              if (abortIfSessionSwitched()) {
+                return;
+              }
               const message = err instanceof Error ? err.message : String(err);
               lastErrorMessage = t("status.importFailed", { message });
             }
           }
         } else {
+          // R4-M4: For URI-only drops without a File object, ONLY fast-path
+          // local verification on local hosts — never blindly verify paths on
+          // remote hosts without file bytes!
+          if (!localHost) {
+            showInlineNotice(t("status.importRemoteUriUnsupported"), "error");
+            return;
+          }
           for (const uriPath of payload.uriPaths) {
-            if (unmountedRef.current) {
+            if (abortIfSessionSwitched()) {
               return;
             }
             try {
               const verified = await verifyLocalFile({ filePath: uriPath });
+              if (abortIfSessionSwitched()) {
+                return;
+              }
               if (verified.exists && verified.normalizedPath) {
                 resolvedPaths.push(verified.normalizedPath);
               }
             } catch (err) {
+              if (abortIfSessionSwitched()) {
+                return;
+              }
               const message = err instanceof Error ? err.message : String(err);
               lastErrorMessage = t("status.importFailed", { message });
             }
           }
         }
 
-        if (unmountedRef.current) {
+        if (abortIfSessionSwitched()) {
           return;
         }
 
         if (resolvedPaths.length > 0) {
+          // R4-H3: Read live bracketedPaste right before delivery (not stale
+          // pre-await state!) and verify origin session one final time!
+          const liveBracketedPaste =
+            terminalRef.current?.isBracketedPasteEnabled() ??
+            payload.bracketedPaste;
           const encoded = encodeImportedPathsForTerminal(
             resolvedPaths,
-            payload.bracketedPaste,
+            liveBracketedPaste,
           );
           if (encoded) {
-            handleSendInput(encoded, { isEmulatorReply: false });
-            terminalRef.current?.focus();
+            if (abortIfSessionSwitched()) {
+              return;
+            }
+            const writeRes = await writeInput({
+              sessionId: originSessionId,
+              data: encoded,
+            });
+            if (unmountedRef.current) {
+              return;
+            }
+            if (!writeRes?.ok) {
+              showInlineNotice(
+                t("status.importFailed", {
+                  message: writeRes?.error ?? "Terminal input write failed",
+                }),
+                "error",
+              );
+              return;
+            }
+            if (isOriginSessionActive()) {
+              terminalRef.current?.focus();
+            }
           }
         } else if (totalCount > 0 && !lastErrorMessage) {
           lastErrorMessage = t("status.importFailed", {
@@ -3834,11 +4308,12 @@ export function GhosttyTerminalPanel({
     },
     [
       clearInlineNotice,
-      handleSendInput,
+      host,
       showInlineNotice,
       t,
       uploadAttachmentChunk,
       verifyLocalFile,
+      writeInput,
     ],
   );
 
@@ -4741,9 +5216,8 @@ export function GhosttyTerminalPanel({
         isInitial: reconciled.isInitial,
       });
 
-      if (reconciled.isReplayEnd || (!reconciled.isReplay && !reconciled.isCatchup)) {
-        confirmPendingLaunchLease(sessionId, sessionGen);
-      }
+      // R4-H2 Phase 3: Finalize idempotent `"attached"` ACK on first frame!
+      confirmPendingLaunchLease(sessionId, sessionGen);
 
       if (reconciled.isReplayEnd) {
         isReconstructingRef.current = false;
@@ -5111,6 +5585,8 @@ export function GhosttyTerminalPanel({
         sessionGen === activeSessionGenRef.current &&
         subNonce === activeSubNonceRef.current
       ) {
+        // R4-H2 Phase 3: Finalize idempotent `"attached"` ACK once output sub reaches live!
+        confirmPendingLaunchLease(sessionId, sessionGen);
         // R8-M4: Flush any unacknowledged resize immediately upon live reconnect.
         flushDesiredResize(true);
         return;
@@ -5126,7 +5602,7 @@ export function GhosttyTerminalPanel({
         handleProvisionalLive(target.handoverId);
       }
     },
-    [flushDesiredResize, handleProvisionalLive],
+    [confirmPendingLaunchLease, flushDesiredResize, handleProvisionalLive],
   );
 
   const handleSlotSubOutput = useCallback(
@@ -6255,11 +6731,21 @@ export function GhosttyTerminalPanel({
   );
 
   const handleLaunchSubLive = useCallback(() => {
-    if (unmountedRef.current || isPanelBusy()) {
+    if (unmountedRef.current) {
+      return;
+    }
+    // R4-M1: If a targeted takeover is still pending across backoff/reconnect,
+    // retry it with preferredRequestId AND allowReplaceBusy: true even if busy!
+    const pendingTakeover = getActivePendingTakeover();
+    if (pendingTakeover) {
+      scheduleLaunchDrain(pendingTakeover.requestId, true);
+      return;
+    }
+    if (isPanelBusy()) {
       return;
     }
     scheduleLaunchDrain();
-  }, [isPanelBusy, scheduleLaunchDrain]);
+  }, [getActivePendingTakeover, isPanelBusy, scheduleLaunchDrain]);
 
   useEffect(() => {
     if (!webSupported) {
@@ -7137,6 +7623,119 @@ export function GhosttyTerminalPanel({
         </View>
       ) : null}
 
+      {displacedSessions.length > 0 ? (() => {
+        const topDisplaced = displacedSessions[displacedSessions.length - 1]!;
+        const nextLabel = sessionTitle || shellLabel || "Ghostty";
+        const prevLabel =
+          topDisplaced.title ||
+          topDisplaced.shell ||
+          topDisplaced.sessionId.slice(0, 8);
+        return (
+          <View
+            accessibilityLabel="Displaced terminal session"
+            style={[
+              styles.statusBanner,
+              {
+                backgroundColor: theme.colors.surface1,
+                borderBottomColor: theme.colors.accent,
+              },
+            ]}
+          >
+            <Text
+              numberOfLines={1}
+              style={[
+                styles.statusBannerText,
+                { color: theme.colors.foreground },
+              ]}
+            >
+              {t("displaced.switchedTo", { next: nextLabel })}
+            </Text>
+            <View style={styles.bannerActionsRow}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("displaced.returnTo", {
+                  prev: prevLabel,
+                })}
+                disabled={isSwitchingSession || endingSession}
+                onPress={() => {
+                  void handleReturnToDisplacedSession(topDisplaced);
+                }}
+                style={({ pressed }) => [
+                  styles.bannerActionButton,
+                  {
+                    backgroundColor: theme.colors.accent,
+                    opacity:
+                      isSwitchingSession || endingSession
+                        ? 0.5
+                        : pressed
+                          ? 0.85
+                          : 1,
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.bannerActionText,
+                    { color: theme.colors.accentForeground },
+                  ]}
+                >
+                  {t("displaced.returnTo", { prev: prevLabel })}
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("displaced.endPrev", {
+                  prev: prevLabel,
+                })}
+                onPress={() => {
+                  void handleEndDisplacedSession(topDisplaced);
+                }}
+                style={({ pressed }) => [
+                  styles.bannerSecondaryButton,
+                  {
+                    borderColor: theme.colors.border,
+                    backgroundColor: pressed
+                      ? theme.colors.surface0
+                      : theme.colors.surface2,
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.bannerActionText,
+                    { color: theme.colors.statusDanger },
+                  ]}
+                >
+                  {t("displaced.endPrev", { prev: prevLabel })}
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("displaced.dismiss")}
+                onPress={() => {
+                  handleDismissDisplacedSession(topDisplaced);
+                }}
+                style={({ pressed }) => [
+                  styles.bannerDismissButton,
+                  {
+                    borderColor: theme.colors.border,
+                    backgroundColor: pressed
+                      ? theme.colors.surface0
+                      : theme.colors.surface2,
+                  },
+                ]}
+              >
+                <Icon
+                  name="X"
+                  size={12}
+                  color={theme.colors.foregroundMuted}
+                />
+              </Pressable>
+            </View>
+          </View>
+        );
+      })() : null}
+
       {inlineNotice !== null ? (
         <View
           style={[
@@ -7491,6 +8090,13 @@ export function GhosttyTerminalPanel({
                 onFontsLoadingChange={(loading) => {
                   handleSlotFontsLoadingChange(slotId, loading);
                 }}
+                onFontScaleOverridesChange={
+                  isStaging
+                    ? undefined
+                    : () => {
+                        reloadRendererSurface();
+                      }
+                }
                 onImportFiles={
                   isStaging
                     ? undefined

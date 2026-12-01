@@ -19,8 +19,11 @@ import type {
 } from "@getpaseo/plugin/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import contribute, {
+  DEFAULT_CONFIRM_LEASE_MS,
   DEFAULT_PASEO_TERMINAL_PROFILES,
+  DEFAULT_SETTLED_CLAIM_TTL_MS,
   LaunchCoordinator,
+  MAX_SETTLED_LAUNCH_CLAIMS,
   MAX_TAKEOVER_IPC_BYTES,
   MAX_TAKEOVER_SOCKETS,
   TAKEOVER_COMMIT_DEADLINE_MS,
@@ -58,6 +61,7 @@ import {
   resizeSessionRpc,
   sessionOutputSub,
   sessionStatusSub,
+  statFontTransferRpc,
   uploadAttachmentChunkRpc,
   verifyLocalFileRpc,
   workspaceSessionsSub,
@@ -5072,6 +5076,7 @@ describe("index.server.ts contribute()", () => {
           listFontsRpc.name,
           readFontFileRpc.name,
           readFontChunkRpc.name,
+          statFontTransferRpc.name,
           uploadAttachmentChunkRpc.name,
           verifyLocalFileRpc.name,
           listTmuxSessionsRpc.name,
@@ -5115,6 +5120,7 @@ describe("index.server.ts contribute()", () => {
       const listFontsHandler = mock.rpcHandlers.get(listFontsRpc.name)!;
       const readFontHandler = mock.rpcHandlers.get(readFontFileRpc.name)!;
       const readFontChunkHandler = mock.rpcHandlers.get(readFontChunkRpc.name)!;
+      const statFontTransferHandler = mock.rpcHandlers.get(statFontTransferRpc.name)!;
       const uploadAttachmentHandler = mock.rpcHandlers.get(uploadAttachmentChunkRpc.name)!;
       const verifyLocalHandler = mock.rpcHandlers.get(verifyLocalFileRpc.name)!;
 
@@ -5127,9 +5133,28 @@ describe("index.server.ts contribute()", () => {
       expect(primary?.name).toBe("HostOnlyMono");
       expect(primary?.revision).toMatch(/^[a-f0-9]{16}$/);
       expect(Array.isArray(listed.diagnostics)).toBe(true);
-      expect(listed.diagnostics.some((d) => d.slot === "primary" && d.status === "loaded")).toBe(
-        true,
-      );
+      expect(
+        listed.diagnostics.some((d) => d.slot === "primary" && d.status === "discovered"),
+      ).toBe(true);
+
+      // R4-M13: statFontTransferRpc returns authoritative sizeBytes + sha256
+      const fontStat = (await statFontTransferHandler(
+        { id: primary!.id, revision: primary!.revision },
+        { paseo },
+      )) as {
+        id: string;
+        revision: string;
+        sizeBytes: number;
+        sha256: string;
+        sourceFormat: string;
+      };
+      expect(fontStat).toEqual({
+        id: primary!.id,
+        revision: primary!.revision,
+        sizeBytes: fontBytes.byteLength,
+        sha256: crypto.createHash("sha256").update(fontBytes).digest("hex"),
+        sourceFormat: "sfnt",
+      });
 
       const readBytes = (await readFontHandler(
         { id: primary!.id, revision: primary!.revision },
@@ -5208,12 +5233,32 @@ describe("index.server.ts contribute()", () => {
       expect(uploadPart2.path).toMatch(/\.png$/);
       uploadedAttachmentPath = uploadPart2.path;
 
+      const sampleSha = crypto
+        .createHash("sha256")
+        .update(pngPayload.subarray(0, 8))
+        .digest("hex");
       const verifiedExisting = (await verifyLocalHandler(
-        { filePath: uploadPart2.path!, expectedSize: pngPayload.byteLength },
+        {
+          filePath: uploadPart2.path!,
+          expectedSize: pngPayload.byteLength,
+          sampleSha256: sampleSha,
+          sampleBytes: 8,
+        },
         { paseo },
       )) as { exists: boolean; normalizedPath: string | null };
       expect(verifiedExisting.exists).toBe(true);
       expect(verifiedExisting.normalizedPath).toBeTruthy();
+
+      const verifiedWrongSample = (await verifyLocalHandler(
+        {
+          filePath: uploadPart2.path!,
+          expectedSize: pngPayload.byteLength,
+          sampleSha256: "0".repeat(64),
+          sampleBytes: 8,
+        },
+        { paseo },
+      )) as { exists: boolean; normalizedPath: string | null };
+      expect(verifiedWrongSample).toEqual({ exists: false, normalizedPath: null });
 
       const verifiedWrongSize = (await verifyLocalHandler(
         { filePath: uploadPart2.path!, expectedSize: pngPayload.byteLength + 1 },
@@ -8009,5 +8054,229 @@ describe("index.server.ts contribute()", () => {
     expect(() =>
       cleanupDetachedHandler({ workspaceId: "ws-clean-a", excludeSessionIds: [] }, { paseo }),
     ).toThrow(/shutting down/i);
+  });
+
+  it("supports recoverable 2-phase confirm + idempotent attached lease settlement with bounded settledClaims and exposes ownerPanelId in listSessionsRpc (R4-H2 & R4-M2)", async () => {
+    expect(DEFAULT_CONFIRM_LEASE_MS).toBe(30_000);
+    expect(MAX_SETTLED_LAUNCH_CLAIMS).toBe(64);
+    expect(DEFAULT_SETTLED_CLAIM_TTL_MS).toBe(60_000);
+
+    // 1. Unit tests on LaunchCoordinator 2-phase "confirm" + idempotent "attached"
+    let clock = 10_000;
+    const coord = new LaunchCoordinator({
+      maxPending: 16,
+      ttlMs: 60_000,
+      leaseMs: 10_000,
+      now: () => clock,
+    });
+    const makeEv = (requestId: string, workspaceId = "ws-h2"): GhosttyLaunchEvent => ({
+      requestId,
+      workspaceId,
+      sessionId: `sess-${requestId}`,
+      title: `Tab ${requestId}`,
+      shell: "/bin/sh",
+      cwd: "/tmp",
+      backend: "node-pty",
+      createdAt: clock,
+      source: "paseo-terminal",
+    });
+
+    coord.publishLaunch(makeEv("req-recover"));
+    const claim1 = coord.claimLaunch("ws-h2", "req-recover");
+    expect(claim1.launch?.requestId).toBe("req-recover");
+    expect(claim1.claimId).toBeTruthy();
+
+    // Phase 1: "confirm" validates active claimId and extends lease to 30s WITHOUT deleting from pending
+    expect(
+      coord.ackLaunchWithDetails("ws-h2", "req-recover", "wrong-claim", "confirm"),
+    ).toEqual({ ok: false, sessionId: null });
+    expect(
+      coord.ackLaunchWithDetails("ws-h2", "req-recover", claim1.claimId!, "confirm"),
+    ).toEqual({ ok: true, sessionId: "sess-req-recover" });
+    expect(coord.pendingCount).toBe(1);
+
+    // Still leased at +25s (beyond normal 10s leaseMs, within 30s confirm lease)
+    clock += 25_000;
+    expect(coord.claimLaunch("ws-h2", "req-recover")).toEqual({
+      launch: null,
+      claimId: null,
+      hasActiveLeasedForWorkspace: true,
+    });
+
+    // Simulate panel crash before "attached": after 30s confirm lease expires (+5_001ms),
+    // entry is STILL in pending and recoverable by a fresh claim!
+    clock += 5_001;
+    const claim2 = coord.claimLaunch("ws-h2", "req-recover");
+    expect(claim2.launch?.requestId).toBe("req-recover");
+    expect(claim2.claimId).toBeTruthy();
+    expect(claim2.claimId).not.toBe(claim1.claimId);
+
+    // Stale claim1 can no longer confirm or attach
+    expect(
+      coord.ackLaunchWithDetails("ws-h2", "req-recover", claim1.claimId!, "confirm"),
+    ).toEqual({ ok: false, sessionId: null });
+    expect(
+      coord.ackLaunchWithDetails("ws-h2", "req-recover", claim1.claimId!, "attached"),
+    ).toEqual({ ok: false, sessionId: null });
+
+    // Phase 2: "attached" settles & deletes from pending and records in settledClaims
+    expect(
+      coord.ackLaunchWithDetails("ws-h2", "req-recover", claim2.claimId!, "attached"),
+    ).toEqual({ ok: true, sessionId: "sess-req-recover" });
+    expect(coord.pendingCount).toBe(0);
+
+    // Dropped-response retry with matching (workspaceId, claimId) succeeds idempotently!
+    expect(
+      coord.ackLaunchWithDetails("ws-h2", "req-recover", claim2.claimId!, "attached"),
+    ).toEqual({ ok: true, sessionId: "sess-req-recover" });
+
+    // Wrong claimId, wrong workspaceId, or non-"attached" outcomes fail against settledClaims
+    expect(
+      coord.ackLaunchWithDetails("ws-h2", "req-recover", claim1.claimId!, "attached"),
+    ).toEqual({ ok: false, sessionId: null });
+    expect(
+      coord.ackLaunchWithDetails("ws-other", "req-recover", claim2.claimId!, "attached"),
+    ).toEqual({ ok: false, sessionId: null });
+    expect(
+      coord.ackLaunchWithDetails("ws-h2", "req-recover", claim2.claimId!, "confirm"),
+    ).toEqual({ ok: false, sessionId: null });
+    expect(
+      coord.ackLaunchWithDetails("ws-h2", "req-recover", claim2.claimId!, "release"),
+    ).toEqual({ ok: false, sessionId: null });
+
+    // TTL expiry (60s): settledClaim expires after DEFAULT_SETTLED_CLAIM_TTL_MS
+    clock += DEFAULT_SETTLED_CLAIM_TTL_MS;
+    expect(
+      coord.ackLaunchWithDetails("ws-h2", "req-recover", claim2.claimId!, "attached"),
+    ).toEqual({ ok: false, sessionId: null });
+
+    // Bounded capacity (MAX_SETTLED_LAUNCH_CLAIMS = 64): settling 65 claims evicts the oldest
+    const settledIds: Array<{ reqId: string; claimId: string }> = [];
+    for (let i = 0; i < MAX_SETTLED_LAUNCH_CLAIMS + 1; i++) {
+      const reqId = `bounded-${i}`;
+      coord.publishLaunch(makeEv(reqId));
+      const c = coord.claimLaunch("ws-h2", reqId);
+      expect(coord.ackLaunchWithDetails("ws-h2", reqId, c.claimId!, "attached").ok).toBe(true);
+      settledIds.push({ reqId, claimId: c.claimId! });
+    }
+    // Entry 0 was evicted; entries 1 and 64 are still idempotently retryable
+    expect(
+      coord.ackLaunchWithDetails("ws-h2", settledIds[0]!.reqId, settledIds[0]!.claimId, "attached"),
+    ).toEqual({ ok: false, sessionId: null });
+    expect(
+      coord.ackLaunchWithDetails("ws-h2", settledIds[1]!.reqId, settledIds[1]!.claimId, "attached"),
+    ).toEqual({ ok: true, sessionId: `sess-${settledIds[1]!.reqId}` });
+    expect(
+      coord.ackLaunchWithDetails(
+        "ws-h2",
+        settledIds[MAX_SETTLED_LAUNCH_CLAIMS]!.reqId,
+        settledIds[MAX_SETTLED_LAUNCH_CLAIMS]!.claimId,
+        "attached",
+      ),
+    ).toEqual({ ok: true, sessionId: `sess-${settledIds[MAX_SETTLED_LAUNCH_CLAIMS]!.reqId}` });
+
+    coord.dispose();
+
+    // 2. End-to-end RPC wiring: ackLaunchRequestRpc confirm -> attached -> retry + listSessionsRpc ownerPanelId
+    const harness = createMockPtyHarness({ autoExitOnKill: true });
+    const mock = createMockServerHarness({
+      ...DEFAULT_GHOSTTY_SETTINGS,
+      defaultShell: "/bin/sh",
+    });
+    const launchCoord = new LaunchCoordinator();
+    const cleanup = createServerPlugin(mock.server, {
+      ptySpawner: harness.spawner,
+      launchCoordinator: launchCoord,
+      env: { PATH: "/usr/bin:/bin", HOME: os.tmpdir() },
+    });
+    const paseo = createMockPaseo({ "ws-rpc-h2": os.tmpdir() });
+    try {
+      const createHandler = mock.rpcHandlers.get(createSessionRpc.name)!;
+      const listHandler = mock.rpcHandlers.get(listSessionsRpc.name)!;
+      const claimHandler = mock.rpcHandlers.get(claimLaunchRequestRpc.name)!;
+      const ackHandler = mock.rpcHandlers.get(ackLaunchRequestRpc.name)!;
+
+      const created = (await createHandler(
+        { workspaceId: "ws-rpc-h2", cols: 80, rows: 24 },
+        { paseo },
+      )) as { sessionId: string };
+
+      launchCoord.publishLaunch({
+        requestId: "rpc-req-1",
+        workspaceId: "ws-rpc-h2",
+        sessionId: created.sessionId,
+        title: "Takeover",
+        shell: "/bin/sh",
+        cwd: os.tmpdir(),
+        backend: "node-pty",
+        createdAt: Date.now(),
+        source: "paseo-terminal",
+      });
+
+      const claimed = (await claimHandler(
+        { workspaceId: "ws-rpc-h2", requestId: "rpc-req-1" },
+        { paseo },
+      )) as { launch: GhosttyLaunchEvent | null; claimId: string | null };
+      expect(claimed.launch?.requestId).toBe("rpc-req-1");
+
+      // Phase 1 confirm keeps launch pending and does NOT prematurely set ownerPanelId
+      expect(
+        await ackHandler(
+          {
+            workspaceId: "ws-rpc-h2",
+            requestId: "rpc-req-1",
+            claimId: claimed.claimId!,
+            outcome: "confirm",
+            ownerPanelId: "terminal-7",
+          },
+          { paseo },
+        ),
+      ).toEqual({ ok: true });
+      expect(launchCoord.pendingCount).toBe(1);
+      const listedAfterConfirm = (await listHandler({ workspaceId: "ws-rpc-h2" }, { paseo })) as {
+        sessions: Array<{ sessionId: string; ownerPanelId?: string | null }>;
+      };
+      expect(
+        listedAfterConfirm.sessions.find((s) => s.sessionId === created.sessionId)?.ownerPanelId,
+      ).toBeNull();
+
+      // Phase 2 attached settles and tags ownerPanelId, visible via listSessionsRpc (R4-M2)
+      expect(
+        await ackHandler(
+          {
+            workspaceId: "ws-rpc-h2",
+            requestId: "rpc-req-1",
+            claimId: claimed.claimId!,
+            outcome: "attached",
+            ownerPanelId: "terminal-7",
+          },
+          { paseo },
+        ),
+      ).toEqual({ ok: true });
+      expect(launchCoord.pendingCount).toBe(0);
+
+      // Idempotent retry of attached succeeds
+      expect(
+        await ackHandler(
+          {
+            workspaceId: "ws-rpc-h2",
+            requestId: "rpc-req-1",
+            claimId: claimed.claimId!,
+            outcome: "attached",
+            ownerPanelId: "terminal-7",
+          },
+          { paseo },
+        ),
+      ).toEqual({ ok: true });
+
+      const listed = (await listHandler({ workspaceId: "ws-rpc-h2" }, { paseo })) as {
+        sessions: Array<{ sessionId: string; ownerPanelId?: string | null }>;
+      };
+      expect(listed.sessions.find((s) => s.sessionId === created.sessionId)?.ownerPanelId).toBe(
+        "terminal-7",
+      );
+    } finally {
+      await cleanup();
+    }
   });
 });

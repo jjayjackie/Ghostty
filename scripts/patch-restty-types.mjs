@@ -22,11 +22,16 @@ const RELATIVE_TS_SPECIFIER_CHECK_RE =
   /\b(?:from\s+|import\s+|import\s*\(\s*|require\s*\(\s*)["']\.\.?\/[^"']+?(?<!\.d)\.(?:ts|tsx)["']/;
 
 // Forward `hinting` option in text-shaper@0.1.28's `buildAtlas` (and restty's
-// inlined `dist/chunk-*.js` copy) down into `rasterizeGlyph` so `fontHinting: true`
-// activates real TrueType grid-fitted hinting. Idempotent & safe no-op if upstream
-// fixes or changes the signature in a future version.
+// inlined `dist/chunk-*.js` and `dist/restty.esm.js` copies) down into
+// `rasterizeGlyph` so `fontHinting: true` activates real TrueType grid-fitted
+// hinting. Under `--strict` (`R4-L5`), EVERY targeted runtime file must be
+// patched OR verified as already forwarding `hinting` (exit non-zero if 0
+// sites matched!).
 const BUILD_ATLAS_HINTING_RE =
   /(function\s+[A-Za-z0-9_$]+\s*\(\s*[A-Za-z0-9_$]+\s*,\s*[A-Za-z0-9_$]+\s*,\s*([A-Za-z0-9_$]+)\s*\)\s*\{\s*let\s*\{\s*fontSize\s*:[^}]*\bhintTarget\s*:\s*([A-Za-z0-9_$]+)\s*=\s*["']auto["']\s*\}\s*=\s*\2[\s\S]{0,320}?\{\s*padding\s*:\s*0\s*,\s*pixelMode\s*:\s*[A-Za-z0-9_$]+\s*,\s*)(hintTarget\s*:\s*\3\s*,\s*sizeMode\s*:\s*[A-Za-z0-9_$]+\s*\})/g;
+
+const BUILD_ATLAS_ALREADY_HINTING_RE =
+  /function\s+[A-Za-z0-9_$]+\s*\(\s*[A-Za-z0-9_$]+\s*,\s*[A-Za-z0-9_$]+\s*,\s*([A-Za-z0-9_$]+)\s*\)\s*\{\s*let\s*\{\s*fontSize\s*:[^}]*\bhintTarget\s*:\s*([A-Za-z0-9_$]+)\s*=\s*["']auto["']\s*\}\s*=\s*\1[\s\S]{0,360}?\{[^}]*\bhinting\s*:[^}]*\bhintTarget\s*:\s*\2[^}]*\}/;
 
 function fail(message) {
   console.error(`patch-restty-types ERROR: ${message}`);
@@ -133,9 +138,15 @@ function main() {
   }
 
   // 3. Patch text-shaper@0.1.28 `buildAtlas` (and restty@0.3.0's inlined dist JS)
-  //    to forward `options.hinting` into `rasterizeGlyph` (idempotent, silent no-op if
-  //    upstream already forwards hinting).
+  //    to forward `options.hinting` into `rasterizeGlyph`.
+  //    R4-L5: Under `--strict`, require EVERY targeted runtime file
+  //    (`restty/dist/chunk-*.js`, `restty/dist/restty.esm.js`,
+  //    `text-shaper/dist/index.js`) to be patched OR verified as already
+  //    forwarding `hinting` (exit non-zero if 0 sites matched!).
   let hintingPatchedJs = 0;
+  let hintingVerifiedJs = 0;
+  const hintingHandledFiles = new Set();
+
   for (const dir of dtsDirs) {
     for (const filePath of collectFilesBySuffix(dir, ".js")) {
       const result = patchFile(filePath, (content) =>
@@ -147,13 +158,83 @@ function main() {
       if (result.changed) {
         hintingPatchedJs += 1;
         patchedCount += 1;
-        console.log(`Patched buildAtlas hinting forwarding in ${path.relative(ROOT, filePath)}`);
+        hintingHandledFiles.add(filePath);
+        console.log(
+          `Patched buildAtlas hinting forwarding in ${path.relative(ROOT, filePath)}`,
+        );
+      } else if (BUILD_ATLAS_ALREADY_HINTING_RE.test(result.content)) {
+        hintingVerifiedJs += 1;
+        hintingHandledFiles.add(filePath);
       }
     }
   }
 
+  if (STRICT) {
+    const resttyDistDir = path.join(resttyDir, "dist");
+    const resttyEsmFile = path.join(resttyDistDir, "restty.esm.js");
+    const resttyChunkFiles = collectFilesBySuffix(resttyDistDir, ".js").filter(
+      (filePath) =>
+        path.dirname(filePath) === resttyDistDir &&
+        /^chunk-.*\.js$/.test(path.basename(filePath)),
+    );
+    const textShaperIndexFiles = existingTextShaperDirs.map((dir) =>
+      path.join(dir, "index.js"),
+    );
+
+    if (resttyChunkFiles.length === 0) {
+      fail(
+        "Expected at least one restty/dist/chunk-*.js runtime file during --strict buildAtlas hinting verification",
+      );
+    }
+
+    const handledChunkFiles = resttyChunkFiles.filter((filePath) =>
+      hintingHandledFiles.has(filePath),
+    );
+    if (handledChunkFiles.length === 0) {
+      fail(
+        "0 restty/dist/chunk-*.js runtime files matched buildAtlas hinting forwarding under --strict",
+      );
+    }
+
+    // Any chunk file mentioning `hintTarget` or `rasterizeGlyph` must be patched/verified too.
+    for (const chunkFile of resttyChunkFiles) {
+      if (hintingHandledFiles.has(chunkFile)) {
+        continue;
+      }
+      const chunkContent = fs.readFileSync(chunkFile, "utf8");
+      if (/\bhintTarget\b/.test(chunkContent) && /\brasterizeGlyph\b/.test(chunkContent)) {
+        fail(
+          `${path.relative(ROOT, chunkFile)} contains buildAtlas/hintTarget but matched 0 hinting forwarding sites under --strict`,
+        );
+      }
+    }
+
+    const requiredTargets = [
+      resttyEsmFile,
+      ...textShaperIndexFiles,
+    ];
+    for (const targetFile of requiredTargets) {
+      if (!fs.existsSync(targetFile)) {
+        fail(
+          `Missing expected runtime file for --strict buildAtlas hinting verification: ${path.relative(ROOT, targetFile)}`,
+        );
+      }
+      if (!hintingHandledFiles.has(targetFile)) {
+        fail(
+          `${path.relative(ROOT, targetFile)} matched 0 buildAtlas hinting sites (neither patched nor already forwarding hinting) under --strict`,
+        );
+      }
+    }
+
+    if (hintingPatchedJs + hintingVerifiedJs === 0) {
+      fail(
+        "0 buildAtlas hinting sites matched across restty/text-shaper runtime files under --strict",
+      );
+    }
+  }
+
   console.log(
-    `patch-restty-types: completed (${patchedCount} file(s) updated, ${verifiedCount} declaration file(s) verified, ${hintingPatchedJs} buildAtlas hinting patch(es), strict=${STRICT}).`,
+    `patch-restty-types: completed (${patchedCount} file(s) updated, ${verifiedCount} declaration file(s) verified, ${hintingPatchedJs} buildAtlas hinting patch(es), ${hintingVerifiedJs} already verified, strict=${STRICT}).`,
   );
 }
 

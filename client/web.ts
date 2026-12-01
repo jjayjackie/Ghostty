@@ -35,22 +35,26 @@ import {
   encodeTerminalKeyEvent,
   getActiveKittyKeyboardFlags,
   INITIAL_TERMINAL_MODE_STATE,
+  isAltGrLayoutComposition,
   isKittyKeyboardProtocolActive,
   updateTerminalModeState,
   updateTerminalModeStateWithReplies,
   type ModifyOtherKeysLevel,
   type TerminalModeState,
+  type VtParserState,
 } from "./keyboard-engine";
 
 export {
   encodeTerminalKeyEvent,
   getActiveKittyKeyboardFlags,
   INITIAL_TERMINAL_MODE_STATE,
+  isAltGrLayoutComposition,
   isKittyKeyboardProtocolActive,
   updateTerminalModeState,
   updateTerminalModeStateWithReplies,
   type ModifyOtherKeysLevel,
   type TerminalModeState,
+  type VtParserState,
 };
 
 interface WebTextDecoderLike {
@@ -81,6 +85,7 @@ interface WebRectLike {
 
 interface WebStyleLike {
   display?: string;
+  visibility?: string;
   flexDirection?: string;
   alignItems?: string;
   justifyContent?: string;
@@ -163,6 +168,7 @@ interface WebGlCanvasContextLike {
   readonly LUMINANCE?: number;
   readonly ALPHA?: number;
   readonly UNSIGNED_BYTE?: number;
+  readonly TEXTURE_2D?: number;
   isContextLost?(): boolean;
   getExtension?(name: string): { loseContext?(): void } | null;
   clear?: (...args: unknown[]) => unknown;
@@ -170,6 +176,7 @@ interface WebGlCanvasContextLike {
   drawElements?: (...args: unknown[]) => unknown;
   drawArraysInstanced?: (...args: unknown[]) => unknown;
   drawElementsInstanced?: (...args: unknown[]) => unknown;
+  bindTexture?: (...args: unknown[]) => unknown;
   texImage2D?: (...args: unknown[]) => unknown;
   texSubImage2D?: (...args: unknown[]) => unknown;
 }
@@ -192,6 +199,7 @@ export interface WebKeyboardEventLike {
   readonly isComposing?: boolean;
   readonly repeat?: boolean;
   readonly target?: WebEventTargetLike | null;
+  getModifierState?(key: string): boolean;
   preventDefault(): void;
   stopPropagation(): void;
 }
@@ -402,12 +410,16 @@ interface WebGlobalScope {
   readonly ResizeObserver?: WebResizeObserverConstructorLike;
   readonly IntersectionObserver?: WebIntersectionObserverConstructorLike;
   readonly TextDecoder?: WebTextDecoderConstructorLike;
+  readonly Blob?: new (
+    parts: readonly Uint8Array[],
+    options?: { readonly type?: string },
+  ) => WebBlobLike;
   readonly createImageBitmap?: (
     image: WebBlobLike,
   ) => Promise<WebImageBitmapLike>;
   readonly getComputedStyle?: (
     element: WebElementLike,
-  ) => { readonly display?: string } | null;
+  ) => { readonly display?: string; readonly visibility?: string } | null;
   readonly matchMedia?: (query: string) => WebMediaQueryListLike;
   readonly requestAnimationFrame?: (callback: () => void) => number;
   readonly cancelAnimationFrame?: (handle: number) => void;
@@ -534,8 +546,13 @@ export interface GhosttyWebTerminalCanvasProps {
   readonly onSurfaceWidthChange?: (width: number) => void;
   readonly onFontWarning?: (missing: boolean) => void;
   readonly onFontsLoadingChange?: (loading: boolean) => void;
+  readonly onFontScaleOverridesChange?: (effectiveCjkScale: number) => void;
   readonly onImportFiles?: (payload: TerminalImportPayload) => void;
   readonly onDragActiveChange?: (active: boolean) => void;
+}
+
+export interface PasteFallbackToken {
+  consumed: boolean;
 }
 
 export const MAX_PENDING_OUTPUT_BYTES = 512 * 1024;
@@ -942,6 +959,54 @@ function readElementRect(element: WebElementLike | null): WebRectLike {
   }
 }
 
+/**
+ * R4-M11: Checks real DOM visibility of a terminal container (`rect.width > 0 &&
+ * rect.height > 0`, no ancestor with `display: none` or `visibility: hidden` /
+ * `collapse`, and document not hidden).
+ */
+export function isContainerVisible(
+  container: WebElementLike | null | undefined,
+): boolean {
+  if (!container) {
+    return false;
+  }
+  const globals = getWebGlobals();
+  if (globals.document?.visibilityState === "hidden") {
+    return false;
+  }
+  let node: WebElementLike | null | undefined = container;
+  while (node) {
+    const inlineDisplay = node.style?.display?.trim().toLowerCase();
+    const inlineVis = node.style?.visibility?.trim().toLowerCase();
+    if (
+      inlineDisplay === "none" ||
+      inlineVis === "hidden" ||
+      inlineVis === "collapse"
+    ) {
+      return false;
+    }
+    if (typeof globals.getComputedStyle === "function") {
+      try {
+        const cs = globals.getComputedStyle(node);
+        const computedDisplay = cs?.display?.trim().toLowerCase();
+        const computedVis = cs?.visibility?.trim().toLowerCase();
+        if (
+          computedDisplay === "none" ||
+          computedVis === "hidden" ||
+          computedVis === "collapse"
+        ) {
+          return false;
+        }
+      } catch {
+        // Ignore computed style errors on detached or mock nodes.
+      }
+    }
+    node = node.parentElement;
+  }
+  const rect = readElementRect(container);
+  return rect.width > 0 && rect.height > 0;
+}
+
 function resolvePaneCanvas(
   pane: ResttyPaneDomLike | null | undefined,
 ): WebCanvasLike | null {
@@ -1129,13 +1194,37 @@ const GL_ALPHA_FALLBACK = 0x1906;
 const GL_RED_FALLBACK = 0x1903;
 const GL_RGBA_FALLBACK = 0x1908;
 const GL_LUMINANCE_FALLBACK = 0x1909;
+const GL_TEXTURE_2D_FALLBACK = 0x0de1;
+
+function isPowerOfTwoInt(n: number): boolean {
+  return Number.isInteger(n) && n > 0 && (n & (n - 1)) === 0;
+}
 
 /**
- * Instruments a WebGL2/WebGL context's `texImage2D` and `texSubImage2D` once
- * (idempotent via `WeakMap`) to apply perceptual stem-darkening contrast ONLY
- * to monochrome glyph mask atlases (both `restty@0.3.0`'s white-RGB `gl.RGBA`
- * masks and single-channel `gl.RED`/`gl.LUMINANCE`/`gl.ALPHA` textures), leaving
- * color emoji and Kitty RGBA textures 100% untouched!
+ * R4-M17: Returns true ONLY for power-of-two texture dimensions `>= 256x256`
+ * matching `restty`'s `buildAtlas` glyph atlas textures, excluding small or
+ * non-power-of-two Kitty graphics uploads from monochrome alpha LUT adjustment.
+ */
+export function isGlyphAtlasTextureDimensions(
+  width: number,
+  height: number,
+): boolean {
+  return (
+    Number.isInteger(width) &&
+    Number.isInteger(height) &&
+    width >= 256 &&
+    height >= 256 &&
+    isPowerOfTwoInt(width) &&
+    isPowerOfTwoInt(height)
+  );
+}
+
+/**
+ * Instruments a WebGL2/WebGL context's `bindTexture`, `texImage2D`, and
+ * `texSubImage2D` once (idempotent via `WeakMap`) to apply perceptual
+ * stem-darkening contrast ONLY to monochrome glyph mask atlases matching atlas
+ * dimensions (`width >= 256 && height >= 256`, power-of-two), leaving color
+ * emoji and small/non-atlas Kitty graphics textures 100% untouched!
  */
 export function instrumentWebGl2GlyphContrast(
   gl: WebGlCanvasContextLike | null | undefined,
@@ -1148,6 +1237,30 @@ export function instrumentWebGl2GlyphContrast(
   contrastWrappedWebGlContexts.set(gl, getIsDarkTheme);
   if (alreadyWrapped) {
     return true;
+  }
+
+  let boundTexture2D: object | null = null;
+  const atlasTextures = new WeakSet<object>();
+
+  const origBindTexture = gl.bindTexture;
+  if (typeof origBindTexture === "function") {
+    try {
+      gl.bindTexture = function wrappedBindTexture(
+        this: unknown,
+        ...args: unknown[]
+      ): unknown {
+        const target = args[0];
+        const texture = args[1];
+        const tex2d = gl.TEXTURE_2D ?? GL_TEXTURE_2D_FALLBACK;
+        if (target === tex2d) {
+          boundTexture2D =
+            texture && typeof texture === "object" ? texture : null;
+        }
+        return origBindTexture.apply(this, args);
+      };
+    } catch {
+      // Ignore non-writable bindTexture properties.
+    }
   }
 
   const wrapUpload = (methodName: "texImage2D" | "texSubImage2D"): boolean => {
@@ -1171,50 +1284,71 @@ export function instrumentWebGl2GlyphContrast(
           const pixels = args[8];
           const unsignedByte = gl.UNSIGNED_BYTE ?? GL_UNSIGNED_BYTE_FALLBACK;
           if (
-            type === unsignedByte &&
-            pixels instanceof Uint8Array &&
             typeof width === "number" &&
             typeof height === "number" &&
             width > 0 &&
             height > 0
           ) {
-            const isDark =
-              contrastWrappedWebGlContexts.get(gl)?.() ?? true;
-            const lut = isDark
-              ? WEBGL2_DARK_GLYPH_LUT
-              : WEBGL2_LIGHT_GLYPH_LUT;
-            const rgbaFmt = gl.RGBA ?? GL_RGBA_FALLBACK;
-            const redFmt = gl.RED ?? GL_RED_FALLBACK;
-            const lumFmt = gl.LUMINANCE ?? GL_LUMINANCE_FALLBACK;
-            const alphaFmt = gl.ALPHA ?? GL_ALPHA_FALLBACK;
+            const matchesAtlasSize = isGlyphAtlasTextureDimensions(
+              width,
+              height,
+            );
+            if (!isSub && boundTexture2D !== null) {
+              if (matchesAtlasSize) {
+                atlasTextures.add(boundTexture2D);
+              } else {
+                atlasTextures.delete(boundTexture2D);
+              }
+            }
+            const isTrackedAtlas =
+              matchesAtlasSize ||
+              (isSub &&
+                boundTexture2D !== null &&
+                atlasTextures.has(boundTexture2D));
 
-            if (format === rgbaFmt) {
-              const byteOffset =
-                typeof args[9] === "number" && Number.isFinite(args[9])
-                  ? Math.max(0, Math.floor(args[9]))
-                  : 0;
-              const transformed = applyGlyphContrastLutToRgbaMask(
-                pixels,
-                lut,
-                width,
-                height,
-                width * 4,
-                byteOffset,
-              );
-              if (transformed) {
+            if (
+              isTrackedAtlas &&
+              type === unsignedByte &&
+              pixels instanceof Uint8Array
+            ) {
+              const isDark =
+                contrastWrappedWebGlContexts.get(gl)?.() ?? true;
+              const lut = isDark
+                ? WEBGL2_DARK_GLYPH_LUT
+                : WEBGL2_LIGHT_GLYPH_LUT;
+              const rgbaFmt = gl.RGBA ?? GL_RGBA_FALLBACK;
+              const redFmt = gl.RED ?? GL_RED_FALLBACK;
+              const lumFmt = gl.LUMINANCE ?? GL_LUMINANCE_FALLBACK;
+              const alphaFmt = gl.ALPHA ?? GL_ALPHA_FALLBACK;
+
+              if (format === rgbaFmt) {
+                const byteOffset =
+                  typeof args[9] === "number" && Number.isFinite(args[9])
+                    ? Math.max(0, Math.floor(args[9]))
+                    : 0;
+                const transformed = applyGlyphContrastLutToRgbaMask(
+                  pixels,
+                  lut,
+                  width,
+                  height,
+                  width * 4,
+                  byteOffset,
+                );
+                if (transformed) {
+                  const nextArgs = [...args];
+                  nextArgs[8] = transformed;
+                  return origFn.apply(this, nextArgs);
+                }
+              } else if (
+                format === redFmt ||
+                format === lumFmt ||
+                format === alphaFmt
+              ) {
+                const transformed = applyGlyphContrastLut(pixels, lut);
                 const nextArgs = [...args];
                 nextArgs[8] = transformed;
                 return origFn.apply(this, nextArgs);
               }
-            } else if (
-              format === redFmt ||
-              format === lumFmt ||
-              format === alphaFmt
-            ) {
-              const transformed = applyGlyphContrastLut(pixels, lut);
-              const nextArgs = [...args];
-              nextArgs[8] = transformed;
-              return origFn.apply(this, nextArgs);
             }
           }
         }
@@ -1262,12 +1396,21 @@ function toUint8View(data: unknown): Uint8Array | null {
   return null;
 }
 
+interface WebGpuTextureGlyphMeta {
+  readonly format: string;
+  readonly isAtlas: boolean;
+  readonly getIsDarkTheme: () => boolean;
+}
+
 /**
- * Instruments a WebGPU `GPUDevice` (`createTexture` + `queue.writeTexture`)
- * once (idempotent via `WeakMap`) to apply perceptual stem-darkening contrast
- * ONLY to monochrome glyph mask atlases (`"rgba8unorm"` white-RGB glyph masks
- * with 256-byte `bytesPerRow` alignment AND `"r8unorm"` single-channel textures),
- * keeping color emoji and Kitty `"rgba8unorm"` textures 100% untouched!
+ * R4-M17: Instruments a WebGPU `GPUDevice` (`createTexture` + `queue.writeTexture`)
+ * once (idempotent via `WeakMap`) so:
+ * - Only textures matching glyph-atlas dimensions (`width >= 256 && height >= 256`,
+ *   power-of-two) are eligible for the monochrome alpha LUT, leaving small/non-atlas
+ *   Kitty graphics and color emoji 100% untouched.
+ * - Each created texture binds the active pane's LUT policy at `createTexture` time
+ *   so another pane mounting later on the shared `GPUDevice` never clobbers
+ *   already-created textures.
  */
 export function instrumentWebGpuDeviceGlyphContrast(
   device: WebGpuDeviceLike | null | undefined,
@@ -1282,15 +1425,14 @@ export function instrumentWebGpuDeviceGlyphContrast(
     return true;
   }
 
-  const r8Textures = new WeakSet<object>();
-  const textureFormats = new WeakMap<object, string>();
+  const textureMeta = new WeakMap<object, WebGpuTextureGlyphMeta>();
 
   const origCreateTexture = device.createTexture;
   if (typeof origCreateTexture === "function") {
     try {
       device.createTexture = function wrappedCreateTexture(
         this: unknown,
-        descriptor: { readonly format?: string },
+        descriptor: { readonly format?: string; readonly size?: unknown },
       ): unknown {
         const tex = origCreateTexture.call(this, descriptor);
         if (tex && typeof tex === "object") {
@@ -1298,12 +1440,17 @@ export function instrumentWebGpuDeviceGlyphContrast(
             typeof descriptor?.format === "string"
               ? descriptor.format.trim().toLowerCase()
               : "";
-          if (fmt) {
-            textureFormats.set(tex, fmt);
-          }
-          if (fmt === "r8unorm") {
-            r8Textures.add(tex);
-          }
+          const descExtent = readWriteTextureExtent(descriptor?.size);
+          const isAtlas =
+            descExtent !== null &&
+            isGlyphAtlasTextureDimensions(descExtent.width, descExtent.height);
+          const boundPolicy =
+            contrastWrappedWebGpuDevices.get(device) ?? (() => true);
+          textureMeta.set(tex, {
+            format: fmt,
+            isAtlas,
+            getIsDarkTheme: boundPolicy,
+          });
         }
         return tex;
       };
@@ -1337,16 +1484,26 @@ export function instrumentWebGpuDeviceGlyphContrast(
           ? destination.texture
           : null;
       if (srcBytes && extent) {
-        const isDark = contrastWrappedWebGpuDevices.get(device)?.() ?? true;
+        const meta = texObj ? textureMeta.get(texObj) : undefined;
+        const isEligibleAtlas = meta
+          ? meta.isAtlas
+          : isGlyphAtlasTextureDimensions(extent.width, extent.height);
+        if (!isEligibleAtlas) {
+          origWriteTexture.call(this, destination, data, dataLayout, size);
+          return;
+        }
+        const isDark = meta
+          ? meta.getIsDarkTheme()
+          : (contrastWrappedWebGpuDevices.get(device)?.() ?? true);
         const lut = isDark ? WEBGPU_DARK_GLYPH_LUT : WEBGPU_LIGHT_GLYPH_LUT;
         const offset =
           typeof dataLayout?.offset === "number" &&
           Number.isFinite(dataLayout.offset)
             ? Math.max(0, Math.floor(dataLayout.offset))
             : 0;
-        const trackedFmt = texObj ? textureFormats.get(texObj) : undefined;
+        const trackedFmt = meta?.format || undefined;
 
-        if (texObj && r8Textures.has(texObj)) {
+        if (trackedFmt === "r8unorm") {
           const stride =
             typeof dataLayout?.bytesPerRow === "number" &&
             Number.isFinite(dataLayout.bytesPerRow) &&
@@ -1541,7 +1698,10 @@ export interface WebGpuDeviceLike {
     readonly reason?: string;
     readonly message?: string;
   }>;
-  createTexture?: (descriptor: { readonly format?: string }) => unknown;
+  createTexture?: (descriptor: {
+    readonly format?: string;
+    readonly size?: unknown;
+  }) => unknown;
   readonly queue?: WebGpuQueueLike;
 }
 
@@ -1612,6 +1772,7 @@ function notifyWebGpuGenerationLost(generation: number, reason: string): void {
 interface PaneManagedRuntimeSessionController {
   readonly session: ResttyRuntimeSession;
   getAcquiredCoreGeneration(): number | null;
+  activatePaneGlyphPolicy(): void;
   dispose(): void;
 }
 
@@ -1627,6 +1788,7 @@ function createPaneManagedResttyRuntimeSession(options: {
 
   let disposed = false;
   let acquiredGeneration: number | null = null;
+  let acquiredDevice: WebGpuDeviceLike | null = null;
   let registeredGeneration: number | null = null;
   let registeredListener: ((reason: string) => void) | null = null;
 
@@ -1759,6 +1921,20 @@ function createPaneManagedResttyRuntimeSession(options: {
           if (core === null && acquiredGeneration === assignedGeneration) {
             detachGenerationListener();
             acquiredGeneration = null;
+            acquiredDevice = null;
+            return;
+          }
+          if (!disposed && core) {
+            const coreDevice = (core as unknown as WebGpuCoreLike).device;
+            if (coreDevice) {
+              acquiredDevice = coreDevice;
+              if (options.getIsDarkTheme) {
+                instrumentWebGpuDeviceGlyphContrast(
+                  coreDevice,
+                  options.getIsDarkTheme,
+                );
+              }
+            }
           }
         },
         () => {
@@ -1768,6 +1944,7 @@ function createPaneManagedResttyRuntimeSession(options: {
           ) {
             detachGenerationListener();
             acquiredGeneration = null;
+            acquiredDevice = null;
           }
         },
       );
@@ -1779,10 +1956,19 @@ function createPaneManagedResttyRuntimeSession(options: {
   return {
     session,
     getAcquiredCoreGeneration: () => acquiredGeneration,
+    activatePaneGlyphPolicy: () => {
+      if (!disposed && acquiredDevice && options.getIsDarkTheme) {
+        instrumentWebGpuDeviceGlyphContrast(
+          acquiredDevice,
+          options.getIsDarkTheme,
+        );
+      }
+    },
     dispose: () => {
       disposed = true;
       detachGenerationListener();
       acquiredGeneration = null;
+      acquiredDevice = null;
     },
   };
 }
@@ -2433,7 +2619,13 @@ const IMAGE_FILE_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp|tiff?|avif|heic|heif)$/i;
 const SINGLE_LINE_IMAGE_PATH_OR_URL_RE =
   /\.(?:png|jpe?g|webp|gif|bmp|tiff?|avif|heic|heif)(?:[?#][^\s]*)?["'`)\]]*$/i;
 const CONVERTIBLE_RASTER_IMAGE_MIME_RE = /^image\/(?:bmp|x-ms-bmp|tiff|x-tiff)$/i;
+const CONVERTIBLE_RASTER_IMAGE_EXT_RE = /\.(?:bmp|tiff?)$/i;
+const PATH_CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const MAX_EAGER_CLIPBOARD_BYTES = 24 * 1024 * 1024;
+export const MAX_IMPORT_BATCH_FILES = 8;
+export const MAX_IMPORT_BATCH_BYTES = 96 * 1024 * 1024;
+export const MAX_DECODED_IMAGE_PIXELS = 64_000_000;
+export const MAX_DECODED_IMAGE_DIMENSION = 8192;
 const CLIPBOARD_IMAGE_MIME_PRIORITY: readonly string[] = [
   "image/png",
   "image/webp",
@@ -2523,26 +2715,35 @@ function doesPlainTextMatchFileNames(
   });
 }
 
+function isSafeRawFilePath(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.trim().length > 0 &&
+    !PATH_CONTROL_CHAR_RE.test(value)
+  );
+}
+
 function resolveElectronLocalFilePath(file: WebFileLike): string | null {
   const globals = getWebGlobals();
   try {
     const fromDesktop = globals.desktopHost?.webUtils?.getPathForFile?.(file);
-    if (typeof fromDesktop === "string" && fromDesktop.trim().length > 0) {
-      return fromDesktop.trim();
+    if (isSafeRawFilePath(fromDesktop)) {
+      return fromDesktop;
     }
   } catch {
     // Ignore Electron webUtils lookup errors.
   }
   try {
     const fromElectron = globals.electron?.webUtils?.getPathForFile?.(file);
-    if (typeof fromElectron === "string" && fromElectron.trim().length > 0) {
-      return fromElectron.trim();
+    if (isSafeRawFilePath(fromElectron)) {
+      return fromElectron;
     }
   } catch {
     // Ignore Electron webUtils lookup errors.
   }
-  if (typeof file.path === "string" && file.path.trim().length > 0) {
-    return file.path.trim();
+  if (isSafeRawFilePath(file.path)) {
+    return file.path;
   }
   return null;
 }
@@ -2669,9 +2870,11 @@ function wrapBlobForImport(
 }
 
 /**
- * Issue 5: Converts Windows/macOS clipboard `image/bmp` or `image/tiff` blobs
- * to lossless `image/png` via an offscreen `<canvas>` when supported so CLI
- * agents (`codex`, `claude`, `agy`) always receive standard PNG attachments.
+ * Issue 5 & R4-M6: Converts Windows/macOS clipboard `image/bmp` or `image/tiff`
+ * blobs to lossless `image/png` via an offscreen `<canvas>` when supported,
+ * enforcing decoded pixel & dimension caps (`<= 64_000_000` pixels,
+ * `maxDimension <= 8192`) BEFORE allocating a canvas so oversized bitmaps can
+ * never OOM the renderer.
  */
 export async function convertImageBlobToPngIfNeeded(
   blob: WebBlobLike,
@@ -2691,7 +2894,14 @@ export async function convertImageBlobToPngIfNeeded(
   let bitmap: WebImageBitmapLike | null = null;
   try {
     bitmap = await globals.createImageBitmap(blob);
-    if (!bitmap || bitmap.width <= 0 || bitmap.height <= 0) {
+    if (
+      !bitmap ||
+      bitmap.width <= 0 ||
+      bitmap.height <= 0 ||
+      bitmap.width > MAX_DECODED_IMAGE_DIMENSION ||
+      bitmap.height > MAX_DECODED_IMAGE_DIMENSION ||
+      bitmap.width * bitmap.height > MAX_DECODED_IMAGE_PIXELS
+    ) {
       return { blob, mimeType: normalizedMime };
     }
     const canvas = globals.document.createElement("canvas") as
@@ -2731,6 +2941,111 @@ export async function convertImageBlobToPngIfNeeded(
     }
   }
   return { blob, mimeType: normalizedMime };
+}
+
+function isConvertibleRasterImageFile(file: ImportedTerminalFile): boolean {
+  const mime = file.mimeType.trim().toLowerCase();
+  if (CONVERTIBLE_RASTER_IMAGE_MIME_RE.test(mime)) {
+    return true;
+  }
+  return (
+    (!mime || mime === "application/octet-stream") &&
+    CONVERTIBLE_RASTER_IMAGE_EXT_RE.test(file.name)
+  );
+}
+
+function inferConvertibleMimeForFile(file: ImportedTerminalFile): string {
+  const mime = file.mimeType.trim().toLowerCase();
+  if (CONVERTIBLE_RASTER_IMAGE_MIME_RE.test(mime)) {
+    return mime;
+  }
+  return /\.tiff?$/i.test(file.name) ? "image/tiff" : "image/bmp";
+}
+
+function createBlobFromUint8Array(
+  bytes: Uint8Array,
+  mimeType: string,
+): WebBlobLike {
+  const BlobCtor = getWebGlobals().Blob;
+  if (typeof BlobCtor === "function") {
+    try {
+      return new BlobCtor([bytes], { type: mimeType });
+    } catch {
+      // Fall back to lightweight WebBlobLike wrapper below.
+    }
+  }
+  return {
+    size: bytes.byteLength,
+    type: mimeType,
+    arrayBuffer: async () => bytes.slice().buffer,
+    slice: (start?: number, end?: number) => {
+      const s = Math.max(0, start ?? 0);
+      const e = Math.min(bytes.byteLength, end ?? bytes.byteLength);
+      const sub = bytes.subarray(s, Math.max(s, e));
+      return {
+        arrayBuffer: async () => sub.slice().buffer,
+      };
+    },
+  };
+}
+
+/**
+ * R4-M6: Applies the shared BMP/TIFF-to-PNG converter (`convertImageBlobToPngIfNeeded`)
+ * to native `paste` `File`s (not only `navigator.clipboard.read()` blobs), while
+ * preserving filenames, local paths, and batch byte caps.
+ */
+export async function convertImportedFilesToPngIfNeeded(
+  files: readonly ImportedTerminalFile[],
+): Promise<ImportedTerminalFile[]> {
+  if (files.length === 0) {
+    return [];
+  }
+  const results: ImportedTerminalFile[] = [];
+  for (let i = 0; i < files.length; i += 1) {
+    const file = files[i]!;
+    if (
+      !isConvertibleRasterImageFile(file) ||
+      file.size > MAX_EAGER_CLIPBOARD_BYTES ||
+      i >= MAX_IMPORT_BATCH_FILES
+    ) {
+      results.push(file);
+      continue;
+    }
+    try {
+      const readLen = file.size > 0 ? file.size : MAX_EAGER_CLIPBOARD_BYTES + 1;
+      const rawBytes = await file.readSlice(0, readLen);
+      if (
+        rawBytes.byteLength === 0 ||
+        rawBytes.byteLength > MAX_EAGER_CLIPBOARD_BYTES
+      ) {
+        results.push(file);
+        continue;
+      }
+      const sourceMime = inferConvertibleMimeForFile(file);
+      const sourceBlob = createBlobFromUint8Array(rawBytes, sourceMime);
+      const converted = await convertImageBlobToPngIfNeeded(
+        sourceBlob,
+        sourceMime,
+      );
+      if (converted.mimeType === "image/png" && converted.blob !== sourceBlob) {
+        const baseName = file.name.replace(/\.(?:bmp|tiff?)$/i, "");
+        const pngName = baseName
+          ? `${baseName}.png`
+          : inferDefaultFileNameForMime("image/png", i);
+        const wrapped = wrapBlobForImport(converted.blob, "image/png", i);
+        results.push({
+          ...wrapped,
+          name: pngName,
+          localPath: null,
+        });
+        continue;
+      }
+    } catch {
+      // Keep original file if BMP/TIFF decoding fails.
+    }
+    results.push(file);
+  }
+  return results;
 }
 
 /**
@@ -2824,9 +3139,21 @@ export async function readClipboardImagesFromNavigator(
 }
 
 /**
+ * R4-M12: Neutralizes ALL `\x1b` (`ESC`) bytes (after removing any explicit
+ * bracketed paste delimiters `\x1b[200~` / `\x1b[201~`) so pasted text or split
+ * fragments can NEVER escape or recombine into a bracketed paste terminator!
+ */
+export function sanitizeBracketedPasteText(text: string): string {
+  if (!text) {
+    return "";
+  }
+  return text.replace(/\x1b\[20[01]~/g, "").replace(/\x1b/g, "");
+}
+
+/**
  * Encodes plain clipboard text for PTY injection, wrapping in bracketed paste
- * sequences (`ESC[200~...ESC[201~`) when active and stripping embedded
- * bracketed-paste control terminators to prevent paste-escape injection.
+ * sequences (`ESC[200~...ESC[201~`) when active and neutralizing ALL embedded
+ * `\x1b` (`ESC`) bytes to prevent paste-escape injection.
  */
 export function encodePasteTextForTerminal(
   text: string,
@@ -2836,7 +3163,7 @@ export function encodePasteTextForTerminal(
     return "";
   }
   if (bracketedPasteEnabled) {
-    const safe = text.replace(/\x1b\[20[01]~/g, "");
+    const safe = sanitizeBracketedPasteText(text);
     return `\x1b[200~${safe}\x1b[201~`;
   }
   return text.replace(/\r\n/g, "\r").replace(/\n/g, "\r");
@@ -2865,7 +3192,6 @@ export function extractImportedFilesFromDataTransfer(
   if (!dataTransfer) {
     return { files: [], uriPaths: [] };
   }
-  const wrapOpts = options?.eagerRead ? { eagerRead: true } : undefined;
 
   interface CollectedRawFile {
     readonly file: WebFileLike;
@@ -2901,6 +3227,34 @@ export function extractImportedFilesFromDataTransfer(
     }
   }
 
+  const wrapEntriesForImport = (
+    entries: readonly CollectedRawFile[],
+  ): ImportedTerminalFile[] => {
+    const wantEager = Boolean(options?.eagerRead);
+    const totalDeclaredBytes = entries.reduce(
+      (sum, entry) =>
+        sum +
+        (typeof entry.file.size === "number" &&
+        Number.isFinite(entry.file.size) &&
+        entry.file.size > 0
+          ? Math.floor(entry.file.size)
+          : 0),
+      0,
+    );
+    const allowEager =
+      wantEager &&
+      entries.length <= MAX_IMPORT_BATCH_FILES &&
+      totalDeclaredBytes <= MAX_IMPORT_BATCH_BYTES;
+    return entries.map((entry, idx) =>
+      wrapWebFileForImport(
+        entry.file,
+        idx,
+        entry.itemType,
+        allowEager ? { eagerRead: true } : undefined,
+      ),
+    );
+  };
+
   if (options?.ignoreWhenPlainTextPresent) {
     const plainText = dataTransfer.getData?.("text/plain") ?? "";
     const trimmedPlain = plainText.trim();
@@ -2912,9 +3266,7 @@ export function extractImportedFilesFromDataTransfer(
         return { files: [], uriPaths: [] };
       }
       return {
-        files: imageEntries.map((entry, idx) =>
-          wrapWebFileForImport(entry.file, idx, entry.itemType, wrapOpts),
-        ),
+        files: wrapEntriesForImport(imageEntries),
         uriPaths: [],
       };
     }
@@ -2929,16 +3281,12 @@ export function extractImportedFilesFromDataTransfer(
       return { files: [], uriPaths: [] };
     }
     return {
-      files: collected.map((entry, idx) =>
-        wrapWebFileForImport(entry.file, idx, entry.itemType, wrapOpts),
-      ),
+      files: wrapEntriesForImport(collected),
       uriPaths: [],
     };
   }
 
-  const files = collected.map((entry, idx) =>
-    wrapWebFileForImport(entry.file, idx, entry.itemType, wrapOpts),
-  );
+  const files = wrapEntriesForImport(collected);
   const uriText = dataTransfer.getData?.("text/uri-list") ?? "";
   const uriPaths = uriText ? extractFilePathsFromUriList(uriText) : [];
   return { files, uriPaths };
@@ -3278,13 +3626,78 @@ export function isExternalEditableTarget(
   return false;
 }
 
+interface MountedVisiblePaneEntry {
+  readonly id: number;
+  readonly isVisible: () => boolean;
+}
+
 let activeVisiblePaneId: number | null = null;
 let nextVisiblePaneSeq = 1;
-const mountedVisiblePaneIds = new Set<number>();
+const mountedVisiblePanes = new Map<number, MountedVisiblePaneEntry>();
+
+/**
+ * R4-M11: Selects the active visibly rendered pane from the ordered mounted
+ * pane registry. If the last-focused pane became hidden (e.g. Paseo
+ * `RetainedPanel` `display:none`), falls back to the most-recently-focused
+ * actually visible pane instead of blocking on the hidden tab!
+ */
+export function resolveActiveVisiblePane(): number | null {
+  if (activeVisiblePaneId !== null) {
+    const activeEntry = mountedVisiblePanes.get(activeVisiblePaneId);
+    if (activeEntry) {
+      try {
+        if (activeEntry.isVisible()) {
+          return activeEntry.id;
+        }
+      } catch {
+        // Fall through to scan remaining mounted panes.
+      }
+    }
+  }
+  const ordered = [...mountedVisiblePanes.values()].reverse();
+  for (const entry of ordered) {
+    try {
+      if (entry.isVisible()) {
+        return entry.id;
+      }
+    } catch {
+      // Ignore visibility probe errors.
+    }
+  }
+  return null;
+}
+
+export function registerVisiblePaneForTests(
+  isVisible: () => boolean,
+  focus: boolean = true,
+): { readonly id: number; readonly focus: () => void; readonly unregister: () => void } {
+  const id = nextVisiblePaneSeq++;
+  const entry: MountedVisiblePaneEntry = { id, isVisible };
+  mountedVisiblePanes.set(id, entry);
+  if (focus || activeVisiblePaneId === null) {
+    activeVisiblePaneId = id;
+  }
+  return {
+    id,
+    focus: () => {
+      if (mountedVisiblePanes.has(id)) {
+        mountedVisiblePanes.delete(id);
+        mountedVisiblePanes.set(id, entry);
+        activeVisiblePaneId = id;
+      }
+    },
+    unregister: () => {
+      mountedVisiblePanes.delete(id);
+      if (activeVisiblePaneId === id) {
+        activeVisiblePaneId = resolveActiveVisiblePane();
+      }
+    },
+  };
+}
 
 export function resetActiveVisiblePaneForTests(): void {
   activeVisiblePaneId = null;
-  mountedVisiblePaneIds.clear();
+  mountedVisiblePanes.clear();
 }
 
 export function mapMacOptionKeyToMetaSequence(
@@ -3418,6 +3831,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
     onSurfaceWidthChange,
     onFontWarning,
     onFontsLoadingChange,
+    onFontScaleOverridesChange,
     onImportFiles,
     onDragActiveChange,
   } = props;
@@ -3457,7 +3871,10 @@ export const GhosttyWebTerminalCanvas = forwardRef<
   const activeThemeIsDarkRef = useRef<boolean>(true);
   const lastValidFontsRef = useRef<LocalFontBuffer[]>([]);
   const lastAppliedPrimaryBytesRef = useRef<Uint8Array | null>(null);
+  const appliedEffectiveCjkScaleRef = useRef<number>(1.0);
   const resnapFontsForScaleRef = useRef<() => void>(() => undefined);
+  const clearPressedKittyCodesRef = useRef<() => void>(() => undefined);
+  const activatePaneGlyphPolicyRef = useRef<() => void>(() => undefined);
 
   const autoFocusRef = useRef<boolean>(autoFocus);
   autoFocusRef.current = autoFocus;
@@ -3516,6 +3933,9 @@ export const GhosttyWebTerminalCanvas = forwardRef<
   const onFontsLoadingChangeRef = useRef(onFontsLoadingChange);
   onFontsLoadingChangeRef.current = onFontsLoadingChange;
 
+  const onFontScaleOverridesChangeRef = useRef(onFontScaleOverridesChange);
+  onFontScaleOverridesChangeRef.current = onFontScaleOverridesChange;
+
   const onImportFilesRef = useRef(onImportFiles);
   onImportFilesRef.current = onImportFiles;
 
@@ -3560,6 +3980,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
   const applyCurrentTheme = (instance: Restty): string => {
     const { theme, bgHex, label } = resolveCurrentThemeAndBg();
     activeThemeIsDarkRef.current = isDarkThemeBgHex(bgHex);
+    activatePaneGlyphPolicyRef.current();
     try {
       instance.applyTheme(theme, label);
     } catch {
@@ -3741,10 +4162,12 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       },
       notifyDisconnected(): void {
         ptyConnectedRef.current = false;
+        clearPressedKittyCodesRef.current();
         ptyCallbacksRef.current?.onDisconnect?.();
       },
       notifyExit(code: number): void {
         ptyConnectedRef.current = false;
+        clearPressedKittyCodesRef.current();
         ptyCallbacksRef.current?.onExit?.(code);
       },
       notifyError(message: string): void {
@@ -3754,12 +4177,14 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         decoderRef.current.reset();
         syncOutputStateRef.current = INITIAL_SYNC_OUTPUT_STATE;
         terminalModeStateRef.current = INITIAL_TERMINAL_MODE_STATE;
+        clearPressedKittyCodesRef.current();
         clearPendingOutput();
       },
       resetForReplay(): void {
         decoderRef.current.reset();
         syncOutputStateRef.current = INITIAL_SYNC_OUTPUT_STATE;
         terminalModeStateRef.current = INITIAL_TERMINAL_MODE_STATE;
+        clearPressedKittyCodesRef.current();
         clearPendingOutput();
         const callbacks = ptyCallbacksRef.current;
         if (callbacks?.onData) {
@@ -4687,13 +5112,22 @@ export const GhosttyWebTerminalCanvas = forwardRef<
     };
 
     const paneInstanceId = nextVisiblePaneSeq++;
-    mountedVisiblePaneIds.add(paneInstanceId);
+    const paneEntry: MountedVisiblePaneEntry = {
+      id: paneInstanceId,
+      isVisible: () =>
+        !disposed &&
+        resttyRef.current !== null &&
+        isContainerVisible(container),
+    };
+    mountedVisiblePanes.set(paneInstanceId, paneEntry);
     if (autoFocusRef.current || activeVisiblePaneId === null) {
       activeVisiblePaneId = paneInstanceId;
     }
 
     const markPaneActive = () => {
-      if (!disposed) {
+      if (!disposed && mountedVisiblePanes.has(paneInstanceId)) {
+        mountedVisiblePanes.delete(paneInstanceId);
+        mountedVisiblePanes.set(paneInstanceId, paneEntry);
         activeVisiblePaneId = paneInstanceId;
       }
     };
@@ -4702,13 +5136,10 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       if (disposed || !resttyRef.current) {
         return false;
       }
-      if (
-        activeVisiblePaneId !== null &&
-        activeVisiblePaneId !== paneInstanceId
-      ) {
+      if (!isContainerVisible(container)) {
         return false;
       }
-      return evaluateCurrentVisibility().result.visible;
+      return resolveActiveVisiblePane() === paneInstanceId;
     };
 
     const focusImeInputIfUnfocused = () => {
@@ -4724,23 +5155,15 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       }
     };
 
+    // R4-M11: On window.focus, ONLY refocus imeInput when document.activeElement
+    // is null or document.body (NEVER pull focus from a Paseo button/link/input!).
     const handleWindowFocus = () => {
       probePaneLiveness("focus");
       if (!isThisActiveVisiblePane()) {
         return;
       }
-      const activeEl = globals.document?.activeElement;
-      const knownImeTarget = resolvePaneImeTarget(activePaneRef, container);
-      if (
-        !activeEl ||
-        activeEl === globals.document?.body ||
-        !isExternalEditableTarget(
-          activeEl,
-          container,
-          knownImeTarget,
-          activePaneRef?.container,
-        )
-      ) {
+      const activeEl = globals.document?.activeElement ?? null;
+      if (activeEl === null || activeEl === globals.document?.body) {
         focusImeInputIfUnfocused();
       }
     };
@@ -4835,12 +5258,25 @@ export const GhosttyWebTerminalCanvas = forwardRef<
     let activeContextMenuEl: WebElementLike | null = null;
     let detachContextMenuDismissListeners: (() => void) | null = null;
     let pendingPasteFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+    let activePasteFallbackToken: PasteFallbackToken | null = null;
     const handledPasteEvents = new WeakSet<object>();
+    const pressedKittyCodes = new Set<string>();
+    clearPressedKittyCodesRef.current = () => {
+      pressedKittyCodes.clear();
+    };
+
+    const handleWindowBlur = () => {
+      pressedKittyCodes.clear();
+    };
 
     const clearPendingPasteFallback = () => {
       if (pendingPasteFallbackTimer !== null) {
         clearTimeout(pendingPasteFallbackTimer);
         pendingPasteFallbackTimer = null;
+      }
+      if (activePasteFallbackToken !== null) {
+        activePasteFallbackToken.consumed = true;
+        activePasteFallbackToken = null;
       }
     };
 
@@ -4865,8 +5301,9 @@ export const GhosttyWebTerminalCanvas = forwardRef<
 
     const pasteFromClipboardWithImageSupport = async (
       fallbackPlainText?: string,
+      fallbackToken?: PasteFallbackToken,
     ): Promise<boolean> => {
-      if (disposed) {
+      if (disposed || fallbackToken?.consumed) {
         return false;
       }
       const clipboard = globals.navigator?.clipboard;
@@ -4876,10 +5313,13 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         onImportFilesRef.current
       ) {
         const imageFiles = await readClipboardImagesFromNavigator(clipboard);
-        if (disposed) {
+        if (disposed || fallbackToken?.consumed) {
           return false;
         }
         if (imageFiles.length > 0) {
+          if (fallbackToken) {
+            fallbackToken.consumed = true;
+          }
           onImportFilesRef.current({
             files: imageFiles,
             uriPaths: [],
@@ -4888,11 +5328,17 @@ export const GhosttyWebTerminalCanvas = forwardRef<
           return true;
         }
       }
+      if (disposed || fallbackToken?.consumed) {
+        return false;
+      }
       if (
         typeof fallbackPlainText === "string" &&
         fallbackPlainText.length > 0 &&
         ptyConnectedRef.current
       ) {
+        if (fallbackToken) {
+          fallbackToken.consumed = true;
+        }
         const encoded = encodePasteTextForTerminal(
           fallbackPlainText,
           terminalModeStateRef.current.bracketedPaste,
@@ -4902,10 +5348,13 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       if (clipboard && typeof clipboard.readText === "function") {
         try {
           const text = await clipboard.readText();
-          if (disposed) {
+          if (disposed || fallbackToken?.consumed) {
             return false;
           }
           if (text && text.length > 0 && ptyConnectedRef.current) {
+            if (fallbackToken) {
+              fallbackToken.consumed = true;
+            }
             const encoded = encodePasteTextForTerminal(
               text,
               terminalModeStateRef.current.bracketedPaste,
@@ -4916,24 +5365,37 @@ export const GhosttyWebTerminalCanvas = forwardRef<
           // Fall through to restty.pasteFromClipboard() below.
         }
       }
+      if (disposed || fallbackToken?.consumed) {
+        return false;
+      }
       const instance = resttyRef.current;
       if (!instance) {
         return false;
       }
       try {
+        if (fallbackToken) {
+          fallbackToken.consumed = true;
+        }
         return await instance.pasteFromClipboard();
       } catch {
         return false;
       }
     };
-    pasteWithImageSupportRef.current = pasteFromClipboardWithImageSupport;
+    pasteWithImageSupportRef.current = () =>
+      pasteFromClipboardWithImageSupport();
 
+    // R4-M10: Single consume-once PasteFallbackToken guarantees that even if a
+    // native `paste` fires AFTER the 60ms timer already started
+    // `navigator.clipboard.read()`, native `paste` sets `token.consumed = true`
+    // and the async fallback aborts with ZERO double-paste!
     const armPasteFallbackTimer = () => {
       clearPendingPasteFallback();
+      const token: PasteFallbackToken = { consumed: false };
+      activePasteFallbackToken = token;
       pendingPasteFallbackTimer = setTimeout(() => {
         pendingPasteFallbackTimer = null;
-        if (!disposed) {
-          void pasteFromClipboardWithImageSupport();
+        if (!disposed && !token.consumed) {
+          void pasteFromClipboardWithImageSupport(undefined, token);
         }
       }, 60);
     };
@@ -5328,6 +5790,13 @@ export const GhosttyWebTerminalCanvas = forwardRef<
           eventType: "keydown",
         });
         if (encoded !== null) {
+          // R4-M9: Track ONLY keys whose keydown was actually encoded as a
+          // Kitty press so keyup (:3) is never emitted for legacy letters/Enter
+          // or Ghostty chrome shortcuts.
+          const kittyKeyId = event.code || event.key;
+          if (isKittyKeyboardProtocolActive(modeState) && kittyKeyId) {
+            pressedKittyCodes.add(kittyKeyId);
+          }
           if (ptyConnectedRef.current) {
             onSendInputRef.current(encoded, { isEmulatorReply: false });
           }
@@ -5497,7 +5966,15 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         return;
       }
       const modeState = terminalModeStateRef.current;
-      if ((getActiveKittyKeyboardFlags(modeState) & 2) === 0) {
+      const kittyKeyId = event.code || event.key;
+      const wasTrackedKittyPress =
+        kittyKeyId.length > 0 && pressedKittyCodes.delete(kittyKeyId);
+      // R4-M9: Emit Kitty keyup (:3) ONLY when flags & 2 is active AND this key's
+      // keydown was actually encoded as a Kitty press!
+      if (
+        (getActiveKittyKeyboardFlags(modeState) & 2) === 0 ||
+        !wasTrackedKittyPress
+      ) {
         return;
       }
       const knownImeTarget = resolvePaneImeTarget(activePaneRef, container);
@@ -5684,11 +6161,29 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       if (extracted.files.length > 0) {
         event.preventDefault();
         event.stopPropagation();
-        onImportFilesRef.current({
-          files: extracted.files,
-          uriPaths: [],
-          bracketedPaste: terminalModeStateRef.current.bracketedPaste,
-        });
+        const needsRasterConversion = extracted.files.some((f) =>
+          isConvertibleRasterImageFile(f),
+        );
+        if (!needsRasterConversion) {
+          onImportFilesRef.current({
+            files: extracted.files,
+            uriPaths: [],
+            bracketedPaste: terminalModeStateRef.current.bracketedPaste,
+          });
+        } else {
+          // R4-M6: Apply shared BMP/TIFF-to-PNG conversion to native paste Files too!
+          void convertImportedFilesToPngIfNeeded(extracted.files).then(
+            (normalizedFiles) => {
+              if (!disposed && onImportFilesRef.current && normalizedFiles.length > 0) {
+                onImportFilesRef.current({
+                  files: normalizedFiles,
+                  uriPaths: [],
+                  bracketedPaste: terminalModeStateRef.current.bracketedPaste,
+                });
+              }
+            },
+          );
+        }
         return;
       }
 
@@ -5848,6 +6343,8 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         initialSettings.cjkFontScale,
       );
       const fontScaleOverrides = buildCjkFontScaleOverrides(effectiveCjkScale);
+      appliedEffectiveCjkScaleRef.current =
+        fontScaleOverrides.length > 0 ? fontScaleOverrides[0]!.scale : 1.0;
       const effectiveFontSize = computeEffectiveFontSize(
         initialSettings.fontSize,
         zoomDeltaRef.current,
@@ -5885,6 +6382,9 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         },
         getIsDarkTheme: () => activeThemeIsDarkRef.current,
       });
+      activatePaneGlyphPolicyRef.current = () => {
+        paneSessionController?.activatePaneGlyphPolicy();
+      };
 
       const ptyTransport: PtyTransport = {
         connect(options: PtyConnectOptions): void {
@@ -6109,6 +6609,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
           return;
         }
         lastAppliedPrimaryBytesRef.current = nextPrimaryBytes;
+        activatePaneGlyphPolicyRef.current();
         void restty
           .setFonts(
             ensureLocalOnlyFonts(nextCalibrated, curSettings.fontFamily),
@@ -6147,6 +6648,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
           );
           lastAppliedPrimaryBytesRef.current =
             findPrimaryFontBytes(nextCalibrated);
+          activatePaneGlyphPolicyRef.current();
           await restty.setFonts(
             ensureLocalOnlyFonts(nextCalibrated, nextSettings.fontFamily),
           );
@@ -6155,6 +6657,26 @@ export const GhosttyWebTerminalCanvas = forwardRef<
               hiddenMetricsDirtyRef.current = true;
             } else {
               reconcileVisibleGridIfChanged();
+            }
+            // R4-M16: Recalculate CJK fontScaleOverrides from actually applied
+            // fonts and trigger clean reconfigure ONLY if overrides changed!
+            const nextPrimary = nextValid.find((f) => f.kind === "primary");
+            const nextCjk = nextValid.find((f) => f.kind === "cjk");
+            const nextEffectiveCjk = computeAutoCjkScale(
+              nextPrimary?.metrics,
+              nextCjk?.metrics,
+              nextSettings.cjkFontScale,
+            );
+            const nextOverrides = buildCjkFontScaleOverrides(nextEffectiveCjk);
+            const normalizedNextScale =
+              nextOverrides.length > 0 ? nextOverrides[0]!.scale : 1.0;
+            if (
+              Math.abs(
+                normalizedNextScale - appliedEffectiveCjkScaleRef.current,
+              ) >= 0.005
+            ) {
+              appliedEffectiveCjkScaleRef.current = normalizedNextScale;
+              onFontScaleOverridesChangeRef.current?.(normalizedNextScale);
             }
           }
         },
@@ -6394,6 +6916,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         handleVisibilityChange,
       );
       globals.addEventListener?.("focus", handleWindowFocus);
+      globals.addEventListener?.("blur", handleWindowBlur);
       globals.addEventListener?.("pageshow", handleWindowPageShow);
       globals.addEventListener?.("pagehide", handleWindowPageHide);
       windowListenersAttached = true;
@@ -6475,13 +6998,12 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       pendingConnectDeferralRef.current = false;
       syncOutputStateRef.current = INITIAL_SYNC_OUTPUT_STATE;
       terminalModeStateRef.current = INITIAL_TERMINAL_MODE_STATE;
-      mountedVisiblePaneIds.delete(paneInstanceId);
+      pressedKittyCodes.clear();
+      clearPressedKittyCodesRef.current = () => undefined;
+      activatePaneGlyphPolicyRef.current = () => undefined;
+      mountedVisiblePanes.delete(paneInstanceId);
       if (activeVisiblePaneId === paneInstanceId) {
-        let fallbackPaneId: number | null = null;
-        for (const id of mountedVisiblePaneIds) {
-          fallbackPaneId = id;
-        }
-        activeVisiblePaneId = fallbackPaneId;
+        activeVisiblePaneId = resolveActiveVisiblePane();
       }
       clearPendingPasteFallback();
       dragDepth = 0;
@@ -6534,6 +7056,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
           handleVisibilityChange,
         );
         globals.removeEventListener?.("focus", handleWindowFocus);
+        globals.removeEventListener?.("blur", handleWindowBlur);
         globals.removeEventListener?.("pageshow", handleWindowPageShow);
         globals.removeEventListener?.("pagehide", handleWindowPageHide);
         windowListenersAttached = false;
@@ -6626,6 +7149,42 @@ export const GhosttyWebTerminalCanvas = forwardRef<
     syncFontHintTarget(instance, readGlobalDpr());
   }, [settings.fontHinting]);
 
+  // R4-M16: Reuse resident cached font bytes without re-downloading when ONLY
+  // lineHeight or cellWidth changes!
+  useEffect(() => {
+    if (!resttyRef.current) {
+      return;
+    }
+    resnapFontsForScaleRef.current();
+  }, [settings.lineHeight, settings.cellWidth]);
+
+  // R4-M16: Recalculate CJK fontScaleOverrides from resident loaded fonts when
+  // cjkFontScale changes, triggering clean renderer reconfigure ONLY if the
+  // effective scale override actually changed (zero font re-download!).
+  useEffect(() => {
+    if (!resttyRef.current) {
+      return;
+    }
+    const resident = lastValidFontsRef.current;
+    const primaryFont = resident.find((f) => f.kind === "primary");
+    const cjkFont = resident.find((f) => f.kind === "cjk");
+    const nextEffective = computeAutoCjkScale(
+      primaryFont?.metrics,
+      cjkFont?.metrics,
+      settings.cjkFontScale,
+    );
+    const nextOverrides = buildCjkFontScaleOverrides(nextEffective);
+    const normalizedNextScale =
+      nextOverrides.length > 0 ? nextOverrides[0]!.scale : 1.0;
+    if (
+      Math.abs(normalizedNextScale - appliedEffectiveCjkScaleRef.current) >=
+      0.005
+    ) {
+      appliedEffectiveCjkScaleRef.current = normalizedNextScale;
+      onFontScaleOverridesChangeRef.current?.(normalizedNextScale);
+    }
+  }, [settings.cjkFontScale]);
+
   useEffect(() => {
     const instance = resttyRef.current;
     if (!instance) {
@@ -6692,6 +7251,140 @@ const LEGACY_OVERFLOW_PANELS_PREFIX = "paseo.ghostty.overflowPanels.";
 const LEGACY_OVERFLOW_PANELS_V1_KEY = "paseo.ghostty.overflowPanels.v1";
 const LEGACY_OVERFLOW_PANELS_V2_DEFAULT_KEY =
   "paseo.ghostty.overflowPanels.v2:default";
+const LEGACY_OVERFLOW_PANEL_ID_RE = /^terminal-\d+$/;
+const MAX_LEGACY_OVERFLOW_PANEL_IDS = 32;
+
+function resolveLegacyOverflowStorageKeys(
+  storage: WebStorageLike,
+  namespace?: string,
+): Set<string> {
+  const keys = new Set<string>([
+    LEGACY_OVERFLOW_PANELS_V1_KEY,
+    LEGACY_OVERFLOW_PANELS_V2_DEFAULT_KEY,
+  ]);
+  if (typeof namespace === "string" && namespace.trim().length > 0) {
+    const clean = namespace
+      .trim()
+      .replace(/[^a-zA-Z0-9._-]+/g, "_")
+      .slice(0, 64);
+    if (clean) {
+      keys.add(`${LEGACY_OVERFLOW_PANELS_PREFIX}v2:${clean}`);
+    }
+  }
+  if (
+    typeof storage.length === "number" &&
+    Number.isFinite(storage.length) &&
+    typeof storage.key === "function"
+  ) {
+    for (let i = 0; i < storage.length; i += 1) {
+      const k = storage.key(i);
+      if (typeof k === "string" && k.startsWith(LEGACY_OVERFLOW_PANELS_PREFIX)) {
+        keys.add(k);
+      }
+    }
+  }
+  return keys;
+}
+
+/**
+ * R4-M2: Inspects legacy `paseo.ghostty.overflowPanels.*` keys in `localStorage`
+ * BEFORE clearing so upgrading from a prior build with live PTY sessions in a
+ * legacy `terminal-N` slot can keep a temporary compatibility route strictly
+ * for those live slots until closed.
+ */
+export function readLegacyOverflowPanelIds(namespace?: string): string[] {
+  if (!isWebHost()) {
+    return [];
+  }
+  try {
+    const storage = getWebGlobals().localStorage;
+    if (!storage || typeof storage.getItem !== "function") {
+      return [];
+    }
+    const keys = resolveLegacyOverflowStorageKeys(storage, namespace);
+    const ids: string[] = [];
+    const seen = new Set<string>();
+    for (const key of keys) {
+      const raw = storage.getItem(key);
+      if (!raw) {
+        continue;
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        continue;
+      }
+      const candidates: unknown[] = Array.isArray(parsed)
+        ? parsed
+        : parsed &&
+            typeof parsed === "object" &&
+            Array.isArray((parsed as { readonly panelIds?: unknown }).panelIds)
+          ? ((parsed as { readonly panelIds: unknown[] }).panelIds)
+          : [];
+      for (const item of candidates) {
+        const value =
+          typeof item === "string"
+            ? item.trim()
+            : item &&
+                typeof item === "object" &&
+                typeof (item as { readonly panelId?: unknown }).panelId ===
+                  "string"
+              ? (item as { readonly panelId: string }).panelId.trim()
+              : "";
+        if (
+          value &&
+          LEGACY_OVERFLOW_PANEL_ID_RE.test(value) &&
+          !seen.has(value)
+        ) {
+          seen.add(value);
+          ids.push(value);
+          if (ids.length >= MAX_LEGACY_OVERFLOW_PANEL_IDS) {
+            return ids;
+          }
+        }
+      }
+    }
+    return ids;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * R4-M2: Rewrites legacy overflow storage strictly to `keepPanelIds` when
+ * live legacy PTY slots still exist, or wipes all legacy keys cleanly when
+ * `keepPanelIds` is empty.
+ */
+export function retainLegacyOverflowPanelIds(
+  keepPanelIds: readonly string[],
+  namespace?: string,
+): void {
+  const validKeep = keepPanelIds
+    .map((id) => id.trim())
+    .filter((id) => LEGACY_OVERFLOW_PANEL_ID_RE.test(id));
+  clearLegacyOverflowPanels(namespace);
+  if (validKeep.length === 0 || !isWebHost()) {
+    return;
+  }
+  try {
+    const storage = getWebGlobals().localStorage;
+    if (!storage || typeof storage.setItem !== "function") {
+      return;
+    }
+    const cleanNs =
+      typeof namespace === "string" && namespace.trim().length > 0
+        ? namespace
+            .trim()
+            .replace(/[^a-zA-Z0-9._-]+/g, "_")
+            .slice(0, 64)
+        : "default";
+    const key = `${LEGACY_OVERFLOW_PANELS_PREFIX}v2:${cleanNs || "default"}`;
+    storage.setItem(key, JSON.stringify([...new Set(validKeep)]));
+  } catch {
+    // Ignore restricted storage environments.
+  }
+}
 
 /**
  * Clean Single-Menu-Entry Architecture: removes any legacy overflow panel keys
@@ -6708,31 +7401,7 @@ export function clearLegacyOverflowPanels(namespace?: string): void {
     if (!storage || typeof storage.removeItem !== "function") {
       return;
     }
-    const keysToRemove = new Set<string>([
-      LEGACY_OVERFLOW_PANELS_V1_KEY,
-      LEGACY_OVERFLOW_PANELS_V2_DEFAULT_KEY,
-    ]);
-    if (typeof namespace === "string" && namespace.trim().length > 0) {
-      const clean = namespace
-        .trim()
-        .replace(/[^a-zA-Z0-9._-]+/g, "_")
-        .slice(0, 64);
-      if (clean) {
-        keysToRemove.add(`${LEGACY_OVERFLOW_PANELS_PREFIX}v2:${clean}`);
-      }
-    }
-    if (
-      typeof storage.length === "number" &&
-      Number.isFinite(storage.length) &&
-      typeof storage.key === "function"
-    ) {
-      for (let i = 0; i < storage.length; i += 1) {
-        const k = storage.key(i);
-        if (typeof k === "string" && k.startsWith(LEGACY_OVERFLOW_PANELS_PREFIX)) {
-          keysToRemove.add(k);
-        }
-      }
-    }
+    const keysToRemove = resolveLegacyOverflowStorageKeys(storage, namespace);
     for (const key of keysToRemove) {
       storage.removeItem(key);
     }
@@ -6791,6 +7460,7 @@ function computeSfntChecksum(
 }
 
 const SFNT_TAG_CMAP = 0x636d6170;
+const SFNT_TAG_MAXP = 0x6d617870;
 
 function lookupCmapGlyphId(
   bytes: Uint8Array,
@@ -6798,10 +7468,12 @@ function lookupCmapGlyphId(
   cmapOffset: number,
   cmapLength: number,
   codePoint: number,
+  maxNumGlyphs: number | null = null,
 ): number | null {
   if (cmapLength < 4 || cmapOffset + cmapLength > bytes.byteLength) {
     return null;
   }
+  const cmapEnd = cmapOffset + cmapLength;
   const numTables = view.getUint16(cmapOffset + 2, false);
   if (4 + numTables * 8 > cmapLength) {
     return null;
@@ -6813,7 +7485,7 @@ function lookupCmapGlyphId(
     const platformId = view.getUint16(rec, false);
     const encodingId = view.getUint16(rec + 2, false);
     const subRel = view.getUint32(rec + 4, false);
-    if (subRel + 2 > cmapLength) {
+    if (subRel < 4 || subRel + 2 > cmapLength) {
       continue;
     }
     const subOff = cmapOffset + subRel;
@@ -6830,53 +7502,81 @@ function lookupCmapGlyphId(
     }
   }
 
-  if (bestFormat12Offset !== null && bestFormat12Offset + 16 <= cmapOffset + cmapLength) {
-    const numGroups = view.getUint32(bestFormat12Offset + 12, false);
-    const groupsEnd = bestFormat12Offset + 16 + numGroups * 12;
-    if (groupsEnd <= cmapOffset + cmapLength) {
-      for (let i = 0; i < numGroups; i += 1) {
-        const gOff = bestFormat12Offset + 16 + i * 12;
-        const startCode = view.getUint32(gOff, false);
-        const endCode = view.getUint32(gOff + 4, false);
-        if (codePoint >= startCode && codePoint <= endCode) {
-          const startGid = view.getUint32(gOff + 8, false);
-          return startGid + (codePoint - startCode);
+  // R4-L1: Strictly bound cmap format 12 reads by declared subtable `length`
+  // clamped inside `cmap` table bounds and validate `glyphId < maxp.numGlyphs`.
+  if (bestFormat12Offset !== null && bestFormat12Offset + 16 <= cmapEnd) {
+    const declaredSubLen = view.getUint32(bestFormat12Offset + 4, false);
+    if (declaredSubLen >= 16 && bestFormat12Offset + declaredSubLen <= cmapEnd) {
+      const subEnd = Math.min(cmapEnd, bestFormat12Offset + declaredSubLen);
+      const numGroups = view.getUint32(bestFormat12Offset + 12, false);
+      const maxGroups = Math.floor((subEnd - (bestFormat12Offset + 16)) / 12);
+      if (numGroups <= maxGroups) {
+        for (let i = 0; i < numGroups; i += 1) {
+          const gOff = bestFormat12Offset + 16 + i * 12;
+          const startCode = view.getUint32(gOff, false);
+          const endCode = view.getUint32(gOff + 4, false);
+          if (startCode > endCode) {
+            continue;
+          }
+          if (codePoint >= startCode && codePoint <= endCode) {
+            const startGid = view.getUint32(gOff + 8, false);
+            const gid = startGid + (codePoint - startCode);
+            if (maxNumGlyphs !== null && gid >= maxNumGlyphs) {
+              return null;
+            }
+            return gid;
+          }
         }
       }
     }
   }
 
+  // R4-L1: Strictly bound cmap format 4 reads by declared subtable `length`
+  // clamped inside `cmap` table bounds and validate `glyphId < maxp.numGlyphs`.
   if (
     bestFormat4Offset !== null &&
     codePoint <= 0xffff &&
-    bestFormat4Offset + 14 <= cmapOffset + cmapLength
+    bestFormat4Offset + 14 <= cmapEnd
   ) {
-    const segCountX2 = view.getUint16(bestFormat4Offset + 6, false);
-    const segCount = segCountX2 >>> 1;
-    const endCodeBase = bestFormat4Offset + 14;
-    const startCodeBase = endCodeBase + segCountX2 + 2;
-    const idDeltaBase = startCodeBase + segCountX2;
-    const idRangeOffsetBase = idDeltaBase + segCountX2;
-    if (idRangeOffsetBase + segCountX2 <= cmapOffset + cmapLength) {
-      for (let i = 0; i < segCount; i += 1) {
-        const endCode = view.getUint16(endCodeBase + i * 2, false);
-        if (codePoint > endCode) {
-          continue;
-        }
-        const startCode = view.getUint16(startCodeBase + i * 2, false);
-        if (codePoint < startCode) {
-          break;
-        }
-        const idDelta = view.getInt16(idDeltaBase + i * 2, false);
-        const idRangeOff = view.getUint16(idRangeOffsetBase + i * 2, false);
-        if (idRangeOff === 0) {
-          return (codePoint + idDelta) & 0xffff;
-        }
-        const glyphIdxPos =
-          idRangeOffsetBase + i * 2 + idRangeOff + (codePoint - startCode) * 2;
-        if (glyphIdxPos + 2 <= cmapOffset + cmapLength) {
-          const rawGid = view.getUint16(glyphIdxPos, false);
-          return rawGid === 0 ? 0 : (rawGid + idDelta) & 0xffff;
+    const declaredSubLen = view.getUint16(bestFormat4Offset + 2, false);
+    if (declaredSubLen >= 14 && bestFormat4Offset + declaredSubLen <= cmapEnd) {
+      const subEnd = Math.min(cmapEnd, bestFormat4Offset + declaredSubLen);
+      const segCountX2 = view.getUint16(bestFormat4Offset + 6, false);
+      if (segCountX2 >= 2 && (segCountX2 & 1) === 0) {
+        const segCount = segCountX2 >>> 1;
+        const endCodeBase = bestFormat4Offset + 14;
+        const startCodeBase = endCodeBase + segCountX2 + 2;
+        const idDeltaBase = startCodeBase + segCountX2;
+        const idRangeOffsetBase = idDeltaBase + segCountX2;
+        if (idRangeOffsetBase + segCountX2 <= subEnd) {
+          for (let i = 0; i < segCount; i += 1) {
+            const endCode = view.getUint16(endCodeBase + i * 2, false);
+            if (codePoint > endCode) {
+              continue;
+            }
+            const startCode = view.getUint16(startCodeBase + i * 2, false);
+            if (codePoint < startCode) {
+              break;
+            }
+            const idDelta = view.getInt16(idDeltaBase + i * 2, false);
+            const idRangeOff = view.getUint16(idRangeOffsetBase + i * 2, false);
+            let gid: number;
+            if (idRangeOff === 0) {
+              gid = (codePoint + idDelta) & 0xffff;
+            } else {
+              const glyphIdxPos =
+                idRangeOffsetBase + i * 2 + idRangeOff + (codePoint - startCode) * 2;
+              if (glyphIdxPos < idRangeOffsetBase || glyphIdxPos + 2 > subEnd) {
+                return null;
+              }
+              const rawGid = view.getUint16(glyphIdxPos, false);
+              gid = rawGid === 0 ? 0 : (rawGid + idDelta) & 0xffff;
+            }
+            if (maxNumGlyphs !== null && gid >= maxNumGlyphs) {
+              return null;
+            }
+            return gid;
+          }
         }
       }
     }
@@ -6892,14 +7592,32 @@ function readPrimaryMonospaceAdvanceUnits(
   hmtxLength: number,
   cmapOffset: number | null,
   cmapLength: number,
+  maxNumGlyphs: number | null = null,
 ): number {
   const numberOfHMetrics = view.getUint16(hheaOffset + 34, false);
   if (numberOfHMetrics === 0 || numberOfHMetrics * 4 > hmtxLength) {
     return 0;
   }
+  if (maxNumGlyphs !== null) {
+    if (numberOfHMetrics > maxNumGlyphs) {
+      return 0;
+    }
+    const requiredHmtxLen =
+      numberOfHMetrics * 4 + (maxNumGlyphs - numberOfHMetrics) * 2;
+    if (requiredHmtxLen > hmtxLength) {
+      return 0;
+    }
+  }
   // 1. Prefer exact 'M' (0x4d) advanceWidth via cmap -> hmtx.
   if (cmapOffset !== null) {
-    const gid = lookupCmapGlyphId(bytes, view, cmapOffset, cmapLength, 0x4d);
+    const gid = lookupCmapGlyphId(
+      bytes,
+      view,
+      cmapOffset,
+      cmapLength,
+      0x4d,
+      maxNumGlyphs,
+    );
     if (gid !== null && gid > 0) {
       const idx = Math.min(gid, numberOfHMetrics - 1);
       const adv = view.getUint16(hmtxOffset + idx * 4, false);
@@ -6990,7 +7708,8 @@ export function patchPrimaryFontMetricsSfnt(
   }
 
   const numTables = inView.getUint16(4, false);
-  if (numTables === 0 || 12 + numTables * 16 > bytes.byteLength) {
+  const directoryEnd = 12 + numTables * 16;
+  if (numTables === 0 || directoryEnd > bytes.byteLength) {
     return bytes;
   }
 
@@ -7004,14 +7723,29 @@ export function patchPrimaryFontMetricsSfnt(
   let hhea: SfntTableEntry | null = null;
   let hmtx: SfntTableEntry | null = null;
   let cmap: SfntTableEntry | null = null;
+  let maxp: SfntTableEntry | null = null;
+  const seenTags = new Set<number>();
+  const tableRanges: Array<{ readonly start: number; readonly end: number }> =
+    [];
 
+  // R4-L1: Validate every SFNT table entry against header/directory overlap,
+  // file bounds, duplicate tags, and overlapping table ranges before reading.
   for (let i = 0; i < numTables; i += 1) {
     const entryOffset = 12 + i * 16;
     const tag = inView.getUint32(entryOffset, false);
     const offset = inView.getUint32(entryOffset + 8, false);
     const length = inView.getUint32(entryOffset + 12, false);
-    if (offset > bytes.byteLength || length > bytes.byteLength - offset) {
+    if (
+      seenTags.has(tag) ||
+      offset < directoryEnd ||
+      offset > bytes.byteLength ||
+      length > bytes.byteLength - offset
+    ) {
       return bytes;
+    }
+    seenTags.add(tag);
+    if (length > 0) {
+      tableRanges.push({ start: offset, end: offset + length });
     }
     if (tag === SFNT_TAG_HEAD) {
       head = { entryOffset, offset, length };
@@ -7021,11 +7755,49 @@ export function patchPrimaryFontMetricsSfnt(
       hmtx = { entryOffset, offset, length };
     } else if (tag === SFNT_TAG_CMAP) {
       cmap = { entryOffset, offset, length };
+    } else if (tag === SFNT_TAG_MAXP) {
+      maxp = { entryOffset, offset, length };
+    }
+  }
+
+  tableRanges.sort((a, b) => a.start - b.start);
+  for (let i = 1; i < tableRanges.length; i += 1) {
+    if (tableRanges[i]!.start < tableRanges[i - 1]!.end) {
+      return bytes;
     }
   }
 
   if (!head || head.length < 54 || !hhea || hhea.length < 36) {
     return bytes;
+  }
+
+  // R4-L1: Validate maxp.numGlyphs and hmtx trailing leftSideBearing array bounds.
+  let maxNumGlyphs: number | null = null;
+  if (maxp) {
+    if (maxp.length < 6) {
+      return bytes;
+    }
+    const parsedNumGlyphs = inView.getUint16(maxp.offset + 4, false);
+    if (parsedNumGlyphs === 0) {
+      return bytes;
+    }
+    maxNumGlyphs = parsedNumGlyphs;
+  }
+  if (hmtx) {
+    const numberOfHMetricsCheck = inView.getUint16(hhea.offset + 34, false);
+    if (numberOfHMetricsCheck === 0 || numberOfHMetricsCheck * 4 > hmtx.length) {
+      return bytes;
+    }
+    if (maxNumGlyphs !== null) {
+      if (numberOfHMetricsCheck > maxNumGlyphs) {
+        return bytes;
+      }
+      const requiredHmtxLen =
+        numberOfHMetricsCheck * 4 + (maxNumGlyphs - numberOfHMetricsCheck) * 2;
+      if (requiredHmtxLen > hmtx.length) {
+        return bytes;
+      }
+    }
   }
 
   let effectiveCellWidth = safeCellWidth;
@@ -7040,6 +7812,7 @@ export function patchPrimaryFontMetricsSfnt(
       hmtx.length,
       cmap ? cmap.offset : null,
       cmap ? cmap.length : 0,
+      maxNumGlyphs,
     );
     if (unitsPerEm > 0 && baseAdvUnits > 0) {
       const scaledBaseAdv = Math.max(1, Math.round(baseAdvUnits * safeCellWidth));
@@ -7314,14 +8087,14 @@ export function isWindowsTerminalPath(filePath: string): boolean {
 /**
  * Safely quotes a file path for injection into a POSIX or Windows shell,
  * inferring Windows vs POSIX from the path itself unless explicitly overridden,
- * neutralizing spaces, quotes, metacharacters, and control chars.
+ * preserving valid POSIX trailing spaces (`R4-M5`), and neutralizing control chars.
  */
 export function shellQuoteTerminalPath(
   filePath: string,
   isWindows?: boolean,
 ): string {
-  const cleaned = filePath.replace(/[\r\n\0]+/g, "").trim();
-  if (!cleaned) {
+  const cleaned = filePath.replace(/[\x00-\x1f\x7f]+/g, "");
+  if (!cleaned || cleaned.trim().length === 0) {
     return "";
   }
   const useWindowsQuoting =
@@ -7356,14 +8129,60 @@ export function encodeImportedPathsForTerminal(
   }
   const payload = `${quoted.join(" ")} `;
   if (bracketedPasteEnabled) {
-    return `\x1b[200~${payload}\x1b[201~`;
+    return `\x1b[200~${sanitizeBracketedPasteText(payload)}\x1b[201~`;
   }
   return payload;
 }
 
 /**
+ * R4-M5: Decodes a single `file://` URI into a raw local file path WITHOUT
+ * calling `.trim()` (preserving valid POSIX trailing spaces!), while explicitly
+ * rejecting control characters (`[\x00-\x1f\x7f]`) and remote hosts.
+ */
+export function extractFilePathFromUri(rawUri: string): string | null {
+  if (!rawUri || typeof rawUri !== "string") {
+    return null;
+  }
+  const withoutCr = rawUri.replace(/\r$/, "");
+  const leadingTrimmed = withoutCr.replace(/^[ \t]+/, "");
+  if (
+    !leadingTrimmed ||
+    leadingTrimmed.trim().length === 0 ||
+    leadingTrimmed.startsWith("#")
+  ) {
+    return null;
+  }
+  if (!leadingTrimmed.toLowerCase().startsWith("file://")) {
+    return null;
+  }
+  try {
+    const rest = leadingTrimmed.slice("file://".length);
+    let rawPath = rest;
+    if (rest.toLowerCase().startsWith("localhost/")) {
+      rawPath = rest.slice("localhost".length);
+    } else if (!rest.startsWith("/")) {
+      return null;
+    }
+    const decoded = decodeURIComponent(rawPath);
+    if (PATH_CONTROL_CHAR_RE.test(decoded)) {
+      return null;
+    }
+    const normalized = /^\/[a-zA-Z]:[\\/]/.test(decoded)
+      ? decoded.slice(1)
+      : decoded;
+    if (!normalized || normalized.trim().length === 0) {
+      return null;
+    }
+    return normalized;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Safely parses `text/uri-list` drop data into decoded local file paths,
- * skipping comments (`#...`) and non-`file://` URLs.
+ * skipping comments (`#...`), non-`file://` URLs, and control characters,
+ * while preserving valid POSIX trailing spaces (`R4-M5`).
  */
 export function extractFilePathsFromUriList(uriList: string): string[] {
   if (!uriList || typeof uriList !== "string") {
@@ -7371,32 +8190,9 @@ export function extractFilePathsFromUriList(uriList: string): string[] {
   }
   const paths: string[] = [];
   for (const rawLine of uriList.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith("#")) {
-      continue;
-    }
-    if (!line.toLowerCase().startsWith("file://")) {
-      continue;
-    }
-    try {
-      const rest = line.slice("file://".length);
-      let rawPath = rest;
-      if (rest.toLowerCase().startsWith("localhost/")) {
-        rawPath = rest.slice("localhost".length);
-      } else if (!rest.startsWith("/")) {
-        // Skip non-local file://host/... URIs unless Windows drive letter (file:///C:/...)
-        continue;
-      }
-      const decoded = decodeURIComponent(rawPath);
-      // Normalize Windows file:///C:/... -> C:/...
-      const normalized = /^\/[a-zA-Z]:[\\/]/.test(decoded)
-        ? decoded.slice(1)
-        : decoded;
-      if (normalized) {
-        paths.push(normalized);
-      }
-    } catch {
-      // Ignore malformed percent-encoding.
+    const extracted = extractFilePathFromUri(rawLine);
+    if (extracted !== null) {
+      paths.push(extracted);
     }
   }
   return paths;

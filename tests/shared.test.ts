@@ -30,6 +30,7 @@ import {
   resizeSessionRpc,
   sessionOutputSub,
   sessionStatusSub,
+  statFontTransferRpc,
   STREAM_ERROR_OFFSET_GAP_PREFIX,
   STREAM_ERROR_OVERFLOW_PREFIX,
   TerminalProfileInfoSchema,
@@ -265,6 +266,7 @@ describe("shared/contracts", () => {
       listFontsRpc,
       readFontFileRpc,
       readFontChunkRpc,
+      statFontTransferRpc,
       uploadAttachmentChunkRpc,
       verifyLocalFileRpc,
       listTmuxSessionsRpc,
@@ -941,6 +943,19 @@ describe("shared/contracts", () => {
         workspaceId: "ws-1",
         requestId: "req-1",
         claimId: "claim-abc",
+        outcome: "confirm",
+      }),
+    ).toEqual({
+      workspaceId: "ws-1",
+      requestId: "req-1",
+      claimId: "claim-abc",
+      outcome: "confirm",
+    });
+    expect(
+      ackLaunchRequestRpc.input.parse({
+        workspaceId: "ws-1",
+        requestId: "req-1",
+        claimId: "claim-abc",
         outcome: "release",
       }),
     ).toEqual({
@@ -1068,6 +1083,22 @@ describe("shared/contracts", () => {
         },
       ],
     });
+    expect(
+      listSessionsRpc.output.parse({
+        sessions: [
+          {
+            sessionId: "s-2",
+            workspaceId: "ws-1",
+            cwd: "/tmp",
+            shell: "/bin/zsh",
+            alive: true,
+            exitCode: null,
+            createdAt: 1_700_000_000_000,
+            ownerPanelId: "terminal-legacy-2",
+          },
+        ],
+      }).sessions[0]?.ownerPanelId,
+    ).toBe("terminal-legacy-2");
 
     expect(cleanupDetachedSessionsRpc.name).toBe(
       "ghostty.sessions.cleanup-detached",
@@ -1234,6 +1265,13 @@ describe("shared/contracts", () => {
     ).toBe(false);
 
     // FontDiagnosticEntrySchema & listFontsRpc
+    const diagDiscovered = FontDiagnosticEntrySchema.parse({
+      slot: "primary",
+      familyName: "JetBrains Mono",
+      filePath: "/Library/Fonts/JetBrainsMono.ttf",
+      status: "discovered",
+    });
+    expect(diagDiscovered.status).toBe("discovered");
     const diag = FontDiagnosticEntrySchema.parse({
       slot: "cjk",
       familyName: "PingFang SC",
@@ -1318,6 +1356,58 @@ describe("shared/contracts", () => {
     expect(readFontChunkRpc.output.safeParse(new Uint8Array([1, 2, 3])).success).toBe(
       true,
     );
+
+    // statFontTransferRpc bounds (R4-M13)
+    expect(statFontTransferRpc.name).toBe("ghostty.fonts.stat");
+    expect(
+      statFontTransferRpc.input.parse({
+        id: "font-1",
+        revision: "0123456789abcdef",
+      }),
+    ).toEqual({
+      id: "font-1",
+      revision: "0123456789abcdef",
+    });
+    expect(statFontTransferRpc.input.parse({ id: "font-1" })).toEqual({
+      id: "font-1",
+    });
+    expect(statFontTransferRpc.input.safeParse({ id: "" }).success).toBe(false);
+    expect(
+      statFontTransferRpc.input.safeParse({ id: "font-1", revision: "" }).success,
+    ).toBe(false);
+    expect(
+      statFontTransferRpc.output.parse({
+        id: "font-1",
+        revision: "0123456789abcdef",
+        sizeBytes: 12_345_678,
+        sha256: "b".repeat(64),
+        sourceFormat: "ttc-extracted",
+      }),
+    ).toEqual({
+      id: "font-1",
+      revision: "0123456789abcdef",
+      sizeBytes: 12_345_678,
+      sha256: "b".repeat(64),
+      sourceFormat: "ttc-extracted",
+    });
+    expect(
+      statFontTransferRpc.output.safeParse({
+        id: "font-1",
+        revision: "0123456789abcdef",
+        sizeBytes: 128,
+        sha256: "NOT-VALID-SHA",
+        sourceFormat: "sfnt",
+      }).success,
+    ).toBe(false);
+    expect(
+      statFontTransferRpc.output.safeParse({
+        id: "font-1",
+        revision: "0123456789abcdef",
+        sizeBytes: -1,
+        sha256: "a".repeat(64),
+        sourceFormat: "sfnt",
+      }).success,
+    ).toBe(false);
 
     // uploadAttachmentChunkRpc top-level Uint8Array wire contract + GAF\x01 framing
     const sampleChunk = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
@@ -1418,16 +1508,38 @@ describe("shared/contracts", () => {
       error: null,
     });
 
-    // verifyLocalFileRpc bounds
+    // verifyLocalFileRpc bounds (including R4-M4 sampleSha256 & sampleBytes)
     expect(
       verifyLocalFileRpc.input.parse({
         filePath: "/Users/dev/Desktop/shot.png",
         expectedSize: 1024,
+        sampleSha256: "c".repeat(64),
+        sampleBytes: 65536,
       }),
     ).toEqual({
       filePath: "/Users/dev/Desktop/shot.png",
       expectedSize: 1024,
+      sampleSha256: "c".repeat(64),
+      sampleBytes: 65536,
     });
+    expect(
+      verifyLocalFileRpc.input.safeParse({
+        filePath: "/Users/dev/Desktop/shot.png",
+        sampleSha256: "C".repeat(64),
+      }).success,
+    ).toBe(false);
+    expect(
+      verifyLocalFileRpc.input.safeParse({
+        filePath: "/Users/dev/Desktop/shot.png",
+        sampleBytes: 0,
+      }).success,
+    ).toBe(false);
+    expect(
+      verifyLocalFileRpc.input.safeParse({
+        filePath: "/Users/dev/Desktop/shot.png",
+        sampleBytes: 65537,
+      }).success,
+    ).toBe(false);
     expect(
       verifyLocalFileRpc.input.safeParse({ filePath: "" }).success,
     ).toBe(false);

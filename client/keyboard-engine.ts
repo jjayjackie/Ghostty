@@ -2,33 +2,54 @@
  * Universal Protocol-Level Terminal Keyboard Engine (zero DOM, zero `node:*`).
  *
  * Implements all three standard terminal keyboard protocols directly from
- * physical key events (`event.code`-first so macOS Option dead keys and
- * Alt-mutated characters never drop) and PTY output mode tracking:
+ * physical key events (`event.code`-first for macOS Option/dead keys, layout-
+ * first for AltGr & non-US layouts) and a true VT output state machine:
  * 1. Kitty Keyboard Protocol (`CSI > flags u`, `CSI < n u`, `CSI = flags ; mode u`,
- *    flags 1/2/4/8/16, `keyup` release reporting when `flags & 2`).
- * 2. xterm `modifyOtherKeys` (`CSI > 4 ; 0/1/2 m`, live `CSI ? 4 m` query reply).
+ *    separate main/alternate screen stacks on `CSI ? 1049/1047/47 h/l`,
+ *    flags 1/2/4/8/16, matched `keyup` release reporting when `flags & 2`,
+ *    standalone modifier codes & distinct keypad codes when `flags & 8`).
+ * 2. xterm `modifyOtherKeys` (`CSI > 4 ; 0/1/2 m`, `CSI > 4 n` reset, live `CSI ? 4 m` query reply).
  * 3. Complete xterm Legacy Mode (full `Ctrl` table, `Ctrl+Alt`, `Alt`/`Option`
  *    meta, `DECCKM` `CSI ? 1 h/l`, modified Enter/Tab/Backspace/Escape/Nav/F1-F12).
  */
 
 export type ModifyOtherKeysLevel = 0 | 1 | 2;
 
+export type VtParserState =
+  | "ground"
+  | "esc"
+  | "csi"
+  | "osc"
+  | "dcs"
+  | "sos_pm_apc"
+  | "esc_in_string";
+
 export interface TerminalModeState {
+  readonly mainKittyStack: readonly number[];
+  readonly altKittyStack: readonly number[];
+  readonly inAltScreen: boolean;
   readonly kittyStack: readonly number[];
   readonly kittyFlagsStack: readonly number[];
   readonly bracketedPaste: boolean;
   readonly modifyOtherKeys: ModifyOtherKeysLevel;
   readonly applicationCursorKeys: boolean;
-  readonly pendingSeq: string;
+  readonly parserState: VtParserState;
+  readonly stringParentState: "osc" | "dcs" | "sos_pm_apc" | null;
+  readonly csiBuffer: string;
 }
 
 export const INITIAL_TERMINAL_MODE_STATE: TerminalModeState = {
+  mainKittyStack: [],
+  altKittyStack: [],
+  inAltScreen: false,
   kittyStack: [],
   kittyFlagsStack: [],
   bracketedPaste: false,
   modifyOtherKeys: 0,
   applicationCursorKeys: false,
-  pendingSeq: "",
+  parserState: "ground",
+  stringParentState: null,
+  csiBuffer: "",
 };
 
 export interface TerminalKeyEventLike {
@@ -41,6 +62,7 @@ export interface TerminalKeyEventLike {
   readonly keyCode?: number;
   readonly isComposing?: boolean;
   readonly repeat?: boolean;
+  readonly getModifierState?: (key: string) => boolean;
 }
 
 export interface EncodeTerminalKeyOptions {
@@ -55,7 +77,7 @@ export interface TerminalModeUpdateResult {
 }
 
 const MAX_KITTY_STACK_DEPTH = 32;
-const MAX_PENDING_SEQ_LEN = 64;
+const MAX_CSI_BUFFER_LEN = 256;
 
 function parseOptionalNonNegInt(raw: string | undefined): number | null {
   if (raw === undefined || raw === "") {
@@ -69,10 +91,12 @@ function parseOptionalNonNegInt(raw: string | undefined): number | null {
 }
 
 /**
- * Tracks Kitty keyboard stack (`CSI > / < / = u`), xterm `modifyOtherKeys`
- * (`CSI > 4 ; 0/1/2 m` + `CSI ? 4 m` queries), `DECCKM` (`CSI ? 1 h/l`),
- * bracketed paste (`CSI ? 2004 h/l`), and RIS (`ESC c`) across arbitrary
- * chunk splits using a bounded trailing incomplete-sequence carry buffer.
+ * Real VT output state machine (`ground`, `esc`, `csi`, `osc`, `dcs`,
+ * `sos_pm_apc`, `esc_in_string`) that strictly ignores CSI-like bytes embedded
+ * inside OSC/DCS/APC/PM/SOS payloads, maintains separate main & alternate-screen
+ * Kitty keyboard stacks (`CSI ? 1049/1047/47 h/l`), tracks `modifyOtherKeys`
+ * (`CSI > 4 ; 0/1/2 m`, `CSI > 4 n`, `CSI ? 4 m`), `DECCKM` (`CSI ? 1 h/l`),
+ * bracketed paste (`CSI ? 2004 h/l`), and RIS (`ESC c`) across arbitrary chunk splits.
  */
 export function updateTerminalModeStateWithReplies(
   prev: TerminalModeState,
@@ -81,73 +105,25 @@ export function updateTerminalModeStateWithReplies(
   if (!chunk) {
     return { state: prev, replies: [] };
   }
-  const text = prev.pendingSeq ? `${prev.pendingSeq}${chunk}` : chunk;
-  let stack = [...prev.kittyStack];
+
+  let mainKittyStack = [...prev.mainKittyStack];
+  let altKittyStack = [...prev.altKittyStack];
+  let inAltScreen = prev.inAltScreen;
   let bracketedPaste = prev.bracketedPaste;
   let modifyOtherKeys: ModifyOtherKeysLevel = prev.modifyOtherKeys;
   let applicationCursorKeys = prev.applicationCursorKeys;
-  let pendingSeq = "";
+  let parserState: VtParserState = prev.parserState;
+  let stringParentState: "osc" | "dcs" | "sos_pm_apc" | null =
+    prev.stringParentState;
+  let csiBuffer = prev.csiBuffer;
   const replies: string[] = [];
 
-  let i = 0;
-  const len = text.length;
-  while (i < len) {
-    const ch = text.charCodeAt(i);
-    if (ch !== 0x1b) {
-      i += 1;
-      continue;
-    }
-    if (i + 1 >= len) {
-      pendingSeq = "\x1b";
-      break;
-    }
-    const next = text.charCodeAt(i + 1);
-    if (next === 0x63) {
-      // ESC c (RIS full terminal reset)
-      stack = [];
-      bracketedPaste = false;
-      modifyOtherKeys = 0;
-      applicationCursorKeys = false;
-      i += 2;
-      continue;
-    }
-    if (next !== 0x5b) {
-      // Not CSI ('[')
-      i += 2;
-      continue;
-    }
+  const getActiveStack = (): number[] =>
+    inAltScreen ? altKittyStack : mainKittyStack;
 
-    // Scan CSI parameters/intermediates until final byte 0x40..0x7E
-    let j = i + 2;
-    let foundFinal = false;
-    while (j < len) {
-      const code = text.charCodeAt(j);
-      if (code >= 0x40 && code <= 0x7e) {
-        foundFinal = true;
-        break;
-      }
-      // Valid CSI parameter/intermediate bytes are 0x20..0x3F
-      if (code < 0x20 || code > 0x3f) {
-        break;
-      }
-      j += 1;
-    }
-
-    if (!foundFinal) {
-      if (j >= len && len - i <= MAX_PENDING_SEQ_LEN) {
-        pendingSeq = text.slice(i);
-        break;
-      }
-      // Malformed / oversized CSI — skip ESC [ and continue
-      i += 2;
-      continue;
-    }
-
-    const body = text.slice(i + 2, j);
-    const finalChar = text.charAt(j);
-    i = j + 1;
-
+  const dispatchCsi = (body: string, finalChar: string) => {
     if (finalChar === "u") {
+      const stack = getActiveStack();
       if (body.startsWith(">")) {
         const flags = parseOptionalNonNegInt(body.slice(1)) ?? 0;
         stack.push(flags);
@@ -178,7 +154,10 @@ export function updateTerminalModeStateWithReplies(
           }
         }
       }
-    } else if (finalChar === "m") {
+      return;
+    }
+
+    if (finalChar === "m") {
       if (body.startsWith(">")) {
         const parts = body.slice(1).split(";");
         const key = parseOptionalNonNegInt(parts[0]);
@@ -199,10 +178,20 @@ export function updateTerminalModeStateWithReplies(
           replies.push(`\x1b[>4;${modifyOtherKeys}m`);
         }
       }
-    } else if (
-      (finalChar === "h" || finalChar === "l") &&
-      body.startsWith("?")
-    ) {
+      return;
+    }
+
+    // R4-L2: xterm `CSI > 4 n` resets modifyOtherKeys to 0
+    if (finalChar === "n" && body.startsWith(">")) {
+      const parts = body.slice(1).split(";");
+      const key = parseOptionalNonNegInt(parts[0]);
+      if (key === 4) {
+        modifyOtherKeys = 0;
+      }
+      return;
+    }
+
+    if ((finalChar === "h" || finalChar === "l") && body.startsWith("?")) {
       const enabled = finalChar === "h";
       const params = body.slice(1).split(";");
       for (const p of params) {
@@ -211,19 +200,177 @@ export function updateTerminalModeStateWithReplies(
           bracketedPaste = enabled;
         } else if (num === 1) {
           applicationCursorKeys = enabled;
+        } else if (num === 1049 || num === 1047 || num === 47) {
+          // Per Kitty keyboard spec, main and alternate screen maintain
+          // separate stacks; entering or leaving alt screen clears alt stack.
+          if (enabled) {
+            if (!inAltScreen) {
+              inAltScreen = true;
+              altKittyStack = [];
+            }
+          } else if (inAltScreen) {
+            inAltScreen = false;
+            altKittyStack = [];
+          }
         }
+      }
+    }
+  };
+
+  for (let i = 0; i < chunk.length; i += 1) {
+    const ch = chunk.charCodeAt(i);
+
+    // CAN (0x18) / SUB (0x1A) abort any active control sequence/string immediately
+    if (ch === 0x18 || ch === 0x1a) {
+      parserState = "ground";
+      stringParentState = null;
+      csiBuffer = "";
+      continue;
+    }
+
+    switch (parserState) {
+      case "ground": {
+        if (ch === 0x1b) {
+          parserState = "esc";
+          csiBuffer = "";
+        } else if (ch === 0x9b) {
+          // 8-bit C1 CSI
+          parserState = "csi";
+          csiBuffer = "";
+        } else if (ch === 0x9d) {
+          parserState = "osc";
+          stringParentState = "osc";
+        } else if (ch === 0x90) {
+          parserState = "dcs";
+          stringParentState = "dcs";
+        } else if (ch === 0x98 || ch === 0x9e || ch === 0x9f) {
+          parserState = "sos_pm_apc";
+          stringParentState = "sos_pm_apc";
+        }
+        break;
+      }
+
+      case "esc": {
+        if (ch === 0x5b) {
+          // ESC [ -> CSI
+          parserState = "csi";
+          csiBuffer = "";
+        } else if (ch === 0x5d) {
+          // ESC ] -> OSC
+          parserState = "osc";
+          stringParentState = "osc";
+        } else if (ch === 0x50) {
+          // ESC P -> DCS
+          parserState = "dcs";
+          stringParentState = "dcs";
+        } else if (ch === 0x58 || ch === 0x5e || ch === 0x5f) {
+          // ESC X (SOS), ESC ^ (PM), ESC _ (APC)
+          parserState = "sos_pm_apc";
+          stringParentState = "sos_pm_apc";
+        } else if (ch === 0x63) {
+          // ESC c -> RIS full terminal reset
+          mainKittyStack = [];
+          altKittyStack = [];
+          inAltScreen = false;
+          bracketedPaste = false;
+          modifyOtherKeys = 0;
+          applicationCursorKeys = false;
+          parserState = "ground";
+          stringParentState = null;
+          csiBuffer = "";
+        } else if (ch === 0x1b) {
+          // Consecutive ESC stays in esc
+          parserState = "esc";
+        } else if (ch >= 0x20 && ch <= 0x2f) {
+          // Intermediate bytes in ESC sequence — stay in esc briefly
+        } else {
+          parserState = "ground";
+        }
+        break;
+      }
+
+      case "csi": {
+        if (ch === 0x1b) {
+          parserState = "esc";
+          csiBuffer = "";
+        } else if (ch >= 0x40 && ch <= 0x7e) {
+          dispatchCsi(csiBuffer, chunk.charAt(i));
+          parserState = "ground";
+          csiBuffer = "";
+        } else if (ch >= 0x20 && ch <= 0x3f) {
+          if (csiBuffer.length < MAX_CSI_BUFFER_LEN) {
+            csiBuffer += chunk.charAt(i);
+          } else {
+            // Oversized CSI payload -> abort safely back to ground
+            parserState = "ground";
+            csiBuffer = "";
+          }
+        } else if (ch < 0x20) {
+          // Embedded C0 controls inside CSI are ignored without dropping CSI
+        } else {
+          parserState = "ground";
+          csiBuffer = "";
+        }
+        break;
+      }
+
+      case "osc": {
+        if (ch === 0x07 || ch === 0x9c) {
+          // BEL or 8-bit ST terminates OSC
+          parserState = "ground";
+          stringParentState = null;
+        } else if (ch === 0x1b) {
+          parserState = "esc_in_string";
+          stringParentState = "osc";
+        }
+        break;
+      }
+
+      case "dcs":
+      case "sos_pm_apc": {
+        if (ch === 0x9c) {
+          parserState = "ground";
+          stringParentState = null;
+        } else if (ch === 0x1b) {
+          stringParentState = parserState;
+          parserState = "esc_in_string";
+        }
+        break;
+      }
+
+      case "esc_in_string": {
+        if (ch === 0x5c) {
+          // ESC \ (ST) cleanly terminates OSC/DCS/SOS/PM/APC!
+          parserState = "ground";
+          stringParentState = null;
+        } else if (ch === 0x1b) {
+          // Stay in esc_in_string
+        } else if (ch === 0x07 && stringParentState === "osc") {
+          parserState = "ground";
+          stringParentState = null;
+        } else {
+          parserState = stringParentState ?? "ground";
+        }
+        break;
       }
     }
   }
 
+  const activeStack = inAltScreen ? altKittyStack : mainKittyStack;
+
   return {
     state: {
-      kittyStack: stack,
-      kittyFlagsStack: stack,
+      mainKittyStack,
+      altKittyStack,
+      inAltScreen,
+      kittyStack: activeStack,
+      kittyFlagsStack: activeStack,
       bracketedPaste,
       modifyOtherKeys,
       applicationCursorKeys,
-      pendingSeq,
+      parserState,
+      stringParentState,
+      csiBuffer,
     },
     replies,
   };
@@ -248,6 +395,17 @@ export function isKittyKeyboardProtocolActive(
   return getActiveKittyKeyboardFlags(state) > 0;
 }
 
+const STANDALONE_MODIFIER_KITTY_CODE: Readonly<Record<string, number>> = {
+  ShiftLeft: 57441,
+  ControlLeft: 57442,
+  AltLeft: 57443,
+  MetaLeft: 57444,
+  ShiftRight: 57447,
+  ControlRight: 57448,
+  AltRight: 57449,
+  MetaRight: 57450,
+};
+
 const MODIFIER_ONLY_KEYS = new Set<string>([
   "Shift",
   "Control",
@@ -263,6 +421,26 @@ const MODIFIER_ONLY_KEYS = new Set<string>([
   "Fn",
   "FnLock",
 ]);
+
+const KITTY_KEYPAD_CODE: Readonly<Record<string, { readonly codePoint: number; readonly text: string }>> =
+  {
+    Numpad0: { codePoint: 57399, text: "0" },
+    Numpad1: { codePoint: 57400, text: "1" },
+    Numpad2: { codePoint: 57401, text: "2" },
+    Numpad3: { codePoint: 57402, text: "3" },
+    Numpad4: { codePoint: 57403, text: "4" },
+    Numpad5: { codePoint: 57404, text: "5" },
+    Numpad6: { codePoint: 57405, text: "6" },
+    Numpad7: { codePoint: 57406, text: "7" },
+    Numpad8: { codePoint: 57407, text: "8" },
+    Numpad9: { codePoint: 57408, text: "9" },
+    NumpadDecimal: { codePoint: 57409, text: "." },
+    NumpadDivide: { codePoint: 57410, text: "/" },
+    NumpadMultiply: { codePoint: 57411, text: "*" },
+    NumpadSubtract: { codePoint: 57412, text: "-" },
+    NumpadAdd: { codePoint: 57413, text: "+" },
+    NumpadEnter: { codePoint: 57414, text: "" },
+  };
 
 const CODE_TO_ASCII_PAIR: Readonly<Record<string, readonly [string, string]>> =
   {
@@ -348,6 +526,8 @@ const TILDE_KEY_NUM: Readonly<Record<string, number>> = {
 };
 
 type ResolvedKey =
+  | { readonly kind: "modifier"; readonly codePoint: number }
+  | { readonly kind: "keypad"; readonly codePoint: number; readonly text: string }
   | { readonly kind: "enter" }
   | { readonly kind: "tab" }
   | { readonly kind: "backspace" }
@@ -360,18 +540,100 @@ type ResolvedKey =
       readonly kind: "char";
       readonly unshifted: string;
       readonly shifted: string;
+      readonly layoutChar: string | null;
+      readonly baseUsChar: string | null;
       readonly code: string;
     };
 
-function resolvePhysicalKey(event: TerminalKeyEventLike): ResolvedKey | null {
+/**
+ * R4-M7: Detects AltGr / international layout character composition on Windows &
+ * Linux (where AltGr reports `getModifierState("AltGraph") === true` OR sets
+ * `ctrlKey && altKey && !metaKey` while `event.key` is a layout symbol like
+ * `@`, `€`, `~`, `\`, `{`, `}`, `[`, `]`, `|` that does NOT match the plain US
+ * ASCII letter/digit of `event.code`).
+ */
+export function isAltGrLayoutComposition(
+  event: TerminalKeyEventLike,
+  isMac: boolean,
+): boolean {
+  if (isMac) {
+    return false;
+  }
+  try {
+    if (event.getModifierState?.("AltGraph") === true) {
+      return true;
+    }
+  } catch {
+    // Ignore mock getModifierState errors.
+  }
+  if (
+    event.ctrlKey &&
+    event.altKey &&
+    !event.metaKey &&
+    event.key.length === 1
+  ) {
+    const codePair = CODE_TO_ASCII_PAIR[event.code ?? ""];
+    if (codePair) {
+      const keyChar = event.key;
+      const matchesBaseCode =
+        keyChar.toLowerCase() === codePair[0] || keyChar === codePair[1];
+      if (!matchesBaseCode) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isMacOptionMutatedKey(
+  event: TerminalKeyEventLike,
+  isMac: boolean,
+): boolean {
+  if (!isMac || !event.altKey) {
+    return false;
+  }
+  if (event.key === "Dead") {
+    return true;
+  }
+  if (event.key.length === 1) {
+    const cp = event.key.codePointAt(0) ?? 0;
+    if (cp > 0x7f) {
+      return true;
+    }
+    const pair = CODE_TO_ASCII_PAIR[event.code ?? ""];
+    if (
+      pair &&
+      event.key.toLowerCase() !== pair[0] &&
+      event.key !== pair[1]
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function resolvePhysicalKey(
+  event: TerminalKeyEventLike,
+  isMac: boolean,
+): ResolvedKey | null {
   const key = event.key ?? "";
   const code = event.code ?? "";
 
-  if (MODIFIER_ONLY_KEYS.has(key)) {
+  if (MODIFIER_ONLY_KEYS.has(key) || code in STANDALONE_MODIFIER_KITTY_CODE) {
+    const modCp = STANDALONE_MODIFIER_KITTY_CODE[code];
+    if (modCp !== undefined) {
+      return { kind: "modifier", codePoint: modCp };
+    }
     return null;
   }
 
-  if (key === "Enter" || code === "Enter" || code === "NumpadEnter") {
+  // R4-M9: Distinct keypad codes (Kitty `flags & 8` uses 57399..57414; legacy maps NumpadEnter -> enter)
+  const keypad = KITTY_KEYPAD_CODE[code];
+  if (keypad) {
+    return { kind: "keypad", codePoint: keypad.codePoint, text: keypad.text };
+  }
+
+  if (key === "Enter" || code === "Enter") {
     return { kind: "enter" };
   }
   if (key === "Tab" || code === "Tab") {
@@ -413,26 +675,50 @@ function resolvePhysicalKey(event: TerminalKeyEventLike): ResolvedKey | null {
     return { kind: "tilde", name: tildeName, num: TILDE_KEY_NUM[tildeName]! };
   }
 
-  // Resolve physical key via `event.code` FIRST whenever Alt/Ctrl/Meta is held
-  // or `event.key` was mutated to `"Dead"` / non-ASCII Option composition!
   const codePair = CODE_TO_ASCII_PAIR[code];
+  const optionMutated = isMacOptionMutatedKey(event, isMac);
+  const printableLayoutChar =
+    !optionMutated && key.length === 1 && key !== " " ? key : null;
+
   if (codePair) {
+    // R4-M7: Preserve non-US keyboard layout printable `event.key` when not
+    // mutated by macOS Option / Dead key (e.g. AZERTY / QWERTZ / Dvorak),
+    // while retaining the US physical `codePair[0]` for Kitty's `:base-layout-key`!
+    const useLayoutForChars =
+      printableLayoutChar !== null &&
+      printableLayoutChar.toLowerCase() !== codePair[0] &&
+      printableLayoutChar !== codePair[1];
+    if (useLayoutForChars) {
+      const lower = printableLayoutChar.toLowerCase();
+      const upper = printableLayoutChar.toUpperCase();
+      return {
+        kind: "char",
+        unshifted: event.shiftKey && lower !== upper ? lower : printableLayoutChar,
+        shifted: event.shiftKey ? printableLayoutChar : upper,
+        layoutChar: printableLayoutChar,
+        baseUsChar: codePair[0],
+        code,
+      };
+    }
     return {
       kind: "char",
       unshifted: codePair[0],
       shifted: codePair[1],
+      layoutChar: printableLayoutChar,
+      baseUsChar: codePair[0],
       code,
     };
   }
 
-  // Fallback for non-US / numpad single-character printable keys
-  if (key.length === 1 && key !== " ") {
-    const lower = key.toLowerCase();
-    const upper = key.toUpperCase();
+  if (printableLayoutChar !== null) {
+    const lower = printableLayoutChar.toLowerCase();
+    const upper = printableLayoutChar.toUpperCase();
     return {
       kind: "char",
-      unshifted: event.shiftKey && lower !== upper ? lower : key,
-      shifted: event.shiftKey ? key : upper,
+      unshifted: event.shiftKey && lower !== upper ? lower : printableLayoutChar,
+      shifted: event.shiftKey ? printableLayoutChar : upper,
+      layoutChar: printableLayoutChar,
+      baseUsChar: null,
       code,
     };
   }
@@ -459,11 +745,9 @@ function encodeLegacyCtrlByte(resolved: ResolvedKey, shiftKey: boolean): string 
   const base = resolved.unshifted;
   const shifted = resolved.shifted;
 
-  // Letters A..Z -> 0x01..0x1A
   if (base >= "a" && base <= "z") {
     return String.fromCharCode(base.charCodeAt(0) - 0x60);
   }
-  // Standard xterm/ASCII control punctuation & digit aliases
   if (base === "@" || shifted === "@" || (base === "2" && !shiftKey)) {
     return "\x00";
   }
@@ -520,7 +804,37 @@ function encodeKittyKey(
         ? ":2"
         : "";
 
-  // Functional cursor/Home/End keys: CSI 1 ; mod[:type] A..F
+  // R4-M9: Standalone modifier keys encode ONLY when (flags & 8) is active!
+  if (resolved.kind === "modifier") {
+    if (!reportAllKeys) {
+      return null;
+    }
+    if (bits === 0 && !eventSuffix) {
+      return `\x1b[${resolved.codePoint}u`;
+    }
+    return `\x1b[${resolved.codePoint};${modParam}${eventSuffix}u`;
+  }
+
+  // R4-M9: Distinct keypad keycodes when (flags & 8) is active or modified!
+  if (resolved.kind === "keypad") {
+    if (!reportAllKeys && bits === 0 && !eventSuffix) {
+      return null;
+    }
+    const textSuffix =
+      reportText &&
+      eventType === "keydown" &&
+      resolved.text.length === 1 &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      !event.metaKey
+        ? `;${resolved.text.codePointAt(0)}`
+        : "";
+    if (bits === 0 && !eventSuffix && !textSuffix) {
+      return `\x1b[${resolved.codePoint}u`;
+    }
+    return `\x1b[${resolved.codePoint};${modParam}${eventSuffix}${textSuffix}u`;
+  }
+
   if (resolved.kind === "cursor") {
     if (bits === 0 && !eventSuffix && !reportAllKeys) {
       return modeState.applicationCursorKeys
@@ -530,7 +844,6 @@ function encodeKittyKey(
     return `\x1b[1;${modParam}${eventSuffix}${resolved.final}`;
   }
 
-  // F1..F4: CSI 1 ; mod[:type] P..S
   if (resolved.kind === "f1_4") {
     if (bits === 0 && !eventSuffix && !reportAllKeys) {
       return `\x1bO${resolved.final}`;
@@ -538,7 +851,6 @@ function encodeKittyKey(
     return `\x1b[1;${modParam}${eventSuffix}${resolved.final}`;
   }
 
-  // Insert/Delete/PgUp/PgDn/F5..F12: CSI num ; mod[:type] ~
   if (resolved.kind === "tilde") {
     if (bits === 0 && !eventSuffix) {
       return `\x1b[${resolved.num}~`;
@@ -546,8 +858,6 @@ function encodeKittyKey(
     return `\x1b[${resolved.num};${modParam}${eventSuffix}~`;
   }
 
-  // Unmodified Enter/Tab/Backspace/Space/printable when !(flags & 8) and no eventSuffix:
-  // let normal typing / IME / legacy Enter/Tab flow cleanly!
   if (eventType === "keydown" && !eventSuffix && !reportAllKeys) {
     if (
       bits === 0 &&
@@ -563,8 +873,6 @@ function encodeKittyKey(
     }
   }
 
-  // On macOS with macOptionIsMeta === false, Alt-only printable keys should
-  // produce native OS accented/symbol text rather than Meta CSI u!
   if (
     resolved.kind === "char" &&
     options.isMac &&
@@ -579,6 +887,7 @@ function encodeKittyKey(
 
   let baseCp: number;
   let shiftedCp: number | null = null;
+  let baseLayoutCp: number | null = null;
   let associatedCp: number | null = null;
 
   if (resolved.kind === "enter") {
@@ -591,7 +900,13 @@ function encodeKittyKey(
     baseCp = 27;
   } else if (resolved.kind === "space") {
     baseCp = 32;
-    if (reportText && eventType === "keydown" && !event.ctrlKey && !event.altKey && !event.metaKey) {
+    if (
+      reportText &&
+      eventType === "keydown" &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      !event.metaKey
+    ) {
       associatedCp = 32;
     }
   } else {
@@ -601,6 +916,14 @@ function encodeKittyKey(
     }
     if (event.shiftKey && resolved.shifted !== resolved.unshifted) {
       shiftedCp = resolved.shifted.codePointAt(0) ?? null;
+    }
+    // R4-M7: Emit optional `:base-layout-key` (physical US key codepoint) when
+    // keyboard layout key differs from physical US code and `(flags & 4)` is active!
+    if (resolved.baseUsChar) {
+      const usCp = resolved.baseUsChar.codePointAt(0) ?? 0;
+      if (usCp > 0 && usCp !== baseCp) {
+        baseLayoutCp = usCp;
+      }
     }
     if (
       reportText &&
@@ -614,10 +937,19 @@ function encodeKittyKey(
     }
   }
 
-  const keyField =
-    reportAlternates && shiftedCp !== null && shiftedCp !== baseCp
-      ? `${baseCp}:${shiftedCp}`
-      : `${baseCp}`;
+  let keyField = `${baseCp}`;
+  if (reportAlternates) {
+    const hasShifted = shiftedCp !== null && shiftedCp !== baseCp;
+    const hasBaseLayout = baseLayoutCp !== null && baseLayoutCp !== baseCp;
+    if (hasShifted && hasBaseLayout) {
+      keyField = `${baseCp}:${shiftedCp}:${baseLayoutCp}`;
+    } else if (hasShifted) {
+      keyField = `${baseCp}:${shiftedCp}`;
+    } else if (hasBaseLayout) {
+      keyField = `${baseCp}::${baseLayoutCp}`;
+    }
+  }
+
   const textSuffix = associatedCp !== null ? `;${associatedCp}` : "";
 
   if (bits === 0 && !eventSuffix && !textSuffix) {
@@ -641,7 +973,6 @@ function encodeLegacyFunctionalKey(
         ? `\x1bO${resolved.final}`
         : `\x1b[${resolved.final}`;
     }
-    // Preserve macOS Option+Left/Right readline word motion (\x1bb / \x1bf) in legacy mode
     if (
       options.isMac &&
       options.macOptionIsMeta &&
@@ -684,6 +1015,18 @@ function encodeModifyOtherKeys(
   level: 1 | 2,
   options: EncodeTerminalKeyOptions,
 ): string | null {
+  if (resolved.kind === "modifier") {
+    return null;
+  }
+  if (resolved.kind === "keypad") {
+    if (resolved.codePoint === 57414) {
+      // NumpadEnter behaves like Enter in modifyOtherKeys
+      const bits = computeModifierBits(event);
+      return bits === 0 ? null : `\x1b[27;${1 + bits};13~`;
+    }
+    return null;
+  }
+
   const functional = encodeLegacyFunctionalKey(
     resolved,
     event,
@@ -719,16 +1062,13 @@ function encodeModifyOtherKeys(
     if (level === 2 || event.shiftKey || event.altKey) {
       return `\x1b[27;${modParam};32~`;
     }
-    // Level 1 bare Ctrl+Space stays legacy NUL (\x00)
     return "\x00";
   }
 
   if (resolved.kind === "char") {
-    // Plain Shift+<printable> produces normal shifted character via IME/typing!
     if (bits === 1) {
       return null;
     }
-    // On macOS with macOptionIsMeta === false, Alt-only printable stays native OS text.
     if (
       options.isMac &&
       !options.macOptionIsMeta &&
@@ -749,8 +1089,6 @@ function encodeModifyOtherKeys(
       return `\x1b[27;${modParam};${codePoint}~`;
     }
 
-    // Level 1: encode Ctrl+Shift+<letter>, Ctrl+<non-legacy punctuation/digits>,
-    // and multi-modifier combos that lack unambiguous legacy representations.
     const isLetter = resolved.unshifted >= "a" && resolved.unshifted <= "z";
     if (event.ctrlKey && event.shiftKey && isLetter) {
       return `\x1b[27;${modParam};${codePoint}~`;
@@ -762,7 +1100,6 @@ function encodeModifyOtherKeys(
       }
       return event.altKey ? `\x1b${legacyCtrl}` : legacyCtrl;
     }
-    // Level 1 Alt+<char> falls through to standard ESC+<char> meta!
     if (event.altKey && !event.metaKey) {
       return `\x1b${ch}`;
     }
@@ -778,6 +1115,17 @@ function encodeLegacyKey(
   modeState: TerminalModeState,
   options: EncodeTerminalKeyOptions,
 ): string | null {
+  if (resolved.kind === "modifier") {
+    return null;
+  }
+  if (resolved.kind === "keypad") {
+    if (resolved.codePoint === 57414) {
+      // NumpadEnter behaves like Enter in legacy mode
+      return encodeLegacyKey({ kind: "enter" }, event, modeState, options);
+    }
+    return null;
+  }
+
   const functional = encodeLegacyFunctionalKey(
     resolved,
     event,
@@ -795,7 +1143,6 @@ function encodeLegacyKey(
     if (bits === 0) {
       return null;
     }
-    // Shift+Enter or Alt+Enter -> ESC CR (Claude Code / Codex / agy / zsh multiline newline!)
     if (
       (event.shiftKey || event.altKey) &&
       !event.ctrlKey &&
@@ -860,7 +1207,6 @@ function encodeLegacyKey(
     return null;
   }
 
-  // Printable char with Ctrl / Alt / Ctrl+Alt
   if (resolved.kind === "char") {
     if (!event.ctrlKey && !event.altKey && !event.metaKey) {
       return null;
@@ -871,8 +1217,6 @@ function encodeLegacyKey(
 
     if (event.ctrlKey) {
       const isLetter = resolved.unshifted >= "a" && resolved.unshifted <= "z";
-      // Ctrl+Shift+<letter> (non-chrome, e.g. Ctrl+Shift+Z/P/G) -> CSI 27;6;upper~
-      // so modern TUIs distinguish it from bare Ctrl+<letter> even in legacy mode!
       if (event.shiftKey && !event.altKey && isLetter) {
         const upperCp = resolved.shifted.codePointAt(0)!;
         return `\x1b[27;6;${upperCp}~`;
@@ -889,7 +1233,6 @@ function encodeLegacyKey(
       return null;
     }
 
-    // Alt/Option+<printable> (Windows/Linux always; macOS when macOptionIsMeta is true)
     if (event.altKey) {
       if (options.isMac && !options.macOptionIsMeta) {
         return null;
@@ -905,11 +1248,9 @@ function encodeLegacyKey(
 /**
  * Universal 3-mode terminal keyboard encoder:
  * - Returns `null` for IME composition (`isComposing || keyCode === 229`),
- *   modifier-only presses, and unmodified printable text (leaving typing &
- *   CJK IME cleanly to the browser's `imeInput`).
- * - Otherwise produces the exact spec-compliant VT sequence for Mode A (Kitty
- *   Keyboard Protocol), Mode B (xterm `modifyOtherKeys` 1/2), or Mode C
- *   (Complete xterm Legacy Mode).
+ *   AltGr international layout composition (`R4-M7`), modifier-only presses
+ *   (unless Kitty `flags & 8`), and unmodified printable text (leaving typing
+ *   & CJK IME cleanly to the browser's `imeInput`).
  */
 export function encodeTerminalKeyEvent(
   event: TerminalKeyEventLike,
@@ -919,7 +1260,11 @@ export function encodeTerminalKeyEvent(
   if (event.isComposing || event.keyCode === 229) {
     return null;
   }
-  const resolved = resolvePhysicalKey(event);
+  if (isAltGrLayoutComposition(event, options.isMac)) {
+    return null;
+  }
+
+  const resolved = resolvePhysicalKey(event, options.isMac);
   if (!resolved) {
     return null;
   }

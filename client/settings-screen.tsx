@@ -22,6 +22,7 @@ import {
   GhosttySettingsSchema,
   ghosttySettings,
   listFontsRpc,
+  type FontDescriptor,
   type FontDiagnosticEntry,
   type GhosttyRenderer,
   type GhosttySettings,
@@ -62,13 +63,24 @@ interface PendingClientLaunchQueueEntry {
   readonly launch: LeasedPendingClientLaunch;
   activeClaimId: string | null;
   leasedAt: number;
+  leaseExpiresAt: number;
+}
+
+interface SettledClientClaimEntry {
+  readonly claimId: string;
+  readonly workspaceId: string;
+  readonly settledAt: number;
 }
 
 const MAX_PENDING_CLIENT_LAUNCHES_PER_WORKSPACE = 32;
 const CLIENT_LAUNCH_LEASE_TTL_MS = 15_000;
+const CLIENT_LAUNCH_CONFIRM_LEASE_TTL_MS = 30_000;
+const MAX_SETTLED_CLIENT_CLAIMS = 64;
+const SETTLED_CLIENT_CLAIM_TTL_MS = 60_000;
 
 let nextPendingClientLaunchSeq = 1;
 let nextClientClaimSeq = 1;
+const settledClientClaims = new Map<string, SettledClientClaimEntry>();
 let launcherSettingsSnapshot: GhosttyLauncherSettingsSnapshot = {
   useGhosttyForPaseoTerminal:
     DEFAULT_GHOSTTY_SETTINGS.useGhosttyForPaseoTerminal,
@@ -181,11 +193,27 @@ function expireStaleClientLaunchLeases(
   for (const entry of queue) {
     if (
       entry.activeClaimId !== null &&
-      now - entry.leasedAt >= CLIENT_LAUNCH_LEASE_TTL_MS
+      now >= entry.leaseExpiresAt
     ) {
       entry.activeClaimId = null;
       entry.leasedAt = 0;
+      entry.leaseExpiresAt = 0;
     }
+  }
+}
+
+function pruneSettledClientClaims(now: number): void {
+  for (const [key, entry] of settledClientClaims) {
+    if (now - entry.settledAt >= SETTLED_CLIENT_CLAIM_TTL_MS) {
+      settledClientClaims.delete(key);
+    }
+  }
+  while (settledClientClaims.size > MAX_SETTLED_CLIENT_CLAIMS) {
+    const oldest = settledClientClaims.keys().next().value;
+    if (oldest === undefined) {
+      break;
+    }
+    settledClientClaims.delete(oldest);
   }
 }
 
@@ -225,6 +253,7 @@ export function publishPendingClientLaunch(
     launch: leasedLaunch,
     activeClaimId: null,
     leasedAt: 0,
+    leaseExpiresAt: 0,
   });
 
   notifyPendingClientLaunchListeners(launch.workspaceId, leasedLaunch);
@@ -260,38 +289,86 @@ export function claimPendingClientLaunch(
   const claimId = `client-claim-${nextClientClaimSeq++}`;
   entry.activeClaimId = claimId;
   entry.leasedAt = now;
+  entry.leaseExpiresAt = now + CLIENT_LAUNCH_LEASE_TTL_MS;
   return { launch: entry.launch, claimId };
 }
 
 /**
- * R2-M4 & R2-M5: Settles a claimed client launch ONLY when `claimId` matches
- * the active lease (preventing stale claimants from deleting/releasing a newer
- * claimant's lease). On `"release"`, wakes all waiting workspace listeners so
- * another panel immediately drains the released launch.
+ * R2-M4, R2-M5 & R4-H2: Settles a claimed client launch ONLY when `claimId`
+ * matches the active lease:
+ * - `"confirm"`: validates active `claimId` and extends lease to 30s WITHOUT
+ *   removing the entry from the queue (crash-recoverable!).
+ * - `"attached"`: idempotently settles & removes the entry (recording in
+ *   `settledClientClaims` so retries succeed).
+ * - `"release"`: releases the lease and wakes waiting workspace listeners.
  */
 export function ackPendingClientLaunch(
   workspaceId: string,
   launchIdOrSessionId: string,
   claimId: string,
-  outcome: "attached" | "release",
+  outcome: "confirm" | "attached" | "release",
 ): boolean {
-  const queue = pendingClientLaunchQueues.get(workspaceId);
-  if (!queue || queue.length === 0 || !claimId) {
+  if (!claimId) {
     return false;
   }
+  const now = Date.now();
+  pruneSettledClientClaims(now);
+  const queue = pendingClientLaunchQueues.get(workspaceId);
+  if (!queue || queue.length === 0) {
+    if (outcome === "attached") {
+      const settled = settledClientClaims.get(launchIdOrSessionId);
+      if (
+        settled &&
+        settled.workspaceId === workspaceId &&
+        settled.claimId === claimId
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+  expireStaleClientLaunchLeases(queue, now);
   const idx = queue.findIndex(
     (item) =>
       item.launch.id === launchIdOrSessionId ||
       item.launch.sessionId === launchIdOrSessionId,
   );
   if (idx < 0) {
+    if (outcome === "attached") {
+      const settled = settledClientClaims.get(launchIdOrSessionId);
+      if (
+        settled &&
+        settled.workspaceId === workspaceId &&
+        settled.claimId === claimId
+      ) {
+        return true;
+      }
+    }
     return false;
   }
-  const entry = queue[idx];
+  const entry = queue[idx]!;
   if (entry.activeClaimId !== claimId) {
     return false;
   }
+  if (outcome === "confirm") {
+    entry.leaseExpiresAt = Math.max(
+      entry.leaseExpiresAt,
+      now + CLIENT_LAUNCH_CONFIRM_LEASE_TTL_MS,
+    );
+    return true;
+  }
   if (outcome === "attached") {
+    settledClientClaims.set(entry.launch.id, {
+      claimId,
+      workspaceId,
+      settledAt: now,
+    });
+    settledClientClaims.set(entry.launch.sessionId, {
+      claimId,
+      workspaceId,
+      settledAt: now,
+    });
+    pruneSettledClientClaims(now);
     queue.splice(idx, 1);
     if (queue.length === 0) {
       pendingClientLaunchQueues.delete(workspaceId);
@@ -300,6 +377,7 @@ export function ackPendingClientLaunch(
   }
   entry.activeClaimId = null;
   entry.leasedAt = 0;
+  entry.leaseExpiresAt = 0;
   notifyPendingClientLaunchListeners(workspaceId, entry.launch);
   return true;
 }
@@ -520,10 +598,26 @@ export interface FontDiagnosticDisplayEntry {
     | "woff2"
     | "bundled"
     | "none";
-  readonly status: "loaded" | "bundled" | "skipped" | "fallback" | "error";
+  readonly status: FontDiagnosticEntry["status"];
   readonly reason: string | null;
 }
 
+export interface ClientFontRendererStatusRecord {
+  readonly id: string;
+  readonly revision: string;
+  readonly familyName: string;
+  readonly faceName: string | null;
+  readonly faceIndex: number;
+  readonly kind?: string;
+  readonly status: "loaded" | "fallback" | "error";
+  readonly reason: string | null;
+}
+
+const MAX_CLIENT_FONT_STATUSES_PER_HOST = 64;
+const clientFontStatusesByHost = new Map<
+  string,
+  Map<string, ClientFontRendererStatusRecord>
+>();
 const fontDiagnosticsByHost = new Map<
   string,
   readonly FontDiagnosticDisplayEntry[]
@@ -533,12 +627,154 @@ const fontDiagnosticsListeners = new Set<
 >();
 let latestFontDiagnosticsHostId = "";
 
+function clientFontStatusKey(id: string, revision: string): string {
+  return `${id}\0${revision}`;
+}
+
+/**
+ * R4-L4: Records client renderer transfer/load outcomes keyed by `(id, revision)`
+ * so Refresh Diagnostics preserves sticky errors/warnings for the same revision
+ * until that revision actually loads cleanly!
+ */
+export function recordClientFontRendererStatuses(
+  hostId: string,
+  records: readonly ClientFontRendererStatusRecord[],
+): void {
+  const normalizedHostId = hostId.trim() || "default";
+  let map = clientFontStatusesByHost.get(normalizedHostId);
+  if (!map) {
+    map = new Map<string, ClientFontRendererStatusRecord>();
+    clientFontStatusesByHost.set(normalizedHostId, map);
+  }
+  for (const record of records) {
+    const key = clientFontStatusKey(record.id, record.revision);
+    map.delete(key);
+    map.set(key, { ...record });
+  }
+  while (map.size > MAX_CLIENT_FONT_STATUSES_PER_HOST) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) {
+      break;
+    }
+    map.delete(oldest);
+  }
+}
+
+function findMatchingFontDescriptor(
+  entry: FontDiagnosticDisplayEntry,
+  descriptors: readonly Pick<
+    FontDescriptor,
+    "id" | "revision" | "name" | "faceName" | "faceIndex" | "kind"
+  >[],
+):
+  | Pick<
+      FontDescriptor,
+      "id" | "revision" | "name" | "faceName" | "faceIndex" | "kind"
+    >
+  | undefined {
+  const exact = descriptors.find(
+    (d) =>
+      d.faceIndex === entry.faceIndex &&
+      (d.name === entry.familyName ||
+        (entry.faceName !== null && d.faceName === entry.faceName) ||
+        (entry.faceName !== null && d.name === entry.faceName)),
+  );
+  if (exact) {
+    return exact;
+  }
+  return descriptors.find(
+    (d) =>
+      d.name === entry.familyName ||
+      (entry.faceName !== null &&
+        (d.name === entry.faceName || d.faceName === entry.faceName)),
+  );
+}
+
+/**
+ * R4-L4: Merges server discovery diagnostics (`"discovered"` / `"bundled"` /
+ * `"skipped"` / `"fallback"` / `"error"`) with recorded client renderer load
+ * statuses keyed by `(id, revision)`, preserving sticky client errors/fallbacks
+ * across Refresh Diagnostics until that exact `(id, revision)` actually loads!
+ */
+export function mergeFontDiagnosticsWithClientStatus(
+  hostId: string,
+  discoveryEntries: readonly FontDiagnosticDisplayEntry[],
+  descriptors: readonly Pick<
+    FontDescriptor,
+    "id" | "revision" | "name" | "faceName" | "faceIndex" | "kind"
+  >[] = [],
+): FontDiagnosticDisplayEntry[] {
+  const normalizedHostId = hostId.trim() || "default";
+  const clientMap = clientFontStatusesByHost.get(normalizedHostId);
+  if (!clientMap || clientMap.size === 0) {
+    return discoveryEntries.map((item) => ({ ...item }));
+  }
+
+  const matchedClientKeys = new Set<string>();
+  const merged = discoveryEntries.map((entry): FontDiagnosticDisplayEntry => {
+    if (entry.status === "error" || entry.status === "skipped") {
+      return { ...entry };
+    }
+    const descriptor = findMatchingFontDescriptor(entry, descriptors);
+    if (!descriptor) {
+      return { ...entry };
+    }
+    const key = clientFontStatusKey(descriptor.id, descriptor.revision);
+    const clientRec = clientMap.get(key);
+    if (!clientRec) {
+      return { ...entry };
+    }
+    matchedClientKeys.add(key);
+    return {
+      ...entry,
+      status: clientRec.status,
+      reason: clientRec.reason ?? entry.reason,
+    };
+  });
+
+  // Surface any sticky client load errors for active descriptors that didn't
+  // match a server diagnostic row directly.
+  for (const descriptor of descriptors) {
+    const key = clientFontStatusKey(descriptor.id, descriptor.revision);
+    if (matchedClientKeys.has(key)) {
+      continue;
+    }
+    const clientRec = clientMap.get(key);
+    if (clientRec && (clientRec.status === "error" || clientRec.status === "fallback")) {
+      merged.push({
+        slot: descriptor.kind ?? "client",
+        familyName: descriptor.name,
+        faceName: descriptor.faceName,
+        filePath: "",
+        faceIndex: descriptor.faceIndex,
+        fileSizeBytes: 0,
+        deliveredSizeBytes: 0,
+        sourceFormat: "none",
+        status: clientRec.status,
+        reason: clientRec.reason,
+      });
+    }
+  }
+  return merged;
+}
+
 export function publishFontDiagnostics(
   hostId: string,
   entries: readonly FontDiagnosticDisplayEntry[],
+  descriptors?: readonly Pick<
+    FontDescriptor,
+    "id" | "revision" | "name" | "faceName" | "faceIndex" | "kind"
+  >[],
 ): void {
   const normalizedHostId = hostId.trim() || "default";
-  const snapshot = entries.map((item) => ({ ...item }));
+  const snapshot =
+    descriptors !== undefined
+      ? mergeFontDiagnosticsWithClientStatus(
+          normalizedHostId,
+          entries,
+          descriptors,
+        )
+      : entries.map((item) => ({ ...item }));
   fontDiagnosticsByHost.set(normalizedHostId, snapshot);
   latestFontDiagnosticsHostId = normalizedHostId;
   for (const listener of [...fontDiagnosticsListeners]) {
@@ -571,6 +807,7 @@ export function subscribeFontDiagnostics(
 
 export function clearFontDiagnosticsForTests(): void {
   fontDiagnosticsByHost.clear();
+  clientFontStatusesByHost.clear();
   fontDiagnosticsListeners.clear();
   latestFontDiagnosticsHostId = "";
 }
@@ -1340,8 +1577,18 @@ export function GhosttySettingsScreen({ host, theme }: PluginSurfaceProps) {
       )
         ? result.diagnostics
         : [];
-      publishFontDiagnostics(hostId, entries);
-      setFontDiagnostics(entries);
+      const descriptors: readonly FontDescriptor[] = Array.isArray(
+        result?.fonts,
+      )
+        ? result.fonts
+        : [];
+      const merged = mergeFontDiagnosticsWithClientStatus(
+        hostId,
+        entries,
+        descriptors,
+      );
+      publishFontDiagnostics(hostId, entries, descriptors);
+      setFontDiagnostics(merged);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       setErrorMessage(message);
@@ -1769,9 +2016,11 @@ export function GhosttySettingsScreen({ host, theme }: PluginSurfaceProps) {
                 const statusColor =
                   entry.status === "loaded" || entry.status === "bundled"
                     ? theme.colors.statusSuccess
-                    : entry.status === "error"
-                      ? theme.colors.statusDanger
-                      : theme.colors.statusWarning;
+                    : entry.status === "discovered"
+                      ? theme.colors.accent
+                      : entry.status === "error"
+                        ? theme.colors.statusDanger
+                        : theme.colors.statusWarning;
                 const faceLabel = entry.faceName
                   ? `${entry.familyName} (${entry.faceName} #${entry.faceIndex})`
                   : `${entry.familyName} (#${entry.faceIndex})`;

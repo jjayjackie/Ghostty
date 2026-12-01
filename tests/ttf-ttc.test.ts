@@ -1,15 +1,21 @@
 import crypto from "node:crypto";
+import { constants as fsConstants } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { FontDescriptorSchema, listFontsRpc } from "../shared/contracts";
+import {
+  FontDescriptorSchema,
+  listFontsRpc,
+  statFontTransferRpc,
+} from "../shared/contracts";
 import {
   BUNDLED_EMOJI_FONT_ID,
   BUNDLED_EMOJI_FONT_NAME,
 } from "../server/bundled-emoji-symbols-fonts";
 import {
   FontDiscoveryService,
+  MAX_EXTRACTED_ARTIFACT_DISK_BYTES,
   MAX_EXTRACTED_CACHE_BYTES,
   MAX_FONT_FILE_BYTES,
   MAX_INFLIGHT_FONT_BYTES,
@@ -19,9 +25,13 @@ import {
   normalizeCjkFontLabel,
 } from "../server/font-discovery";
 import {
+  MAX_NAME_RECORDS,
+  MAX_NAME_STRING_BYTES,
+  STREAMING_TTC_COPY_CHUNK_BYTES,
   computeSfntChecksum,
   extractSingleFaceFromTtc,
   extractSingleFaceFromTtcBuffer,
+  extractSingleFaceFromTtcToFileHandle,
   inspectFontBatched,
   inspectFontBuffer,
   inspectFontFile,
@@ -874,12 +884,18 @@ describe("FontDiscoveryService Feature A (TTC extraction, CJK labels, chunked re
 
       expect(
         res.diagnostics.some(
-          (d) => d.slot === "cjk" && d.sourceFormat === "ttc-extracted" && d.status === "loaded",
+          (d) =>
+            d.slot === "cjk" &&
+            d.sourceFormat === "ttc-extracted" &&
+            d.status === "discovered",
         ),
       ).toBe(true);
       expect(
         res.diagnostics.some(
-          (d) => d.slot === "cjk-bold" && d.sourceFormat === "ttc-extracted" && d.status === "loaded",
+          (d) =>
+            d.slot === "cjk-bold" &&
+            d.sourceFormat === "ttc-extracted" &&
+            d.status === "discovered",
         ),
       ).toBe(true);
     } finally {
@@ -988,13 +1004,31 @@ describe("FontDiscoveryService Feature A (TTC extraction, CJK labels, chunked re
         expect(cjk.sourceFormat).toBe("ttc-extracted");
         expect(cjk.faceIndex).toBe(2);
 
-        // Positional chunk reads via Python helper for non-TTC SFNT
+        // Positional chunk reads via Python helper for non-TTC SFNT + statFontTransfer (R4-M13)
+        const expectedMonoSha = crypto.createHash("sha256").update(monoBytes).digest("hex");
+        const pyRawStat = await service.statFontTransfer(primary.id, primary.revision);
+        expect(pyRawStat).toEqual({
+          id: primary.id,
+          revision: primary.revision,
+          sizeBytes: monoBytes.byteLength,
+          sha256: expectedMonoSha,
+          sourceFormat: "sfnt",
+        });
         const p1 = await service.readFontChunk(primary.id, primary.revision, 0, 512);
         const p2 = await service.readFontChunk(primary.id, primary.revision, 512, 4096);
         expect(Array.from(Buffer.concat([p1, p2]))).toEqual(Array.from(monoBytes));
 
-        // TTC single-face extraction via Python helper batched range reads
+        // TTC single-face extraction via Python helper batched range reads + statFontTransfer
         const expectedTtcFace = await extractSingleFaceFromTtcBuffer(ttcBytes, 2);
+        const expectedTtcSha = crypto.createHash("sha256").update(expectedTtcFace).digest("hex");
+        const pyTtcStat = await service.statFontTransfer(cjk.id, cjk.revision);
+        expect(pyTtcStat).toEqual({
+          id: cjk.id,
+          revision: cjk.revision,
+          sizeBytes: expectedTtcFace.byteLength,
+          sha256: expectedTtcSha,
+          sourceFormat: "ttc-extracted",
+        });
         const c1 = await service.readFontChunk(cjk.id, cjk.revision, 0, 256);
         const c2 = await service.readFontChunk(cjk.id, cjk.revision, 256, 8192);
         expect(Array.from(Buffer.concat([c1, c2]))).toEqual(Array.from(expectedTtcFace));
@@ -1078,6 +1112,436 @@ describe("FontDiscoveryService Feature A (TTC extraction, CJK labels, chunked re
       expect(res.fonts.some((f) => f.name.toLowerCase().includes("apple color emoji"))).toBe(false);
     } finally {
       await service.dispose();
+    }
+  });
+
+  it("rejects duplicate tags, overlapping ranges, and out-of-bounds table directories, and bounds priority-first name table scanning (R4-M15)", async () => {
+    const validSfnt = buildSyntheticSfnt({
+      familyName: "CleanMono",
+      subfamilyName: "Regular",
+      postScriptName: "CleanMono-Regular",
+    });
+
+    // 1. Duplicate table tag in SFNT directory -> rejected
+    const dupTagSfnt = validSfnt.slice();
+    const dupView = new DataView(dupTagSfnt.buffer, dupTagSfnt.byteOffset, dupTagSfnt.byteLength);
+    // Copy record 0's tag into record 1
+    dupView.setUint32(12 + 16, dupView.getUint32(12, false), false);
+    const dupInfo = await inspectFontBuffer(dupTagSfnt);
+    expect(dupInfo.faces).toEqual([]);
+
+    // 2. Overlapping table byte ranges in SFNT directory -> rejected
+    const overlapSfnt = validSfnt.slice();
+    const overlapView = new DataView(
+      overlapSfnt.buffer,
+      overlapSfnt.byteOffset,
+      overlapSfnt.byteLength,
+    );
+    const rec0Off = overlapView.getUint32(12 + 8, false);
+    // Point record 1 inside record 0's byte range
+    overlapView.setUint32(12 + 16 + 8, rec0Off + 4, false);
+    const overlapInfo = await inspectFontBuffer(overlapSfnt);
+    expect(overlapInfo.faces).toEqual([]);
+
+    // 3. Out-of-bounds offset (< 12) -> rejected
+    const lowOffSfnt = validSfnt.slice();
+    new DataView(lowOffSfnt.buffer).setUint32(12 + 8, 4, false);
+    const lowOffInfo = await inspectFontBuffer(lowOffSfnt);
+    expect(lowOffInfo.faces).toEqual([]);
+
+    // 4. Overlapping tables inside a TTC face -> extraction MUST reject before returning bytes
+    const corruptTtc = buildSyntheticTtc(createPingFangMockSpecs());
+    const ttcView = new DataView(corruptTtc.buffer, corruptTtc.byteOffset, corruptTtc.byteLength);
+    const face2Offset = ttcView.getUint32(12 + 2 * 4, false);
+    const face2FirstTblOff = ttcView.getUint32(face2Offset + 12 + 8, false);
+    ttcView.setUint32(face2Offset + 12 + 16 + 8, face2FirstTblOff + 4, false);
+    await expect(extractSingleFaceFromTtcBuffer(corruptTtc, 2)).rejects.toThrow(
+      /invalid sfnt table directory/i,
+    );
+
+    // 5. Bounded name table with > MAX_NAME_RECORDS records, oversized strings (> MAX_NAME_STRING_BYTES),
+    //    and dominated lower-priority records after Win32 English (0x0409) record
+    const winEnBytes = encodeUtf16Be("BoundedMono");
+    const dominatedBytes = encodeMacRoman("DominatedLowerPriority");
+    const oversizedBytes = encodeMacRoman("X".repeat(MAX_NAME_STRING_BYTES + 64));
+    const tailBytes = encodeUtf16Be("PastRecordLimit");
+    const totalRecords = MAX_NAME_RECORDS + 10;
+    const strBase = 6 + totalRecords * 12;
+    const nameBuf = new Uint8Array(
+      strBase +
+        winEnBytes.byteLength +
+        dominatedBytes.byteLength +
+        oversizedBytes.byteLength +
+        tailBytes.byteLength,
+    );
+    const nameView = new DataView(nameBuf.buffer);
+    nameView.setUint16(0, 0, false);
+    nameView.setUint16(2, totalRecords, false);
+    nameView.setUint16(4, strBase, false);
+
+    const winOff = 0;
+    const domOff = winEnBytes.byteLength;
+    const overOff = domOff + dominatedBytes.byteLength;
+    const tailOff = overOff + oversizedBytes.byteLength;
+    nameBuf.set(winEnBytes, strBase + winOff);
+    nameBuf.set(dominatedBytes, strBase + domOff);
+    nameBuf.set(oversizedBytes, strBase + overOff);
+    nameBuf.set(tailBytes, strBase + tailOff);
+
+    const writeNameRec = (
+      idx: number,
+      platformId: number,
+      encodingId: number,
+      languageId: number,
+      nameId: number,
+      len: number,
+      off: number,
+    ): void => {
+      const p = 6 + idx * 12;
+      nameView.setUint16(p, platformId, false);
+      nameView.setUint16(p + 2, encodingId, false);
+      nameView.setUint16(p + 4, languageId, false);
+      nameView.setUint16(p + 6, nameId, false);
+      nameView.setUint16(p + 8, len, false);
+      nameView.setUint16(p + 10, off, false);
+    };
+
+    // Record 0: high-priority Win32 en-US family name
+    writeNameRec(0, 3, 1, 0x0409, 1, winEnBytes.byteLength, winOff);
+    // Record 1: oversized string for nameId=16 (> MAX_NAME_STRING_BYTES) -> MUST be skipped
+    writeNameRec(1, 1, 0, 0, 16, oversizedBytes.byteLength, overOff);
+    // Records 2..MAX_NAME_RECORDS-1: dominated Mac-Roman records for nameId=1 -> MUST NOT overwrite
+    for (let i = 2; i < MAX_NAME_RECORDS; i++) {
+      writeNameRec(i, 1, 0, 0, 1, dominatedBytes.byteLength, domOff);
+    }
+    // Records >= MAX_NAME_RECORDS: beyond MAX_NAME_RECORDS cap for nameId=16 -> MUST NOT be scanned
+    for (let i = MAX_NAME_RECORDS; i < totalRecords; i++) {
+      writeNameRec(i, 3, 1, 0x0409, 16, tailBytes.byteLength, tailOff);
+    }
+
+    // Build minimal SFNT containing head + name
+    const headTbl = buildHeadTable(1000);
+    const hheaTbl = buildHheaTable(800, -200, 0);
+    const tables: BuiltTable[] = [
+      { tag: "head", tagInt: stringToTagInt("head"), data: headTbl },
+      { tag: "hhea", tagInt: stringToTagInt("hhea"), data: hheaTbl },
+      { tag: "name", tagInt: stringToTagInt("name"), data: nameBuf },
+    ].sort((a, b) => a.tagInt - b.tagInt);
+    const hdrSize = 12 + tables.length * 16;
+    const totalSz = hdrSize + tables.reduce((s, t) => s + align4(t.data.byteLength), 0);
+    const customSfnt = new Uint8Array(totalSz);
+    const cv = new DataView(customSfnt.buffer);
+    cv.setUint32(0, 0x00010000, false);
+    cv.setUint16(4, tables.length, false);
+    cv.setUint16(6, 32, false);
+    cv.setUint16(8, 1, false);
+    cv.setUint16(10, 16, false);
+    let curOff = hdrSize;
+    for (let i = 0; i < tables.length; i++) {
+      customSfnt.set(tables[i].data, curOff);
+      const rOff = 12 + i * 16;
+      cv.setUint32(rOff, tables[i].tagInt, false);
+      cv.setUint32(rOff + 4, computeSfntChecksum(tables[i].data), false);
+      cv.setUint32(rOff + 8, curOff, false);
+      cv.setUint32(rOff + 12, tables[i].data.byteLength, false);
+      curOff += align4(tables[i].data.byteLength);
+    }
+
+    const boundedInfo = await inspectFontBuffer(customSfnt);
+    expect(boundedInfo.faces).toHaveLength(1);
+    expect(boundedInfo.faces[0]?.familyName).toBe("BoundedMono");
+  });
+
+  it("streams >maxExtractedCacheBytes TTC faces ONCE into a private temp artifact, serves all chunks from disk, supports statFontTransfer, enforces disk LRU, and cleans up on invalidateCache & dispose (R4-H5 & R4-M13)", async () => {
+    expect(MAX_EXTRACTED_ARTIFACT_DISK_BYTES).toBe(320 * 1024 * 1024);
+
+    const pingFangBytes = buildSyntheticTtc(createPingFangMockSpecs(), {
+      version: 2,
+      sharedCmapBytes: new Uint8Array(256).fill(0x4a),
+    });
+    const jbBytes = buildSyntheticSfnt({
+      familyName: "JetBrains Mono",
+      subfamilyName: "Regular",
+      postScriptName: "JetBrainsMono-Regular",
+      payloadBytes: new Uint8Array(2048).fill(0x5c),
+    });
+
+    // 1. Direct extractSingleFaceFromTtcToFileHandle parity with in-memory extractor
+    const expectedFace2 = await extractSingleFaceFromTtcBuffer(pingFangBytes, 2);
+    const expectedFace2Sha = crypto.createHash("sha256").update(expectedFace2).digest("hex");
+    const streamedFile = path.join(tmpDir, "direct-streamed.sfnt");
+    const outFh = await fs.open(
+      streamedFile,
+      fsConstants.O_RDWR | fsConstants.O_CREAT | fsConstants.O_EXCL,
+      0o600,
+    );
+    try {
+      const streamedMeta = await extractSingleFaceFromTtcToFileHandle(
+        async (ranges) =>
+          ranges.map(([off, len]) => pingFangBytes.subarray(off, Math.min(pingFangBytes.byteLength, off + len))),
+        pingFangBytes.byteLength,
+        2,
+        outFh,
+      );
+      expect(streamedMeta).toEqual({
+        sizeBytes: expectedFace2.byteLength,
+        sha256: expectedFace2Sha,
+      });
+    } finally {
+      await outFh.close();
+    }
+    const streamedDiskBytes = await fs.readFile(streamedFile);
+    expect(Array.from(streamedDiskBytes)).toEqual(Array.from(expectedFace2));
+    expect(computeSfntChecksum(streamedDiskBytes)).toBe(0xb1b0afba >>> 0);
+
+    // 2. End-to-end FontDiscoveryService: force disk artifact path via low maxExtractedCacheBytes
+    await fs.writeFile(path.join(fontsDir, "JetBrainsMono-Regular.ttf"), jbBytes);
+    await fs.writeFile(path.join(fontsDir, "PingFang.ttc"), pingFangBytes);
+
+    const observedInFlightBudgets: number[] = [];
+    const expectedFace4 = await extractSingleFaceFromTtcBuffer(pingFangBytes, 4);
+    const expectedFace4Sha = crypto.createHash("sha256").update(expectedFace4).digest("hex");
+    const expectedJbSha = crypto.createHash("sha256").update(jbBytes).digest("hex");
+    const bundledEmojiMock = buildSyntheticSfnt({
+      familyName: "Noto Color Emoji",
+      subfamilyName: "Regular",
+      postScriptName: "NotoColorEmoji",
+      weightClass: 400,
+    });
+
+    const service = new FontDiscoveryService({
+      fontDirs: [fontsDir],
+      homeDir: tmpDir,
+      scanCacheTtlMs: 0,
+      maxSingleShotBytes: 1024, // force raw primary font > single-shot while bundledEmojiMock stays < 1024
+      maxExtractedCacheBytes: 128, // force TTC faces (~1 KiB) into disk artifact path!
+      maxExtractedArtifactDiskBytes: Math.max(expectedFace2.byteLength, expectedFace4.byteLength) + 64,
+      artifactBaseTmpDir: tmpDir,
+      bundledEmoji: {
+        available: true,
+        id: BUNDLED_EMOJI_FONT_ID,
+        name: BUNDLED_EMOJI_FONT_NAME,
+        bytes: bundledEmojiMock.byteLength,
+        revision: "0123456789abcdef",
+        load: () => bundledEmojiMock.slice(),
+      },
+      onBeforeFileRead: () => {
+        observedInFlightBudgets.push(service.activeInFlightReadBytes);
+      },
+    });
+
+    try {
+      const listed = await service.listFontsWithDiagnostics({
+        preferredFamily: "JetBrains Mono",
+        preferredCjkFamily: "PingFang SC",
+      });
+      const primary = listed.fonts.find((f) => f.kind === "primary")!;
+      const cjkFonts = listed.fonts.filter((f) => f.kind === "cjk");
+      const cjkReg = cjkFonts[0]!;
+      const cjkBold = cjkFonts[1]!;
+      const bundledEmoji = listed.fonts.find((f) => f.kind === "emoji")!;
+
+      // R4-L4: Host fonts emit "discovered", bundled fonts emit "bundled"
+      expect(
+        listed.diagnostics.some((d) => d.slot === "primary" && d.status === "discovered"),
+      ).toBe(true);
+      expect(
+        listed.diagnostics.some((d) => d.slot === "emoji" && d.status === "bundled"),
+      ).toBe(true);
+
+      // R4-M13: statFontTransfer on cold TTC face extracts ONCE into disk artifact and returns authoritative sha256
+      const cjkRegStat = await service.statFontTransfer(cjkReg.id, cjkReg.revision);
+      expect(statFontTransferRpc.output.parse(cjkRegStat)).toEqual({
+        id: cjkReg.id,
+        revision: cjkReg.revision,
+        sizeBytes: expectedFace2.byteLength,
+        sha256: expectedFace2Sha,
+        sourceFormat: "ttc-extracted",
+      });
+      expect(service.completedTtcExtractionCount).toBe(1);
+      expect(service.extractedFaceCacheBytes).toBe(0);
+      expect(service.extractedArtifactCacheBytes).toBe(expectedFace2.byteLength);
+      const artifactDir = service.extractedArtifactDirectory;
+      expect(artifactDir).toBeTruthy();
+
+      if (process.platform !== "win32") {
+        const dirStat = await fs.stat(artifactDir!);
+        expect(dirStat.mode & 0o777).toBe(0o700);
+        const filesInDir = await fs.readdir(artifactDir!);
+        expect(filesInDir).toHaveLength(1);
+        const fileStat = await fs.stat(path.join(artifactDir!, filesInDir[0]!));
+        expect(fileStat.mode & 0o777).toBe(0o600);
+      }
+
+      // Honest streaming budget (never > 4 MiB)
+      expect(observedInFlightBudgets[0]).toBeLessThanOrEqual(STREAMING_TTC_COPY_CHUNK_BYTES * 2);
+
+      // Read entire face in 20+ tiny chunks -> ZERO additional extractions!
+      const chunks: Uint8Array[] = [];
+      for (let off = 0; off < cjkRegStat.sizeBytes; off += 64) {
+        chunks.push(await service.readFontChunk(cjkReg.id, cjkReg.revision, off, 64));
+      }
+      expect(Array.from(Buffer.concat(chunks))).toEqual(Array.from(expectedFace2));
+      expect(service.completedTtcExtractionCount).toBe(1);
+
+      // Disk LRU eviction: extracting Bold face exceeds disk cap for 2 faces -> evicts Regular artifact
+      const cjkBoldStat = await service.statFontTransfer(cjkBold.id, cjkBold.revision);
+      expect(cjkBoldStat.sha256).toBe(expectedFace4Sha);
+      expect(service.completedTtcExtractionCount).toBe(2);
+      expect(service.extractedArtifactCacheBytes).toBe(expectedFace4.byteLength);
+
+      // R4-M13: statFontTransfer on raw disk font (> maxSingleShotBytes) streams without full-file buffer
+      const rawStat = await service.statFontTransfer(primary.id, primary.revision);
+      expect(statFontTransferRpc.output.parse(rawStat)).toEqual({
+        id: primary.id,
+        revision: primary.revision,
+        sizeBytes: jbBytes.byteLength,
+        sha256: expectedJbSha,
+        sourceFormat: "sfnt",
+      });
+
+      // R4-M13: statFontTransfer on bundled font returns exact bundled sha256 & sizeBytes
+      const bundledStat = await service.statFontTransfer(bundledEmoji.id, bundledEmoji.revision);
+      const bundledRaw = await service.readFontById(bundledEmoji.id, bundledEmoji.revision);
+      const expectedBundledSha = crypto.createHash("sha256").update(bundledRaw).digest("hex");
+      expect(bundledStat).toEqual({
+        id: bundledEmoji.id,
+        revision: bundledEmoji.revision,
+        sizeBytes: bundledRaw.byteLength,
+        sha256: expectedBundledSha,
+        sourceFormat: "bundled",
+      });
+
+      // invalidateCache() clears disk artifacts and schedules removal of artifactDir
+      service.invalidateCache();
+      expect(service.extractedArtifactCacheBytes).toBe(0);
+      expect(service.extractedArtifactDirectory).toBeNull();
+    } finally {
+      await service.dispose();
+    }
+
+    // After dispose(), no artifact temp directories remain under tmpDir
+    const remainingEntries = await fs.readdir(tmpDir);
+    expect(remainingEntries.some((e) => e.startsWith("paseo-ghostty-font-ttc-"))).toBe(false);
+  });
+
+  it("coalesces concurrent per-file metadata inspections, keys in-flight reads by resolved revision, and preserves newer allowlist entries on stale read failure (R4-M14 & R4-M15)", async () => {
+    const fontV1 = buildSyntheticSfnt({
+      familyName: "RaceMono",
+      subfamilyName: "Regular",
+      postScriptName: "RaceMono-Regular",
+      payloadBytes: new Uint8Array(128).fill(0x11),
+    });
+    const fontV2 = buildSyntheticSfnt({
+      familyName: "RaceMono",
+      subfamilyName: "Regular",
+      postScriptName: "RaceMono-Regular",
+      payloadBytes: new Uint8Array(256).fill(0x22),
+    });
+    const fontPath = path.join(fontsDir, "RaceMono-Regular.ttf");
+    await fs.writeFile(fontPath, fontV1);
+
+    // 1. Coalesced per-file inspectValidatedFont across concurrent listFontsWithDiagnostics calls (R4-M15)
+    let releaseInspect!: () => void;
+    const inspectGate = new Promise<void>((resolve) => {
+      releaseInspect = resolve;
+    });
+    let signalInspectEntered!: () => void;
+    const inspectEntered = new Promise<void>((resolve) => {
+      signalInspectEntered = resolve;
+    });
+    let inspectHookCalls = 0;
+    const coalesceInspectService = new FontDiscoveryService({
+      fontDirs: [fontsDir],
+      homeDir: tmpDir,
+      scanCacheTtlMs: 60_000,
+      onBeforeMetadataInspect: async () => {
+        inspectHookCalls++;
+        if (inspectHookCalls === 1) {
+          signalInspectEntered();
+          await inspectGate;
+        }
+      },
+    });
+    try {
+      const concurrentLists = Promise.all([
+        coalesceInspectService.listFontsWithDiagnostics({ preferredFamily: "RaceMono" }),
+        coalesceInspectService.listFontsWithDiagnostics({ preferredFamily: "RaceMono" }),
+        coalesceInspectService.listFontsWithDiagnostics({ preferredFamily: "RaceMono" }),
+        coalesceInspectService.listFontsWithDiagnostics({ preferredFamily: "RaceMono" }),
+      ]);
+      await inspectEntered;
+      await Promise.resolve();
+      releaseInspect();
+      const results = await concurrentLists;
+      expect(results).toHaveLength(4);
+      expect(coalesceInspectService.completedMetadataInspectionCount).toBe(1);
+    } finally {
+      await coalesceInspectService.dispose();
+    }
+
+    // 2. Revision-safe inFlightReads + identity-checked allowlist eviction (R4-M14)
+    let releaseFirstRead!: () => void;
+    const firstReadGate = new Promise<void>((resolve) => {
+      releaseFirstRead = resolve;
+    });
+    let signalFirstReadEntered!: () => void;
+    const firstReadEntered = new Promise<void>((resolve) => {
+      signalFirstReadEntered = resolve;
+    });
+    let readHookCount = 0;
+    const revService = new FontDiscoveryService({
+      fontDirs: [fontsDir],
+      homeDir: tmpDir,
+      scanCacheTtlMs: 0,
+      onBeforeFileRead: async () => {
+        readHookCount++;
+        if (readHookCount === 1) {
+          signalFirstReadEntered();
+          await firstReadGate;
+        }
+      },
+    });
+
+    try {
+      const listV1 = await revService.listFonts({ preferredFamily: "RaceMono" });
+      const descV1 = listV1.find((f) => f.kind === "primary")!;
+      expect(descV1.bytes).toBe(fontV1.byteLength);
+
+      // Start read of revision V1 WITHOUT passing revision (paused inside onBeforeFileRead)
+      const staleReadPromise = revService.readFontById(descV1.id).then(
+        () => ({ ok: true as const }),
+        (err: Error) => ({ ok: false as const, message: err.message }),
+      );
+      await firstReadEntered;
+
+      // Atomically replace font on disk with V2 (different size & mtime) and rediscover!
+      const tmpReplace = path.join(tmpDir, "RaceMono-v2.ttf");
+      await fs.writeFile(tmpReplace, fontV2);
+      await fs.rename(tmpReplace, fontPath);
+
+      const listV2 = await revService.listFonts({ preferredFamily: "RaceMono" });
+      const descV2 = listV2.find((f) => f.kind === "primary")!;
+      expect(descV2.id).toBe(descV1.id);
+      expect(descV2.revision).not.toBe(descV1.revision);
+
+      // Call readFontById(id) WITHOUT passing revision -> MUST use resolved revV2 key,
+      // NOT coalesce onto stale in-flight revV1 promise!
+      const bytesV2 = await revService.readFontById(descV2.id);
+      expect(Array.from(bytesV2)).toEqual(Array.from(fontV2));
+
+      // Now release stale V1 read -> it MUST fail because disk file changed,
+      // yet MUST NOT evict V2 from allowlist!
+      releaseFirstRead();
+      const staleOutcome = await staleReadPromise;
+      expect(staleOutcome.ok).toBe(false);
+      expect(revService.hasFontId(descV2.id)).toBe(true);
+
+      // Subsequent read for V2 STILL succeeds!
+      const bytesV2Again = await revService.readFontById(descV2.id, descV2.revision);
+      expect(Array.from(bytesV2Again)).toEqual(Array.from(fontV2));
+    } finally {
+      await revService.dispose();
     }
   });
 });

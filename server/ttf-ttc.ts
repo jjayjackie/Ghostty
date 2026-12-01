@@ -1,10 +1,20 @@
+import crypto from "node:crypto";
 import fs, { type FileHandle } from "node:fs/promises";
 import type { FontMetrics } from "../shared/contracts";
 
 export const MAX_TTC_FACES = 64;
 export const MAX_SFNT_TABLES = 256;
 export const MAX_NAME_TABLE_BYTES = 256 * 1024;
+export const MAX_NAME_RECORDS = 512;
+export const MAX_NAME_STRING_BYTES = 1024;
+export const MAX_NAME_DECODED_BYTES = 64 * 1024;
+export const STREAMING_TTC_COPY_CHUNK_BYTES = 2 * 1024 * 1024; // 2 MiB (4-byte aligned)
 export const DEFAULT_MAX_EXTRACTED_FACE_BYTES = 256 * 1024 * 1024;
+
+export interface StreamedTtcExtractionResult {
+  readonly sizeBytes: number;
+  readonly sha256: string;
+}
 
 const SFNT_TRUE_TYPE_MAGIC = 0x00010000;
 const SFNT_OTTO_MAGIC = 0x4f54544f; // "OTTO"
@@ -230,11 +240,17 @@ function parseSfntTablesFromDirBytes(
     const offset = readUint32BE(dirBuf, recOff + 8);
     const length = readUint32BE(dirBuf, recOff + 12);
 
-    if (offset > fileSize || length > fileSize || offset + length > fileSize) {
+    if (
+      offset < 12 ||
+      offset > fileSize ||
+      length > fileSize ||
+      offset + length > fileSize
+    ) {
       return null;
     }
+    // R4-M15: Reject duplicate table tags in a single face directory
     if (seenTags.has(tagInt)) {
-      continue;
+      return null;
     }
     seenTags.add(tagInt);
     tables.push({
@@ -249,6 +265,18 @@ function parseSfntTablesFromDirBytes(
 
   if (tables.length === 0) {
     return null;
+  }
+
+  // R4-M15: Reject overlapping non-empty table byte ranges within the same face
+  const nonEmptyByOffset = tables
+    .filter((t) => t.length > 0)
+    .sort((a, b) => a.offset - b.offset);
+  for (let i = 1; i < nonEmptyByOffset.length; i++) {
+    const prev = nonEmptyByOffset[i - 1];
+    const curr = nonEmptyByOffset[i];
+    if (prev.offset + prev.length > curr.offset) {
+      return null;
+    }
   }
 
   const estimatedFaceBytes = 12 + tables.length * 16 + bodyBytes;
@@ -306,7 +334,12 @@ function parseNameTable(nameBytes: Uint8Array): {
   }
 
   const bestById = new Map<number, { priority: number; value: string }>();
-  const maxRecords = Math.min(count, Math.floor((nameBytes.byteLength - 6) / 12));
+  const maxRecords = Math.min(
+    count,
+    MAX_NAME_RECORDS,
+    Math.floor((nameBytes.byteLength - 6) / 12),
+  );
+  let totalDecodedBytes = 0;
 
   for (let i = 0; i < maxRecords; i++) {
     const recOff = 6 + i * 12;
@@ -330,34 +363,48 @@ function parseNameTable(nameBytes: Uint8Array): {
 
     const strStart = stringOffset + offset;
     const strEnd = strStart + length;
-    if (length === 0 || strEnd > nameBytes.byteLength) {
+    if (
+      length === 0 ||
+      length > MAX_NAME_STRING_BYTES ||
+      strEnd > nameBytes.byteLength
+    ) {
       continue;
     }
 
     let priority = 0;
-    let decoded = "";
+    let encoding: "utf16be" | "latin1" | null = null;
 
     if (platformId === 3 && (encodingId === 1 || encodingId === 10 || encodingId === 0)) {
       priority = languageId === 0x0409 ? 100 : 40;
-      decoded = decodeUtf16BE(nameBytes.subarray(strStart, strEnd));
+      encoding = "utf16be";
     } else if (platformId === 0) {
       priority = 80;
-      decoded = decodeUtf16BE(nameBytes.subarray(strStart, strEnd));
+      encoding = "utf16be";
     } else if (platformId === 1 && encodingId === 0) {
       priority = languageId === 0 ? 70 : 20;
-      decoded = decodeLatin1(nameBytes.subarray(strStart, strEnd));
+      encoding = "latin1";
     } else {
       continue;
     }
 
+    // R4-M15: Check priority BEFORE decoding string bytes to avoid wasted CPU on dominated records
+    const existing = bestById.get(nameId);
+    if (existing && priority <= existing.priority) {
+      continue;
+    }
+
+    if (totalDecodedBytes + length > MAX_NAME_DECODED_BYTES) {
+      break;
+    }
+    totalDecodedBytes += length;
+
+    const slice = nameBytes.subarray(strStart, strEnd);
+    const decoded = encoding === "utf16be" ? decodeUtf16BE(slice) : decodeLatin1(slice);
     if (decoded.length === 0) {
       continue;
     }
 
-    const existing = bestById.get(nameId);
-    if (!existing || priority > existing.priority) {
-      bestById.set(nameId, { priority, value: decoded });
-    }
+    bestById.set(nameId, { priority, value: decoded });
   }
 
   const familyName = bestById.get(16)?.value ?? bestById.get(1)?.value ?? "";
@@ -1210,6 +1257,213 @@ export async function extractSingleFaceFromTtcBuffer(
     },
     buffer.byteLength,
     faceIndex,
+    maxOutputBytes,
+  );
+}
+
+async function writeExactToHandle(
+  handle: FileHandle,
+  bytes: Uint8Array,
+  position: number,
+): Promise<void> {
+  let written = 0;
+  while (written < bytes.byteLength) {
+    const { bytesWritten } = await handle.write(
+      bytes,
+      written,
+      bytes.byteLength - written,
+      position + written,
+    );
+    if (bytesWritten <= 0) {
+      throw new Error("Short write while streaming extracted TTC face");
+    }
+    written += bytesWritten;
+  }
+}
+
+/**
+ * R4-H5: Streams a single face `faceIndex` from a TrueType Collection (`ttcf`)
+ * directly into an output `FileHandle` in bounded `<= 2 MiB` 4-byte-aligned chunks
+ * (~4 MiB peak RAM even for 100–256 MiB TTC faces!) with exact OpenType SFNT
+ * header/table checksums and `head.checkSumAdjustment`, returning `{ sizeBytes, sha256 }`.
+ */
+export async function extractSingleFaceFromTtcToFileHandle(
+  readBatch: AsyncByteRangeBatchReader,
+  fileSize: number,
+  faceIndex: number,
+  outHandle: FileHandle,
+  maxOutputBytes: number = DEFAULT_MAX_EXTRACTED_FACE_BYTES,
+): Promise<StreamedTtcExtractionResult> {
+  if (!Number.isInteger(faceIndex) || faceIndex < 0 || faceIndex >= MAX_TTC_FACES) {
+    throw new Error(`Invalid TTC faceIndex: ${faceIndex}`);
+  }
+  if (!Number.isFinite(fileSize) || fileSize < 16) {
+    throw new Error("TTC file is too small");
+  }
+
+  const offsetEntryPos = 12 + faceIndex * 4;
+  if (offsetEntryPos + 4 > fileSize) {
+    throw new Error("TTC offset table truncated");
+  }
+
+  const [headerAndOffset] = await readBatch([[0, offsetEntryPos + 4]]);
+  if (!headerAndOffset || headerAndOffset.byteLength < offsetEntryPos + 4) {
+    throw new Error("Failed to read TTC header");
+  }
+
+  const magic = readUint32BE(headerAndOffset, 0);
+  if (magic !== TTC_MAGIC) {
+    throw new Error("Source font is not a TrueType Collection (ttcf)");
+  }
+
+  const majorVersion = readUint16BE(headerAndOffset, 4);
+  const numFonts = readUint32BE(headerAndOffset, 8);
+  if ((majorVersion !== 1 && majorVersion !== 2) || numFonts === 0) {
+    throw new Error("Invalid TTC header version or face count");
+  }
+  if (faceIndex >= numFonts) {
+    throw new Error(`TTC faceIndex ${faceIndex} out of range (numFonts=${numFonts})`);
+  }
+
+  const faceOffset = readUint32BE(headerAndOffset, offsetEntryPos);
+  const singleRead: AsyncByteRangeReader = async (offset, length) => {
+    const [buf] = await readBatch([[offset, length]]);
+    return buf ?? new Uint8Array(0);
+  };
+  const directory = await parseSfntDirectoryFromReader(singleRead, fileSize, faceOffset);
+  if (!directory) {
+    throw new Error(`Invalid SFNT table directory for TTC faceIndex=${faceIndex}`);
+  }
+
+  const sortedTables = [...directory.tables].sort((a, b) => a.tagInt - b.tagInt);
+  const numTables = sortedTables.length;
+  const sfntHeaderSize = 12 + numTables * 16;
+
+  let totalOutputBytes = sfntHeaderSize;
+  for (const table of sortedTables) {
+    const padded = align4(table.length);
+    if (padded < table.length || totalOutputBytes + padded > maxOutputBytes) {
+      throw new Error(
+        `Extracted TTC face ${faceIndex} exceeds maximum allowed size (${maxOutputBytes} bytes)`,
+      );
+    }
+    totalOutputBytes += padded;
+  }
+
+  const headerBuf = new Uint8Array(sfntHeaderSize);
+  const entrySelector = Math.floor(Math.log2(numTables));
+  const searchRange = (1 << entrySelector) * 16;
+  const rangeShift = numTables * 16 - searchRange;
+
+  writeUint32BE(headerBuf, 0, directory.sfntVersion);
+  writeUint16BE(headerBuf, 4, numTables);
+  writeUint16BE(headerBuf, 6, searchRange);
+  writeUint16BE(headerBuf, 8, entrySelector);
+  writeUint16BE(headerBuf, 10, rangeShift);
+
+  let destOffset = sfntHeaderSize;
+  let headDestOffset: number | null = null;
+  let headTableLength = 0;
+  let bodyCheckSum = 0;
+
+  for (let i = 0; i < numTables; i++) {
+    const table = sortedTables[i];
+    let tableCheckSum = 0;
+
+    if (table.tag === "head" && table.length >= 12) {
+      headDestOffset = destOffset;
+      headTableLength = table.length;
+    }
+
+    let copied = 0;
+    while (copied < table.length) {
+      const chunkLen = Math.min(STREAMING_TTC_COPY_CHUNK_BYTES, table.length - copied);
+      const [chunkRaw] = await readBatch([[table.offset + copied, chunkLen]]);
+      if (!chunkRaw || chunkRaw.byteLength !== chunkLen) {
+        throw new Error(`TTC table "${table.tag}" truncated during streaming extraction`);
+      }
+
+      const isFinalChunk = copied + chunkLen === table.length;
+      const paddedChunkLen = isFinalChunk ? align4(chunkLen) : chunkLen;
+      const needsCopy =
+        paddedChunkLen !== chunkLen ||
+        (table.tag === "head" && table.length >= 12 && copied < 12);
+
+      const writeBuf = needsCopy ? new Uint8Array(paddedChunkLen) : chunkRaw;
+      if (needsCopy) {
+        writeBuf.set(chunkRaw, 0);
+        if (table.tag === "head" && table.length >= 12 && copied < 12) {
+          for (let hPos = 8; hPos < 12; hPos++) {
+            const rel = hPos - copied;
+            if (rel >= 0 && rel < chunkLen) {
+              writeBuf[rel] = 0;
+            }
+          }
+        }
+      }
+
+      await writeExactToHandle(outHandle, writeBuf, destOffset + copied);
+      const chunkSum = computeSfntChecksum(writeBuf, 0, paddedChunkLen);
+      tableCheckSum = (tableCheckSum + chunkSum) >>> 0;
+      bodyCheckSum = (bodyCheckSum + chunkSum) >>> 0;
+      copied += chunkLen;
+    }
+
+    const recordOff = 12 + i * 16;
+    writeUint32BE(headerBuf, recordOff, table.tagInt);
+    writeUint32BE(headerBuf, recordOff + 4, tableCheckSum);
+    writeUint32BE(headerBuf, recordOff + 8, destOffset);
+    writeUint32BE(headerBuf, recordOff + 12, table.length);
+
+    destOffset += align4(table.length);
+  }
+
+  await writeExactToHandle(outHandle, headerBuf, 0);
+
+  if (headDestOffset !== null && headTableLength >= 12) {
+    const headerSum = computeSfntChecksum(headerBuf, 0, sfntHeaderSize);
+    const wholeFileSum = (headerSum + bodyCheckSum) >>> 0;
+    const adjustment = (HEAD_CHECKSUM_MAGIC - wholeFileSum) >>> 0;
+    const adjBuf = new Uint8Array(4);
+    writeUint32BE(adjBuf, 0, adjustment);
+    await writeExactToHandle(outHandle, adjBuf, headDestOffset + 8);
+  }
+
+  // Stream sequentially in 2 MiB chunks to compute authoritative SHA-256 of final SFNT
+  const hash = crypto.createHash("sha256");
+  const hashChunkBuf = new Uint8Array(
+    Math.min(STREAMING_TTC_COPY_CHUNK_BYTES, Math.max(1, totalOutputBytes)),
+  );
+  let hashed = 0;
+  while (hashed < totalOutputBytes) {
+    const toRead = Math.min(hashChunkBuf.byteLength, totalOutputBytes - hashed);
+    const { bytesRead } = await outHandle.read(hashChunkBuf, 0, toRead, hashed);
+    if (bytesRead <= 0) {
+      throw new Error("Extracted TTC artifact truncated while computing SHA-256");
+    }
+    hash.update(hashChunkBuf.subarray(0, bytesRead));
+    hashed += bytesRead;
+  }
+
+  return {
+    sizeBytes: totalOutputBytes,
+    sha256: hash.digest("hex"),
+  };
+}
+
+export async function extractSingleFaceFromTtcHandleToFileHandle(
+  srcHandle: FileHandle,
+  fileSize: number,
+  faceIndex: number,
+  outHandle: FileHandle,
+  maxOutputBytes: number = DEFAULT_MAX_EXTRACTED_FACE_BYTES,
+): Promise<StreamedTtcExtractionResult> {
+  return extractSingleFaceFromTtcToFileHandle(
+    (ranges) =>
+      Promise.all(ranges.map(([offset, length]) => readExactFromHandle(srcHandle, offset, length))),
+    fileSize,
+    faceIndex,
+    outHandle,
     maxOutputBytes,
   );
 }

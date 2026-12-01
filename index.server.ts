@@ -29,6 +29,7 @@ import {
   resizeSessionRpc,
   sessionOutputSub,
   sessionStatusSub,
+  statFontTransferRpc,
   uploadAttachmentChunkRpc,
   verifyLocalFileRpc,
   workspaceSessionsSub,
@@ -60,6 +61,9 @@ export const PROMPT_SENTINEL = "{{{prompt}}}";
 export const MAX_PENDING_LAUNCH_REQUESTS = 32;
 export const DEFAULT_LAUNCH_TTL_MS = 60_000;
 export const DEFAULT_LAUNCH_LEASE_MS = 10_000;
+export const DEFAULT_CONFIRM_LEASE_MS = 30_000;
+export const MAX_SETTLED_LAUNCH_CLAIMS = 64;
+export const DEFAULT_SETTLED_CLAIM_TTL_MS = 60_000;
 export const MAX_PENDING_TAKEOVERS = 32;
 export const TAKEOVER_TOKEN_TTL_MS = 10_000;
 export const MAX_TAKEOVER_PAYLOAD_BYTES = 256 * 1024;
@@ -337,11 +341,20 @@ export interface AckLaunchDetails {
   readonly sessionId: string | null;
 }
 
+export type AckLaunchOutcome = "confirm" | "attached" | "release";
+
 interface PendingLaunchEntry {
   readonly event: GhosttyLaunchEvent;
-  readonly expiresAt: number;
+  expiresAt: number;
   leaseExpiresAt: number;
   activeClaimId: string | null;
+}
+
+interface SettledLaunchClaim {
+  readonly claimId: string;
+  readonly workspaceId: string;
+  readonly sessionId: string;
+  readonly settledAt: number;
 }
 
 interface LaunchSubscriber {
@@ -382,6 +395,7 @@ export class LaunchCoordinator {
   private readonly leaseMs: number;
   private readonly now: () => number;
   private readonly pending = new Map<string, PendingLaunchEntry>();
+  private readonly settledClaims = new Map<string, SettledLaunchClaim>();
   private readonly subscribers = new Set<LaunchSubscriber>();
   private activeDesktopWebRenderers = 0;
   private disposed = false;
@@ -454,6 +468,7 @@ export class LaunchCoordinator {
       reason: "launch",
     };
 
+    this.settledClaims.delete(launchEvent.requestId);
     this.pending.set(launchEvent.requestId, {
       event: launchEvent,
       expiresAt: this.now() + this.ttlMs,
@@ -558,25 +573,43 @@ export class LaunchCoordinator {
   }
 
   /**
-   * R2-M4, R2-M5 & R3-H1: Settles a pending launch ONLY when `claimId` matches the entry's
-   * active `activeClaimId`, returning `{ ok, sessionId }` so `ackLaunchRequestRpc` can tag
-   * the confirmed session's `ownerPanelId`.
+   * R2-M4, R2-M5, R3-H1 & R4-H2: 2-phase recoverable, idempotent launch settlement:
+   * - `"confirm"`: verifies `entry.activeClaimId === claimId`, extends lease to 30s
+   *   WITHOUT deleting `entry` from `pending` (recoverable on crash/reload before viewer attaches).
+   * - `"attached"`: atomically settles & deletes `entry`, recording in bounded `settledClaims`
+   *   (max 64, TTL 60s) so duplicate/retried ACKs with the same `(workspaceId, claimId)` return
+   *   `{ ok: true, sessionId }` idempotently.
+   * - `"release"`: releases lease immediately and notifies mounted workspace panels.
    */
   ackLaunchWithDetails(
     workspaceId: string,
     requestId: string,
     claimId: string,
-    outcome: "attached" | "release",
+    outcome: AckLaunchOutcome,
   ): AckLaunchDetails {
     if (this.disposed) return { ok: false, sessionId: null };
     if (typeof claimId !== "string" || claimId.trim().length === 0) {
       return { ok: false, sessionId: null };
     }
     this.pruneExpired();
+    const currentNow = this.now();
 
     const entry = this.pending.get(requestId);
+    if (!entry) {
+      if (outcome === "attached") {
+        const settled = this.settledClaims.get(requestId);
+        if (
+          settled &&
+          settled.workspaceId === workspaceId &&
+          settled.claimId === claimId
+        ) {
+          return { ok: true, sessionId: settled.sessionId };
+        }
+      }
+      return { ok: false, sessionId: null };
+    }
+
     if (
-      !entry ||
       entry.event.workspaceId !== workspaceId ||
       entry.activeClaimId === null ||
       entry.activeClaimId !== claimId
@@ -585,8 +618,26 @@ export class LaunchCoordinator {
     }
 
     const sessionId = entry.event.sessionId;
+    if (outcome === "confirm") {
+      const extendedLease = currentNow + DEFAULT_CONFIRM_LEASE_MS;
+      entry.leaseExpiresAt = Math.max(entry.leaseExpiresAt, extendedLease);
+      entry.expiresAt = Math.max(entry.expiresAt, entry.leaseExpiresAt + this.leaseMs);
+      return { ok: true, sessionId };
+    }
+
     if (outcome === "attached") {
       this.pending.delete(requestId);
+      while (this.settledClaims.size >= MAX_SETTLED_LAUNCH_CLAIMS) {
+        const oldestKey = this.settledClaims.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.settledClaims.delete(oldestKey);
+      }
+      this.settledClaims.set(requestId, {
+        claimId,
+        workspaceId,
+        sessionId,
+        settledAt: currentNow,
+      });
       return { ok: true, sessionId };
     }
 
@@ -604,13 +655,13 @@ export class LaunchCoordinator {
   }
 
   /**
-   * R2-M4 & R2-M5: Boolean convenience wrapper around `ackLaunchWithDetails`.
+   * R2-M4, R2-M5 & R4-H2: Boolean convenience wrapper around `ackLaunchWithDetails`.
    */
   ackLaunch(
     workspaceId: string,
     requestId: string,
     claimId: string,
-    outcome: "attached" | "release",
+    outcome: AckLaunchOutcome,
   ): boolean {
     return this.ackLaunchWithDetails(workspaceId, requestId, claimId, outcome).ok;
   }
@@ -626,6 +677,11 @@ export class LaunchCoordinator {
       if (entry.event.sessionId === sessionId) {
         this.pending.delete(key);
         removed++;
+      }
+    }
+    for (const [key, settled] of this.settledClaims.entries()) {
+      if (settled.sessionId === sessionId) {
+        this.settledClaims.delete(key);
       }
     }
     return removed;
@@ -747,6 +803,7 @@ export class LaunchCoordinator {
   dispose(): void {
     this.disposed = true;
     this.pending.clear();
+    this.settledClaims.clear();
     for (const sub of [...this.subscribers]) {
       this.detachSubscriber(sub);
     }
@@ -786,6 +843,11 @@ export class LaunchCoordinator {
     for (const [key, entry] of this.pending.entries()) {
       if (currentNow >= entry.expiresAt) {
         this.pending.delete(key);
+      }
+    }
+    for (const [key, settled] of this.settledClaims.entries()) {
+      if (currentNow - settled.settledAt >= DEFAULT_SETTLED_CLAIM_TTL_MS) {
+        this.settledClaims.delete(key);
       }
     }
   }
@@ -1981,6 +2043,10 @@ export function createServerPlugin(
     return fontDiscovery.readFontChunk(input.id, input.revision, input.offset, input.length);
   });
 
+  server.handle(statFontTransferRpc, async (input) => {
+    return fontDiscovery.statFontTransfer(input.id, input.revision);
+  });
+
   server.handle(uploadAttachmentChunkRpc, async (frame) => {
     assertNotDisposed();
     const decoded = decodeAttachmentChunkFrame(frame);
@@ -2001,7 +2067,10 @@ export function createServerPlugin(
 
   server.handle(verifyLocalFileRpc, async (input) => {
     assertNotDisposed();
-    return attachmentStore.verifyLocalFile(input.filePath, input.expectedSize);
+    return attachmentStore.verifyLocalFile(input.filePath, input.expectedSize, {
+      sampleSha256: input.sampleSha256,
+      sampleBytes: input.sampleBytes,
+    });
   });
 
   server.handle(listTmuxSessionsRpc, async (input, { paseo }) => {

@@ -33,6 +33,12 @@ const CLIENT_TRANSLATION_RESOURCES = {
       find: "Find",
       clear: "Clear",
     },
+    displaced: {
+      switchedTo: "Switched to {{next}}",
+      returnTo: "Return to {{prev}}",
+      endPrev: "End {{prev}}",
+      dismiss: "Dismiss",
+    },
     mobile: {
       ...TRANSLATION_RESOURCES.en.mobile,
       title: "Ghostty",
@@ -87,6 +93,14 @@ const CLIENT_TRANSLATION_RESOURCES = {
         "Maximum Ghostty tabs ({{max}}) are open in this workspace. Close an existing tab to open another.",
       importingFiles: "Importing {{count}} file(s)...",
       importFailed: "Failed to import file: {{message}}",
+      importSessionChanged:
+        "Import cancelled because the terminal session switched before delivery.",
+      importBatchTooMany:
+        "Too many files in one import (maximum {{max}} files).",
+      importBatchTooLarge:
+        "Import batch exceeds the {{maxMb}} MiB total size limit.",
+      importRemoteUriUnsupported:
+        "Cannot import URI-only path on a remote host without file contents.",
       fileTooLarge: "File exceeds the 24 MiB attachment limit: {{name}}",
       dropFilesHint: "Drop images or files to insert paths",
     },
@@ -121,6 +135,12 @@ const CLIENT_TRANSLATION_RESOURCES = {
       paste: "粘贴",
       find: "搜索",
       clear: "清屏",
+    },
+    displaced: {
+      switchedTo: "已切换至 {{next}}",
+      returnTo: "返回 {{prev}}",
+      endPrev: "结束 {{prev}}",
+      dismiss: "忽略",
     },
     mobile: {
       ...TRANSLATION_RESOURCES["zh-CN"].mobile,
@@ -176,6 +196,11 @@ const CLIENT_TRANSLATION_RESOURCES = {
         "当前工作区已打开最大数量（{{max}}）的 Ghostty 标签页，请先关闭一个标签页后再新建。",
       importingFiles: "正在导入 {{count}} 个文件…",
       importFailed: "导入文件失败：{{message}}",
+      importSessionChanged: "导入已取消：投递前终端会话已切换。",
+      importBatchTooMany: "单次导入文件过多（最多 {{max}} 个）。",
+      importBatchTooLarge: "单次导入总大小超过 {{maxMb}} MiB 限制。",
+      importRemoteUriUnsupported:
+        "远程主机无法在缺少文件内容时直接导入 URI 路径。",
       fileTooLarge: "文件超过 24 MiB 限制：{{name}}",
       dropFilesHint: "松开鼠标以导入截图或文件路径",
     },

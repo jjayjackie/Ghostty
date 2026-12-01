@@ -3,6 +3,7 @@ import {
   encodeTerminalKeyEvent,
   getActiveKittyKeyboardFlags,
   INITIAL_TERMINAL_MODE_STATE,
+  isAltGrLayoutComposition,
   isKittyKeyboardProtocolActive,
   updateTerminalModeState,
   updateTerminalModeStateWithReplies,
@@ -392,5 +393,299 @@ describe("Universal Terminal Keyboard Engine (client/keyboard-engine.ts)", () =>
     expect(encodeTerminalKeyEvent(keyEvt({ key: "Process", code: "KeyM", keyCode: 229, altKey: true }), legacy, WIN_OPTS)).toBeNull();
     expect(encodeTerminalKeyEvent(keyEvt({ key: "Shift", code: "ShiftLeft", shiftKey: true }), legacy, WIN_OPTS)).toBeNull();
     expect(encodeTerminalKeyEvent(keyEvt({ key: "a", code: "KeyA" }), legacy, WIN_OPTS)).toBeNull();
+  });
+
+  it("R4-M7: allows AltGr / international layout composition to pass through and uses layout event.key + Kitty :base-layout-key when (flags & 4) is active", () => {
+    const legacy = INITIAL_TERMINAL_MODE_STATE;
+    const kitty1 = updateTerminalModeState(legacy, "\x1b[>1u");
+    const kitty5 = updateTerminalModeState(legacy, "\x1b[>5u");
+
+    // 1. Explicit AltGraph modifier state passes through cleanly on Windows/Linux
+    const altGraphEvt = keyEvt({
+      key: "@",
+      code: "KeyQ",
+      ctrlKey: true,
+      altKey: true,
+      getModifierState: (m) => m === "AltGraph",
+    });
+    expect(isAltGrLayoutComposition(altGraphEvt, false)).toBe(true);
+    expect(encodeTerminalKeyEvent(altGraphEvt, legacy, WIN_OPTS)).toBeNull();
+    expect(encodeTerminalKeyEvent(altGraphEvt, kitty1, WIN_OPTS)).toBeNull();
+
+    // 2. German AltGr+Q -> '@' and AltGr+E -> '€' (ctrlKey && altKey without getModifierState)
+    const germanAt = keyEvt({ key: "@", code: "KeyQ", ctrlKey: true, altKey: true });
+    const germanEuro = keyEvt({ key: "€", code: "KeyE", ctrlKey: true, altKey: true });
+    expect(isAltGrLayoutComposition(germanAt, false)).toBe(true);
+    expect(isAltGrLayoutComposition(germanEuro, false)).toBe(true);
+    expect(encodeTerminalKeyEvent(germanAt, legacy, WIN_OPTS)).toBeNull();
+    expect(encodeTerminalKeyEvent(germanEuro, kitty5, WIN_OPTS)).toBeNull();
+
+    // Plain US Ctrl+Alt+Q (key matches 'q') is NOT AltGr and still encodes!
+    const usCtrlAltQ = keyEvt({ key: "q", code: "KeyQ", ctrlKey: true, altKey: true });
+    expect(isAltGrLayoutComposition(usCtrlAltQ, false)).toBe(false);
+    expect(encodeTerminalKeyEvent(usCtrlAltQ, legacy, WIN_OPTS)).toBe("\x1b\x11");
+
+    // 3. Non-US AZERTY layout: physical KeyQ produces 'a' -> primary key is 'a' (97),
+    // and Kitty flags & 4 emits physical US 'q' (113) as :base-layout-key!
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "a", code: "KeyQ", ctrlKey: true }),
+        kitty1,
+        WIN_OPTS,
+      ),
+    ).toBe("\x1b[97;5u");
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "a", code: "KeyQ", ctrlKey: true }),
+        kitty5,
+        WIN_OPTS,
+      ),
+    ).toBe("\x1b[97::113;5u");
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "A", code: "KeyQ", ctrlKey: true, shiftKey: true }),
+        kitty5,
+        WIN_OPTS,
+      ),
+    ).toBe("\x1b[97:65:113;6u");
+    // Non-macOS Alt+<layout key> also preserves layout primary key + US base-layout-key
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "a", code: "KeyQ", altKey: true }),
+        kitty5,
+        WIN_OPTS,
+      ),
+    ).toBe("\x1b[97::113;3u");
+  });
+
+  it("R4-M8 & R4-L2: VT state machine ignores CSI inside OSC/DCS/APC/PM/SOS across splits, keeps separate main/alt Kitty stacks, and resets modifyOtherKeys on CSI > 4 n", () => {
+    let state: TerminalModeState = INITIAL_TERMINAL_MODE_STATE;
+
+    // 1. Embedded CSI-like sequences inside OSC (BEL & ST), DCS, APC, PM, SOS MUST be ignored!
+    const embeddedStrings = [
+      "\x1b]0;Title \x1b[>7u\x1b[?2004h\x1b[>4;2m\x1b[?4m\x07",
+      "\x1b]52;c;\x1b[>3u\x1b\\",
+      "\x1bP+q\x1b[>5u\x1b[?4m\x1b\\",
+      "\x1b_Ga=T;\x1b[>9u\x1b[?2004h\x1b\\",
+      "\x1b^PM\x1b[>4;2m\x1b\\",
+      "\x1bXSOS\x1b[?1h\x1b\\",
+    ];
+    for (const seq of embeddedStrings) {
+      // Feed byte-by-byte to verify arbitrary chunk split safety
+      for (let i = 0; i < seq.length; i += 1) {
+        const res = updateTerminalModeStateWithReplies(state, seq[i]!);
+        state = res.state;
+        expect(res.replies).toEqual([]);
+      }
+    }
+    expect(state.kittyStack).toEqual([]);
+    expect(state.bracketedPaste).toBe(false);
+    expect(state.modifyOtherKeys).toBe(0);
+    expect(state.applicationCursorKeys).toBe(false);
+    expect(state.parserState).toBe("ground");
+
+    // 2. Separate main & alt screen Kitty stacks on CSI ? 1049 / 1047 / 47 h/l
+    state = updateTerminalModeState(state, "\x1b[>1u");
+    expect(state.inAltScreen).toBe(false);
+    expect(state.mainKittyStack).toEqual([1]);
+    expect(state.altKittyStack).toEqual([]);
+    expect(getActiveKittyKeyboardFlags(state)).toBe(1);
+
+    // Enter alt screen -> fresh empty alt stack, main stack preserved
+    state = updateTerminalModeState(state, "\x1b[?1049h");
+    expect(state.inAltScreen).toBe(true);
+    expect(state.altKittyStack).toEqual([]);
+    expect(state.mainKittyStack).toEqual([1]);
+    expect(getActiveKittyKeyboardFlags(state)).toBe(0);
+
+    // Push Kitty flags inside alt screen
+    state = updateTerminalModeState(state, "\x1b[>15u");
+    expect(state.altKittyStack).toEqual([15]);
+    expect(getActiveKittyKeyboardFlags(state)).toBe(15);
+
+    // Exit alt screen -> alt stack cleared, main stack [1] restored cleanly!
+    state = updateTerminalModeState(state, "\x1b[?1049l");
+    expect(state.inAltScreen).toBe(false);
+    expect(state.altKittyStack).toEqual([]);
+    expect(state.mainKittyStack).toEqual([1]);
+    expect(getActiveKittyKeyboardFlags(state)).toBe(1);
+
+    // Same isolation for ?1047h/l and ?47h/l
+    state = updateTerminalModeState(state, "\x1b[?1047h\x1b[>3u");
+    expect(getActiveKittyKeyboardFlags(state)).toBe(3);
+    state = updateTerminalModeState(state, "\x1b[?1047l");
+    expect(getActiveKittyKeyboardFlags(state)).toBe(1);
+    state = updateTerminalModeState(state, "\x1b[?47h\x1b[>7u");
+    expect(getActiveKittyKeyboardFlags(state)).toBe(7);
+    state = updateTerminalModeState(state, "\x1b[?47l");
+    expect(getActiveKittyKeyboardFlags(state)).toBe(1);
+
+    // 3. R4-L2: CSI > 4 n resets modifyOtherKeys back to 0!
+    state = updateTerminalModeState(state, "\x1b[>4;2m");
+    expect(state.modifyOtherKeys).toBe(2);
+    state = updateTerminalModeState(state, "\x1b[>4n");
+    expect(state.modifyOtherKeys).toBe(0);
+    const queryAfterReset = updateTerminalModeStateWithReplies(state, "\x1b[?4m");
+    expect(queryAfterReset.replies).toEqual(["\x1b[>4;0m"]);
+  });
+
+  it("R4-M9: encodes Kitty standalone modifier codes when (flags & 8) is active and distinct keypad keycodes", () => {
+    const kitty1 = updateTerminalModeState(INITIAL_TERMINAL_MODE_STATE, "\x1b[>1u");
+    const kitty8 = updateTerminalModeState(INITIAL_TERMINAL_MODE_STATE, "\x1b[>8u");
+    const kitty10 = updateTerminalModeState(INITIAL_TERMINAL_MODE_STATE, "\x1b[>10u");
+
+    // Standalone modifiers are NOT emitted under flags=1, ARE emitted under flags & 8!
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "Shift", code: "ShiftLeft", shiftKey: true }),
+        kitty1,
+        WIN_OPTS,
+      ),
+    ).toBeNull();
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "Shift", code: "ShiftLeft", shiftKey: true }),
+        kitty8,
+        WIN_OPTS,
+      ),
+    ).toBe("\x1b[57441;2u");
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "Control", code: "ControlLeft", ctrlKey: true }),
+        kitty8,
+        WIN_OPTS,
+      ),
+    ).toBe("\x1b[57442;5u");
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "Alt", code: "AltLeft", altKey: true }),
+        kitty8,
+        WIN_OPTS,
+      ),
+    ).toBe("\x1b[57443;3u");
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "Meta", code: "MetaLeft", metaKey: true }),
+        kitty8,
+        WIN_OPTS,
+      ),
+    ).toBe("\x1b[57444;9u");
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "Shift", code: "ShiftRight", shiftKey: true }),
+        kitty8,
+        WIN_OPTS,
+      ),
+    ).toBe("\x1b[57447;2u");
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "Control", code: "ControlRight", ctrlKey: true }),
+        kitty8,
+        WIN_OPTS,
+      ),
+    ).toBe("\x1b[57448;5u");
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "Alt", code: "AltRight", altKey: true }),
+        kitty8,
+        WIN_OPTS,
+      ),
+    ).toBe("\x1b[57449;3u");
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "Meta", code: "MetaRight", metaKey: true }),
+        kitty8,
+        WIN_OPTS,
+      ),
+    ).toBe("\x1b[57450;9u");
+    // Standalone modifier release under flags & (8 | 2)
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "Shift", code: "ShiftLeft", shiftKey: false }),
+        kitty10,
+        { ...WIN_OPTS, eventType: "keyup" },
+      ),
+    ).toBe("\x1b[57441;1:3u");
+
+    // Distinct keypad keycodes in Kitty flags & 8 (and modified Numpad under flags & 1)
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "0", code: "Numpad0" }),
+        kitty8,
+        WIN_OPTS,
+      ),
+    ).toBe("\x1b[57399u");
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "9", code: "Numpad9" }),
+        kitty8,
+        WIN_OPTS,
+      ),
+    ).toBe("\x1b[57408u");
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: ".", code: "NumpadDecimal" }),
+        kitty8,
+        WIN_OPTS,
+      ),
+    ).toBe("\x1b[57409u");
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "/", code: "NumpadDivide" }),
+        kitty8,
+        WIN_OPTS,
+      ),
+    ).toBe("\x1b[57410u");
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "*", code: "NumpadMultiply" }),
+        kitty8,
+        WIN_OPTS,
+      ),
+    ).toBe("\x1b[57411u");
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "-", code: "NumpadSubtract" }),
+        kitty8,
+        WIN_OPTS,
+      ),
+    ).toBe("\x1b[57412u");
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "+", code: "NumpadAdd" }),
+        kitty8,
+        WIN_OPTS,
+      ),
+    ).toBe("\x1b[57413u");
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "Enter", code: "NumpadEnter" }),
+        kitty8,
+        WIN_OPTS,
+      ),
+    ).toBe("\x1b[57414u");
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "Enter", code: "NumpadEnter", shiftKey: true }),
+        kitty1,
+        WIN_OPTS,
+      ),
+    ).toBe("\x1b[57414;2u");
+    // Unmodified Numpad5 stays null under flags=1 so normal typing/numlock works
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "5", code: "Numpad5" }),
+        kitty1,
+        WIN_OPTS,
+      ),
+    ).toBeNull();
+    // Legacy mode Shift+NumpadEnter -> ESC CR just like Shift+Enter
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "Enter", code: "NumpadEnter", shiftKey: true }),
+        INITIAL_TERMINAL_MODE_STATE,
+        WIN_OPTS,
+      ),
+    ).toBe("\x1b\r");
   });
 });

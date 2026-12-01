@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -5,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   AttachmentStore,
   DEFAULT_ATTACHMENT_TTL_MS,
+  DEFAULT_RECENT_PROTECTION_MS,
   MAX_ATTACHMENT_FILE_BYTES,
   MAX_ATTACHMENT_TOTAL_BYTES,
   MAX_CONCURRENT_ATTACHMENT_UPLOADS,
@@ -332,6 +334,7 @@ describe("AttachmentStore", () => {
       maxTotalBytes: 100,
       ttlMs: 5_000,
       inFlightTtlMs: 2_000,
+      recentProtectionMs: 50,
       cleanupIntervalMs: 0,
       now: () => fakeNow,
     });
@@ -460,5 +463,296 @@ describe("AttachmentStore", () => {
       exists: false,
       normalizedPath: null,
     });
+  });
+
+  it("enforces atomic pre-await admission for parallel first chunks, duplicate uploadIds, and in-flight quota reservation (R4-H4)", async () => {
+    const store = new AttachmentStore({
+      baseTmpDir: tmpBase,
+      maxFileBytes: 64,
+      maxTotalBytes: 160,
+      maxConcurrentUploads: 4,
+      cleanupIntervalMs: 0,
+    });
+
+    try {
+      // 1. Fire 12 parallel first chunks against maxConcurrentUploads = 4
+      const burstResults = await Promise.all(
+        Array.from({ length: 12 }, (_, idx) =>
+          store.uploadChunk({
+            uploadId: `burst_cap_${String(idx).padStart(4, "0")}`,
+            fileName: `shot-${idx}.png`,
+            mimeType: "image/png",
+            totalSize: 24,
+            offset: 0,
+            chunk: PNG_HEADER,
+            isFinal: false,
+          }),
+        ),
+      );
+      const accepted = burstResults.filter((r) => r.ok);
+      const rejected = burstResults.filter((r) => !r.ok);
+      expect(accepted).toHaveLength(4);
+      expect(rejected).toHaveLength(8);
+      expect(rejected.every((r) => /too many concurrent/i.test(r.error ?? ""))).toBe(true);
+      expect(store.activeUploadCount).toBe(4);
+      expect(store.totalReservedBytes).toBe(4 * 24);
+    } finally {
+      await store.dispose();
+    }
+
+    // 2. Parallel duplicate uploadId at offset 0 NEVER overwrites or aborts the active entry
+    const dupStore = new AttachmentStore({
+      baseTmpDir: tmpBase,
+      maxFileBytes: 64,
+      maxTotalBytes: 128,
+      cleanupIntervalMs: 0,
+    });
+    try {
+      const payloadA = new Uint8Array(24).fill(0xaa);
+      payloadA.set(PNG_HEADER, 0);
+      const payloadB = new Uint8Array(24).fill(0xbb);
+      payloadB.set(PNG_HEADER, 0);
+
+      const [rA, rB] = await Promise.all([
+        dupStore.uploadChunk({
+          uploadId: "dup_upload_race_1",
+          fileName: "first.png",
+          mimeType: "image/png",
+          totalSize: 24,
+          offset: 0,
+          chunk: payloadA.slice(0, 12),
+          isFinal: false,
+        }),
+        dupStore.uploadChunk({
+          uploadId: "dup_upload_race_1",
+          fileName: "second.png",
+          mimeType: "image/png",
+          totalSize: 24,
+          offset: 0,
+          chunk: payloadB.slice(0, 12),
+          isFinal: false,
+        }),
+      ]);
+      expect([rA.ok, rB.ok].filter(Boolean)).toHaveLength(1);
+      const dupErr = (rA.ok ? rB.error : rA.error) ?? "";
+      expect(dupErr).toMatch(/duplicate active uploadid/i);
+      expect(dupStore.activeUploadCount).toBe(1);
+      expect(dupStore.totalReservedBytes).toBe(24);
+
+      // Sequential duplicate offset=0 with mismatched totalSize also rejects WITHOUT aborting active upload!
+      const seqDup = await dupStore.uploadChunk({
+        uploadId: "dup_upload_race_1",
+        fileName: "evil.png",
+        mimeType: "image/png",
+        totalSize: 48,
+        offset: 0,
+        chunk: PNG_HEADER,
+        isFinal: false,
+      });
+      expect(seqDup.ok).toBe(false);
+      expect(seqDup.error).toMatch(/duplicate active uploadid/i);
+      expect(dupStore.activeUploadCount).toBe(1);
+
+      // Original upload completes intact
+      const winnerPayload = rA.ok ? payloadA : payloadB;
+      const done = await dupStore.uploadChunk({
+        uploadId: "dup_upload_race_1",
+        fileName: "first.png",
+        mimeType: "image/png",
+        totalSize: 24,
+        offset: 12,
+        chunk: winnerPayload.slice(12),
+        isFinal: true,
+      });
+      expect(done.ok).toBe(true);
+      expect(done.completed).toBe(true);
+      expect(dupStore.totalReservedBytes).toBe(0);
+      expect(dupStore.totalStoredBytes).toBe(24);
+      const written = await fs.readFile(done.path!);
+      expect(Array.from(written)).toEqual(Array.from(winnerPayload));
+    } finally {
+      await dupStore.dispose();
+    }
+
+    // 3. Parallel uploads reserve totalSize synchronously against maxTotalBytes
+    const quotaStore = new AttachmentStore({
+      baseTmpDir: tmpBase,
+      maxFileBytes: 50,
+      maxTotalBytes: 100,
+      maxConcurrentUploads: 8,
+      cleanupIntervalMs: 0,
+    });
+    try {
+      const results = await Promise.all(
+        Array.from({ length: 5 }, (_, idx) =>
+          quotaStore.uploadChunk({
+            uploadId: `quota_res_${String(idx).padStart(4, "0")}`,
+            fileName: `q-${idx}.png`,
+            mimeType: "image/png",
+            totalSize: 40,
+            offset: 0,
+            chunk: PNG_HEADER,
+            isFinal: false,
+          }),
+        ),
+      );
+      expect(results.filter((r) => r.ok)).toHaveLength(2);
+      expect(results.filter((r) => !r.ok)).toHaveLength(3);
+      expect(quotaStore.totalReservedBytes).toBe(80);
+      expect(quotaStore.totalReservedBytes + quotaStore.totalStoredBytes).toBeLessThanOrEqual(100);
+    } finally {
+      await quotaStore.dispose();
+    }
+  });
+
+  it("protects recently completed batch siblings from eviction for 30s and releases reservations on error (R4-M6)", async () => {
+    expect(DEFAULT_RECENT_PROTECTION_MS).toBe(30_000);
+    let fakeNow = 100_000;
+    const store = new AttachmentStore({
+      baseTmpDir: tmpBase,
+      maxFileBytes: 64,
+      maxTotalBytes: 100,
+      ttlMs: 120_000,
+      cleanupIntervalMs: 0,
+      now: () => fakeNow,
+    });
+
+    try {
+      const makePayload = (size: number, fill: number): Uint8Array => {
+        const buf = new Uint8Array(size).fill(fill);
+        buf.set(PNG_HEADER, 0);
+        return buf;
+      };
+
+      const first = await store.uploadChunk({
+        uploadId: "batch_file_0001",
+        fileName: "batch1.png",
+        mimeType: "image/png",
+        totalSize: 60,
+        offset: 0,
+        chunk: makePayload(60, 0x11),
+        isFinal: true,
+      });
+      expect(first.ok).toBe(true);
+      expect(store.totalStoredBytes).toBe(60);
+      expect(store.totalReservedBytes).toBe(0);
+
+      // Within 30s protection window: sibling exceeding remaining quota MUST reject cleanly
+      // instead of silently evicting the batch's first file!
+      fakeNow += 10_000;
+      const blockedSibling = await store.uploadChunk({
+        uploadId: "batch_file_0002",
+        fileName: "batch2.png",
+        mimeType: "image/png",
+        totalSize: 60,
+        offset: 0,
+        chunk: makePayload(60, 0x22),
+        isFinal: true,
+      });
+      expect(blockedSibling.ok).toBe(false);
+      expect(blockedSibling.error).toMatch(/quota/i);
+      expect(store.storedFileCount).toBe(1);
+      expect(store.totalStoredBytes).toBe(60);
+      expect(store.totalReservedBytes).toBe(0);
+      await expect(fs.stat(first.path!)).resolves.toBeDefined();
+
+      // Once 30s protection window elapses, eviction is permitted and new upload succeeds
+      fakeNow += 20_001;
+      const afterWindow = await store.uploadChunk({
+        uploadId: "batch_file_0003",
+        fileName: "batch3.png",
+        mimeType: "image/png",
+        totalSize: 60,
+        offset: 0,
+        chunk: makePayload(60, 0x33),
+        isFinal: true,
+      });
+      expect(afterWindow.ok).toBe(true);
+      expect(store.storedFileCount).toBe(1);
+      expect(store.totalStoredBytes).toBe(60);
+      await expect(fs.stat(first.path!)).rejects.toThrow();
+      await expect(fs.stat(afterWindow.path!)).resolves.toBeDefined();
+    } finally {
+      await store.dispose();
+    }
+  });
+
+  it("preserves trailing spaces in verifyLocalFile, checks sampleSha256/sampleBytes, and rejects symlinks targeting control-char paths (R4-M4 & R4-M5)", async () => {
+    const store = new AttachmentStore({ baseTmpDir: tmpBase, cleanupIntervalMs: 0 });
+    try {
+      const content = new Uint8Array(128);
+      content.set(PNG_HEADER, 0);
+      for (let i = PNG_HEADER.byteLength; i < content.byteLength; i++) {
+        content[i] = (i * 7 + 3) & 0xff;
+      }
+
+      // R4-M5: Valid POSIX filename ending with trailing space MUST NOT be trimmed
+      const trailingSpaceFile = path.join(tmpBase, "screenshot trailing space ");
+      await fs.writeFile(trailingSpaceFile, content);
+      const canonicalTrailing = await fs.realpath(trailingSpaceFile);
+
+      expect(await store.verifyLocalFile(trailingSpaceFile, content.byteLength)).toEqual({
+        exists: true,
+        normalizedPath: canonicalTrailing,
+      });
+
+      // R4-M4: sampleSha256 + sampleBytes match vs mismatch
+      const sampleLen = 32;
+      const goodSampleSha = crypto
+        .createHash("sha256")
+        .update(content.subarray(0, sampleLen))
+        .digest("hex");
+      const wrongSampleSha = crypto
+        .createHash("sha256")
+        .update(new Uint8Array(sampleLen).fill(0xff))
+        .digest("hex");
+
+      expect(
+        await store.verifyLocalFile(trailingSpaceFile, content.byteLength, {
+          sampleSha256: goodSampleSha,
+          sampleBytes: sampleLen,
+        }),
+      ).toEqual({
+        exists: true,
+        normalizedPath: canonicalTrailing,
+      });
+
+      // Same path & size but mismatched prefix hash -> MUST return exists: false!
+      expect(
+        await store.verifyLocalFile(trailingSpaceFile, content.byteLength, {
+          sampleSha256: wrongSampleSha,
+          sampleBytes: sampleLen,
+        }),
+      ).toEqual({
+        exists: false,
+        normalizedPath: null,
+      });
+
+      // sampleBytes larger than file size -> MUST return exists: false
+      expect(
+        await store.verifyLocalFile(trailingSpaceFile, content.byteLength, {
+          sampleSha256: goodSampleSha,
+          sampleBytes: content.byteLength + 1,
+        }),
+      ).toEqual({
+        exists: false,
+        normalizedPath: null,
+      });
+
+      // R4-M5: Symlink whose canonical realpath contains a newline control char MUST be rejected
+      if (process.platform !== "win32") {
+        const evilTarget = path.join(tmpBase, "evil\ninjected.png");
+        await fs.writeFile(evilTarget, content);
+        const benignLink = path.join(tmpBase, "innocent-link.png");
+        await fs.symlink(evilTarget, benignLink);
+
+        expect(await store.verifyLocalFile(benignLink, content.byteLength)).toEqual({
+          exists: false,
+          normalizedPath: null,
+        });
+      }
+    } finally {
+      await store.dispose();
+    }
   });
 });

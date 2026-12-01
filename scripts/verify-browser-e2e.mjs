@@ -29,6 +29,7 @@ const ALLOWED_RPC_METHODS = new Set([
   "ghostty.fonts.list",
   "ghostty.fonts.read",
   "ghostty.fonts.read-chunk",
+  "ghostty.fonts.stat",
   "ghostty.attachment.upload-chunk",
   "ghostty.attachment.verify-local",
   "ghostty.tmux.list",
@@ -485,6 +486,7 @@ function buildBrowserBootstrapScript(workspaceDir) {
     mountError: null,
     tabState: { sessionId: null, title: null, themeOverride: null, initialized: false },
     toasts: [],
+    openPanelCalls: [],
     activeSubStates: Object.create(null),
     connectionStatuses: [],
     captureOriginalCanvas() {
@@ -980,6 +982,37 @@ function buildBrowserBootstrapScript(workspaceDir) {
 
     let registeredPanel = null;
     const mockClient = {
+      rpc(contract, input) {
+        const method = typeof contract === "string" ? contract : contract?.name;
+        return pluginRpcInvoke(method, input);
+      },
+      subscribe(contract, input, onEvent) {
+        const method = typeof contract === "string" ? contract : contract?.name;
+        return pluginRpcSubscribe(method, input, {
+          event: (evt) => {
+            try {
+              onEvent(evt);
+            } catch {
+              // ignore
+            }
+          },
+          closed: () => {},
+        });
+      },
+      openPanel(panelId, opts) {
+        E2E.openPanelCalls.push({
+          panelId,
+          workspaceId: opts?.workspaceId ?? null,
+          ts: Date.now(),
+        });
+      },
+      openSettings() {},
+      addHeaderButton() {
+        return {
+          update() {},
+          remove() {},
+        };
+      },
       addWorkspacePanel(def) {
         if (def.id === "terminal") registeredPanel = def;
         return () => {};
@@ -989,6 +1022,14 @@ function buildBrowserBootstrapScript(workspaceDir) {
       },
       addSettingsScreen() {
         return () => {};
+      },
+      paseo: {
+        workspaces: {
+          list: async () => ({
+            entries: [{ id: "ws-browser-e2e", archivedAt: null }],
+          }),
+          subscribe: () => () => {},
+        },
       },
     };
     contribute(mockClient);
@@ -2076,6 +2117,8 @@ async function main() {
   let rawBinaryInboundCount = 0;
   const rawBinaryInboundDetails = [];
   let chunkedFontReadCount = 0;
+  let fontReadRpcCount = 0;
+  let fontStatRpcCount = 0;
   const binaryOutputFrames = [];
   const createdSessionIds = [];
   const closedSessionIds = [];
@@ -2083,6 +2126,8 @@ async function main() {
   const resizeRpcCalls = [];
   const ackInitialCalls = [];
   const confirmHandoverCalls = [];
+  const launchSubEmitters = new Set();
+  let e2ePendingTakeover = null;
   const listedFontsById = new Map();
   const chunkedFontStateById = new Map();
   const loadedFonts = [];
@@ -2205,7 +2250,59 @@ async function main() {
         return;
       }
       try {
-        const output = await invokeWorkerRpc(method, input);
+        let output;
+        if (
+          method === "ghostty.launch.claim" &&
+          e2ePendingTakeover &&
+          !e2ePendingTakeover.settled &&
+          input?.workspaceId === e2ePendingTakeover.event.workspaceId &&
+          (!input?.requestId || input.requestId === e2ePendingTakeover.event.requestId) &&
+          !(Array.isArray(input?.excludeRequestIds) && input.excludeRequestIds.includes(e2ePendingTakeover.event.requestId))
+        ) {
+          if (!e2ePendingTakeover.claimId) {
+            e2ePendingTakeover.claimId = `e2e-claim-${randomUUID()}`;
+            output = {
+              launch: e2ePendingTakeover.event,
+              claimId: e2ePendingTakeover.claimId,
+              hasActiveLeasedForWorkspace: false,
+            };
+          } else {
+            output = {
+              launch: null,
+              claimId: null,
+              hasActiveLeasedForWorkspace: true,
+            };
+          }
+        } else if (
+          method === "ghostty.launch.ack" &&
+          e2ePendingTakeover &&
+          input?.workspaceId === e2ePendingTakeover.event.workspaceId &&
+          input?.requestId === e2ePendingTakeover.event.requestId
+        ) {
+          const matchedClaim = Boolean(
+            e2ePendingTakeover.claimId && input?.claimId === e2ePendingTakeover.claimId,
+          );
+          if (matchedClaim) {
+            e2ePendingTakeover.acks.push({
+              outcome: input.outcome,
+              claimId: input.claimId,
+              ownerPanelId: input.ownerPanelId ?? null,
+            });
+            if (input.outcome === "confirm") {
+              e2ePendingTakeover.confirmed = true;
+            } else if (input.outcome === "attached") {
+              e2ePendingTakeover.settled = true;
+            } else if (input.outcome === "release") {
+              e2ePendingTakeover.claimId = null;
+              e2ePendingTakeover.confirmed = false;
+            }
+            output = { ok: true };
+          } else {
+            output = { ok: false };
+          }
+        } else {
+          output = await invokeWorkerRpc(method, input);
+        }
         if (method === "ghostty.session.create" && output?.sessionId) {
           createdSessionIds.push(output.sessionId);
         } else if (method === "ghostty.session.close" && input?.sessionId) {
@@ -2245,7 +2342,10 @@ async function main() {
               });
             }
           }
+        } else if (method === "ghostty.fonts.stat") {
+          fontStatRpcCount += 1;
         } else if (method === "ghostty.fonts.read" && output instanceof Uint8Array) {
+          fontReadRpcCount += 1;
           const desc = listedFontsById.get(input?.id);
           loadedFonts.push({
             requestId,
@@ -2257,6 +2357,7 @@ async function main() {
             chunked: false,
           });
         } else if (method === "ghostty.fonts.read-chunk" && output instanceof Uint8Array) {
+          fontReadRpcCount += 1;
           chunkedFontReadCount += 1;
           const fontId = input?.id;
           const desc = listedFontsById.get(fontId);
@@ -2511,9 +2612,14 @@ async function main() {
               }
             };
 
+            let launchSubEntry = null;
             const cleanup = () => {
               if (cleaned) return;
               cleaned = true;
+              if (launchSubEntry) {
+                launchSubEmitters.delete(launchSubEntry);
+                launchSubEntry = null;
+              }
               if (wireSubId) connSubs.delete(wireSubId);
               if (workerSub) {
                 workerSub.unsubscribe();
@@ -2548,6 +2654,10 @@ async function main() {
                     });
                   }
                   cleaned = true;
+                  if (launchSubEntry) {
+                    launchSubEmitters.delete(launchSubEntry);
+                    launchSubEntry = null;
+                  }
                   if (wireSubId) connSubs.delete(wireSubId);
                   workerSub = null;
                 },
@@ -2561,6 +2671,10 @@ async function main() {
 
               wireSubId = workerSub.subscriptionId;
               connSubs.set(wireSubId, { cleanup });
+              if (method === "ghostty.launch.events") {
+                launchSubEntry = { emitSubEvent, input };
+                launchSubEmitters.add(launchSubEntry);
+              }
 
               if (method === "ghostty.session.output" && input?.mode === "continue") {
                 continueSubEvents.push({
@@ -2703,6 +2817,7 @@ async function main() {
           dpr: window.devicePixelRatio,
           tabState: window.__paseoE2E?.tabState,
           toasts: window.__paseoE2E?.toasts,
+          openPanelCalls: window.__paseoE2E?.openPanelCalls,
           connectionStatuses: window.__paseoE2E?.connectionStatuses,
           activeSubStates: window.__paseoE2E?.activeSubStates,
           activeOutputSub: window.__paseoE2E?.getActiveOutputSubInfo?.(),
@@ -2729,6 +2844,10 @@ async function main() {
         rawBinaryInboundCount,
         rawBinaryInboundDetails,
         chunkedFontReadCount,
+        fontReadRpcCount,
+        fontStatRpcCount,
+        launchSubCount: launchSubEmitters.size,
+        e2ePendingTakeover,
         uploadedAttachments,
         recentWrites: writeSessionIds.slice(-10),
         createdSessionIds,
@@ -3540,6 +3659,7 @@ async function main() {
     );
     let sfntMetricDetail = "no standalone primary SFNT";
     if (primarySfntLoaded) {
+      const fontReadsBeforeMetric = fontReadRpcCount;
       const beforeMetricSession = await invokeWorkerRpc("ghostty.session.get", {
         sessionId: initialSessionId,
       });
@@ -3575,7 +3695,12 @@ async function main() {
         },
         getDiagnostics,
       );
-      sfntMetricDetail = `SFNT live ${beforeMetricSession.cols}x${beforeMetricSession.rows} -> ${calibratedGrid.cols}x${calibratedGrid.rows} -> ${restoredGrid.cols}x${restoredGrid.rows} (sameCanvas=true)`;
+      if (fontReadRpcCount !== fontReadsBeforeMetric) {
+        throw new Error(
+          `Step A4.2 (R4-M16): expected ZERO redundant font downloads on lineHeight/cellWidth change (before=${fontReadsBeforeMetric}, after=${fontReadRpcCount})`,
+        );
+      }
+      sfntMetricDetail = `SFNT live ${beforeMetricSession.cols}x${beforeMetricSession.rows} -> ${calibratedGrid.cols}x${calibratedGrid.rows} -> ${restoredGrid.cols}x${restoredGrid.rows} (sameCanvas=true, 0 font redownloads)`;
     }
 
     // Step A4.3: Real Shift+Enter shortcut + Real Screenshot PNG Paste (with single-line text/plain clipboard tool metadata) via Paseo Binary 0x22 Input WS + Custom Right-Click Context Menu!
@@ -3784,6 +3909,159 @@ async function main() {
       getDiagnostics,
     );
 
+    // Step A4.5 (R4-M10 + R4-L6): Real keydown (Ctrl+V / Cmd+V) -> 60ms clipboard.read() race vs delayed native paste dedup!
+    const uploadsBeforeRacePaste = uploadedAttachments.length;
+    const writesBeforeRacePaste = writeSessionIds.length;
+    const racePasteResult = await cdp.evaluate(`(async () => {
+      const surfaces = Array.from(document.querySelectorAll('[data-testid="terminal-surface"]'));
+      const surface = surfaces.find((el) => {
+        let cur = el;
+        while (cur && cur !== document.body) {
+          const cs = window.getComputedStyle(cur);
+          if (cs.opacity === "0" || cs.pointerEvents === "none" || cs.display === "none") return false;
+          cur = cur.parentElement;
+        }
+        const rect = el.getBoundingClientRect();
+        return rect.width > 10 && rect.height > 10;
+      });
+      if (!surface) return { ok: false, reason: "no visible surface" };
+      const ime = surface.querySelector("textarea.ghostty-ime-input, textarea") || surface;
+      if (typeof ime.focus === "function") ime.focus();
+
+      const pngBytes = new Uint8Array([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+        0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+        0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41,
+        0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+        0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+        0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+        0x42, 0x60, 0x82,
+      ]);
+
+      const hadOwnClipboard = Object.prototype.hasOwnProperty.call(navigator, "clipboard");
+      const origClipboardDesc = hadOwnClipboard ? Object.getOwnPropertyDescriptor(navigator, "clipboard") : null;
+      let clipboardReadCalls = 0;
+      let resolveClipboardRead = null;
+      const clipboardMock = {
+        read() {
+          clipboardReadCalls += 1;
+          return new Promise((resolve) => {
+            resolveClipboardRead = resolve;
+          });
+        },
+        readText: async () => "",
+        writeText: async () => {},
+      };
+      Object.defineProperty(navigator, "clipboard", {
+        value: clipboardMock,
+        configurable: true,
+      });
+
+      try {
+        const isMac = /mac|darwin/i.test((navigator.platform || "") + " " + (navigator.userAgent || ""));
+        const keyEvt = new KeyboardEvent("keydown", {
+          key: "v",
+          code: "KeyV",
+          ctrlKey: !isMac,
+          metaKey: isMac,
+          bubbles: true,
+          cancelable: true,
+        });
+        ime.dispatchEvent(keyEvt);
+
+        // Wait past the 60ms fallback timer so navigator.clipboard.read() starts and is pending.
+        const deadline = Date.now() + 500;
+        while (clipboardReadCalls === 0 && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+
+        const dt = new DataTransfer();
+        dt.items.add(new File([pngBytes], "race-dedup.png", { type: "image/png" }));
+        let pasteEvt;
+        try {
+          pasteEvt = new ClipboardEvent("paste", {
+            bubbles: true,
+            cancelable: true,
+            clipboardData: dt,
+          });
+        } catch {
+          pasteEvt = new Event("paste", { bubbles: true, cancelable: true });
+        }
+        if (pasteEvt.clipboardData !== dt) {
+          Object.defineProperty(pasteEvt, "clipboardData", { value: dt, configurable: true });
+        }
+        ime.dispatchEvent(pasteEvt);
+
+        // Now resolve the in-flight fallback clipboard.read() with a duplicate PNG blob:
+        // R4-M10 consume-once PasteFallbackToken MUST discard it cleanly!
+        if (typeof resolveClipboardRead === "function") {
+          resolveClipboardRead([
+            {
+              types: ["image/png"],
+              getType: async () => new Blob([pngBytes], { type: "image/png" }),
+            },
+          ]);
+        }
+        await new Promise((r) => setTimeout(r, 80));
+
+        return {
+          ok: true,
+          isMac,
+          keyPrevented: keyEvt.defaultPrevented,
+          clipboardReadCalls,
+          pastePrevented: pasteEvt.defaultPrevented,
+        };
+      } finally {
+        if (hadOwnClipboard && origClipboardDesc) {
+          Object.defineProperty(navigator, "clipboard", origClipboardDesc);
+        } else {
+          try {
+            delete navigator.clipboard;
+          } catch {
+            // ignore
+          }
+        }
+      }
+    })()`);
+    if (
+      !racePasteResult?.ok ||
+      racePasteResult.keyPrevented ||
+      racePasteResult.clipboardReadCalls !== 1 ||
+      !racePasteResult.pastePrevented
+    ) {
+      throw new Error(
+        `Step A4.5 (R4-M10): Ctrl/Cmd+V -> clipboard.read() race setup failed (${JSON.stringify(racePasteResult)})`,
+      );
+    }
+    const raceUploaded = await waitFor(
+      "Step A4.5 (R4-M10): native paste completes single PNG upload and path injection after in-flight clipboard.read() race",
+      STEP_TIMEOUT_MS,
+      async () => {
+        const uploaded = uploadedAttachments[uploadsBeforeRacePaste] || null;
+        const recentWrites = writeSessionIds.slice(writesBeforeRacePaste);
+        const hasPath = Boolean(
+          uploaded?.path &&
+            recentWrites.some(
+              (w) => w.sessionId === initialSessionId && typeof w.data === "string" && w.data.includes(uploaded.path),
+            ),
+        );
+        return uploaded && hasPath ? uploaded : null;
+      },
+      getDiagnostics,
+    );
+    await sleep(250);
+    const raceUploadCount = uploadedAttachments.length - uploadsBeforeRacePaste;
+    const raceInjectedWrites = writeSessionIds
+      .slice(writesBeforeRacePaste)
+      .filter((w) => w.sessionId === initialSessionId && typeof w.data === "string" && w.data.includes(".png"));
+    if (raceUploadCount !== 1 || raceInjectedWrites.length !== 1) {
+      throw new Error(
+        `Step A4.5 (R4-M10) double-paste regression: expected exactly 1 upload & 1 path write, got uploads=${raceUploadCount}, writes=${JSON.stringify(raceInjectedWrites)}`,
+      );
+    }
+
     // Clear the injected line on the shell prompt so Step B starts cleanly.
     await invokeWorkerRpc("ghostty.session.write", {
       sessionId: initialSessionId,
@@ -3791,7 +4069,7 @@ async function main() {
     });
 
     pass(
-      `Browser E2E Step A4 passed (mixed CJK/English row rendered non-overlapping [${cjkVisualDetail}], ${sfntMetricDetail}, chunkedFontReads=${chunkedFontReadCount}, Shift+Enter -> '\\x1b\\r', screenshot PNG pasted over binary 0x22 WS [${binaryInputFrameCount} frame(s)] -> temp file ${path.basename(stepA4ImportState.uploaded.path)} (${uploadedStat.size} B) injected into live PTY, 0 toasts)`,
+      `Browser E2E Step A4 passed (mixed CJK/English row rendered non-overlapping [${cjkVisualDetail}], ${sfntMetricDetail}, chunkedFontReads=${chunkedFontReadCount}, Shift+Enter -> '\\x1b\\r', screenshot PNG pasted over binary 0x22 WS [${binaryInputFrameCount} frame(s)] -> temp file ${path.basename(stepA4ImportState.uploaded.path)} (${uploadedStat.size} B) injected into live PTY, R4-M10 keydown->clipboard.read() vs paste race deduped to 1/1 (${path.basename(raceUploaded.path)}), 0 toasts)`,
     );
 
     // === Step B: Atomic handover rollback on staging output subscription rpc_error + canvas/sub identity survival ===
@@ -4286,6 +4564,202 @@ async function main() {
 
     pass(
       `Browser E2E Step C4 passed (WebGPU probe: available=${webgpuAdapterInfo.available} [${webgpuAdapterInfo.reason}]; real stalled WebGL2 draw-loop on resume detected by pane-scoped frame-progress watchdog -> auto-recovered fresh 4-edge full-bleed canvas=${stallRecovered.layout.canvasWidth}x${stallRecovered.layout.canvasHeight} on SAME PTY ${initialSessionId}, ${stallPixelStats.distinctColors}+ RGB colors, right/bottom edges themed, WASM Find verified BOTH "after-stall-recover-ok" 1/1 AND "after-gpu-recover-ok" 1/1, 0 uncaught page exceptions)`,
+    );
+
+    // === Step C5 (R4-L6 + R4-H1 + R4-H2): Host-backed openPanel/subscribe Takeover + 2-Phase Lease ACK + Recoverable Displaced Banner ===
+    await waitFor(
+      "Step C5: contribute(mockClient) registered host-backed ghostty.launch.events subscription with canOpenPanel=true for ws-browser-e2e",
+      STEP_TIMEOUT_MS,
+      async () => {
+        for (const sub of launchSubEmitters) {
+          if (
+            sub.input?.canOpenPanel === true &&
+            Array.isArray(sub.input?.workspaceIds) &&
+            sub.input.workspaceIds.includes("ws-browser-e2e")
+          ) {
+            return sub;
+          }
+        }
+        return null;
+      },
+      getDiagnostics,
+    );
+
+    const takeoverCreated = await invokeWorkerRpc("ghostty.session.create", {
+      workspaceId: "ws-browser-e2e",
+      cols: 120,
+      rows: 32,
+      profileId: "codex-limited",
+    });
+    if (!takeoverCreated?.sessionId || !takeoverCreated.ready) {
+      throw new Error(`Step C5: failed to spawn real takeover PTY session (${JSON.stringify(takeoverCreated)})`);
+    }
+    const takeoverSessionId = takeoverCreated.sessionId;
+    const takeoverRequestId = `e2e-takeover-${randomUUID()}`;
+    const openPanelBeforeTakeover = await cdp.evaluate("(window.__paseoE2E?.openPanelCalls || []).length");
+
+    e2ePendingTakeover = {
+      event: {
+        requestId: takeoverRequestId,
+        workspaceId: "ws-browser-e2e",
+        sessionId: takeoverSessionId,
+        title: takeoverCreated.title || "Codex Limited",
+        shell: takeoverCreated.shell,
+        cwd: takeoverCreated.cwd,
+        backend: takeoverCreated.backend,
+        createdAt: takeoverCreated.createdAt || Date.now(),
+        source: "paseo-terminal",
+        reason: "launch",
+      },
+      claimId: null,
+      confirmed: false,
+      settled: false,
+      acks: [],
+    };
+
+    for (const sub of launchSubEmitters) {
+      const matchesWs =
+        sub.input?.workspaceId === "ws-browser-e2e" ||
+        (Array.isArray(sub.input?.workspaceIds) && sub.input.workspaceIds.includes("ws-browser-e2e"));
+      if (matchesWs) {
+        sub.emitSubEvent(e2ePendingTakeover.event);
+      }
+    }
+
+    const takeoverAttached = await waitFor(
+      "Step C5: host-backed subscribe -> openPanel('terminal') -> 2-phase confirm/attached ACK -> displaced session banner",
+      STEP_TIMEOUT_MS,
+      async () => {
+        const snap = await cdp.evaluate(`(() => {
+          const e2e = window.__paseoE2E;
+          const outSub = e2e?.getActiveOutputSubInfo?.() || null;
+          const bodyText = document.body?.innerText || "";
+          const buttons = Array.from(document.querySelectorAll("button"));
+          const returnBtn = buttons.find((b) => (b.getAttribute("aria-label") || "").startsWith("Return to "));
+          const endBtn = buttons.find((b) => (b.getAttribute("aria-label") || "").startsWith("End "));
+          return {
+            sessionId: e2e?.tabState?.sessionId || null,
+            outputLive: outSub?.status === "live" && outSub?.sessionId === ${JSON.stringify(takeoverSessionId)},
+            openPanelCalls: (e2e?.openPanelCalls || []).slice(${openPanelBeforeTakeover}),
+            hasSwitchedBanner: bodyText.includes("Switched to "),
+            returnLabel: returnBtn ? returnBtn.getAttribute("aria-label") : null,
+            endLabel: endBtn ? endBtn.getAttribute("aria-label") : null,
+          };
+        })()`);
+        const ackOutcomes = e2ePendingTakeover.acks.map((a) => a.outcome);
+        if (
+          snap &&
+          snap.sessionId === takeoverSessionId &&
+          snap.outputLive &&
+          snap.openPanelCalls.some((c) => c.panelId === "terminal" && c.workspaceId === "ws-browser-e2e") &&
+          snap.hasSwitchedBanner &&
+          snap.returnLabel &&
+          snap.endLabel &&
+          ackOutcomes.includes("confirm") &&
+          ackOutcomes.includes("attached")
+        ) {
+          return { ...snap, acks: [...e2ePendingTakeover.acks] };
+        }
+        return null;
+      },
+      getDiagnostics,
+    );
+
+    const ackOutcomes = takeoverAttached.acks.map((a) => a.outcome);
+    if (
+      ackOutcomes[0] !== "confirm" ||
+      ackOutcomes[1] !== "attached" ||
+      takeoverAttached.acks.some((a) => a.ownerPanelId !== "terminal")
+    ) {
+      throw new Error(
+        `Step C5 (R4-H2): expected 2-phase ['confirm', 'attached'] ACK sequence owned by 'terminal', got ${JSON.stringify(takeoverAttached.acks)}`,
+      );
+    }
+    if (closedSessionIds.includes(initialSessionId)) {
+      throw new Error(
+        `Step C5 (R4-H1): busy takeover closed previous live session ${initialSessionId} instead of keeping it recoverable!`,
+      );
+    }
+
+    await typeTerminalCommandViaCdp(cdp, "printf %s-%s takeover live-ok\n");
+    await assertMarkersInResttyWasmFind(cdp, ["takeover-live-ok"], getDiagnostics);
+
+    // Click Return on the displaced session banner to switch back to original live PTY!
+    const clickedReturn = await cdp.evaluate(`(() => {
+      const btn = Array.from(document.querySelectorAll("button")).find((b) =>
+        (b.getAttribute("aria-label") || "").startsWith("Return to "),
+      );
+      if (!btn || btn.disabled) return false;
+      btn.click();
+      return true;
+    })()`);
+    if (!clickedReturn) {
+      throw new Error(`Step C5 (R4-H1): Return button not clickable\nDiagnostics: ${await getDiagnostics()}`);
+    }
+
+    await waitFor(
+      "Step C5 (R4-H1): Return switches active panel back to original live PTY and tracks takeover PTY in banner",
+      STEP_TIMEOUT_MS,
+      async () => {
+        const snap = await cdp.evaluate(`(() => {
+          const e2e = window.__paseoE2E;
+          const outSub = e2e?.getActiveOutputSubInfo?.() || null;
+          const endBtn = Array.from(document.querySelectorAll("button")).find((b) =>
+            (b.getAttribute("aria-label") || "").startsWith("End "),
+          );
+          return {
+            sessionId: e2e?.tabState?.sessionId || null,
+            outputLive: outSub?.status === "live" && outSub?.sessionId === ${JSON.stringify(initialSessionId)},
+            endLabel: endBtn ? endBtn.getAttribute("aria-label") : null,
+          };
+        })()`);
+        return snap?.sessionId === initialSessionId && snap.outputLive && snap.endLabel ? snap : null;
+      },
+      getDiagnostics,
+    );
+
+    await typeTerminalCommandViaCdp(cdp, "printf %s-%s return orig-ok\n");
+    await assertMarkersInResttyWasmFind(cdp, ["return-orig-ok"], getDiagnostics);
+
+    // Click End on the displaced session banner to explicitly close the takeover PTY and clear the banner!
+    const clickedEndDisplaced = await cdp.evaluate(`(() => {
+      const returnBtn = Array.from(document.querySelectorAll("button")).find((b) =>
+        (b.getAttribute("aria-label") || "").startsWith("Return to "),
+      );
+      const scope = returnBtn?.parentElement || document;
+      const btn = Array.from(scope.querySelectorAll("button")).find((b) =>
+        (b.getAttribute("aria-label") || "").startsWith("End "),
+      );
+      if (!btn || btn.disabled) return false;
+      btn.click();
+      return true;
+    })()`);
+    if (!clickedEndDisplaced) {
+      throw new Error(`Step C5 (R4-H1): End displaced session button not clickable\nDiagnostics: ${await getDiagnostics()}`);
+    }
+
+    await waitFor(
+      "Step C5 (R4-H1): End button explicitly closes displaced takeover PTY and clears banner",
+      STEP_TIMEOUT_MS,
+      async () => {
+        if (!closedSessionIds.includes(takeoverSessionId)) return null;
+        const stillHasBanner = await cdp.evaluate(`(() => {
+          return Array.from(document.querySelectorAll("button")).some((b) =>
+            (b.getAttribute("aria-label") || "").startsWith("Return to "),
+          );
+        })()`);
+        return !stillHasBanner ? true : null;
+      },
+      getDiagnostics,
+    );
+    e2ePendingTakeover = null;
+
+    if (cdp.pageExceptions.length > 0) {
+      throw new Error(`Uncaught browser page exception(s) after Step C5: ${JSON.stringify(cdp.pageExceptions)}`);
+    }
+
+    pass(
+      `Browser E2E Step C5 passed (host-backed subscribe -> openPanel('terminal') takeover attached real PTY ${takeoverSessionId}, 2-phase lease ACK=${JSON.stringify(ackOutcomes)}, R4-H1 banner preserved ${initialSessionId} -> verified "takeover-live-ok" 1/1 -> Return restored ${initialSessionId} & verified "return-orig-ok" 1/1 -> End explicitly closed ${takeoverSessionId}, 0 uncaught page exceptions)`,
     );
 
     // === Step D: Clean DaemonClient + Chrome pipe close + graceful plugin-process.js shutdown (exit code 0) ===

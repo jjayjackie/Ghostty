@@ -15,10 +15,13 @@ export const MAX_CONCURRENT_ATTACHMENT_UPLOADS = 16;
 export const DEFAULT_ATTACHMENT_TTL_MS = 30 * 60 * 1000; // 30 minutes
 export const DEFAULT_INFLIGHT_UPLOAD_TTL_MS = 5 * 60 * 1000; // 5 minutes
 export const DEFAULT_ATTACHMENT_CLEANUP_INTERVAL_MS = 60 * 1000; // 1 minute
+export const DEFAULT_RECENT_PROTECTION_MS = 30 * 1000; // 30 seconds batch-sibling eviction protection
 
 const VALID_UPLOAD_ID_PATTERN = /^[a-zA-Z0-9_-]{8,64}$/;
 const FORBIDDEN_PATH_CHAR_PATTERN = /[\x00-\x1f\x7f]/;
 const SAFE_EXT_PATTERN = /^\.[a-z0-9]{1,12}$/i;
+const SHA256_HEX_PATTERN = /^[a-f0-9]{64}$/;
+const MAX_VERIFY_SAMPLE_BYTES = 65536;
 
 const MIME_TO_EXTENSION: Readonly<Record<string, string>> = {
   "image/png": ".png",
@@ -44,20 +47,29 @@ export interface AttachmentStoreOptions {
   readonly ttlMs?: number;
   readonly inFlightTtlMs?: number;
   readonly cleanupIntervalMs?: number;
+  readonly recentProtectionMs?: number;
   readonly now?: () => number;
+}
+
+export interface VerifyLocalFileOptions {
+  readonly sampleSha256?: string;
+  readonly sampleBytes?: number;
 }
 
 interface InFlightUpload {
   readonly uploadId: string;
-  readonly partPath: string;
+  partPath: string | null;
   readonly fileName: string;
   readonly mimeType: string;
   readonly totalSize: number;
-  readonly handle: FileHandle;
+  reservedBytes: number;
+  handle: FileHandle | null;
   writtenBytes: number;
   firstChunkHeader: Uint8Array | null;
   lastActivityAt: number;
   busy: boolean;
+  aborted: boolean;
+  finalized: boolean;
 }
 
 interface StoredAttachmentEntry {
@@ -186,10 +198,12 @@ export class AttachmentStore {
   private readonly ttlMs: number;
   private readonly inFlightTtlMs: number;
   private readonly cleanupIntervalMs: number;
+  private readonly recentProtectionMs: number;
   private readonly now: () => number;
   private readonly inFlight = new Map<string, InFlightUpload>();
   private readonly stored = new Map<string, StoredAttachmentEntry>();
   private storedBytes = 0;
+  private reservedInFlightBytes = 0;
   private rootDir: string | null = null;
   private initDirPromise: Promise<string> | null = null;
   private cleanupTimer: ReturnType<typeof setInterval> | null = null;
@@ -218,6 +232,10 @@ export class AttachmentStore {
       options?.cleanupIntervalMs ?? DEFAULT_ATTACHMENT_CLEANUP_INTERVAL_MS;
     this.cleanupIntervalMs =
       rawCleanupIntervalMs <= 0 ? 0 : Math.max(50, Math.floor(rawCleanupIntervalMs));
+    const rawRecentProtectionMs =
+      options?.recentProtectionMs ?? DEFAULT_RECENT_PROTECTION_MS;
+    this.recentProtectionMs =
+      rawRecentProtectionMs <= 0 ? 0 : Math.floor(rawRecentProtectionMs);
     this.now = options?.now ?? (() => Date.now());
   }
 
@@ -239,6 +257,10 @@ export class AttachmentStore {
 
   get totalStoredBytes(): number {
     return this.storedBytes;
+  }
+
+  get totalReservedBytes(): number {
+    return this.reservedInFlightBytes;
   }
 
   async uploadChunk(input: UploadAttachmentChunkPayload): Promise<UploadAttachmentChunkOutput> {
@@ -311,11 +333,21 @@ export class AttachmentStore {
       };
     }
 
-    await this.pruneExpired();
+    // R4-H4 & R4-M6: Perform synchronous pre-await admission (pruning, duplicate-uploadId
+    // check, concurrent cap check, and aggregate completed + in-flight quota reservation)
+    // BEFORE the very first `await` so parallel callers cannot race or exceed limits.
+    const pendingAsyncCleanups: Array<Promise<void>> = [];
+    this.pruneExpiredSync(pendingAsyncCleanups);
 
-    let upload = this.inFlight.get(input.uploadId);
-    if (!upload) {
+    const existing = this.inFlight.get(input.uploadId);
+    let upload: InFlightUpload;
+    let needsStagingInit = false;
+
+    if (!existing) {
       if (input.offset !== 0) {
+        if (pendingAsyncCleanups.length > 0) {
+          await Promise.allSettled(pendingAsyncCleanups);
+        }
         return {
           ok: false,
           completed: false,
@@ -325,6 +357,9 @@ export class AttachmentStore {
         };
       }
       if (this.inFlight.size >= this.maxConcurrentUploads) {
+        if (pendingAsyncCleanups.length > 0) {
+          await Promise.allSettled(pendingAsyncCleanups);
+        }
         return {
           ok: false,
           completed: false,
@@ -334,20 +369,145 @@ export class AttachmentStore {
         };
       }
 
-      let dir: string;
-      try {
-        dir = await this.ensureTempDir();
-      } catch (err) {
+      if (!this.tryReserveQuotaSync(input.totalSize, pendingAsyncCleanups)) {
+        if (pendingAsyncCleanups.length > 0) {
+          await Promise.allSettled(pendingAsyncCleanups);
+        }
         return {
           ok: false,
           completed: false,
           path: null,
           sizeBytes: 0,
-          error: err instanceof Error ? err.message : "Failed to initialize attachment directory",
+          error: "Attachment store quota exceeded (recent uploads are protected)",
         };
       }
 
-      if (this.disposed) {
+      upload = {
+        uploadId: input.uploadId,
+        partPath: null,
+        fileName: input.fileName,
+        mimeType: input.mimeType ?? "application/octet-stream",
+        totalSize: input.totalSize,
+        reservedBytes: input.totalSize,
+        handle: null,
+        writtenBytes: 0,
+        firstChunkHeader: null,
+        lastActivityAt: this.now(),
+        busy: true,
+        aborted: false,
+        finalized: false,
+      };
+      this.inFlight.set(input.uploadId, upload);
+      this.reservedInFlightBytes += input.totalSize;
+      needsStagingInit = true;
+    } else {
+      if (input.offset === 0) {
+        if (pendingAsyncCleanups.length > 0) {
+          await Promise.allSettled(pendingAsyncCleanups);
+        }
+        return {
+          ok: false,
+          completed: false,
+          path: null,
+          sizeBytes: existing.writtenBytes,
+          error: "Duplicate active uploadId is already in progress",
+        };
+      }
+      if (existing.busy || existing.aborted) {
+        if (pendingAsyncCleanups.length > 0) {
+          await Promise.allSettled(pendingAsyncCleanups);
+        }
+        return {
+          ok: false,
+          completed: false,
+          path: null,
+          sizeBytes: existing.writtenBytes,
+          error: "Concurrent chunk write for the same uploadId is not allowed",
+        };
+      }
+      if (existing.totalSize !== input.totalSize) {
+        existing.busy = true;
+        try {
+          await this.cleanupUploadObject(existing);
+        } finally {
+          existing.busy = false;
+        }
+        if (pendingAsyncCleanups.length > 0) {
+          await Promise.allSettled(pendingAsyncCleanups);
+        }
+        return {
+          ok: false,
+          completed: false,
+          path: null,
+          sizeBytes: 0,
+          error: "Upload totalSize mismatch",
+        };
+      }
+      if (input.offset !== existing.writtenBytes) {
+        if (pendingAsyncCleanups.length > 0) {
+          await Promise.allSettled(pendingAsyncCleanups);
+        }
+        return {
+          ok: false,
+          completed: false,
+          path: null,
+          sizeBytes: existing.writtenBytes,
+          error: `Out-of-order upload chunk (expected offset ${existing.writtenBytes}, got ${input.offset})`,
+        };
+      }
+      existing.busy = true;
+      upload = existing;
+    }
+
+    let keepUpload = false;
+    try {
+      if (pendingAsyncCleanups.length > 0) {
+        await Promise.allSettled(pendingAsyncCleanups);
+      }
+
+      if (needsStagingInit) {
+        const dir = await this.ensureTempDir();
+        if (this.disposed || upload.aborted) {
+          await this.cleanupUploadObject(upload);
+          return {
+            ok: false,
+            completed: false,
+            path: null,
+            sizeBytes: 0,
+            error: "Attachment store is shutting down",
+          };
+        }
+
+        const partPath = path.join(
+          dir,
+          `.part-${input.uploadId}-${crypto.randomBytes(6).toString("hex")}`,
+        );
+        const flags =
+          fsConstants.O_WRONLY |
+          fsConstants.O_CREAT |
+          fsConstants.O_EXCL |
+          (fsConstants.O_NOFOLLOW ?? 0);
+        const handle = await fsp.open(partPath, flags, 0o600);
+        upload.partPath = partPath;
+        upload.handle = handle;
+        if (process.platform !== "win32") {
+          await handle.chmod(0o600).catch(() => {});
+        }
+        if (this.disposed || upload.aborted) {
+          await this.cleanupUploadObject(upload);
+          return {
+            ok: false,
+            completed: false,
+            path: null,
+            sizeBytes: 0,
+            error: "Attachment store is shutting down",
+          };
+        }
+        this.ensureCleanupTimer();
+      }
+
+      if (this.disposed || upload.aborted || upload.handle === null || upload.partPath === null) {
+        await this.cleanupUploadObject(upload);
         return {
           ok: false,
           completed: false,
@@ -357,78 +517,6 @@ export class AttachmentStore {
         };
       }
 
-      const partPath = path.join(
-        dir,
-        `.part-${input.uploadId}-${crypto.randomBytes(6).toString("hex")}`,
-      );
-      let handle: FileHandle;
-      try {
-        const flags =
-          fsConstants.O_WRONLY |
-          fsConstants.O_CREAT |
-          fsConstants.O_EXCL |
-          (fsConstants.O_NOFOLLOW ?? 0);
-        handle = await fsp.open(partPath, flags, 0o600);
-        if (process.platform !== "win32") {
-          await handle.chmod(0o600).catch(() => {});
-        }
-      } catch (err) {
-        return {
-          ok: false,
-          completed: false,
-          path: null,
-          sizeBytes: 0,
-          error: err instanceof Error ? err.message : "Failed to create attachment staging file",
-        };
-      }
-
-      upload = {
-        uploadId: input.uploadId,
-        partPath,
-        fileName: input.fileName,
-        mimeType: input.mimeType ?? "application/octet-stream",
-        totalSize: input.totalSize,
-        handle,
-        writtenBytes: 0,
-        firstChunkHeader: null,
-        lastActivityAt: this.now(),
-        busy: false,
-      };
-      this.inFlight.set(input.uploadId, upload);
-      this.ensureCleanupTimer();
-    } else {
-      if (upload.busy) {
-        return {
-          ok: false,
-          completed: false,
-          path: null,
-          sizeBytes: upload.writtenBytes,
-          error: "Concurrent chunk write for the same uploadId is not allowed",
-        };
-      }
-      if (upload.totalSize !== input.totalSize) {
-        await this.abortUpload(upload.uploadId);
-        return {
-          ok: false,
-          completed: false,
-          path: null,
-          sizeBytes: 0,
-          error: "Upload totalSize mismatch",
-        };
-      }
-      if (input.offset !== upload.writtenBytes) {
-        return {
-          ok: false,
-          completed: false,
-          path: null,
-          sizeBytes: upload.writtenBytes,
-          error: `Out-of-order upload chunk (expected offset ${upload.writtenBytes}, got ${input.offset})`,
-        };
-      }
-    }
-
-    upload.busy = true;
-    try {
       if (chunk.byteLength > 0) {
         if (upload.writtenBytes < 16) {
           const prev = upload.firstChunkHeader ?? new Uint8Array(0);
@@ -459,7 +547,7 @@ export class AttachmentStore {
 
       if (!input.isFinal) {
         if (upload.writtenBytes >= upload.totalSize) {
-          await this.abortUpload(upload.uploadId);
+          await this.cleanupUploadObject(upload);
           return {
             ok: false,
             completed: false,
@@ -468,6 +556,7 @@ export class AttachmentStore {
             error: "Final chunk must set isFinal=true",
           };
         }
+        keepUpload = true;
         return {
           ok: true,
           completed: false,
@@ -478,7 +567,7 @@ export class AttachmentStore {
       }
 
       if (upload.writtenBytes !== upload.totalSize) {
-        await this.abortUpload(upload.uploadId);
+        await this.cleanupUploadObject(upload);
         return {
           ok: false,
           completed: false,
@@ -489,8 +578,8 @@ export class AttachmentStore {
       }
 
       const dir = this.rootDir;
-      if (this.disposed || dir === null) {
-        await this.abortUpload(upload.uploadId);
+      if (this.disposed || upload.aborted || dir === null) {
+        await this.cleanupUploadObject(upload);
         return {
           ok: false,
           completed: false,
@@ -500,8 +589,20 @@ export class AttachmentStore {
         };
       }
 
-      this.inFlight.delete(upload.uploadId);
-      await upload.handle.close();
+      const handleToClose = upload.handle;
+      upload.handle = null;
+      await handleToClose.close();
+
+      if (this.disposed || upload.aborted) {
+        await this.cleanupUploadObject(upload);
+        return {
+          ok: false,
+          completed: false,
+          path: null,
+          sizeBytes: 0,
+          error: "Attachment store is shutting down",
+        };
+      }
 
       const safeFileName = sanitizeAttachmentFileName(
         upload.fileName,
@@ -512,8 +613,33 @@ export class AttachmentStore {
       const finalPath = path.join(dir, `${uniquePrefix}-${safeFileName}`);
 
       await fsp.rename(upload.partPath, finalPath);
+      upload.finalized = true;
+      upload.partPath = null;
       if (process.platform !== "win32") {
         await fsp.chmod(finalPath, 0o600).catch(() => {});
+      }
+
+      // Atomically transfer bytes from in-flight reservation into stored accounting
+      if (this.inFlight.get(upload.uploadId) === upload) {
+        this.inFlight.delete(upload.uploadId);
+      }
+      if (upload.reservedBytes > 0) {
+        this.reservedInFlightBytes = Math.max(
+          0,
+          this.reservedInFlightBytes - upload.reservedBytes,
+        );
+        upload.reservedBytes = 0;
+      }
+
+      if (this.disposed || upload.aborted) {
+        await fsp.rm(finalPath, { force: true }).catch(() => {});
+        return {
+          ok: false,
+          completed: false,
+          path: null,
+          sizeBytes: 0,
+          error: "Attachment store is shutting down",
+        };
       }
 
       const createdAt = this.now();
@@ -524,8 +650,8 @@ export class AttachmentStore {
         expiresAt: createdAt + this.ttlMs,
       });
       this.storedBytes += upload.writtenBytes;
-      await this.enforceQuota(finalPath);
       this.ensureCleanupTimer();
+      keepUpload = true;
 
       return {
         ok: true,
@@ -535,7 +661,7 @@ export class AttachmentStore {
         error: null,
       };
     } catch (err) {
-      await this.abortUpload(upload.uploadId);
+      await this.cleanupUploadObject(upload);
       return {
         ok: false,
         completed: false,
@@ -545,74 +671,133 @@ export class AttachmentStore {
       };
     } finally {
       upload.busy = false;
+      if (!keepUpload && !upload.finalized) {
+        await this.cleanupUploadObject(upload);
+      }
     }
   }
 
   /**
-   * Verifies that a client-supplied local file path refers to a real, readable
-   * regular file on the daemon host (and optionally matches `expectedSize`),
-   * returning its canonical normalized path without reading or leaking file contents.
+   * R4-M4 & R4-M5: Verifies that a client-supplied local file path refers to a real,
+   * readable regular file on the daemon host without `.trim()`-stripping trailing spaces,
+   * re-validating the canonical `realpath` target against control characters, and
+   * optionally verifying `expectedSize` and a prefix `sampleSha256` over `sampleBytes`.
    */
   async verifyLocalFile(
     filePath: string,
     expectedSize?: number,
+    options?: VerifyLocalFileOptions,
   ): Promise<VerifyLocalFileOutput> {
     if (
       this.disposed ||
       typeof filePath !== "string" ||
-      FORBIDDEN_PATH_CHAR_PATTERN.test(filePath)
-    ) {
-      return { exists: false, normalizedPath: null };
-    }
-
-    const trimmed = filePath.trim();
-    if (
-      trimmed.length === 0 ||
-      trimmed.length > 4096 ||
-      !path.isAbsolute(trimmed)
+      filePath.length === 0 ||
+      filePath.length > 4096 ||
+      FORBIDDEN_PATH_CHAR_PATTERN.test(filePath) ||
+      !path.isAbsolute(filePath)
     ) {
       return { exists: false, normalizedPath: null };
     }
 
     // Reject lexical `..` segments to prevent path traversal ambiguity
-    const rawSegments = trimmed.split(/[\\/]+/);
+    const rawSegments = filePath.split(/[\\/]+/);
     if (rawSegments.includes("..")) {
       return { exists: false, normalizedPath: null };
     }
 
+    const sampleSha256 = options?.sampleSha256;
+    const sampleBytesOpt = options?.sampleBytes;
+    if (sampleSha256 !== undefined && !SHA256_HEX_PATTERN.test(sampleSha256)) {
+      return { exists: false, normalizedPath: null };
+    }
+    if (
+      sampleBytesOpt !== undefined &&
+      (!Number.isInteger(sampleBytesOpt) ||
+        sampleBytesOpt < 1 ||
+        sampleBytesOpt > MAX_VERIFY_SAMPLE_BYTES)
+    ) {
+      return { exists: false, normalizedPath: null };
+    }
+
+    let fh: FileHandle | null = null;
     try {
-      const canonicalPath = await fsp.realpath(trimmed);
-      const stat = await fsp.stat(canonicalPath);
+      fh = await fsp.open(filePath, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
+      const stat = await fh.stat();
       if (!stat.isFile()) {
         return { exists: false, normalizedPath: null };
       }
-      if (expectedSize !== undefined && Number.isFinite(expectedSize) && stat.size !== expectedSize) {
+      if (
+        expectedSize !== undefined &&
+        Number.isFinite(expectedSize) &&
+        stat.size !== expectedSize
+      ) {
         return { exists: false, normalizedPath: null };
       }
+
+      const canonicalPath = await fsp.realpath(filePath);
+      if (
+        canonicalPath.length === 0 ||
+        canonicalPath.length > 4096 ||
+        FORBIDDEN_PATH_CHAR_PATTERN.test(canonicalPath)
+      ) {
+        return { exists: false, normalizedPath: null };
+      }
+
+      const realStat = await fsp.stat(canonicalPath);
+      if (
+        !realStat.isFile() ||
+        realStat.dev !== stat.dev ||
+        realStat.ino !== stat.ino
+      ) {
+        return { exists: false, normalizedPath: null };
+      }
+
+      if (sampleSha256 !== undefined) {
+        const bytesToRead =
+          sampleBytesOpt !== undefined
+            ? sampleBytesOpt
+            : Math.min(stat.size, MAX_VERIFY_SAMPLE_BYTES);
+        if (stat.size < bytesToRead) {
+          return { exists: false, normalizedPath: null };
+        }
+        const sampleBuf = new Uint8Array(bytesToRead);
+        let readPos = 0;
+        while (readPos < bytesToRead) {
+          const { bytesRead } = await fh.read(
+            sampleBuf,
+            readPos,
+            bytesToRead - readPos,
+            readPos,
+          );
+          if (bytesRead <= 0) {
+            return { exists: false, normalizedPath: null };
+          }
+          readPos += bytesRead;
+        }
+        const actualSha = crypto.createHash("sha256").update(sampleBuf).digest("hex");
+        if (actualSha !== sampleSha256) {
+          return { exists: false, normalizedPath: null };
+        }
+      }
+
       return {
         exists: true,
         normalizedPath: canonicalPath,
       };
     } catch {
       return { exists: false, normalizedPath: null };
+    } finally {
+      if (fh !== null) {
+        await fh.close().catch(() => {});
+      }
     }
   }
 
   async pruneExpired(): Promise<void> {
-    const currentNow = this.now();
-
-    for (const [uploadId, upload] of [...this.inFlight.entries()]) {
-      if (!upload.busy && currentNow - upload.lastActivityAt >= this.inFlightTtlMs) {
-        await this.abortUpload(uploadId);
-      }
-    }
-
-    for (const [filePath, entry] of [...this.stored.entries()]) {
-      if (currentNow >= entry.expiresAt) {
-        this.stored.delete(filePath);
-        this.storedBytes = Math.max(0, this.storedBytes - entry.sizeBytes);
-        await fsp.rm(filePath, { force: true }).catch(() => {});
-      }
+    const cleanups: Array<Promise<void>> = [];
+    this.pruneExpiredSync(cleanups);
+    if (cleanups.length > 0) {
+      await Promise.allSettled(cleanups);
     }
   }
 
@@ -623,9 +808,11 @@ export class AttachmentStore {
       this.cleanupTimer = null;
     }
 
-    for (const uploadId of [...this.inFlight.keys()]) {
-      await this.abortUpload(uploadId);
+    for (const upload of [...this.inFlight.values()]) {
+      await this.cleanupUploadObject(upload);
     }
+    this.inFlight.clear();
+    this.reservedInFlightBytes = 0;
     this.stored.clear();
     this.storedBytes = 0;
 
@@ -638,6 +825,88 @@ export class AttachmentStore {
     this.rootDir = null;
     if (dir !== null) {
       await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
+  private pruneExpiredSync(pendingCleanups: Array<Promise<void>>): void {
+    const currentNow = this.now();
+
+    for (const upload of [...this.inFlight.values()]) {
+      if (!upload.busy && currentNow - upload.lastActivityAt >= this.inFlightTtlMs) {
+        pendingCleanups.push(this.cleanupUploadObject(upload));
+      }
+    }
+
+    for (const [filePath, entry] of [...this.stored.entries()]) {
+      if (currentNow >= entry.expiresAt) {
+        this.stored.delete(filePath);
+        this.storedBytes = Math.max(0, this.storedBytes - entry.sizeBytes);
+        pendingCleanups.push(fsp.rm(filePath, { force: true }).catch(() => {}));
+      }
+    }
+  }
+
+  /**
+   * Synchronously ensures `storedBytes + reservedInFlightBytes + neededBytes <= maxTotalBytes`
+   * by evicting only unprotected (older than `recentProtectionMs`) stored files in FIFO order.
+   * Returns `false` without mutating stored files if quota cannot be satisfied safely.
+   */
+  private tryReserveQuotaSync(
+    neededBytes: number,
+    pendingCleanups: Array<Promise<void>>,
+  ): boolean {
+    if (this.storedBytes + this.reservedInFlightBytes + neededBytes <= this.maxTotalBytes) {
+      return true;
+    }
+
+    const currentNow = this.now();
+    const candidatesToEvict: StoredAttachmentEntry[] = [];
+    let projectedBytes = this.storedBytes + this.reservedInFlightBytes + neededBytes;
+
+    for (const entry of this.stored.values()) {
+      if (projectedBytes <= this.maxTotalBytes) {
+        break;
+      }
+      if (currentNow - entry.createdAt < this.recentProtectionMs) {
+        continue;
+      }
+      candidatesToEvict.push(entry);
+      projectedBytes -= entry.sizeBytes;
+    }
+
+    if (projectedBytes > this.maxTotalBytes) {
+      return false;
+    }
+
+    for (const evicted of candidatesToEvict) {
+      this.stored.delete(evicted.path);
+      this.storedBytes = Math.max(0, this.storedBytes - evicted.sizeBytes);
+      pendingCleanups.push(fsp.rm(evicted.path, { force: true }).catch(() => {}));
+    }
+    return true;
+  }
+
+  private async cleanupUploadObject(upload: InFlightUpload): Promise<void> {
+    upload.aborted = true;
+    if (this.inFlight.get(upload.uploadId) === upload) {
+      this.inFlight.delete(upload.uploadId);
+    }
+    if (upload.reservedBytes > 0) {
+      this.reservedInFlightBytes = Math.max(
+        0,
+        this.reservedInFlightBytes - upload.reservedBytes,
+      );
+      upload.reservedBytes = 0;
+    }
+    const handle = upload.handle;
+    upload.handle = null;
+    if (handle !== null) {
+      await handle.close().catch(() => {});
+    }
+    const partPath = upload.partPath;
+    upload.partPath = null;
+    if (partPath !== null && !upload.finalized) {
+      await fsp.rm(partPath, { force: true }).catch(() => {});
     }
   }
 
@@ -677,31 +946,6 @@ export class AttachmentStore {
         this.initDirPromise = null;
       }
       throw err;
-    }
-  }
-
-  private async abortUpload(uploadId: string): Promise<void> {
-    const upload = this.inFlight.get(uploadId);
-    if (!upload) return;
-    this.inFlight.delete(uploadId);
-    await upload.handle.close().catch(() => {});
-    await fsp.rm(upload.partPath, { force: true }).catch(() => {});
-  }
-
-  private async enforceQuota(protectedPath: string): Promise<void> {
-    if (this.storedBytes <= this.maxTotalBytes) {
-      return;
-    }
-    for (const [filePath, entry] of [...this.stored.entries()]) {
-      if (this.storedBytes <= this.maxTotalBytes) {
-        break;
-      }
-      if (filePath === protectedPath) {
-        continue;
-      }
-      this.stored.delete(filePath);
-      this.storedBytes = Math.max(0, this.storedBytes - entry.sizeBytes);
-      await fsp.rm(filePath, { force: true }).catch(() => {});
     }
   }
 

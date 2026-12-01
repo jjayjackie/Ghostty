@@ -10,6 +10,7 @@ import type {
   FontKind,
   FontMetrics,
   FontSourceFormat,
+  StatFontTransferOutput,
 } from "../shared/contracts";
 import {
   BUNDLED_EMOJI_FONT_AVAILABLE,
@@ -35,8 +36,11 @@ import {
 } from "./bundled-nerd-symbols-font";
 import { resolveTrustedPythonBinary } from "./pty-adapter";
 import {
+  STREAMING_TTC_COPY_CHUNK_BYTES,
   extractSingleFaceFromTtcBatched,
   extractSingleFaceFromTtcHandle,
+  extractSingleFaceFromTtcHandleToFileHandle,
+  extractSingleFaceFromTtcToFileHandle,
   inspectFontHandle,
   selectBestCjkBoldFace,
   selectBestCjkRegularFace,
@@ -52,6 +56,8 @@ export const MAX_FONT_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB max per readFontCh
 export const CHUNKED_RECOMMENDED_THRESHOLD_BYTES = 4 * 1024 * 1024; // Recommend chunked transfer above 4 MiB
 export const MAX_INFLIGHT_FONT_BYTES = 320 * 1024 * 1024; // 320 MiB aggregate in-flight read budget
 export const MAX_EXTRACTED_CACHE_BYTES = 96 * 1024 * 1024; // 96 MiB bounded LRU cache for extracted TTC faces
+export const MAX_EXTRACTED_ARTIFACT_DISK_BYTES = 320 * 1024 * 1024; // 320 MiB bounded on-disk LRU for >96 MiB extracted TTC faces
+export const STREAMING_FONT_HASH_CHUNK_BYTES = 2 * 1024 * 1024; // 2 MiB streaming chunk size for raw disk font SHA-256
 export const EXTRACTED_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minute extracted-face cache TTL
 export const MAX_CONCURRENT_FONT_HELPERS = 2; // Shared helper-process concurrency limit across scan/inspect/read (R6-M4)
 export const MIN_FONT_FILE_BYTES = 12;
@@ -205,6 +211,8 @@ export interface FontDiscoveryOptions {
   maxFontBytes?: number;
   maxSingleShotBytes?: number;
   maxExtractedCacheBytes?: number;
+  maxExtractedArtifactDiskBytes?: number;
+  artifactBaseTmpDir?: string;
   maxInFlightReadBytes?: number;
   maxConcurrentHelpers?: number;
   maxScanDepth?: number;
@@ -239,6 +247,10 @@ export interface FontDiscoveryOptions {
    * Optional test hook invoked inside coalesced `validateCustomFontPath` execution.
    */
   onBeforeCustomInspect?: (expandedPath: string) => Promise<void> | void;
+  /**
+   * Optional test hook invoked inside coalesced per-file `inspectValidatedFont` execution.
+   */
+  onBeforeMetadataInspect?: (filePath: string) => Promise<void> | void;
   /**
    * Optional test hook invoked after acquiring a helper-process slot and
    * immediately before spawning a Python helper process.
@@ -353,10 +365,29 @@ interface RegisteredFont {
   readonly relativeSegments: readonly string[];
 }
 
-interface ExtractedFaceCacheEntry {
+interface ExtractedMemoryFaceCacheEntry {
+  readonly storage: "memory";
   readonly bytes: Uint8Array;
+  readonly sizeBytes: number;
   readonly sha256: string;
   readonly expiresAt: number;
+}
+
+interface ExtractedDiskArtifactCacheEntry {
+  readonly storage: "disk";
+  readonly artifactPath: string;
+  readonly sizeBytes: number;
+  readonly sha256: string;
+  readonly expiresAt: number;
+}
+
+type ExtractedFaceCacheEntry =
+  | ExtractedMemoryFaceCacheEntry
+  | ExtractedDiskArtifactCacheEntry;
+
+interface RawFontShaCacheEntry {
+  readonly sizeBytes: number;
+  readonly sha256: string;
 }
 
 interface PythonScannedEntry {
@@ -1236,6 +1267,8 @@ export class FontDiscoveryService {
   private readonly maxFontBytes: number;
   private readonly maxSingleShotBytes: number;
   private readonly maxExtractedCacheBytes: number;
+  private readonly maxExtractedArtifactDiskBytes: number;
+  private readonly artifactBaseTmpDir: string;
   private readonly maxInFlightReadBytes: number;
   private readonly maxConcurrentHelpers: number;
   private readonly maxScanDepth: number;
@@ -1250,6 +1283,9 @@ export class FontDiscoveryService {
   private readonly onBeforeFileRead: ((id: string) => Promise<void> | void) | undefined;
   private readonly onBeforeCustomInspect:
     | ((expandedPath: string) => Promise<void> | void)
+    | undefined;
+  private readonly onBeforeMetadataInspect:
+    | ((filePath: string) => Promise<void> | void)
     | undefined;
   private readonly onBeforeHelperSpawn:
     | ((kind: FontHelperOperationKind) => Promise<void> | void)
@@ -1268,9 +1304,16 @@ export class FontDiscoveryService {
   private readonly allowlist = new Map<string, RegisteredFont>();
   private readonly inFlightReads = new Map<string, Promise<Uint8Array>>();
   private readonly inFlightExtractions = new Map<string, Promise<ExtractedFaceCacheEntry>>();
-  private readonly extractedFaceCache = new Map<string, ExtractedFaceCacheEntry>();
+  private readonly inFlightStats = new Map<string, Promise<RawFontShaCacheEntry>>();
+  private readonly inFlightInspections = new Map<string, Promise<FontFileInspection | null>>();
+  private readonly extractedFaceCache = new Map<string, ExtractedMemoryFaceCacheEntry>();
+  private readonly extractedArtifactCache = new Map<string, ExtractedDiskArtifactCacheEntry>();
+  private readonly rawFontShaCache = new Map<string, RawFontShaCacheEntry>();
   private readonly metadataInspectionCache = new Map<string, FontFileInspection | null>();
   private readonly inFlightCustomInspections = new Map<string, Promise<ValidatedFontFile | null>>();
+  private readonly activeArtifactReads = new Map<string, number>();
+  private readonly pendingArtifactDeletions = new Set<string>();
+  private readonly pendingArtifactDirRemovals = new Set<Promise<void>>();
   private readonly readBudgetQueue: ReadBudgetWaiter[] = [];
   private readonly helperSlotQueue: HelperSlotWaiter[] = [];
   private readonly activeHelpers = new Set<ChildProcess>();
@@ -1279,6 +1322,8 @@ export class FontDiscoveryService {
   private readonly helperExitPromises = new Map<ChildProcess, Promise<void>>();
   private quarantineWatchTimer: ReturnType<typeof setInterval> | null = null;
   private inflightScan: Promise<ValidatedFontFile[]> | null = null;
+  private extractedArtifactDir: string | null = null;
+  private initArtifactDirPromise: Promise<string> | null = null;
   private cachedScan: {
     readonly files: ValidatedFontFile[];
     readonly skippedOversized: readonly SkippedFontFile[];
@@ -1287,11 +1332,15 @@ export class FontDiscoveryService {
   private lastSkippedOversized: SkippedFontFile[] = [];
   private lastDiagnostics: FontDiagnosticEntry[] = [];
   private extractedCacheBytes = 0;
+  private extractedArtifactBytes = 0;
+  private cacheEpoch = 0;
   private inFlightReadBytes = 0;
   private activeHelperSlots = 0;
   private stuckHelperSlots = 0;
   private completedScans = 0;
   private completedReads = 0;
+  private completedTtcExtractions = 0;
+  private completedMetadataInspections = 0;
   private completedCustomInspections = 0;
   private lastScannedEntries = 0;
   private lastMode: FontTraversalMode | null = null;
@@ -1315,6 +1364,11 @@ export class FontDiscoveryService {
       0,
       Math.floor(options?.maxExtractedCacheBytes ?? MAX_EXTRACTED_CACHE_BYTES),
     );
+    this.maxExtractedArtifactDiskBytes = Math.max(
+      0,
+      Math.floor(options?.maxExtractedArtifactDiskBytes ?? MAX_EXTRACTED_ARTIFACT_DISK_BYTES),
+    );
+    this.artifactBaseTmpDir = options?.artifactBaseTmpDir ?? os.tmpdir();
     this.maxInFlightReadBytes = Math.max(
       1,
       Math.floor(options?.maxInFlightReadBytes ?? MAX_INFLIGHT_FONT_BYTES),
@@ -1346,6 +1400,7 @@ export class FontDiscoveryService {
     this.pythonBinaryOverride = options?.pythonBinary;
     this.onBeforeFileRead = options?.onBeforeFileRead;
     this.onBeforeCustomInspect = options?.onBeforeCustomInspect;
+    this.onBeforeMetadataInspect = options?.onBeforeMetadataInspect;
     this.onBeforeHelperSpawn = options?.onBeforeHelperSpawn;
     this.helperTimeoutMsOverride =
       options?.helperTimeoutMs !== undefined && Number.isFinite(options.helperTimeoutMs)
@@ -1444,6 +1499,22 @@ export class FontDiscoveryService {
     return this.extractedCacheBytes;
   }
 
+  get extractedArtifactCacheBytes(): number {
+    return this.extractedArtifactBytes;
+  }
+
+  get extractedArtifactDirectory(): string | null {
+    return this.extractedArtifactDir;
+  }
+
+  get completedTtcExtractionCount(): number {
+    return this.completedTtcExtractions;
+  }
+
+  get completedMetadataInspectionCount(): number {
+    return this.completedMetadataInspections;
+  }
+
   get lastFontDiagnostics(): readonly FontDiagnosticEntry[] {
     return this.lastDiagnostics;
   }
@@ -1457,10 +1528,23 @@ export class FontDiscoveryService {
   }
 
   invalidateCache(): void {
+    this.cacheEpoch++;
     this.cachedScan = null;
     this.metadataInspectionCache.clear();
+    this.rawFontShaCache.clear();
     this.extractedFaceCache.clear();
     this.extractedCacheBytes = 0;
+    for (const artifact of this.extractedArtifactCache.values()) {
+      this.scheduleArtifactRemoval(artifact.artifactPath);
+    }
+    this.extractedArtifactCache.clear();
+    this.extractedArtifactBytes = 0;
+    const artifactDir = this.extractedArtifactDir;
+    this.extractedArtifactDir = null;
+    this.initArtifactDirPromise = null;
+    if (artifactDir !== null) {
+      this.queueArtifactDirRemoval(artifactDir);
+    }
   }
 
   /**
@@ -1561,15 +1645,36 @@ export class FontDiscoveryService {
    */
   async dispose(timeoutMs: number = DEFAULT_FONT_DISPOSE_TIMEOUT_MS): Promise<void> {
     this.disposed = true;
+    this.cacheEpoch++;
     this.cachedScan = null;
     this.allowlist.clear();
     this.metadataInspectionCache.clear();
+    this.rawFontShaCache.clear();
     this.extractedFaceCache.clear();
     this.extractedCacheBytes = 0;
+    for (const artifact of this.extractedArtifactCache.values()) {
+      this.scheduleArtifactRemoval(artifact.artifactPath);
+    }
+    this.extractedArtifactCache.clear();
+    this.extractedArtifactBytes = 0;
     this.stopQuarantineWatcher();
     const disposeErr = new Error("Font discovery service is disposed");
     this.rejectAllQueuedReads(disposeErr);
     this.rejectAllQueuedHelperSlots(disposeErr);
+
+    const pendingInitDir = this.initArtifactDirPromise;
+    this.initArtifactDirPromise = null;
+    if (pendingInitDir !== null) {
+      await pendingInitDir.catch(() => undefined);
+    }
+    const artifactDir = this.extractedArtifactDir;
+    this.extractedArtifactDir = null;
+    if (artifactDir !== null) {
+      await fs.rm(artifactDir, { recursive: true, force: true }).catch(() => {});
+    }
+    if (this.pendingArtifactDirRemovals.size > 0) {
+      await Promise.allSettled([...this.pendingArtifactDirRemovals]);
+    }
 
     const helpers = [...this.activeHelpers];
     const pgids = new Set<number>([
@@ -2190,7 +2295,8 @@ export class FontDiscoveryService {
   /**
    * Inspects SFNT/TTC headers + `head`/`hhea`/`OS/2`/`name` tables (~20–60 KiB)
    * on an already-validated font candidate, pinned strictly to `(dev, ino, size, mtimeNs)`
-   * with `O_NOFOLLOW` and cached by `(path, revision)`. Never spawns an extra helper process.
+   * with `O_NOFOLLOW`, cached by `(path, revision)`, and coalesced across concurrent
+   * callers via `inFlightInspections` (R4-M15). Never spawns an extra helper process.
    */
   private async inspectValidatedFont(file: ValidatedFontFile): Promise<FontFileInspection | null> {
     if (this.disposed || file.backend === "bundled") {
@@ -2199,6 +2305,36 @@ export class FontDiscoveryService {
     const cacheKey = `${file.path}\0${file.revision}`;
     if (this.metadataInspectionCache.has(cacheKey)) {
       return this.metadataInspectionCache.get(cacheKey) ?? null;
+    }
+
+    let pending = this.inFlightInspections.get(cacheKey);
+    if (!pending) {
+      const epoch = this.cacheEpoch;
+      const created = this.performMetadataInspection(file, cacheKey, epoch).finally(() => {
+        if (this.inFlightInspections.get(cacheKey) === created) {
+          this.inFlightInspections.delete(cacheKey);
+        }
+      });
+      this.inFlightInspections.set(cacheKey, created);
+      pending = created;
+    }
+
+    return pending;
+  }
+
+  private async performMetadataInspection(
+    file: ValidatedFontFile,
+    cacheKey: string,
+    epoch: number,
+  ): Promise<FontFileInspection | null> {
+    if (this.disposed) {
+      return null;
+    }
+    if (this.onBeforeMetadataInspect) {
+      await this.onBeforeMetadataInspect(file.path);
+    }
+    if (this.disposed) {
+      return null;
     }
 
     let inspection: FontFileInspection | null = null;
@@ -2235,7 +2371,9 @@ export class FontDiscoveryService {
       }
     }
 
-    if (!this.disposed) {
+    this.completedMetadataInspections++;
+
+    if (!this.disposed && this.cacheEpoch === epoch) {
       if (this.metadataInspectionCache.size >= 128) {
         const oldest = this.metadataInspectionCache.keys().next().value;
         if (oldest !== undefined) {
@@ -2247,30 +2385,129 @@ export class FontDiscoveryService {
     return inspection;
   }
 
-  private getCachedExtractedFace(cacheKey: string): ExtractedFaceCacheEntry | null {
-    const cached = this.extractedFaceCache.get(cacheKey);
-    if (!cached) {
-      return null;
-    }
-    if (this.now() >= cached.expiresAt) {
-      this.extractedFaceCache.delete(cacheKey);
-      this.extractedCacheBytes = Math.max(0, this.extractedCacheBytes - cached.bytes.byteLength);
-      return null;
-    }
-    // Refresh LRU order
-    this.extractedFaceCache.delete(cacheKey);
-    this.extractedFaceCache.set(cacheKey, cached);
-    return cached;
+  private queueArtifactDirRemoval(dirPath: string): void {
+    const removal = fs.rm(dirPath, { recursive: true, force: true }).catch(() => {});
+    this.pendingArtifactDirRemovals.add(removal);
+    void removal.finally(() => {
+      this.pendingArtifactDirRemovals.delete(removal);
+    });
   }
 
-  private putCachedExtractedFace(cacheKey: string, bytes: Uint8Array, sha256: string): ExtractedFaceCacheEntry {
-    const entry: ExtractedFaceCacheEntry = {
+  private scheduleArtifactRemoval(artifactPath: string): void {
+    if ((this.activeArtifactReads.get(artifactPath) ?? 0) > 0) {
+      this.pendingArtifactDeletions.add(artifactPath);
+      return;
+    }
+    this.pendingArtifactDeletions.delete(artifactPath);
+    const removal = fs.rm(artifactPath, { force: true }).catch(() => {});
+    this.pendingArtifactDirRemovals.add(removal);
+    void removal.finally(() => {
+      this.pendingArtifactDirRemovals.delete(removal);
+    });
+  }
+
+  private async ensureExtractedArtifactDir(): Promise<string> {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (this.disposed) {
+        throw new Error("Font discovery service is disposed");
+      }
+      if (this.extractedArtifactDir !== null) {
+        return this.extractedArtifactDir;
+      }
+      if (this.initArtifactDirPromise !== null) {
+        const dir = await this.initArtifactDirPromise;
+        if (this.extractedArtifactDir === dir && !this.disposed) {
+          return dir;
+        }
+        continue;
+      }
+
+      const epoch = this.cacheEpoch;
+      const creating = (async (): Promise<string> => {
+        const prefix = path.join(
+          this.artifactBaseTmpDir,
+          `paseo-ghostty-font-ttc-${process.pid}-${crypto.randomBytes(4).toString("hex")}-`,
+        );
+        const dir = await fs.mkdtemp(prefix);
+        if (process.platform !== "win32") {
+          await fs.chmod(dir, 0o700);
+        }
+        if (this.disposed || this.cacheEpoch !== epoch) {
+          await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+          if (this.disposed) {
+            throw new Error("Font discovery service is disposed");
+          }
+          return "";
+        }
+        this.extractedArtifactDir = dir;
+        return dir;
+      })();
+
+      this.initArtifactDirPromise = creating;
+      try {
+        const dir = await creating;
+        if (dir.length > 0 && !this.disposed && this.extractedArtifactDir === dir) {
+          return dir;
+        }
+      } finally {
+        if (this.initArtifactDirPromise === creating) {
+          this.initArtifactDirPromise = null;
+        }
+      }
+    }
+    throw new Error("Unable to initialize TTC artifact directory");
+  }
+
+  private getCachedExtractedFace(cacheKey: string): ExtractedFaceCacheEntry | null {
+    const memCached = this.extractedFaceCache.get(cacheKey);
+    if (memCached) {
+      if (this.now() >= memCached.expiresAt) {
+        this.extractedFaceCache.delete(cacheKey);
+        this.extractedCacheBytes = Math.max(0, this.extractedCacheBytes - memCached.sizeBytes);
+      } else {
+        // Refresh LRU order
+        this.extractedFaceCache.delete(cacheKey);
+        this.extractedFaceCache.set(cacheKey, memCached);
+        return memCached;
+      }
+    }
+
+    const diskCached = this.extractedArtifactCache.get(cacheKey);
+    if (diskCached) {
+      if (this.now() >= diskCached.expiresAt) {
+        this.extractedArtifactCache.delete(cacheKey);
+        this.extractedArtifactBytes = Math.max(
+          0,
+          this.extractedArtifactBytes - diskCached.sizeBytes,
+        );
+        this.scheduleArtifactRemoval(diskCached.artifactPath);
+      } else {
+        // Refresh LRU order
+        this.extractedArtifactCache.delete(cacheKey);
+        this.extractedArtifactCache.set(cacheKey, diskCached);
+        return diskCached;
+      }
+    }
+
+    return null;
+  }
+
+  private putCachedExtractedFace(
+    cacheKey: string,
+    bytes: Uint8Array,
+    sha256: string,
+    epoch: number,
+  ): ExtractedMemoryFaceCacheEntry {
+    const entry: ExtractedMemoryFaceCacheEntry = {
+      storage: "memory",
       bytes,
+      sizeBytes: bytes.byteLength,
       sha256,
       expiresAt: this.now() + EXTRACTED_CACHE_TTL_MS,
     };
     if (
       this.disposed ||
+      this.cacheEpoch !== epoch ||
       this.maxExtractedCacheBytes <= 0 ||
       bytes.byteLength > this.maxExtractedCacheBytes
     ) {
@@ -2280,7 +2517,7 @@ export class FontDiscoveryService {
     const existing = this.extractedFaceCache.get(cacheKey);
     if (existing) {
       this.extractedFaceCache.delete(cacheKey);
-      this.extractedCacheBytes = Math.max(0, this.extractedCacheBytes - existing.bytes.byteLength);
+      this.extractedCacheBytes = Math.max(0, this.extractedCacheBytes - existing.sizeBytes);
     }
 
     while (
@@ -2292,13 +2529,129 @@ export class FontDiscoveryService {
       const oldest = this.extractedFaceCache.get(oldestKey);
       this.extractedFaceCache.delete(oldestKey);
       if (oldest) {
-        this.extractedCacheBytes = Math.max(0, this.extractedCacheBytes - oldest.bytes.byteLength);
+        this.extractedCacheBytes = Math.max(0, this.extractedCacheBytes - oldest.sizeBytes);
       }
     }
 
     this.extractedFaceCache.set(cacheKey, entry);
     this.extractedCacheBytes += bytes.byteLength;
     return entry;
+  }
+
+  private putCachedExtractedArtifact(
+    cacheKey: string,
+    artifactPath: string,
+    sizeBytes: number,
+    sha256: string,
+    epoch: number,
+  ): ExtractedDiskArtifactCacheEntry {
+    const entry: ExtractedDiskArtifactCacheEntry = {
+      storage: "disk",
+      artifactPath,
+      sizeBytes,
+      sha256,
+      expiresAt: this.now() + EXTRACTED_CACHE_TTL_MS,
+    };
+    if (this.disposed || this.cacheEpoch !== epoch) {
+      this.scheduleArtifactRemoval(artifactPath);
+      return entry;
+    }
+
+    const existing = this.extractedArtifactCache.get(cacheKey);
+    if (existing) {
+      this.extractedArtifactCache.delete(cacheKey);
+      this.extractedArtifactBytes = Math.max(0, this.extractedArtifactBytes - existing.sizeBytes);
+      if (existing.artifactPath !== artifactPath) {
+        this.scheduleArtifactRemoval(existing.artifactPath);
+      }
+    }
+
+    while (
+      this.extractedArtifactCache.size > 0 &&
+      this.extractedArtifactBytes + sizeBytes > this.maxExtractedArtifactDiskBytes
+    ) {
+      const oldestKey = this.extractedArtifactCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.extractedArtifactCache.get(oldestKey);
+      this.extractedArtifactCache.delete(oldestKey);
+      if (oldest) {
+        this.extractedArtifactBytes = Math.max(
+          0,
+          this.extractedArtifactBytes - oldest.sizeBytes,
+        );
+        this.scheduleArtifactRemoval(oldest.artifactPath);
+      }
+    }
+
+    this.extractedArtifactCache.set(cacheKey, entry);
+    this.extractedArtifactBytes += sizeBytes;
+    return entry;
+  }
+
+  private putCachedRawFontSha(
+    cacheKey: string,
+    sizeBytes: number,
+    sha256: string,
+    epoch: number,
+  ): void {
+    if (this.disposed || this.cacheEpoch !== epoch) {
+      return;
+    }
+    if (this.rawFontShaCache.has(cacheKey)) {
+      this.rawFontShaCache.delete(cacheKey);
+    }
+    while (this.rawFontShaCache.size >= 128) {
+      const oldestKey = this.rawFontShaCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.rawFontShaCache.delete(oldestKey);
+    }
+    this.rawFontShaCache.set(cacheKey, { sizeBytes, sha256 });
+  }
+
+  private async readRangeFromArtifact(
+    artifactPath: string,
+    offset: number,
+    length: number,
+  ): Promise<Uint8Array> {
+    if (length <= 0) {
+      return new Uint8Array(0);
+    }
+    this.activeArtifactReads.set(
+      artifactPath,
+      (this.activeArtifactReads.get(artifactPath) ?? 0) + 1,
+    );
+    let handle: FileHandle | null = null;
+    try {
+      handle = await fs.open(artifactPath, OPEN_NOFOLLOW_FLAGS);
+      const out = new Uint8Array(length);
+      let readPos = 0;
+      while (readPos < length) {
+        const { bytesRead } = await handle.read(
+          out,
+          readPos,
+          length - readPos,
+          offset + readPos,
+        );
+        if (bytesRead <= 0) {
+          return out.subarray(0, readPos);
+        }
+        readPos += bytesRead;
+      }
+      return out;
+    } finally {
+      if (handle !== null) {
+        await handle.close().catch(() => {});
+      }
+      const remaining = (this.activeArtifactReads.get(artifactPath) ?? 1) - 1;
+      if (remaining <= 0) {
+        this.activeArtifactReads.delete(artifactPath);
+        if (this.pendingArtifactDeletions.delete(artifactPath)) {
+          await fs.rm(artifactPath, { force: true }).catch(() => {});
+        }
+      } else {
+        this.activeArtifactReads.set(artifactPath, remaining);
+      }
+    }
   }
 
   /**
@@ -2329,7 +2682,7 @@ export class FontDiscoveryService {
       readonly sourceFormat: FontSourceFormat;
       readonly deliveredBytes: number;
       readonly metrics?: FontMetrics;
-      readonly status?: "loaded" | "fallback";
+      readonly status?: "discovered" | "fallback";
       readonly reason?: string | null;
       readonly markPathSelected?: boolean;
     }): void => {
@@ -2344,7 +2697,7 @@ export class FontDiscoveryService {
         sourceFormat,
         deliveredBytes,
         metrics,
-        status = "loaded",
+        status = "discovered",
         reason = null,
         markPathSelected = true,
       } = params;
@@ -2361,10 +2714,14 @@ export class FontDiscoveryService {
         file.mtimeNs,
         faceIndex,
       );
+      const cacheKey = `${id}\0${revision}`;
       const cachedExtracted =
         sourceFormat === "ttc-extracted"
-          ? this.getCachedExtractedFace(`${id}\0${revision}`)
+          ? this.getCachedExtractedFace(cacheKey)
           : null;
+      const cachedRawSha =
+        sourceFormat !== "ttc-extracted" ? (this.rawFontShaCache.get(cacheKey) ?? null) : null;
+      const knownSha256 = cachedExtracted?.sha256 ?? cachedRawSha?.sha256;
 
       const normalizedWeight =
         weight !== null &&
@@ -2374,7 +2731,7 @@ export class FontDiscoveryService {
           ? weight
           : null;
       const effectiveDeliveredBytes =
-        cachedExtracted !== null ? cachedExtracted.bytes.byteLength : deliveredBytes;
+        cachedExtracted !== null ? cachedExtracted.sizeBytes : deliveredBytes;
 
       this.registerAllowlistEntry({
         id,
@@ -2414,7 +2771,7 @@ export class FontDiscoveryService {
         faceName,
         weight: normalizedWeight,
         sourceFormat,
-        ...(cachedExtracted ? { sha256: cachedExtracted.sha256 } : {}),
+        ...(knownSha256 ? { sha256: knownSha256 } : {}),
         fileSizeBytes: file.bytes,
         chunkedRecommended:
           effectiveDeliveredBytes > CHUNKED_RECOMMENDED_THRESHOLD_BYTES,
@@ -2899,6 +3256,12 @@ export class FontDiscoveryService {
     return result.fonts;
   }
 
+  private deleteAllowlistEntryIfSame(id: string, entry: RegisteredFont): void {
+    if (this.allowlist.get(id) === entry) {
+      this.allowlist.delete(id);
+    }
+  }
+
   private validateAllowlistLookup(id: string, expectedRevision?: string): RegisteredFont {
     if (this.disposed) {
       throw new Error("Font discovery service is disposed");
@@ -2918,11 +3281,28 @@ export class FontDiscoveryService {
 
     const ext = path.extname(entry.path).toLowerCase();
     if (!ALLOWED_FONT_EXTENSIONS.has(ext)) {
-      this.allowlist.delete(id);
+      this.deleteAllowlistEntryIfSame(id, entry);
       throw new Error("Registered font has a disallowed extension");
     }
 
     return entry;
+  }
+
+  private readCoalescedFullFont(entry: RegisteredFont): Promise<Uint8Array> {
+    // R4-M14: Key in-flight reads strictly by resolved `${entry.id}\0${entry.revision}`
+    // even when callers omit `revision`, preventing cross-revision coalescing races.
+    const coalesceKey = `${entry.id}\0${entry.revision}`;
+    let sharedPromise = this.inFlightReads.get(coalesceKey);
+    if (!sharedPromise) {
+      const created = this.executeBudgetedRead(entry.id, entry).finally(() => {
+        if (this.inFlightReads.get(coalesceKey) === created) {
+          this.inFlightReads.delete(coalesceKey);
+        }
+      });
+      this.inFlightReads.set(coalesceKey, created);
+      sharedPromise = created;
+    }
+    return sharedPromise;
   }
 
   /**
@@ -2932,8 +3312,8 @@ export class FontDiscoveryService {
    * - rejects delivered fonts `> MAX_SINGLE_SHOT_FONT_BYTES` (24 MiB), instructing
    *   callers to stream via `readFontChunk`
    * - extracts standalone single-face SFNT buffers for `ttc-extracted` descriptors
-   *   backed by the 64 MiB bounded LRU cache
-   * - coalesces concurrent reads by `${id}\0${expectedRevision ?? ""}` and returns
+   *   backed by the 96 MiB in-memory LRU or 320 MiB streaming disk artifact cache
+   * - coalesces concurrent reads by `${entry.id}\0${entry.revision}` (R4-M14) and returns
    *   a fresh `.slice()` copy to each caller (R5-M5)
    */
   async readFontById(id: string, expectedRevision?: string): Promise<Uint8Array> {
@@ -2946,32 +3326,24 @@ export class FontDiscoveryService {
     }
 
     if (entry.sourceFormat === "ttc-extracted") {
-      const extracted = await this.getOrExtractTtcFace(id, entry);
-      return extracted.bytes.slice();
+      const extracted = await this.getOrExtractTtcFace(entry.id, entry);
+      if (extracted.storage === "memory") {
+        return extracted.bytes.slice();
+      }
+      return this.readExtractedArtifactChunk(entry.id, entry, extracted, 0, extracted.sizeBytes);
     }
 
-    const coalesceKey = `${id}\0${expectedRevision ?? ""}`;
-    let sharedPromise = this.inFlightReads.get(coalesceKey);
-    if (!sharedPromise) {
-      const created = this.executeBudgetedRead(id, entry).finally(() => {
-        if (this.inFlightReads.get(coalesceKey) === created) {
-          this.inFlightReads.delete(coalesceKey);
-        }
-      });
-      this.inFlightReads.set(coalesceKey, created);
-      sharedPromise = created;
-    }
-
-    const bytes = await sharedPromise;
+    const bytes = await this.readCoalescedFullFont(entry);
     return bytes.slice();
   }
 
   /**
    * Reads a bounded byte chunk `[offset, offset + length)` (up to 4 MiB) for an
-   * allowlisted font up to 128 MiB:
+   * allowlisted font up to 256 MiB:
    * - bundled fonts: slices cleanly
-   * - `ttc-extracted` faces: extracts standalone SFNT via `extractSingleFaceFromTtc*`
-   *   (cached in bounded 64 MiB LRU) and slices exact range
+   * - `ttc-extracted` faces: extracts standalone SFNT ONCE into either the 96 MiB
+   *   in-memory LRU (`<= maxExtractedCacheBytes`) or a private 0o600 streaming disk
+   *   artifact (`> maxExtractedCacheBytes`, R4-H5) and reads exact `[offset, offset + len)`
    * - raw SFNT / non-TTC files: performs direct positional `pread` via the exact
    *   descriptor-relative backend with ZERO full-file buffering in RAM!
    */
@@ -3005,30 +3377,262 @@ export class FontDiscoveryService {
     const clampedLength = Math.min(length, entry.bytes - offset);
 
     if (entry.backend === "bundled") {
-      const coalesceKey = `${id}\0${expectedRevision ?? ""}`;
-      let sharedPromise = this.inFlightReads.get(coalesceKey);
-      if (!sharedPromise) {
-        const created = this.executeBudgetedRead(id, entry).finally(() => {
-          if (this.inFlightReads.get(coalesceKey) === created) {
-            this.inFlightReads.delete(coalesceKey);
-          }
-        });
-        this.inFlightReads.set(coalesceKey, created);
-        sharedPromise = created;
-      }
-      const fullBytes = await sharedPromise;
+      const fullBytes = await this.readCoalescedFullFont(entry);
       return fullBytes.slice(offset, offset + clampedLength);
     }
 
     if (entry.sourceFormat === "ttc-extracted") {
-      const extracted = await this.getOrExtractTtcFace(id, entry);
-      if (offset >= extracted.bytes.byteLength) {
+      const extracted = await this.getOrExtractTtcFace(entry.id, entry);
+      if (offset >= extracted.sizeBytes) {
         return new Uint8Array(0);
       }
-      return extracted.bytes.slice(offset, Math.min(extracted.bytes.byteLength, offset + clampedLength));
+      const sliceLen = Math.min(clampedLength, extracted.sizeBytes - offset);
+      if (extracted.storage === "memory") {
+        return extracted.bytes.slice(offset, offset + sliceLen);
+      }
+      return this.readExtractedArtifactChunk(entry.id, entry, extracted, offset, sliceLen);
     }
 
-    return this.executeBudgetedRangeRead(id, entry, offset, clampedLength);
+    return this.executeBudgetedRangeRead(entry.id, entry, offset, clampedLength);
+  }
+
+  /**
+   * R4-M13: Returns authoritative `{ id, revision, sizeBytes, sha256, sourceFormat }`
+   * BEFORE chunked transfer begins:
+   * - bundled fonts: exact bundled `sizeBytes` + `sha256`
+   * - `ttc-extracted` faces: ensures single extraction (memory LRU or streaming temp
+   *   artifact) and returns exact extracted `sizeBytes` + `sha256`
+   * - raw disk fonts: streams in bounded 2 MiB chunks via the verified descriptor-relative
+   *   backend (ZERO full-file RAM buffer) and caches `(id, revision) -> sha256`.
+   */
+  async statFontTransfer(
+    id: string,
+    expectedRevision?: string,
+  ): Promise<StatFontTransferOutput> {
+    const entry = this.validateAllowlistLookup(id, expectedRevision);
+    const cacheKey = `${entry.id}\0${entry.revision}`;
+    const epoch = this.cacheEpoch;
+
+    if (entry.backend === "bundled") {
+      const cached = this.rawFontShaCache.get(cacheKey);
+      if (cached) {
+        return {
+          id: entry.id,
+          revision: entry.revision,
+          sizeBytes: cached.sizeBytes,
+          sha256: cached.sha256,
+          sourceFormat: entry.sourceFormat,
+        };
+      }
+      const bytes = await this.readCoalescedFullFont(entry);
+      const sha256 = crypto.createHash("sha256").update(bytes).digest("hex");
+      this.putCachedRawFontSha(cacheKey, bytes.byteLength, sha256, epoch);
+      return {
+        id: entry.id,
+        revision: entry.revision,
+        sizeBytes: bytes.byteLength,
+        sha256,
+        sourceFormat: entry.sourceFormat,
+      };
+    }
+
+    if (entry.sourceFormat === "ttc-extracted") {
+      const extracted = await this.getOrExtractTtcFace(entry.id, entry);
+      return {
+        id: entry.id,
+        revision: entry.revision,
+        sizeBytes: extracted.sizeBytes,
+        sha256: extracted.sha256,
+        sourceFormat: entry.sourceFormat,
+      };
+    }
+
+    const cachedRaw = this.rawFontShaCache.get(cacheKey);
+    if (cachedRaw) {
+      return {
+        id: entry.id,
+        revision: entry.revision,
+        sizeBytes: cachedRaw.sizeBytes,
+        sha256: cachedRaw.sha256,
+        sourceFormat: entry.sourceFormat,
+      };
+    }
+
+    let pending = this.inFlightStats.get(cacheKey);
+    if (!pending) {
+      const created = this.computeRawDiskFontSha256(entry.id, entry, cacheKey, epoch).finally(() => {
+        if (this.inFlightStats.get(cacheKey) === created) {
+          this.inFlightStats.delete(cacheKey);
+        }
+      });
+      this.inFlightStats.set(cacheKey, created);
+      pending = created;
+    }
+
+    const resolved = await pending;
+    return {
+      id: entry.id,
+      revision: entry.revision,
+      sizeBytes: resolved.sizeBytes,
+      sha256: resolved.sha256,
+      sourceFormat: entry.sourceFormat,
+    };
+  }
+
+  private async readExtractedArtifactChunk(
+    id: string,
+    entry: RegisteredFont,
+    initialArtifact: ExtractedDiskArtifactCacheEntry,
+    offset: number,
+    length: number,
+  ): Promise<Uint8Array> {
+    const cacheKey = `${id}\0${entry.revision}`;
+    const budgetBytes = Math.max(1, length);
+    await this.acquireReadBudget(budgetBytes);
+    try {
+      if (this.disposed) {
+        throw new Error("Font discovery service is disposed");
+      }
+      try {
+        return await this.readRangeFromArtifact(initialArtifact.artifactPath, offset, length);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | null)?.code;
+        if (code !== "ENOENT" || this.disposed) {
+          throw err;
+        }
+        // Artifact was concurrently evicted between cache lookup and open -> remove stale entry & retry once
+        if (this.extractedArtifactCache.get(cacheKey) === initialArtifact) {
+          this.extractedArtifactCache.delete(cacheKey);
+          this.extractedArtifactBytes = Math.max(
+            0,
+            this.extractedArtifactBytes - initialArtifact.sizeBytes,
+          );
+        }
+      }
+    } finally {
+      this.releaseReadBudget(budgetBytes);
+    }
+
+    const refreshed = await this.getOrExtractTtcFace(id, entry);
+    if (offset >= refreshed.sizeBytes) {
+      return new Uint8Array(0);
+    }
+    const clampedLen = Math.min(length, refreshed.sizeBytes - offset);
+    if (refreshed.storage === "memory") {
+      return refreshed.bytes.slice(offset, offset + clampedLen);
+    }
+    await this.acquireReadBudget(Math.max(1, clampedLen));
+    try {
+      if (this.disposed) {
+        throw new Error("Font discovery service is disposed");
+      }
+      return await this.readRangeFromArtifact(refreshed.artifactPath, offset, clampedLen);
+    } finally {
+      this.releaseReadBudget(Math.max(1, clampedLen));
+    }
+  }
+
+  private async computeRawDiskFontSha256(
+    id: string,
+    entry: RegisteredFont,
+    cacheKey: string,
+    epoch: number,
+  ): Promise<RawFontShaCacheEntry> {
+    const budgetBytes = Math.min(
+      this.maxFontBytes,
+      Math.max(MIN_FONT_FILE_BYTES, Math.min(entry.fileBytes, STREAMING_FONT_HASH_CHUNK_BYTES)),
+    );
+    await this.acquireReadBudget(budgetBytes);
+    try {
+      if (this.disposed) {
+        throw new Error("Font discovery service is disposed");
+      }
+      if (entry.relativeSegments.length === 0) {
+        this.deleteAllowlistEntryIfSame(id, entry);
+        throw new Error("Invalid registered font path segments");
+      }
+
+      const hash = crypto.createHash("sha256");
+      const totalBytes = entry.fileBytes;
+
+      if (entry.backend === "posix-python-dirfd") {
+        const pythonBinary = this.tryResolvePythonBinary();
+        if (!pythonBinary) {
+          this.deleteAllowlistEntryIfSame(id, entry);
+          throw new Error("Descriptor-relative font reader is unavailable");
+        }
+        let offset = 0;
+        while (offset < totalBytes) {
+          if (this.disposed) {
+            throw new Error("Font discovery service is disposed");
+          }
+          const chunkLen = Math.min(STREAMING_FONT_HASH_CHUNK_BYTES, totalBytes - offset);
+          const [chunk] = await this.readRangesViaPythonDirFd(pythonBinary, id, entry, [
+            [offset, chunkLen],
+          ]);
+          if (!chunk || chunk.byteLength !== chunkLen) {
+            this.deleteAllowlistEntryIfSame(id, entry);
+            throw new Error("Registered font file was truncated during stat");
+          }
+          if (offset === 0 && !hasValidFontMagicHeader(chunk)) {
+            this.deleteAllowlistEntryIfSame(id, entry);
+            throw new Error("Registered font file failed magic header validation");
+          }
+          hash.update(chunk);
+          offset += chunkLen;
+        }
+      } else {
+        if (!(await this.isLinuxProcFdAvailable())) {
+          this.deleteAllowlistEntryIfSame(id, entry);
+          throw new Error("Descriptor-relative font reader is unavailable");
+        }
+        const handle = await this.openVerifiedFileHandleViaLinuxProcFd(id, entry);
+        try {
+          const bufSize = Math.min(
+            STREAMING_FONT_HASH_CHUNK_BYTES,
+            Math.max(MIN_FONT_FILE_BYTES, totalBytes),
+          );
+          const buf = new Uint8Array(bufSize);
+          let offset = 0;
+          while (offset < totalBytes) {
+            if (this.disposed) {
+              throw new Error("Font discovery service is disposed");
+            }
+            const toRead = Math.min(buf.byteLength, totalBytes - offset);
+            let filled = 0;
+            while (filled < toRead) {
+              const { bytesRead } = await handle.read(
+                buf,
+                filled,
+                toRead - filled,
+                offset + filled,
+              );
+              if (bytesRead <= 0) {
+                this.deleteAllowlistEntryIfSame(id, entry);
+                throw new Error("Registered font file was truncated during stat");
+              }
+              filled += bytesRead;
+            }
+            const slice = buf.subarray(0, filled);
+            if (offset === 0 && !hasValidFontMagicHeader(slice)) {
+              this.deleteAllowlistEntryIfSame(id, entry);
+              throw new Error("Registered font file failed magic header validation");
+            }
+            hash.update(slice);
+            offset += filled;
+          }
+          await this.assertFileHandleUnchanged(id, entry, handle);
+        } finally {
+          await handle.close().catch(() => {});
+        }
+      }
+
+      const sha256 = hash.digest("hex");
+      this.putCachedRawFontSha(cacheKey, totalBytes, sha256, epoch);
+      return { sizeBytes: totalBytes, sha256 };
+    } finally {
+      this.releaseReadBudget(budgetBytes);
+    }
   }
 
   private async getOrExtractTtcFace(
@@ -3043,7 +3647,8 @@ export class FontDiscoveryService {
 
     let pending = this.inFlightExtractions.get(cacheKey);
     if (!pending) {
-      const created = this.executeBudgetedTtcExtraction(id, entry, cacheKey).finally(() => {
+      const epoch = this.cacheEpoch;
+      const created = this.executeBudgetedTtcExtraction(id, entry, cacheKey, epoch).finally(() => {
         if (this.inFlightExtractions.get(cacheKey) === created) {
           this.inFlightExtractions.delete(cacheKey);
         }
@@ -3059,8 +3664,20 @@ export class FontDiscoveryService {
     id: string,
     entry: RegisteredFont,
     cacheKey: string,
+    epoch: number,
   ): Promise<ExtractedFaceCacheEntry> {
-    const budgetBytes = Math.min(this.maxFontBytes, Math.max(MIN_FONT_FILE_BYTES, entry.bytes));
+    // R4-H5: For TTC faces exceeding the in-memory LRU limit (`maxExtractedCacheBytes`, 96 MiB),
+    // stream ONCE in 2 MiB chunks into a private 0o700/0o600 temp artifact (~4 MiB peak RAM!).
+    // For smaller faces, reserve honest 2x peak RAM (`fetchedTables + output`) during extraction.
+    const useDiskArtifact =
+      entry.bytes > this.maxExtractedCacheBytes && this.maxExtractedArtifactDiskBytes > 0;
+    const budgetBytes = useDiskArtifact
+      ? Math.min(
+          this.maxFontBytes,
+          Math.max(MIN_FONT_FILE_BYTES, Math.min(entry.bytes, STREAMING_TTC_COPY_CHUNK_BYTES * 2)),
+        )
+      : Math.max(MIN_FONT_FILE_BYTES, entry.bytes * 2);
+
     await this.acquireReadBudget(budgetBytes);
     try {
       if (this.disposed) {
@@ -3073,15 +3690,19 @@ export class FontDiscoveryService {
         throw new Error("Font discovery service is disposed");
       }
       if (entry.relativeSegments.length === 0) {
-        this.allowlist.delete(id);
+        this.deleteAllowlistEntryIfSame(id, entry);
         throw new Error("Invalid registered font path segments");
+      }
+
+      if (useDiskArtifact) {
+        return await this.extractTtcFaceToDiskArtifact(id, entry, cacheKey, epoch);
       }
 
       let extractedBytes: Uint8Array;
       if (entry.backend === "posix-python-dirfd") {
         const pythonBinary = this.tryResolvePythonBinary();
         if (!pythonBinary) {
-          this.allowlist.delete(id);
+          this.deleteAllowlistEntryIfSame(id, entry);
           throw new Error("Descriptor-relative font reader is unavailable");
         }
         extractedBytes = await extractSingleFaceFromTtcBatched(
@@ -3092,7 +3713,7 @@ export class FontDiscoveryService {
         );
       } else {
         if (!(await this.isLinuxProcFdAvailable())) {
-          this.allowlist.delete(id);
+          this.deleteAllowlistEntryIfSame(id, entry);
           throw new Error("Descriptor-relative font reader is unavailable");
         }
         const handle = await this.openVerifiedFileHandleViaLinuxProcFd(id, entry);
@@ -3110,15 +3731,122 @@ export class FontDiscoveryService {
       }
 
       if (!hasValidFontMagicHeader(extractedBytes)) {
-        this.allowlist.delete(id);
+        this.deleteAllowlistEntryIfSame(id, entry);
         throw new Error("Extracted TTC face failed magic header validation");
       }
 
       const sha256 = crypto.createHash("sha256").update(extractedBytes).digest("hex");
       this.completedReads++;
-      return this.putCachedExtractedFace(cacheKey, extractedBytes, sha256);
+      this.completedTtcExtractions++;
+      return this.putCachedExtractedFace(cacheKey, extractedBytes, sha256, epoch);
     } finally {
       this.releaseReadBudget(budgetBytes);
+    }
+  }
+
+  private async extractTtcFaceToDiskArtifact(
+    id: string,
+    entry: RegisteredFont,
+    cacheKey: string,
+    epoch: number,
+  ): Promise<ExtractedDiskArtifactCacheEntry> {
+    const dir = await this.ensureExtractedArtifactDir();
+    const partPath = path.join(dir, `.ttc-${crypto.randomBytes(8).toString("hex")}.part`);
+    const openFlags =
+      fsConstants.O_RDWR |
+      fsConstants.O_CREAT |
+      fsConstants.O_EXCL |
+      (fsConstants.O_NOFOLLOW ?? 0);
+
+    let outHandle: FileHandle | null = null;
+    let renamed = false;
+    try {
+      outHandle = await fs.open(partPath, openFlags, 0o600);
+      if (process.platform !== "win32") {
+        await outHandle.chmod(0o600).catch(() => {});
+      }
+
+      let streamed: { readonly sizeBytes: number; readonly sha256: string };
+      if (entry.backend === "posix-python-dirfd") {
+        const pythonBinary = this.tryResolvePythonBinary();
+        if (!pythonBinary) {
+          this.deleteAllowlistEntryIfSame(id, entry);
+          throw new Error("Descriptor-relative font reader is unavailable");
+        }
+        streamed = await extractSingleFaceFromTtcToFileHandle(
+          (ranges) => this.readRangesViaPythonDirFd(pythonBinary, id, entry, ranges),
+          entry.fileBytes,
+          entry.faceIndex,
+          outHandle,
+          this.maxFontBytes,
+        );
+      } else {
+        if (!(await this.isLinuxProcFdAvailable())) {
+          this.deleteAllowlistEntryIfSame(id, entry);
+          throw new Error("Descriptor-relative font reader is unavailable");
+        }
+        const srcHandle = await this.openVerifiedFileHandleViaLinuxProcFd(id, entry);
+        try {
+          streamed = await extractSingleFaceFromTtcHandleToFileHandle(
+            srcHandle,
+            entry.fileBytes,
+            entry.faceIndex,
+            outHandle,
+            this.maxFontBytes,
+          );
+          await this.assertFileHandleUnchanged(id, entry, srcHandle);
+        } finally {
+          await srcHandle.close().catch(() => {});
+        }
+      }
+
+      // Verify magic header on the finalized artifact file before committing
+      const header = new Uint8Array(MIN_FONT_FILE_BYTES);
+      const { bytesRead } = await outHandle.read(header, 0, MIN_FONT_FILE_BYTES, 0);
+      if (bytesRead < MIN_FONT_FILE_BYTES || !hasValidFontMagicHeader(header)) {
+        this.deleteAllowlistEntryIfSame(id, entry);
+        throw new Error("Extracted TTC face failed magic header validation");
+      }
+
+      const handleToClose = outHandle;
+      outHandle = null;
+      await handleToClose.close();
+
+      if (this.disposed) {
+        await fs.rm(partPath, { force: true }).catch(() => {});
+        throw new Error("Font discovery service is disposed");
+      }
+      if (this.cacheEpoch !== epoch) {
+        await fs.rm(partPath, { force: true }).catch(() => {});
+        throw new Error("Font cache was invalidated during extraction");
+      }
+
+      const finalPath = path.join(
+        dir,
+        `face-${id}-${entry.revision}-${crypto.randomBytes(4).toString("hex")}.sfnt`,
+      );
+      await fs.rename(partPath, finalPath);
+      renamed = true;
+      if (process.platform !== "win32") {
+        await fs.chmod(finalPath, 0o600).catch(() => {});
+      }
+
+      this.completedReads++;
+      this.completedTtcExtractions++;
+      return this.putCachedExtractedArtifact(
+        cacheKey,
+        finalPath,
+        streamed.sizeBytes,
+        streamed.sha256,
+        epoch,
+      );
+    } finally {
+      if (outHandle !== null) {
+        await outHandle.close().catch(() => {});
+      }
+      if (!renamed) {
+        await fs.rm(partPath, { force: true }).catch(() => {});
+      }
     }
   }
 
@@ -3140,7 +3868,7 @@ export class FontDiscoveryService {
         throw new Error("Font discovery service is disposed");
       }
       if (entry.relativeSegments.length === 0) {
-        this.allowlist.delete(id);
+        this.deleteAllowlistEntryIfSame(id, entry);
         throw new Error("Invalid registered font path segments");
       }
 
@@ -3148,7 +3876,7 @@ export class FontDiscoveryService {
       if (entry.backend === "posix-python-dirfd") {
         const pythonBinary = this.tryResolvePythonBinary();
         if (!pythonBinary) {
-          this.allowlist.delete(id);
+          this.deleteAllowlistEntryIfSame(id, entry);
           throw new Error("Descriptor-relative font reader is unavailable");
         }
         const [slice] = await this.readRangesViaPythonDirFd(pythonBinary, id, entry, [
@@ -3157,7 +3885,7 @@ export class FontDiscoveryService {
         chunk = slice ?? new Uint8Array(0);
       } else {
         if (!(await this.isLinuxProcFdAvailable())) {
-          this.allowlist.delete(id);
+          this.deleteAllowlistEntryIfSame(id, entry);
           throw new Error("Descriptor-relative font reader is unavailable");
         }
         const handle = await this.openVerifiedFileHandleViaLinuxProcFd(id, entry);
@@ -3194,7 +3922,7 @@ export class FontDiscoveryService {
         const bundledSource = this.bundledSourcesById.get(id);
         const bundledBytes = bundledSource?.load() ?? null;
         if (!bundledBytes) {
-          this.allowlist.delete(id);
+          this.deleteAllowlistEntryIfSame(id, entry);
           throw new Error(`Bundled font ${entry.name} is unavailable`);
         }
         this.completedReads++;
@@ -3202,7 +3930,7 @@ export class FontDiscoveryService {
       }
 
       if (entry.relativeSegments.length === 0) {
-        this.allowlist.delete(id);
+        this.deleteAllowlistEntryIfSame(id, entry);
         throw new Error("Invalid registered font path segments");
       }
 
@@ -3210,13 +3938,13 @@ export class FontDiscoveryService {
       if (entry.backend === "posix-python-dirfd") {
         const pythonBinary = this.tryResolvePythonBinary();
         if (!pythonBinary) {
-          this.allowlist.delete(id);
+          this.deleteAllowlistEntryIfSame(id, entry);
           throw new Error("Descriptor-relative font reader is unavailable");
         }
         bytes = await this.readFontByIdViaPythonDirFd(pythonBinary, id, entry);
       } else {
         if (!(await this.isLinuxProcFdAvailable())) {
-          this.allowlist.delete(id);
+          this.deleteAllowlistEntryIfSame(id, entry);
           throw new Error("Descriptor-relative font reader is unavailable");
         }
         bytes = await this.readFontByIdViaLinuxProcFd(id, entry);
@@ -3565,14 +4293,14 @@ export class FontDiscoveryService {
         timeoutMs: PYTHON_READ_TIMEOUT_MS,
       });
     } catch (err) {
-      this.allowlist.delete(id);
+      this.deleteAllowlistEntryIfSame(id, entry);
       throw err instanceof Error
         ? err
         : new Error("Registered font file is no longer accessible");
     }
 
     if (result.exitCode !== 0) {
-      this.allowlist.delete(id);
+      this.deleteAllowlistEntryIfSame(id, entry);
       throw new Error(
         parseHelperErrorMessage(
           result.stderr,
@@ -3582,12 +4310,12 @@ export class FontDiscoveryService {
     }
 
     if (result.stdout.byteLength !== entry.fileBytes) {
-      this.allowlist.delete(id);
+      this.deleteAllowlistEntryIfSame(id, entry);
       throw new Error("Registered font file was truncated during read");
     }
 
     if (!hasValidFontMagicHeader(result.stdout)) {
-      this.allowlist.delete(id);
+      this.deleteAllowlistEntryIfSame(id, entry);
       throw new Error("Registered font file failed magic header validation");
     }
 
@@ -3640,14 +4368,14 @@ export class FontDiscoveryService {
         timeoutMs: PYTHON_READ_TIMEOUT_MS,
       });
     } catch (err) {
-      this.allowlist.delete(id);
+      this.deleteAllowlistEntryIfSame(id, entry);
       throw err instanceof Error
         ? err
         : new Error("Registered font file is no longer accessible");
     }
 
     if (result.exitCode !== 0) {
-      this.allowlist.delete(id);
+      this.deleteAllowlistEntryIfSame(id, entry);
       throw new Error(
         parseHelperErrorMessage(
           result.stderr,
@@ -3657,7 +4385,7 @@ export class FontDiscoveryService {
     }
 
     if (result.stdout.byteLength !== totalExpectedBytes) {
-      this.allowlist.delete(id);
+      this.deleteAllowlistEntryIfSame(id, entry);
       throw new Error("Registered font file was truncated during range read");
     }
 
@@ -4041,7 +4769,7 @@ export class FontDiscoveryService {
       entry.relativeSegments.length === 0 ||
       !entry.relativeSegments.every((seg) => isSafePathSegment(seg))
     ) {
-      this.allowlist.delete(id);
+      this.deleteAllowlistEntryIfSame(id, entry);
       throw new Error("Invalid registered font path segments");
     }
 
@@ -4049,7 +4777,7 @@ export class FontDiscoveryService {
     if (entry.rootPath !== null) {
       const openedRoot = await this.openCanonicalDirViaLinuxProcFd(entry.rootPath);
       if (!openedRoot) {
-        this.allowlist.delete(id);
+        this.deleteAllowlistEntryIfSame(id, entry);
         throw new Error("Registered font root is no longer accessible");
       }
       if (
@@ -4057,7 +4785,7 @@ export class FontDiscoveryService {
         openedRoot.stat.ino.toString() !== entry.rootInoStr
       ) {
         await openedRoot.handle.close().catch(() => {});
-        this.allowlist.delete(id);
+        this.deleteAllowlistEntryIfSame(id, entry);
         throw new Error("Registered font root changed after discovery");
       }
       curHandle = openedRoot.handle;
@@ -4065,7 +4793,7 @@ export class FontDiscoveryService {
       try {
         curHandle = await fs.open("/", OPEN_DIR_NOFOLLOW_FLAGS);
       } catch {
-        this.allowlist.delete(id);
+        this.deleteAllowlistEntryIfSame(id, entry);
         throw new Error("Registered font root is no longer accessible");
       }
     }
@@ -4081,7 +4809,7 @@ export class FontDiscoveryService {
             OPEN_DIR_NOFOLLOW_FLAGS,
           );
         } catch {
-          this.allowlist.delete(id);
+          this.deleteAllowlistEntryIfSame(id, entry);
           throw new Error("Registered font parent directory rejected or replaced by symlink");
         }
         const prev = curHandle;
@@ -4096,7 +4824,7 @@ export class FontDiscoveryService {
           OPEN_NOFOLLOW_FLAGS,
         );
       } catch {
-        this.allowlist.delete(id);
+        this.deleteAllowlistEntryIfSame(id, entry);
         throw new Error("Registered font file is no longer accessible");
       }
       const prevDir = curHandle;
@@ -4112,7 +4840,7 @@ export class FontDiscoveryService {
           procPath.endsWith(" (deleted)") ||
           !isPathInsideRoot(procPath, entry.rootPath)
         ) {
-          this.allowlist.delete(id);
+          this.deleteAllowlistEntryIfSame(id, entry);
           throw new Error("Registered font escaped its root directory");
         }
       }
@@ -4139,11 +4867,11 @@ export class FontDiscoveryService {
     const stat = await handle.stat({ bigint: true });
     const size = Number(stat.size);
     if (!stat.isFile()) {
-      this.allowlist.delete(id);
+      this.deleteAllowlistEntryIfSame(id, entry);
       throw new Error("Registered font is not a regular file");
     }
     if (size < MIN_FONT_FILE_BYTES || size > this.maxFontBytes) {
-      this.allowlist.delete(id);
+      this.deleteAllowlistEntryIfSame(id, entry);
       throw new Error("Registered font exceeds maximum allowed size");
     }
     if (
@@ -4152,7 +4880,7 @@ export class FontDiscoveryService {
       size !== entry.fileBytes ||
       stat.mtimeNs.toString() !== entry.mtimeNs
     ) {
-      this.allowlist.delete(id);
+      this.deleteAllowlistEntryIfSame(id, entry);
       throw new Error("Registered font file changed after discovery");
     }
   }
@@ -4191,13 +4919,13 @@ export class FontDiscoveryService {
         hdrRead,
       );
       if (bytesRead <= 0) {
-        this.allowlist.delete(id);
+        this.deleteAllowlistEntryIfSame(id, entry);
         throw new Error("Registered font file was truncated during read");
       }
       hdrRead += bytesRead;
     }
     if (!hasValidFontMagicHeader(header)) {
-      this.allowlist.delete(id);
+      this.deleteAllowlistEntryIfSame(id, entry);
       throw new Error("Registered font file failed magic header validation");
     }
 
@@ -4211,7 +4939,7 @@ export class FontDiscoveryService {
         offset + readPos,
       );
       if (bytesRead <= 0) {
-        this.allowlist.delete(id);
+        this.deleteAllowlistEntryIfSame(id, entry);
         throw new Error("Registered font file was truncated during read");
       }
       readPos += bytesRead;
@@ -4226,7 +4954,7 @@ export class FontDiscoveryService {
       Number(postStat.size) !== entry.fileBytes ||
       postStat.mtimeNs.toString() !== entry.mtimeNs
     ) {
-      this.allowlist.delete(id);
+      this.deleteAllowlistEntryIfSame(id, entry);
       throw new Error("Registered font file changed during read");
     }
 

@@ -15,12 +15,14 @@ import {
   clearWorkspacePanelState,
   findAvailablePanelForWorkspace,
   getLaunchTargetPanel,
+  isPanelIdMountedAnywhere,
   isPanelIdMountedInWorkspace,
   listEvictedPanelSessionsForWorkspace,
   markRevealOpen,
   releasePanelSlotReservation,
   reservePanelSlot,
   setLaunchTargetPanel,
+  subscribePanelOccupancyChange,
   wakeMountedPanelForLaunch,
   wakeMountedPanelForNewShell,
   wakeMountedPanelForTakeover,
@@ -45,6 +47,8 @@ import {
   isWebHost,
   probeWebGpuAdapterAsync,
   probeWebGpuOrWebGl2Support,
+  readLegacyOverflowPanelIds,
+  retainLegacyOverflowPanelIds,
   subscribeGpuSupportChange,
 } from "./client/web";
 import {
@@ -54,6 +58,7 @@ import {
   getSessionRpc,
   ghosttySettings,
   launchEventsSub,
+  listSessionsRpc,
   listTerminalProfilesRpc,
   patchLauncherSettingsRpc,
   type PatchLauncherSettingsInput,
@@ -148,10 +153,144 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
   let settingsHydrated = typeof client.rpc !== "function";
 
   const persistenceNamespace = resolveClientPersistenceNamespace(client);
-  // Clean Single-Menu-Entry Architecture: remove any legacy overflow panel keys
-  // left in localStorage by older versions so Paseo's '+' menu shows ONLY ONE
-  // Ghostty Terminal entry.
-  clearLegacyOverflowPanels(persistenceNamespace);
+  // R4-M2: Inspect legacy overflow panel IDs BEFORE clearing so upgrading from
+  // a prior build with live PTY sessions in a legacy `terminal-N` slot registers
+  // a temporary compatibility route ONLY for those live slots until closed;
+  // when none are live (99.9% of cases), wipe all legacy storage keys cleanly!
+  const legacyOverflowPanelIds = readLegacyOverflowPanelIds(persistenceNamespace);
+  const legacyCompatPanels = new Map<string, PluginCleanup>();
+  let legacyReconcileInFlight = false;
+  let unsubscribeLegacyOccupancy: (() => void) | null = null;
+
+  const disposeLegacyCompatPanel = (legacyId: string) => {
+    const remove = legacyCompatPanels.get(legacyId);
+    if (!remove) {
+      return;
+    }
+    legacyCompatPanels.delete(legacyId);
+    try {
+      void remove();
+    } catch {
+      // Ignore cleanup errors on already-removed legacy routes.
+    }
+  };
+
+  const registerLegacyCompatPanel = (legacyId: string) => {
+    if (disposed || legacyCompatPanels.has(legacyId)) {
+      return;
+    }
+    const match = /^terminal-(\d+)$/.exec(legacyId);
+    const slotNum = match ? match[1] : legacyId;
+    const BoundLegacyPanel = (props: PluginWorkspacePanelProps) => (
+      <GhosttyTerminalPanel {...props} panelId={legacyId} />
+    );
+    BoundLegacyPanel.displayName = `GhosttyTerminalPanel(${legacyId})`;
+    try {
+      const remove = client.addWorkspacePanel({
+        id: legacyId,
+        title: ghosttyMessages.message("panel.slotTitle", { slot: slotNum }),
+        icon: GHOSTTY_PLUGIN_ICON,
+        locations: ["workspace"],
+        Component: BoundLegacyPanel,
+      });
+      legacyCompatPanels.set(legacyId, remove);
+    } catch {
+      // Ignore duplicate or unsupported legacy compatibility registrations.
+    }
+  };
+
+  const pruneClosedLegacyCompatPanels = async () => {
+    if (
+      disposed ||
+      legacyReconcileInFlight ||
+      legacyCompatPanels.size === 0 ||
+      typeof client.rpc !== "function"
+    ) {
+      return;
+    }
+    legacyReconcileInFlight = true;
+    try {
+      const listed = await client.rpc(listSessionsRpc, {});
+      if (disposed) {
+        return;
+      }
+      const sessions = Array.isArray(listed?.sessions) ? listed.sessions : [];
+      const liveLegacyOwners = new Set<string>();
+      for (const s of sessions) {
+        if (
+          s?.alive &&
+          typeof s.ownerPanelId === "string" &&
+          legacyCompatPanels.has(s.ownerPanelId)
+        ) {
+          liveLegacyOwners.add(s.ownerPanelId);
+        }
+      }
+      let removedAny = false;
+      for (const legacyId of [...legacyCompatPanels.keys()]) {
+        if (!liveLegacyOwners.has(legacyId) && !isPanelIdMountedAnywhere(legacyId)) {
+          disposeLegacyCompatPanel(legacyId);
+          removedAny = true;
+        }
+      }
+      if (removedAny) {
+        retainLegacyOverflowPanelIds(
+          [...legacyCompatPanels.keys()],
+          persistenceNamespace,
+        );
+        if (legacyCompatPanels.size === 0 && unsubscribeLegacyOccupancy) {
+          unsubscribeLegacyOccupancy();
+          unsubscribeLegacyOccupancy = null;
+        }
+      }
+    } catch {
+      // Keep temporary routes intact on transient RPC errors.
+    } finally {
+      legacyReconcileInFlight = false;
+    }
+  };
+
+  if (legacyOverflowPanelIds.length === 0 || typeof client.rpc !== "function") {
+    clearLegacyOverflowPanels(persistenceNamespace);
+  } else {
+    const legacySet = new Set<string>(legacyOverflowPanelIds);
+    void client
+      .rpc(listSessionsRpc, {})
+      .then((listed) => {
+        if (disposed) {
+          return;
+        }
+        const sessions = Array.isArray(listed?.sessions) ? listed.sessions : [];
+        const liveLegacyIds: string[] = [];
+        const seenLive = new Set<string>();
+        for (const s of sessions) {
+          if (
+            s?.alive &&
+            typeof s.ownerPanelId === "string" &&
+            legacySet.has(s.ownerPanelId) &&
+            !seenLive.has(s.ownerPanelId)
+          ) {
+            seenLive.add(s.ownerPanelId);
+            liveLegacyIds.push(s.ownerPanelId);
+          }
+        }
+        if (liveLegacyIds.length === 0) {
+          clearLegacyOverflowPanels(persistenceNamespace);
+          return;
+        }
+        for (const legacyId of liveLegacyIds) {
+          registerLegacyCompatPanel(legacyId);
+        }
+        retainLegacyOverflowPanelIds(liveLegacyIds, persistenceNamespace);
+        unsubscribeLegacyOccupancy = subscribePanelOccupancyChange(() => {
+          void pruneClosedLegacyCompatPanels();
+        });
+      })
+      .catch(() => {
+        if (!disposed) {
+          clearLegacyOverflowPanels(persistenceNamespace);
+        }
+      });
+  }
 
   const headerButtons = new Map<string, PluginButtonRegistration<PluginText>>();
   let profileCommandCleanups: PluginCleanup[] = [];
@@ -1073,6 +1212,13 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
 
   return () => {
     disposed = true;
+    if (unsubscribeLegacyOccupancy) {
+      unsubscribeLegacyOccupancy();
+      unsubscribeLegacyOccupancy = null;
+    }
+    for (const legacyId of [...legacyCompatPanels.keys()]) {
+      disposeLegacyCompatPanel(legacyId);
+    }
     unsubscribeLauncherSettings();
     unsubscribeGpuSupport();
     if (unsubscribeWorkspaces) {
