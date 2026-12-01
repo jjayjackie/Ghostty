@@ -132,7 +132,10 @@ import {
   MAX_CONCURRENT_FONT_FETCHES,
   MAX_FONT_CACHE_BYTES,
   MAX_GLOBAL_FONT_MEMORY_BYTES,
+  MAX_PERSISTED_TAB_SESSION_IDS,
   MAX_STAGED_HANDOVER_BYTES,
+  PENDING_FINAL_ACK_BACKOFF_MS,
+  PENDING_FINAL_ACK_CLAIM_DEADLINE_MS,
   resolveRecoverySubscribeMode,
 } from "../client/terminal-panel";
 import {
@@ -142,6 +145,7 @@ import {
   buildGlyphContrastLut,
   CANONICAL_EMOJI_FONT_NAME,
   CANONICAL_NERD_SYMBOLS_FONT_NAME,
+  clearCalibratedPrimaryFontCacheForTests,
   clearLegacyOverflowPanels,
   clearRendererBackendFailure,
   computeAutoCjkScale,
@@ -155,6 +159,7 @@ import {
   convertImportedFilesToPngIfNeeded,
   createFontReconciler,
   createLatestOnlySerializer,
+  deriveFallbackTabId,
   encodeImportedPathsForTerminal,
   encodePasteTextForTerminal,
   ensureLocalOnlyFonts,
@@ -213,6 +218,7 @@ import {
   resolveAlphaBlending,
   resolveFontHintTarget,
   resolveGhosttyTheme,
+  validateLocalFontStructure,
   resolveTerminalShortcutAction,
   retainLegacyOverflowPanelIds,
   sanitizeBracketedPasteText,
@@ -833,8 +839,19 @@ describe("client/web.ts pure helpers", () => {
       family: "JetBrains Mono",
       local: "require",
     });
+    // R7-H4: Full-span Uint8Array passes zero-copy ArrayBuffer directly to restty!
     expect(symbolOnlyResolved[1]).toEqual({
-      data: ttf,
+      data: ttf.buffer,
+      name: "Symbols Nerd Font",
+    });
+    // Sub-slice Uint8Array stays Uint8Array so byteOffset/byteLength are never lost!
+    const subSlice = ttf.subarray(2, 16);
+    const subSliceResolved = ensureLocalOnlyFonts(
+      [{ name: "Symbols Nerd Font", kind: "symbol", data: subSlice }],
+      "JetBrains Mono",
+    );
+    expect(subSliceResolved[1]).toEqual({
+      data: subSlice,
       name: "Symbols Nerd Font",
     });
 
@@ -6105,32 +6122,48 @@ describe("Terminal mode state, complete keyboard shortcut matrix, and screenshot
       resetPanelRegistryForTests();
     }
 
-    // 2. R6-M5: Concrete image payload fingerprinting distinguishes two different screenshots
-    //    with identical name/size/mimeType and reads exact bounded head/tail 64-byte slices!
-    const sliceCalls: Array<{ offset: number; length: number }> = [];
-    const makeSampledFile = (tailByte: number) => {
+    // 2. R6-M5 / R7-M11: Whole-file SHA-256 fingerprinting distinguishes two
+    //    different screenshots with identical name/size/MIME AND identical
+    //    head/tail 64 bytes (differing only in the middle!), and returns `null`
+    //    when Web Crypto digest is unavailable so dedup preserves BOTH events!
+    const makeSampledFile = (middleByte: number) => {
       const data = new Uint8Array(256);
       data[0] = 0x89;
-      data[255] = tailByte;
+      data[128] = middleByte;
+      data[255] = 0xee;
       return {
         name: "screenshot.png",
         size: data.byteLength,
         mimeType: "image/png",
         localPath: null,
-        readSlice: async (offset: number, length: number) => {
-          sliceCalls.push({ offset, length });
-          return data.subarray(offset, offset + length);
-        },
+        readSlice: async (offset: number, length: number) =>
+          data.subarray(offset, offset + length),
       };
     };
     const fpA = await computeImportedFileFingerprint(makeSampledFile(0xaa));
     const fpB = await computeImportedFileFingerprint(makeSampledFile(0xbb));
     const fpA2 = await computeImportedFileFingerprint(makeSampledFile(0xaa));
+    expect(fpA).toMatch(/^sha256\0256\0image\/png\0[0-9a-f]{64}$/);
     expect(fpA).toBe(fpA2);
     expect(fpA).not.toBe(fpB);
-    expect(sliceCalls.every((c) => c.length <= 64)).toBe(true);
     const fps = await computeImportedFilesFingerprints([makeSampledFile(0xaa)]);
     expect(fps).toEqual([fpA]);
+    const prevCryptoFpDesc = Object.getOwnPropertyDescriptor(globalThis, "crypto");
+    Object.defineProperty(globalThis, "crypto", {
+      configurable: true,
+      writable: true,
+      value: undefined,
+    });
+    try {
+      expect(await computeImportedFileFingerprint(makeSampledFile(0xaa))).toBeNull();
+      expect(await computeImportedFilesFingerprints([makeSampledFile(0xaa)])).toBeNull();
+    } finally {
+      if (prevCryptoFpDesc) {
+        Object.defineProperty(globalThis, "crypto", prevCryptoFpDesc);
+      } else {
+        Reflect.deleteProperty(globalThis, "crypto");
+      }
+    }
 
     // 3. R6-M9: loadFontBytesChunked ALWAYS calls statFont (even when warm descriptor already has sha256!),
     //    passes transferToken to every readChunk, and releases transferToken on mid-transfer abort / error!
@@ -6220,24 +6253,31 @@ describe("Terminal mode state, complete keyboard shortcut matrix, and screenshot
       cancelled: true,
       buffers: [],
     });
-    const validSfnt = new Uint8Array(32);
-    validSfnt[1] = 0x01; // SFNT 0x00010000 (> 12 bytes required by hasValidFontMagicBytes)
+    const validSfnt = buildSyntheticTrueTypeSfnt({
+      ascender: 800,
+      descender: -200,
+      advances: [500, 500],
+    });
     const invalidMagic = new Uint8Array(32);
     invalidMagic.set([0xde, 0xad, 0xbe, 0xef], 0);
+    const corruptBodyValidMagic = new Uint8Array(32);
+    corruptBodyValidMagic[1] = 0x01; // valid 00010000 magic, corrupt/zero SFNT body!
     const partitioned = partitionValidLocalFonts([
       { data: validSfnt, name: "Good.ttf", id: "f-good", revision: "r1", kind: "primary" },
       { data: invalidMagic, name: "Bad.ttf", id: "f-bad", revision: "r2", kind: "cjk" },
+      { data: corruptBodyValidMagic, name: "CorruptBody.ttf", id: "f-corrupt", revision: "r3", kind: "symbol" },
     ]);
     expect(partitioned.valid).toHaveLength(1);
-    expect(partitioned.rejected).toEqual([
-      {
-        id: "f-bad",
-        revision: "r2",
-        name: "Bad.ttf",
-        kind: "cjk",
-        reason: "Invalid font file header (unsupported magic bytes)",
-      },
-    ]);
+    expect(partitioned.rejected).toHaveLength(2);
+    expect(partitioned.rejected[0]).toEqual({
+      id: "f-bad",
+      revision: "r2",
+      name: "Bad.ttf",
+      kind: "cjk",
+      reason: "Invalid font file header (unsupported magic bytes)",
+    });
+    expect(partitioned.rejected[1]?.id).toBe("f-corrupt");
+    expect(partitioned.rejected[1]?.reason).toMatch(/corrupt sfnt/i);
 
     // 5. R6-M14: Unparseable BMP/TIFF fails closed (NEVER invokes createImageBitmap!),
     //    and readClipboardImagesFromNavigator slices text/plain strictly to MAX_CLIPBOARD_TEXT_BYTES!
@@ -6402,6 +6442,225 @@ describe("Terminal mode state, complete keyboard shortcut matrix, and screenshot
       } else {
         Reflect.deleteProperty(globalThis, "crypto");
       }
+    }
+  });
+
+  it("R7-M8, R7-M9, R7-L1 & R7-L3: live legacy terminal-N derivation & dual-key migration, structural SFNT/TTC validation, strict exact patch counts + zero untagged upload blocks, and reload-stable fallback tabId", async () => {
+    // 1. R7-L3: deriveFallbackTabId is reload-stable, workspace/panel/seed-distinct, and schema-valid
+    const fb1 = deriveFallbackTabId("ws-alpha", "terminal", "sess-1");
+    const fb1Again = deriveFallbackTabId("ws-alpha", "terminal", "sess-1");
+    const fb2 = deriveFallbackTabId("ws-beta", "terminal", "sess-1");
+    const fb3 = deriveFallbackTabId("ws-alpha", "terminal-2", "sess-1");
+    const fb4 = deriveFallbackTabId("ws-alpha", "terminal", "sess-2");
+    expect(fb1).toBe(fb1Again);
+    expect(fb1).toMatch(/^tab-fb-terminal-[0-9a-f]{16}$/);
+    expect(fb1).not.toBe(fb2);
+    expect(fb1).not.toBe(fb3);
+    expect(fb1).not.toBe(fb4);
+    expect(MAX_PERSISTED_TAB_SESSION_IDS).toBe(16);
+    expect(PENDING_FINAL_ACK_CLAIM_DEADLINE_MS).toBe(30_000);
+    expect(PENDING_FINAL_ACK_BACKOFF_MS).toEqual([350, 700, 1400, 2800, 5000]);
+    clearCalibratedPrimaryFontCacheForTests();
+
+    // 2. R7-M9: Structural SFNT & TTC validation rejects valid-magic corrupt bodies
+    const goodSfnt = buildSyntheticTrueTypeSfnt({
+      ascender: 800,
+      descender: -200,
+      advances: [500, 500],
+    });
+    expect(validateLocalFontStructure(goodSfnt)).toEqual({ valid: true });
+
+    // Bad head magic -> rejected
+    const badHeadMagic = goodSfnt.slice();
+    const badHeadView = new DataView(badHeadMagic.buffer);
+    const numTables = badHeadView.getUint16(4, false);
+    for (let i = 0; i < numTables; i += 1) {
+      const p = 12 + i * 16;
+      if (badHeadView.getUint32(p, false) === 0x68656164) {
+        const headOff = badHeadView.getUint32(p + 8, false);
+        badHeadView.setUint32(headOff + 12, 0xdeadbeef, false);
+      }
+    }
+    const badHeadRes = validateLocalFontStructure(badHeadMagic);
+    expect(badHeadRes.valid).toBe(false);
+
+    // Valid TTC with 1 face passes; corrupt 2nd TTC face offset fails!
+    const ttcBuf = new Uint8Array(20 + goodSfnt.byteLength);
+    const ttcView = new DataView(ttcBuf.buffer);
+    ttcView.setUint32(0, 0x74746366, false); // 'ttcf'
+    ttcView.setUint16(4, 1, false);
+    ttcView.setUint16(6, 0, false);
+    ttcView.setUint32(8, 1, false);
+    ttcView.setUint32(12, 20, false);
+    // Adjust table offsets by +20 inside embedded face
+    const shiftedFace = goodSfnt.slice();
+    const shiftedView = new DataView(shiftedFace.buffer);
+    for (let i = 0; i < numTables; i += 1) {
+      const p = 12 + i * 16;
+      shiftedView.setUint32(p + 8, shiftedView.getUint32(p + 8, false) + 20, false);
+    }
+    ttcBuf.set(shiftedFace, 20);
+    expect(validateLocalFontStructure(ttcBuf)).toEqual({ valid: true });
+
+    const corruptTtc = new Uint8Array(24);
+    const corruptTtcView = new DataView(corruptTtc.buffer);
+    corruptTtcView.setUint32(0, 0x74746366, false);
+    corruptTtcView.setUint16(4, 1, false);
+    corruptTtcView.setUint16(6, 0, false);
+    corruptTtcView.setUint32(8, 2, false);
+    corruptTtcView.setUint32(12, 24, false); // truncated!
+    corruptTtcView.setUint32(16, 9999, false);
+    expect(validateLocalFontStructure(corruptTtc).valid).toBe(false);
+
+    // 3. R7-M8: Live upgraded `terminal-2` session from authoritative listSessionsRpc
+    //    registers compat panel route directly even when localStorage only had old
+    //    `v2:<hostId>` key (not `v2:<daemonNamespace>`), migrating to `v2:<daemonNamespace>`
+    //    and cleaning old `v2:<hostId>` without touching v1 or other daemons!
+    const prevDoc = Reflect.get(globalThis, "document");
+    const prevStorage = Reflect.get(globalThis, "localStorage");
+    const storageMap = new Map<string, string>([
+      ["paseo.ghostty.overflowPanels.v1", JSON.stringify(["terminal-9"])],
+      ["paseo.ghostty.overflowPanels.v2:host-legacy-r7", JSON.stringify(["terminal-2"])],
+      ["paseo.ghostty.overflowPanels.v2:ns-other-r7", JSON.stringify(["terminal-4"])],
+    ]);
+    Reflect.set(globalThis, "document", { createElement: () => ({}) });
+    Reflect.set(globalThis, "localStorage", {
+      get length() {
+        return storageMap.size;
+      },
+      key: (idx: number) => [...storageMap.keys()][idx] ?? null,
+      getItem: (k: string) => storageMap.get(k) ?? null,
+      setItem: (k: string, v: string) => storageMap.set(k, v),
+      removeItem: (k: string) => storageMap.delete(k),
+    });
+    mockPlatform.OS = "web";
+    try {
+      const addedPanelIds: string[] = [];
+      const removedPanelIds: string[] = [];
+      let session2Alive = true;
+      const mockClientUpgraded = {
+        host: { id: "host-legacy-r7" },
+        addWorkspacePanel: vi.fn((def: { readonly id: string }) => {
+          addedPanelIds.push(def.id);
+          return () => {
+            removedPanelIds.push(def.id);
+          };
+        }),
+        addCommandCenterItem: vi.fn(() => vi.fn()),
+        addSettingsScreen: vi.fn(() => vi.fn()),
+        addHeaderButton: vi.fn(() => ({ update: vi.fn(), remove: vi.fn() })),
+        openPanel: vi.fn(),
+        openSettings: vi.fn(),
+        subscribe: vi.fn(() => vi.fn()),
+        rpc: vi.fn(async (contract: { name?: string }) => {
+          if (contract?.name === "ghostty.session.list") {
+            return {
+              sessions: session2Alive
+                ? [
+                    {
+                      sessionId: "sess-legacy-2",
+                      workspaceId: "ws-1",
+                      cwd: "/tmp",
+                      shell: "/bin/zsh",
+                      alive: true,
+                      exitCode: null,
+                      createdAt: Date.now(),
+                      title: null,
+                      ownerPanelId: "terminal-2",
+                    },
+                  ]
+                : [],
+              daemonNamespace: "ns-daemon-r7",
+            };
+          }
+          if (contract?.name === "ghostty.profiles.list") {
+            return {
+              profiles: [],
+              useGhosttyForPaseoTerminal: false,
+              showHeaderLauncher: true,
+              minimalMode: true,
+              daemonNamespace: "ns-daemon-r7",
+            };
+          }
+          return { ok: true };
+        }),
+      } as unknown as PluginClientContext;
+      const cleanupUpgraded = contribute(mockClientUpgraded);
+      for (let i = 0; i < 10; i += 1) await Promise.resolve();
+      // terminal-2 compat panel registered directly from live session!
+      expect(addedPanelIds).toContain("terminal-2");
+      // Migrated to daemon-scoped key & cleaned stale host-scoped key!
+      expect(storageMap.get("paseo.ghostty.overflowPanels.v2:ns-daemon-r7")).toBe(
+        JSON.stringify(["terminal-2"]),
+      );
+      expect(storageMap.has("paseo.ghostty.overflowPanels.v2:host-legacy-r7")).toBe(false);
+      // Unscoped v1 and unrelated daemon keys remain untouched!
+      expect(storageMap.has("paseo.ghostty.overflowPanels.v1")).toBe(true);
+      expect(storageMap.has("paseo.ghostty.overflowPanels.v2:ns-other-r7")).toBe(true);
+
+      // Once terminal-2 closes and occupancy changes, compat route & daemon-scoped key both clean up!
+      session2Alive = false;
+      notifyPanelBusyStateChanged();
+      for (let i = 0; i < 10; i += 1) await Promise.resolve();
+      expect(removedPanelIds).toContain("terminal-2");
+      expect(storageMap.has("paseo.ghostty.overflowPanels.v2:ns-daemon-r7")).toBe(false);
+      expect(storageMap.has("paseo.ghostty.overflowPanels.v2:host-legacy-r7")).toBe(false);
+      void cleanupUpgraded();
+    } finally {
+      if (prevDoc === undefined) Reflect.deleteProperty(globalThis, "document");
+      else Reflect.set(globalThis, "document", prevDoc);
+      if (prevStorage === undefined) Reflect.deleteProperty(globalThis, "localStorage");
+      else Reflect.set(globalThis, "localStorage", prevStorage);
+    }
+
+    // 4. R7-L1: patch-restty-types.mjs --strict fails non-zero if an untagged
+    //    WebGL2/WebGPU glyph-atlas upload block remains OR if site count != 1!
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ghostty-patch-r7-l1-"));
+    try {
+      const resttyDist = path.join(tmpDir, "node_modules", "restty", "dist");
+      const panesDir = path.join(resttyDist, "surface", "panes");
+      const textShaperDist = path.join(tmpDir, "node_modules", "text-shaper", "dist");
+      fs.mkdirSync(panesDir, { recursive: true });
+      fs.mkdirSync(textShaperDist, { recursive: true });
+      fs.writeFileSync(
+        path.join(panesDir, "types.d.ts"),
+        'export type X = import("../../runtime/core/api").Foo;\n',
+      );
+      fs.writeFileSync(path.join(textShaperDist, "index.d.ts"), 'export * from "./types";\n');
+      const patchedAtlas =
+        'function buildAtlas(font, glyphs, opts) { let { fontSize: s, hintTarget: h = "auto" } = opts; return rasterizeGlyph(font, 1, s, { padding: 1, pixelMode: pm, hintTarget: h, sizeMode: sm }); }\n';
+      const validGl =
+        'let{atlas:bx,colorGlyphs:ux,rgba:J0,preferNearest:ix}=m0;U.texImage2D(U.TEXTURE_2D,0,U.RGBA,bx.bitmap.width,bx.bitmap.rows,0,U.RGBA,U.UNSIGNED_BYTE,new Uint8Array(J0));\n';
+      const validGpu =
+        'let{atlas:k,colorGlyphs:C,preferNearest:_,rgba:S}=v,F=p.createTexture({size:[k.bitmap.width,k.bitmap.rows,1],format:"rgba8unorm",usage:1}),K=S;p.queue.writeTexture({texture:F},K,{bytesPerRow:4,rowsPerImage:1},{width:1,height:1,depthOrArrayLayers:1});\n';
+      // 2nd untagged WebGL2 upload with NO colorGlyphs binding in lookback (>900 chars away)
+      const orphanUntaggedGl =
+        `${"/*pad*/".repeat(160)}\nfunction secondUpload(gl, a, buf){ gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,a.bitmap.width,a.bitmap.rows,0,gl.RGBA,gl.UNSIGNED_BYTE,buf); }\n`;
+      const chunkPath = path.join(resttyDist, "chunk-r7.js");
+      const esmPath = path.join(resttyDist, "restty.esm.js");
+      const shaperPath = path.join(textShaperDist, "index.js");
+      fs.writeFileSync(chunkPath, patchedAtlas + validGl + validGpu);
+      fs.writeFileSync(shaperPath, patchedAtlas);
+      fs.writeFileSync(esmPath, patchedAtlas + validGl + validGpu + orphanUntaggedGl);
+
+      const scriptPath = path.join(ROOT, "scripts", "patch-restty-types.mjs");
+      const runUntagged = spawnSync(process.execPath, [scriptPath, "--strict"], {
+        cwd: tmpDir,
+        encoding: "utf8",
+      });
+      expect(runUntagged.status).not.toBe(0);
+      expect(runUntagged.stderr).toMatch(/still contains 1 untagged WebGL2 glyph-atlas upload/i);
+
+      // Duplicate tagged WebGL2 upload site (count = 2 !== expected 1) MUST also fail --strict!
+      fs.writeFileSync(esmPath, patchedAtlas + validGl + validGl + validGpu);
+      const runDouble = spawnSync(process.execPath, [scriptPath, "--strict"], {
+        cwd: tmpDir,
+        encoding: "utf8",
+      });
+      expect(runDouble.status).not.toBe(0);
+      expect(runDouble.stderr).toMatch(/matched 2 WebGL2 monoGlyphAtlasBytes tagger sites \(expected 1\)/i);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

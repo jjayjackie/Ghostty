@@ -17,6 +17,7 @@ import {
   DEFAULT_ARTIFACT_TRANSFER_LEASE_TTL_MS,
   DEFAULT_PERSISTENT_FONT_READER_IDLE_MS,
   FontDiscoveryService,
+  MAX_ACTIVE_TRANSFER_LEASES,
   MAX_EXTRACTED_ARTIFACT_DISK_BYTES,
   MAX_EXTRACTED_CACHE_BYTES,
   MAX_FONT_FILE_BYTES,
@@ -26,9 +27,11 @@ import {
   getDefaultFontDirectories,
   normalizeCjkFontLabel,
 } from "../server/font-discovery";
+import { resolveTrustedPythonBinary } from "../server/pty-adapter";
 import {
   MAX_NAME_RECORDS,
   MAX_NAME_STRING_BYTES,
+  MAX_TTC_VALIDATION_FACES,
   REQUIRED_SFNT_TABLES,
   STREAMING_TTC_COPY_CHUNK_BYTES,
   computeSfntChecksum,
@@ -1438,10 +1441,13 @@ describe("FontDiscoveryService Feature A (TTC extraction, CJK labels, chunked re
         sourceFormat: "bundled",
       });
 
-      // invalidateCache() clears disk artifacts and schedules removal of artifactDir
+      // R7-M5: invalidateCache() retires artifactDir & keeps disk bytes charged until deletion confirms!
       service.invalidateCache();
-      expect(service.extractedArtifactCacheBytes).toBe(0);
       expect(service.extractedArtifactDirectory).toBeNull();
+      expect(service.extractedArtifactCacheBytes).toBe(expectedFace4.byteLength);
+      await service.waitForRetiredArtifactCleanups();
+      expect(service.extractedArtifactCacheBytes).toBe(0);
+      expect(service.retiredArtifactDirCount).toBe(0);
     } finally {
       await service.dispose();
     }
@@ -2185,4 +2191,418 @@ describe("FontDiscoveryService Feature A (TTC extraction, CJK labels, chunked re
     },
     20_000,
   );
+
+  it("retains disk artifact bytes across invalidateCache() until unlink/rm confirms (R7-M5)", async () => {
+    const pingFangBytes = buildSyntheticTtc(createPingFangMockSpecs(), {
+      version: 2,
+      sharedCmapBytes: new Uint8Array(256).fill(0x52),
+    });
+    const expectedFace2 = await extractSingleFaceFromTtcBuffer(pingFangBytes, 2);
+    const expectedFace4 = await extractSingleFaceFromTtcBuffer(pingFangBytes, 4);
+    await fs.writeFile(path.join(fontsDir, "PingFang.ttc"), pingFangBytes);
+
+    const diskCap = Math.max(expectedFace2.byteLength, expectedFace4.byteLength) + 64;
+    let rmDirMode: "real" | "eacces" | "enoent" = "real";
+    const service = new FontDiscoveryService({
+      fontDirs: [fontsDir],
+      homeDir: tmpDir,
+      scanCacheTtlMs: 0,
+      maxExtractedCacheBytes: 128,
+      maxExtractedArtifactDiskBytes: diskCap,
+      artifactBaseTmpDir: tmpDir,
+      removeArtifactDir: async (dirPath) => {
+        if (rmDirMode === "eacces") {
+          throw Object.assign(new Error("permission denied removing dir"), { code: "EACCES" });
+        }
+        if (rmDirMode === "enoent") {
+          await fs.rm(dirPath, { recursive: true, force: true }).catch(() => {});
+          throw Object.assign(new Error("dir gone"), { code: "ENOENT" });
+        }
+        await fs.rm(dirPath, { recursive: true, force: true });
+      },
+    });
+
+    try {
+      const listed = await service.listFonts({ preferredCjkFamily: "PingFang SC" });
+      const cjkFonts = listed.filter((f) => f.kind === "cjk");
+      const cjkReg = cjkFonts[0]!;
+      const cjkBold = cjkFonts[1]!;
+
+      const regStat = await service.statFontTransfer(cjkReg.id, cjkReg.revision);
+      expect(service.extractedArtifactCacheBytes).toBe(expectedFace2.byteLength);
+      service.releaseFontTransfer(regStat.transferToken!);
+
+      // Fail retired directory removal with EACCES -> invalidateCache() MUST keep bytes charged!
+      rmDirMode = "eacces";
+      service.invalidateCache();
+      await service.waitForRetiredArtifactCleanups();
+      expect(service.extractedArtifactDirectory).toBeNull();
+      expect(service.retiredArtifactDirCount).toBe(1);
+      expect(service.extractedArtifactCacheBytes).toBe(expectedFace2.byteLength);
+
+      // Re-discover and try extracting cjkBold -> MUST reject while retired dir bytes are still charged!
+      await service.listFonts({ preferredCjkFamily: "PingFang SC" });
+      await expect(service.statFontTransfer(cjkBold.id, cjkBold.revision)).rejects.toThrow(
+        /disk cache is full/i,
+      );
+      expect(service.extractedArtifactCacheBytes).toBe(expectedFace2.byteLength);
+
+      // Once directory removal confirms ENOENT, bytes are freed and new extraction succeeds!
+      rmDirMode = "enoent";
+      const boldStat = await service.statFontTransfer(cjkBold.id, cjkBold.revision);
+      expect(boldStat.sizeBytes).toBe(expectedFace4.byteLength);
+      expect(service.retiredArtifactDirCount).toBe(0);
+      expect(service.extractedArtifactCacheBytes).toBe(expectedFace4.byteLength);
+    } finally {
+      rmDirMode = "real";
+      await service.dispose();
+    }
+  });
+
+  it("enforces MAX_ACTIVE_TRANSFER_LEASES cap and separates extractionPins from post-extraction transferToken TTL (R7-M6)", async () => {
+    expect(MAX_ACTIVE_TRANSFER_LEASES).toBe(64);
+    const pingFangBytes = buildSyntheticTtc(createPingFangMockSpecs(), {
+      version: 2,
+      sharedCmapBytes: new Uint8Array(256).fill(0x53),
+    });
+    const expectedFace2 = await extractSingleFaceFromTtcBuffer(pingFangBytes, 2);
+    await fs.writeFile(path.join(fontsDir, "PingFang.ttc"), pingFangBytes);
+
+    let fakeNow = 500_000;
+    let releaseExtract!: () => void;
+    const extractGate = new Promise<void>((resolve) => {
+      releaseExtract = resolve;
+    });
+    let signalExtractEntered!: () => void;
+    const extractEntered = new Promise<void>((resolve) => {
+      signalExtractEntered = resolve;
+    });
+    let pauseFirstExtract = true;
+
+    const service = new FontDiscoveryService({
+      fontDirs: [fontsDir],
+      homeDir: tmpDir,
+      scanCacheTtlMs: 0,
+      maxExtractedCacheBytes: 128,
+      maxExtractedArtifactDiskBytes: expectedFace2.byteLength * 2 + 128,
+      artifactTransferLeaseTtlMs: 60_000,
+      maxActiveTransferLeases: 2,
+      artifactBaseTmpDir: tmpDir,
+      now: () => fakeNow,
+      onBeforeFileRead: async () => {
+        if (pauseFirstExtract) {
+          pauseFirstExtract = false;
+          signalExtractEntered();
+          await extractGate;
+        }
+      },
+    });
+
+    try {
+      const listed = await service.listFonts({ preferredCjkFamily: "PingFang SC" });
+      const cjkReg = listed.find((f) => f.kind === "cjk")!;
+
+      // 1. Start slow extraction -> extractionPin holds pin, activeTransferLeaseCount is STILL 0!
+      const stat1Promise = service.statFontTransfer(cjkReg.id, cjkReg.revision);
+      await extractEntered;
+      expect(service.isArtifactPinned(cjkReg.id, cjkReg.revision)).toBe(true);
+      expect(service.pinnedArtifactCount).toBe(1);
+      expect(service.activeTransferLeaseCount).toBe(0);
+
+      // Advance clock 50s DURING extraction -> transferToken TTL MUST start AFTER extraction completes!
+      fakeNow += 50_000;
+      releaseExtract();
+      const stat1 = await stat1Promise;
+      expect(stat1.transferToken).toMatch(/^[a-f0-9]{32}$/);
+      expect(service.activeTransferLeaseCount).toBe(1);
+
+      // Advance 50s AFTER extraction -> 100s since call start, only 50s since completion -> STILL active!
+      fakeNow += 50_000;
+      expect(service.activeTransferLeaseCount).toBe(1);
+      expect(service.isArtifactPinned(cjkReg.id, cjkReg.revision)).toBe(true);
+
+      // 2. Hard cap maxActiveTransferLeases=2: 2nd warm stat succeeds, 3rd rejects cleanly!
+      const stat2 = await service.statFontTransfer(cjkReg.id, cjkReg.revision);
+      expect(stat2.transferToken).toMatch(/^[a-f0-9]{32}$/);
+      expect(stat2.transferToken).not.toBe(stat1.transferToken);
+      expect(service.activeTransferLeaseCount).toBe(2);
+
+      await expect(service.statFontTransfer(cjkReg.id, cjkReg.revision)).rejects.toThrow(
+        /too many active font transfer leases/i,
+      );
+
+      // Advance 10_001ms -> stat1 expires (60_001ms after extraction), stat2 still active (10_001ms)!
+      // Pruning expired stat1 immediately allows a 3rd stat to succeed!
+      fakeNow += 10_001;
+      const stat3 = await service.statFontTransfer(cjkReg.id, cjkReg.revision);
+      expect(stat3.transferToken).toMatch(/^[a-f0-9]{32}$/);
+      expect(service.activeTransferLeaseCount).toBe(2);
+    } finally {
+      await service.dispose();
+    }
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "quarantines unresponsive PersistentPythonFontReader slots under one bounded supervisor, unblocks healthy slots, and reclaims on child close (R7-M7)",
+    async () => {
+      const monoBytes = buildSyntheticSfnt({
+        familyName: "QuarantineMono",
+        payloadBytes: new Uint8Array(512).fill(0x61),
+      });
+      await fs.writeFile(path.join(fontsDir, "QuarantineMono-Regular.ttf"), monoBytes);
+
+      const realPython = resolveTrustedPythonBinary();
+      const armFile = path.join(tmpDir, "r7-m7-hang.arm");
+      const wrapperPath = path.join(tmpDir, "r7-m7-wrapper.sh");
+      const escArm = armFile.replace(/'/g, "'\\''");
+      const escPy = realPython.replace(/'/g, "'\\''");
+      await fs.writeFile(
+        wrapperPath,
+        [
+          "#!/bin/sh",
+          `if [ -f '${escArm}' ]; then`,
+          `  rm -f '${escArm}'`,
+          "  trap '' TERM",
+          "  sleep 30",
+          "  exit 0",
+          "fi",
+          `exec '${escPy}' "$@"`,
+          "",
+        ].join("\n"),
+        { mode: 0o755 },
+      );
+      await fs.chmod(wrapperPath, 0o755);
+
+      const waitForCondition = async (
+        predicate: () => boolean,
+        timeoutMs = 5_000,
+      ): Promise<void> => {
+        const deadline = Date.now() + timeoutMs;
+        while (!predicate()) {
+          if (Date.now() > deadline) {
+            throw new Error("Timed out waiting for R7-M7 quarantine condition");
+          }
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+      };
+
+      // Part A (maxConcurrentHelpers=1): stuck reader quarantines, caller & queued waiter reject
+      // cleanly without hanging, and quarantine watcher reclaims slot on confirmed child close!
+      const service1 = new FontDiscoveryService({
+        fontDirs: [fontsDir],
+        homeDir: tmpDir,
+        scanCacheTtlMs: 0,
+        usePosixDirFdHelper: true,
+        useLinuxProcDirFd: false,
+        pythonBinary: wrapperPath,
+        maxConcurrentHelpers: 1,
+        helperTimeoutMs: 200,
+        helperCleanupGraceMs: 50,
+        helperCleanupTimeoutMs: 150,
+        quarantinePollIntervalMs: 80,
+        persistentReaderIdleMs: 50,
+        terminateHelperGroupOverride: async () => {
+          // Simulate uninterruptible I/O surviving inline cleanup deadline
+          await new Promise((r) => setTimeout(r, 20));
+          return false;
+        },
+      });
+      try {
+        const listed = await service1.listFonts({ preferredFamily: "QuarantineMono" });
+        const primary = listed.find((f) => f.kind === "primary")!;
+        // Wait for metadata reader idle close so slot is free before arming hang
+        await waitForCondition(
+          () =>
+            service1.activePersistentReaderCount === 0 &&
+            service1.activeHelperSlotCount === 0,
+        );
+
+        await fs.writeFile(armFile, "1");
+        const stuckStat = service1.statFontTransfer(primary.id, primary.revision).then(
+          () => ({ ok: true as const, msg: "" }),
+          (err: Error) => ({ ok: false as const, msg: err.message }),
+        );
+        await waitForCondition(() => service1.activeHelperCount === 1);
+
+        // Queue a scan while the hung reader occupies the only slot
+        const queuedScan = service1.discoverFonts().then(
+          () => ({ ok: true as const, msg: "" }),
+          (err: Error) => ({ ok: false as const, msg: err.message }),
+        );
+        await waitForCondition(() => service1.queuedHelperSlotCount === 1);
+
+        const [statRes, scanRes] = await Promise.all([stuckStat, queuedScan]);
+        expect(statRes.ok).toBe(false);
+        expect(statRes.msg).toMatch(/timed out/i);
+        expect(scanRes.ok).toBe(false);
+        expect(scanRes.msg).toMatch(/helper slots are exhausted/i);
+        expect(service1.quarantinedPersistentReaderCount).toBe(1);
+        expect(service1.stuckHelperSlotCount).toBe(1);
+        expect(service1.closingPersistentReaderCount).toBe(0);
+
+        // Quarantine watcher SIGKILLs stuck pgid -> child closes -> slot reclaimed!
+        await waitForCondition(
+          () =>
+            service1.quarantinedPersistentReaderCount === 0 &&
+            service1.stuckHelperSlotCount === 0 &&
+            service1.activeHelperSlotCount === 0,
+        );
+        const recovered = await service1.discoverFonts();
+        expect(recovered.length).toBeGreaterThanOrEqual(1);
+      } finally {
+        await service1.dispose(1000);
+      }
+
+      // Part B (maxConcurrentHelpers=2): quarantining 1 stuck reader MUST NOT block the 2nd healthy slot!
+      const service2 = new FontDiscoveryService({
+        fontDirs: [fontsDir],
+        homeDir: tmpDir,
+        scanCacheTtlMs: 0,
+        usePosixDirFdHelper: true,
+        useLinuxProcDirFd: false,
+        pythonBinary: wrapperPath,
+        maxConcurrentHelpers: 2,
+        helperTimeoutMs: 200,
+        helperCleanupGraceMs: 50,
+        helperCleanupTimeoutMs: 150,
+        quarantinePollIntervalMs: 500, // keep quarantined long enough to test slot 2 while slot 1 is quarantined!
+        persistentReaderIdleMs: 50,
+        terminateHelperGroupOverride: async () => {
+          await new Promise((r) => setTimeout(r, 20));
+          return false;
+        },
+      });
+      try {
+        const listed = await service2.listFonts({ preferredFamily: "QuarantineMono" });
+        const primary = listed.find((f) => f.kind === "primary")!;
+        await waitForCondition(
+          () =>
+            service2.activePersistentReaderCount === 0 &&
+            service2.activeHelperSlotCount === 0,
+        );
+
+        await fs.writeFile(armFile, "1");
+        await expect(service2.statFontTransfer(primary.id, primary.revision)).rejects.toThrow(
+          /timed out/i,
+        );
+        expect(service2.quarantinedPersistentReaderCount).toBe(1);
+        expect(service2.stuckHelperSlotCount).toBe(1);
+        expect(service2.activeHelperSlotCount).toBe(1);
+
+        // While Slot 1 is quarantined, Slot 2 MUST still execute discoverFonts() immediately!
+        const healthyScan = await service2.discoverFonts();
+        expect(healthyScan.length).toBeGreaterThanOrEqual(1);
+
+        // Wait for watcher to SIGKILL & reclaim Slot 1 back to 0!
+        await waitForCondition(
+          () =>
+            service2.quarantinedPersistentReaderCount === 0 &&
+            service2.stuckHelperSlotCount === 0 &&
+            service2.activeHelperSlotCount === 0,
+        );
+      } finally {
+        await service2.dispose(1000);
+      }
+    },
+    20_000,
+  );
+
+  it("validates ALL sibling face directories up to 128 and rejects >128-face TTC collections across inspection & extraction (R7-L2)", async () => {
+    expect(MAX_TTC_VALIDATION_FACES).toBe(128);
+
+    // 1. Build a 65-face TTC (> MAX_TTC_FACES=64, <= MAX_TTC_VALIDATION_FACES=128) where
+    //    face 0 has a table pointing directly into sibling face 64's table directory!
+    const specs65: SyntheticFaceSpec[] = Array.from({ length: 65 }, (_, idx) => ({
+      sfntVersion: 0x00010000,
+      familyName: "ManyFaceMono",
+      subfamilyName: idx === 0 ? "Regular" : `Style${idx}`,
+      postScriptName: `ManyFaceMono-${idx}`,
+      weightClass: 400,
+    }));
+    const valid65Ttc = buildSyntheticTtc(specs65, { version: 2 });
+
+    // Baseline: clean 65-face TTC inspects (64 capped emitted faces, faceCount=65) and extracts face 0 cleanly
+    const clean65Info = await inspectFontBuffer(valid65Ttc);
+    expect(clean65Info.format).toBe("ttc");
+    expect(clean65Info.faceCount).toBe(65);
+    expect(clean65Info.faces.some((f) => f.faceIndex === 0)).toBe(true);
+    const cleanFace0 = await extractSingleFaceFromTtcBuffer(valid65Ttc, 0);
+    expect(cleanFace0.byteLength).toBeGreaterThan(64);
+
+    // Corrupt face 0 so its first table points inside face 64's table directory!
+    const overlap64Ttc = valid65Ttc.slice();
+    const v65 = new DataView(overlap64Ttc.buffer, overlap64Ttc.byteOffset, overlap64Ttc.byteLength);
+    const face0Off = v65.getUint32(12 + 0 * 4, false);
+    const face64Off = v65.getUint32(12 + 64 * 4, false);
+    v65.setUint32(face0Off + 12 + 8, face64Off + 16, false);
+
+    // ALL THREE paths (inspection, buffered extraction, streaming extraction) MUST reject face 0!
+    const corrupt65Info = await inspectFontBuffer(overlap64Ttc);
+    expect(corrupt65Info.faces.some((f) => f.faceIndex === 0)).toBe(false);
+    await expect(extractSingleFaceFromTtcBuffer(overlap64Ttc, 0)).rejects.toThrow(
+      /invalid sfnt table directory/i,
+    );
+    const out65Path = path.join(tmpDir, "r7-l2-overlap64.sfnt");
+    const out65Fh = await fs.open(
+      out65Path,
+      fsConstants.O_RDWR | fsConstants.O_CREAT | fsConstants.O_EXCL,
+      0o600,
+    );
+    try {
+      await expect(
+        extractSingleFaceFromTtcToFileHandle(
+          async (ranges) =>
+            ranges.map(([off, len]) =>
+              overlap64Ttc.subarray(off, Math.min(overlap64Ttc.byteLength, off + len)),
+            ),
+          overlap64Ttc.byteLength,
+          0,
+          out65Fh,
+        ),
+      ).rejects.toThrow(/invalid sfnt table directory/i);
+    } finally {
+      await out65Fh.close();
+    }
+
+    // 2. Malformed TTC declaring numFonts = 129 (> MAX_TTC_VALIDATION_FACES=128) is explicitly
+    //    rejected by discovery/inspection AND both extraction paths!
+    const oversized129 = new Uint8Array(12 + 129 * 4 + 128);
+    const v129 = new DataView(oversized129.buffer);
+    oversized129.set([0x74, 0x74, 0x63, 0x66], 0); // "ttcf"
+    v129.setUint16(4, 1, false);
+    v129.setUint16(6, 0, false);
+    v129.setUint32(8, 129, false);
+
+    const info129 = await inspectFontBuffer(oversized129);
+    expect(info129).toEqual({
+      format: "unknown",
+      fileSizeBytes: oversized129.byteLength,
+      faceCount: 0,
+      faces: [],
+    });
+    await expect(extractSingleFaceFromTtcBuffer(oversized129, 0)).rejects.toThrow(
+      /declares too many faces/i,
+    );
+    const out129Path = path.join(tmpDir, "r7-l2-129faces.sfnt");
+    const out129Fh = await fs.open(
+      out129Path,
+      fsConstants.O_RDWR | fsConstants.O_CREAT | fsConstants.O_EXCL,
+      0o600,
+    );
+    try {
+      await expect(
+        extractSingleFaceFromTtcToFileHandle(
+          async (ranges) =>
+            ranges.map(([off, len]) =>
+              oversized129.subarray(off, Math.min(oversized129.byteLength, off + len)),
+            ),
+          oversized129.byteLength,
+          0,
+          out129Fh,
+        ),
+      ).rejects.toThrow(/declares too many faces/i);
+    } finally {
+      await out129Fh.close();
+    }
+  });
 });

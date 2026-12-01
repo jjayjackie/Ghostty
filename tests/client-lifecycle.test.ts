@@ -183,11 +183,47 @@ interface RpcCallRecord {
 }
 
 const { harness } = vi.hoisted(() => {
-  const validTtfBytes = new Uint8Array(32);
-  validTtfBytes[0] = 0x00;
-  validTtfBytes[1] = 0x01;
-  validTtfBytes[2] = 0x00;
-  validTtfBytes[3] = 0x00;
+  const buildMinimalValidSfnt = (
+    totalBytes: number = 188,
+    opts?: {
+      readonly otto?: boolean;
+      readonly asc?: number;
+      readonly desc?: number;
+      readonly adv?: number;
+    },
+  ): Uint8Array => {
+    const len = Math.max(188, totalBytes);
+    const bytes = new Uint8Array(len);
+    const view = new DataView(bytes.buffer);
+    view.setUint32(0, opts?.otto ? 0x4f54544f : 0x00010000, false);
+    view.setUint16(4, 4, false);
+    const writeEntry = (idx: number, tag: string, off: number, size: number) => {
+      const p = 12 + idx * 16;
+      for (let i = 0; i < 4; i += 1) bytes[p + i] = tag.charCodeAt(i);
+      view.setUint32(p + 8, off, false);
+      view.setUint32(p + 12, size, false);
+    };
+    const asc = opts?.asc ?? 800;
+    const desc = opts?.desc ?? -200;
+    const adv = opts?.adv ?? 500;
+    writeEntry(0, "head", 76, 54);
+    writeEntry(1, "hhea", 132, 36);
+    writeEntry(2, "maxp", 168, 6);
+    writeEntry(3, "hmtx", 176, 12);
+    view.setUint32(76 + 12, 0x5f0f3cf5, false);
+    view.setUint16(76 + 18, 1000, false);
+    view.setInt16(132 + 4, asc, false);
+    view.setInt16(132 + 6, desc, false);
+    view.setUint16(132 + 10, adv, false);
+    view.setUint16(132 + 34, 3, false);
+    view.setUint32(168 + 0, 0x00005000, false);
+    view.setUint16(168 + 4, 3, false);
+    view.setUint16(176 + 0, adv, false);
+    view.setUint16(176 + 4, 0, false);
+    view.setUint16(176 + 8, adv, false);
+    return bytes;
+  };
+  const validTtfBytes = buildMinimalValidSfnt(188);
 
   const resolveEnglishTemplate = (
     root: Readonly<Record<string, unknown>>,
@@ -277,6 +313,10 @@ const { harness } = vi.hoisted(() => {
     onMockUpdateSize: null as
       | ((inst: MockResttyInstance, force: boolean) => void)
       | null,
+    mockFontEntriesResolver: null as
+      | ((inst: MockResttyInstance) => unknown[] | undefined)
+      | null,
+    buildMinimalValidSfnt,
     webGpuSessionCount: 0,
     webGpuLostResolvers: [] as Array<
       (info: { reason?: string; message?: string }) => void
@@ -329,7 +369,7 @@ const { harness } = vi.hoisted(() => {
                     id: "font-primary",
                     name: "MockMono.ttf",
                     kind: "primary",
-                    bytes: 32,
+                    bytes: validTtfBytes.byteLength,
                     revision: "font-rev-1",
                   },
                 ],
@@ -545,6 +585,7 @@ const { harness } = vi.hoisted(() => {
       state.onMockSetFontSize = null;
       state.onMockSetFonts = null;
       state.onMockUpdateSize = null;
+      state.mockFontEntriesResolver = null;
       state.webGpuSessionCount = 0;
       state.webGpuLostResolvers = [];
       state.toastShow.mockReset();
@@ -1127,6 +1168,10 @@ vi.mock("restty", async (importOriginal) => {
         return "none";
       }
       return this.backend;
+    }
+
+    getFontEntries(): unknown[] | undefined {
+      return harness.mockFontEntriesResolver?.(this);
     }
 
     connectPty(_url = ""): void {
@@ -7873,21 +7918,12 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
 
   it("streams >4 MiB CJK TTC-extracted fonts in 2 MiB chunks with SHA-256 verification, mounts fontSizeMode:'em', and syncs live Font Diagnostics to Settings screen", async () => {
     const cjkTotalBytes = FONT_CHUNK_BYTES * 2 + 4096;
-    const cjkBytes = new Uint8Array(cjkTotalBytes);
-    // Valid TrueType SFNT magic header
-    cjkBytes[0] = 0x00;
-    cjkBytes[1] = 0x01;
-    cjkBytes[2] = 0x00;
-    cjkBytes[3] = 0x00;
+    const cjkBytes = harness.buildMinimalValidSfnt(cjkTotalBytes);
     cjkBytes[FONT_CHUNK_BYTES] = 0xab;
     cjkBytes[cjkTotalBytes - 1] = 0xcd;
     const cjkSha256 = createHash("sha256").update(cjkBytes).digest("hex");
 
-    const primaryBytes = new Uint8Array(64);
-    primaryBytes[0] = 0x00;
-    primaryBytes[1] = 0x01;
-    primaryBytes[2] = 0x00;
-    primaryBytes[3] = 0x00;
+    const primaryBytes = harness.buildMinimalValidSfnt(188);
 
     let refreshCount = 0;
     harness.customRpcHandlers.set("ghostty.fonts.list", () => {
@@ -8074,14 +8110,13 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
 
     expect(harness.resttyInstances.length).toBe(1);
     expect(inst.setFontsCalls.length).toBe(1);
-    const appliedFonts = inst.setFontsCalls[0] as Array<{ data?: Uint8Array }>;
+    const appliedFonts = inst.setFontsCalls[0] as Array<{
+      data?: ArrayBuffer | Uint8Array;
+    }>;
     const patched = appliedFonts[0]?.data;
-    expect(patched).toBeInstanceOf(Uint8Array);
-    const view = new DataView(
-      patched!.buffer,
-      patched!.byteOffset,
-      patched!.byteLength,
-    );
+    // R7-H4: Full-span calibrated primary SFNT passes zero-copy ArrayBuffer!
+    expect(patched).toBeInstanceOf(ArrayBuffer);
+    const view = new DataView(patched as ArrayBuffer);
     expect(view.getInt16(132 + 4, false)).toBe(1185);
     expect(view.getInt16(132 + 6, false)).toBe(-465);
     expect(view.getUint16(176 + 0, false)).toBe(690);
@@ -9985,7 +10020,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       return { launch: null, claimId: null, hasActiveLeasedForWorkspace: false };
     });
 
-    // R5-M2: Fail the FIRST `"attached"` ACK transiently, succeed on retry #2!
+    // R5-M2 / R7-M2: Fail the FIRST `"attached"` ACK with a transient transport error, succeed on retry #2!
     let failFirstAttachedAck = true;
     const attachedAckAttempts: Array<Record<string, unknown>> = [];
     harness.customRpcHandlers.set("ghostty.launch.ack", (input) => {
@@ -9993,7 +10028,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
         attachedAckAttempts.push(input);
         if (failFirstAttachedAck) {
           failFirstAttachedAck = false;
-          return { ok: false };
+          throw new Error("transient attached ack transport error");
         }
       }
       return { ok: true };
@@ -10365,8 +10400,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
 
     const TTC_ARCHIVE_BYTES = 77_909_196; // 74.30 MiB PingFang.ttc on disk
     const EXTRACTED_FACE_BYTES = 13_222_543; // 12.61 MiB extracted single face
-    const tinyTtf = new Uint8Array(32);
-    tinyTtf[1] = 0x01; // SFNT 0x00010000
+    const tinyTtf = harness.buildMinimalValidSfnt(188);
     const tinySha256 = createHash("sha256").update(tinyTtf).digest("hex");
 
     const pingFangStatGates: Array<() => void> = [];
@@ -10378,8 +10412,8 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
           id: "sf-mono-primary",
           name: "SFMono-Regular.otf",
           kind: "primary",
-          bytes: 32,
-          fileSizeBytes: 32,
+          bytes: tinyTtf.byteLength,
+          fileSizeBytes: tinyTtf.byteLength,
           revision: "rev-sf-1",
           faceIndex: 0,
           faceName: "SFMono-Regular",
@@ -10391,7 +10425,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
           id: "symbols-nerd",
           name: "Symbols Nerd Font",
           kind: "symbol",
-          bytes: 32,
+          bytes: tinyTtf.byteLength,
           fileSizeBytes: 2_440_316,
           revision: "rev-sym-1",
           faceIndex: 0,
@@ -10404,7 +10438,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
           id: "noto-emoji",
           name: "Noto Color Emoji",
           kind: "emoji",
-          bytes: 32,
+          bytes: tinyTtf.byteLength,
           fileSizeBytes: 1_982_596,
           revision: "rev-emo-1",
           faceIndex: 0,
@@ -11215,8 +11249,9 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
         harness.rpcCalls.filter((c) => c.method === "ghostty.session.write"),
       ).toEqual([]);
 
-      // 3. R6-H5: IME composition started on sess-in-b -> switch to sess-in-a ->
-      // delayed compositionend + input(insertFromComposition) MUST be blocked & clear imeTextarea.value!
+      // 3. R6-H5 / R7-H3: IME composition started on sess-in-b -> switch to sess-in-a ->
+      // delayed compositionend clears imeTextarea.value, lets restty's target
+      // onCompositionEnd reset imeState.composing=false, AND drops stale commit at ptyTransport.sendInput!
       const activeRestty =
         harness.resttyInstances[harness.resttyInstances.length - 1]!;
       const imeTextarea = globals.document.createElement("textarea");
@@ -11228,19 +11263,22 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
           listener: (event: { readonly data?: string }) => void,
         ) => void;
       };
-      const bubbleCommits: string[] = [];
+      let imeStateComposing = false;
+      const deliveredCommits: string[] = [];
+      imeNode.addEventListener("compositionstart", () => {
+        imeStateComposing = true;
+      });
       imeNode.addEventListener("compositionend", (ev) => {
+        imeStateComposing = false;
         const text = ev.data ?? imeNode.value ?? "";
-        if (text) {
-          bubbleCommits.push(`comp:${text}`);
-          activeRestty.simulateUserInput(text);
+        if (text && activeRestty.simulateUserInput(text)) {
+          deliveredCommits.push(`comp:${text}`);
         }
       });
       imeNode.addEventListener("input", (ev) => {
         const text = ev.data ?? imeNode.value ?? "";
-        if (text) {
-          bubbleCommits.push(`input:${text}`);
-          activeRestty.simulateUserInput(text);
+        if (text && activeRestty.simulateUserInput(text)) {
+          deliveredCommits.push(`input:${text}`);
         }
       });
       activeRestty.paneContainer.appendChild(imeTextarea);
@@ -11263,6 +11301,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
         });
         imeTextarea.dispatchEvent(compStart);
       });
+      expect(imeStateComposing).toBe(true);
       // Switch to sess-in-a mid-composition!
       await act(async () => {
         panel.container
@@ -11276,7 +11315,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       await flushAsync(8);
 
       harness.rpcCalls.length = 0;
-      bubbleCommits.length = 0;
+      deliveredCommits.length = 0;
       await act(async () => {
         const delayedCompEnd = new EventCtor("compositionend", {
           bubbles: true,
@@ -11297,7 +11336,8 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       });
       await flushAsync(8);
       expect(imeNode.value).toBe("");
-      expect(bubbleCommits).toEqual([]);
+      expect(imeStateComposing).toBe(false);
+      expect(deliveredCommits).toEqual([]);
       expect(
         harness.rpcCalls.filter((c) => c.method === "ghostty.session.write"),
       ).toEqual([]);
@@ -11316,7 +11356,8 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
         imeTextarea.dispatchEvent(freshEnd);
       });
       await flushAsync(8);
-      expect(bubbleCommits).toEqual(["comp:世界"]);
+      expect(imeStateComposing).toBe(false);
+      expect(deliveredCommits).toEqual(["comp:世界"]);
 
       // 4. R6-M5: Two DIFFERENT screenshots (identical name/size/MIME, different bytes) pasted within 300ms
       // BOTH upload, while an identical duplicate screenshot IS deduped!
@@ -11474,15 +11515,11 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
   });
 
   it("R6-H6, R6-M12, R6-M13 & R6-L6: shares cached font Uint8Array buffers across panels with exact residentBytes ref-counting, marks invalid-magic fallback fonts 'error' (never 'loaded'), and renders disabled Font hinting switch", async () => {
-    // 1. R6-H6: Two panels sharing the same host reuse exact same Uint8Array backing buffers (ZERO .slice copies)
+    // 1. R6-H6: Two panels sharing the same host reuse exact same ArrayBuffer backing buffers (ZERO .slice copies)
     // and track residentBytes cleanly through mount -> concurrent mount -> unmount -> full disposal!
-    const primaryBytes = new Uint8Array(32);
-    primaryBytes[1] = 0x01; // SFNT 0x00010000
-    const cjkBytes = new Uint8Array(128);
-    cjkBytes[0] = 0x4f; // 'O'
-    cjkBytes[1] = 0x54; // 'T'
-    cjkBytes[2] = 0x54; // 'T'
-    cjkBytes[3] = 0x4f; // 'O'
+    const primaryBytes = harness.buildMinimalValidSfnt(188);
+    const cjkBytes = harness.buildMinimalValidSfnt(256, { otto: true });
+    const expectedCombinedBytes = primaryBytes.byteLength + cjkBytes.byteLength;
 
     harness.customRpcHandlers.set("ghostty.fonts.list", () => ({
       fonts: [
@@ -11542,8 +11579,8 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     await waitForCondition(() => harness.resttyInstances.length === 1, 2000);
     await flushAsync(8);
 
-    expect(getGlobalFontMemoryUsage().residentBytes).toBe(160);
-    expect(getGlobalFontMemoryUsage().cachedBytes).toBe(160);
+    expect(getGlobalFontMemoryUsage().residentBytes).toBe(expectedCombinedBytes);
+    expect(getGlobalFontMemoryUsage().cachedBytes).toBe(expectedCombinedBytes);
 
     const panel2 = createPanelHarness(null, {
       hostId: sharedHost,
@@ -11559,7 +11596,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
         typeof inst.config.terminal === "function"
           ? undefined
           : (inst.config.terminal as {
-              readonly fonts?: readonly { readonly data?: Uint8Array }[];
+              readonly fonts?: readonly { readonly data?: ArrayBuffer | Uint8Array }[];
             });
       return term?.fonts ?? [];
     };
@@ -11567,14 +11604,15 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     const fonts2 = extractFonts(harness.resttyInstances[1]!);
     expect(fonts1.length).toBe(2);
     expect(fonts2.length).toBe(2);
-    // EXACT same Uint8Array backing references across both panels!
+    // EXACT same zero-copy ArrayBuffer backing references across both panels!
+    expect(fonts1[0]!.data).toBeInstanceOf(ArrayBuffer);
     expect(fonts1[0]!.data).toBe(fonts2[0]!.data);
     expect(fonts1[1]!.data).toBe(fonts2[1]!.data);
-    expect(getGlobalFontMemoryUsage().residentBytes).toBe(160);
+    expect(getGlobalFontMemoryUsage().residentBytes).toBe(expectedCombinedBytes);
 
-    // Unmount panel 1 -> residentBytes stays 160 while panel 2 still holds ref!
+    // Unmount panel 1 -> residentBytes stays expectedCombinedBytes while panel 2 still holds ref!
     await panel1.unmount();
-    expect(getGlobalFontMemoryUsage().residentBytes).toBe(160);
+    expect(getGlobalFontMemoryUsage().residentBytes).toBe(expectedCombinedBytes);
 
     // Unmount panel 2 -> residentBytes drops cleanly to 0!
     await panel2.unmount();
@@ -11653,8 +11691,8 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     const badEntry = diagSnap.find((e) => e.familyName === "CorruptCjk.ttf");
     expect(badEntry?.status).toBe("error");
     expect(badEntry?.reason ?? "").toMatch(/invalid|magic/i);
-    // Rejected corrupt font was disposed immediately -> only GoodMono (32B) is resident!
-    expect(getGlobalFontMemoryUsage().residentBytes).toBe(32);
+    // Rejected corrupt font was disposed immediately -> only GoodMono (188B) is resident!
+    expect(getGlobalFontMemoryUsage().residentBytes).toBe(primaryBytes.byteLength);
     await panelDiag.unmount();
     expect(getGlobalFontMemoryUsage().residentBytes).toBe(0);
 
@@ -11677,5 +11715,1083 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     });
     await flushAsync();
     expect(harness.settingsState.save).not.toHaveBeenCalled();
+  });
+
+  it("R7-H1 & R7-L4: persists ALL live + closing + failed-eviction sessionIds up to 16 until closeSessionRpc confirms removal, and skips closing pills BEFORE focus/selection in ARIA tablist keyboard nav", async () => {
+    const globals = getTestGlobals();
+    const EventCtor = (
+      globals as unknown as {
+        readonly Event: new (
+          type: string,
+          init?: { bubbles?: boolean; cancelable?: boolean },
+        ) => Record<string, unknown>;
+      }
+    ).Event;
+
+    const liveSessions = new Set<string>();
+    for (let i = 1; i <= 9; i += 1) {
+      liveSessions.add(`sess-r7h1-${i}`);
+    }
+    let rejectCloseSession = true;
+    let closeGate: (() => void) | null = null;
+    harness.customRpcHandlers.set("ghostty.session.get", (input) => {
+      const sid = String(input.sessionId ?? "");
+      return {
+        exists: liveSessions.has(sid),
+        alive: liveSessions.has(sid),
+        exitCode: null,
+        cwd: "/workspace/demo",
+        shell: "/bin/zsh",
+        cols: 120,
+        rows: 36,
+        backend: "node-pty",
+        streamOffset: 0,
+        replayStartOffset: 0,
+        title: `Shell ${sid}`,
+        initialAttachCompleted: true,
+      };
+    });
+    harness.customRpcHandlers.set("ghostty.session.close", async (input) => {
+      const sid = String(input.sessionId ?? "");
+      if (rejectCloseSession) {
+        return { ok: false };
+      }
+      if (closeGate) {
+        await new Promise<void>((resolve) => {
+          const prev = closeGate;
+          closeGate = () => {
+            prev?.();
+            resolve();
+          };
+        });
+      }
+      liveSessions.delete(sid);
+      return { ok: true };
+    });
+
+    // Mount with 8 saved live sessions
+    const initialEight = [
+      "sess-r7h1-1",
+      "sess-r7h1-2",
+      "sess-r7h1-3",
+      "sess-r7h1-4",
+      "sess-r7h1-5",
+      "sess-r7h1-6",
+      "sess-r7h1-7",
+      "sess-r7h1-8",
+    ];
+    const panel = createPanelHarness({
+      tabId: "tab-r7-h1",
+      sessionId: "sess-r7h1-8",
+      sessionIds: initialEight,
+      initialized: true,
+    });
+    await panel.mount();
+    await waitForCondition(
+      () => panel.getTabState().sessionIds.length === 8,
+      2000,
+    );
+    await flushAsync(8);
+
+    // Spawn 9th session via [+] -> eviction closeSessionRpc FAILS for sess-r7h1-1 ->
+    // R7-H1: ALL 9 sessionIds MUST stay persisted in tabState.sessionIds (NOT truncated to 8)!
+    harness.customRpcHandlers.set("ghostty.session.create", () => ({
+      sessionId: "sess-r7h1-9",
+      cwd: "/workspace/demo",
+      shell: "/bin/zsh",
+      backend: "node-pty",
+      createdAt: Date.now(),
+      tmuxSession: null,
+      title: "Shell 9",
+      streamOffset: 0,
+      ready: true,
+    }));
+    const addBtn = panel.container.querySelector?.(
+      '[data-testid="ghostty-session-add"]',
+    );
+    expect(addBtn).not.toBeNull();
+    await act(async () => {
+      addBtn!.click();
+    });
+    await waitForCondition(
+      () => panel.getTabState().sessionId === "sess-r7h1-9",
+      2000,
+    );
+    await flushAsync(10);
+    expect(panel.getTabState().sessionIds).toHaveLength(9);
+    expect(panel.getTabState().sessionIds).toContain("sess-r7h1-1");
+    expect(panel.getTabState().sessionIds).toContain("sess-r7h1-9");
+
+    // R7-L4: Put sess-r7h1-2 into in-flight closingSessionIds (closeSessionRpc gated),
+    // switch active to sess-r7h1-1, then press ArrowRight on pill-1 -> MUST skip closing pill-2
+    // and focus + select pill-3 directly (never calling focus() on closing pill-2)!
+    rejectCloseSession = false;
+    let releaseCloseGate!: () => void;
+    closeGate = () => {};
+    harness.customRpcHandlers.set("ghostty.session.close", async (input) => {
+      const sid = String(input.sessionId ?? "");
+      await new Promise<void>((resolve) => {
+        releaseCloseGate = resolve;
+      });
+      liveSessions.delete(sid);
+      return { ok: true };
+    });
+
+    await act(async () => {
+      panel.container
+        .querySelector?.('[data-testid="ghostty-session-tab-sess-r7h1-1"]')
+        ?.click();
+    });
+    await waitForCondition(
+      () => panel.getTabState().sessionId === "sess-r7h1-1",
+      1500,
+    );
+    await flushAsync(6);
+
+    // Trigger close on pill-2 (enters closingSessionIds while RPC hangs)
+    const closePill2Btn = panel.container.querySelector?.(
+      '[data-testid="ghostty-session-close-sess-r7h1-2"]',
+    );
+    expect(closePill2Btn).not.toBeNull();
+    await act(async () => {
+      closePill2Btn!.click();
+    });
+    await flushAsync(6);
+
+    const tab1 = panel.container.querySelector?.(
+      '[data-testid="ghostty-session-tab-sess-r7h1-1"]',
+    ) as unknown as {
+      dispatchEvent: (e: unknown) => boolean;
+      focus?: () => void;
+    };
+    const tab2 = panel.container.querySelector?.(
+      '[data-testid="ghostty-session-tab-sess-r7h1-2"]',
+    ) as unknown as { focus?: () => void };
+    const tab3 = panel.container.querySelector?.(
+      '[data-testid="ghostty-session-tab-sess-r7h1-3"]',
+    ) as unknown as { focus?: () => void };
+    const focusLog: string[] = [];
+    tab2.focus = () => focusLog.push("sess-r7h1-2");
+    tab3.focus = () => focusLog.push("sess-r7h1-3");
+
+    await act(async () => {
+      const arrowRight = new EventCtor("keydown", {
+        bubbles: true,
+        cancelable: true,
+      });
+      Object.assign(arrowRight, { key: "ArrowRight", code: "ArrowRight" });
+      tab1.dispatchEvent(arrowRight);
+    });
+    await waitForCondition(
+      () => panel.getTabState().sessionId === "sess-r7h1-3",
+      1500,
+    );
+    expect(focusLog).toEqual(["sess-r7h1-3"]);
+
+    // Resolve close on sess-r7h1-2 -> confirmed removal drops sessionIds from 9 -> 8!
+    await act(async () => {
+      releaseCloseGate();
+    });
+    await waitForCondition(
+      () => !panel.getTabState().sessionIds.includes("sess-r7h1-2"),
+      1500,
+    );
+    expect(panel.getTabState().sessionIds).toHaveLength(8);
+    await panel.unmount();
+  });
+
+  it("R7-H2, R7-H3, R7-M11 & R7-M12: retains cancelledPasteGestures across delayed paste+beforeinput while allowing fresh PTY B Ctrl+V, fixes BOTH cross-switch IME orders across window blur without wedging restty, preserves both image pastes when Web Crypto digest unavailable, and routes beforeinput image paste file-first", async () => {
+    const globals = getTestGlobals();
+    const EventCtor = (
+      globals as unknown as {
+        readonly Event: new (
+          type: string,
+          init?: { bubbles?: boolean; cancelable?: boolean },
+        ) => Record<string, unknown>;
+      }
+    ).Event;
+    const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    const mockClipboard = {
+      read: vi.fn(async () => [] as unknown[]),
+      readText: vi.fn(async () => ""),
+      writeText: vi.fn(async () => undefined),
+    };
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      writable: true,
+      value: {
+        platform: "Linux",
+        userAgent: "Mozilla/5.0 X11; Linux x86_64",
+        clipboard: mockClipboard,
+      },
+    });
+    try {
+      const liveSet = new Set(["sess-r7-a", "sess-r7-b"]);
+      harness.customRpcHandlers.set("ghostty.session.get", (input) => {
+        const sid = String(input.sessionId ?? "");
+        return {
+          exists: liveSet.has(sid),
+          alive: liveSet.has(sid),
+          exitCode: null,
+          cwd: "/workspace/demo",
+          shell: "/bin/zsh",
+          cols: 120,
+          rows: 36,
+          backend: "node-pty",
+          streamOffset: 0,
+          replayStartOffset: 0,
+          title: sid,
+          initialAttachCompleted: true,
+        };
+      });
+
+      const panel = createPanelHarness({
+        tabId: "tab-r7-input",
+        sessionId: "sess-r7-a",
+        sessionIds: ["sess-r7-a", "sess-r7-b"],
+        initialized: true,
+      });
+      await panel.mount();
+      await waitForCondition(
+        () =>
+          panel.getTabState().sessionId === "sess-r7-a" &&
+          panel.getTabState().sessionIds.length === 2,
+        2000,
+      );
+      await flushAsync(8);
+
+      const surface = panel.container.querySelector?.(
+        '[data-testid="terminal-surface"]',
+      )!;
+      const activeRestty =
+        harness.resttyInstances[harness.resttyInstances.length - 1]!;
+      const imeTextarea = globals.document.createElement("textarea");
+      imeTextarea.className = "ghostty-ime-input";
+      const imeNode = imeTextarea as unknown as {
+        value: string;
+        addEventListener: (
+          type: string,
+          listener: (event: { readonly data?: string; readonly inputType?: string }) => void,
+        ) => void;
+      };
+      let imeStateComposing = false;
+      const deliveredImeTexts: string[] = [];
+      imeNode.addEventListener("compositionstart", () => {
+        imeStateComposing = true;
+      });
+      imeNode.addEventListener("compositionend", (ev) => {
+        imeStateComposing = false;
+        const txt = ev.data ?? imeNode.value ?? "";
+        if (txt && activeRestty.simulateUserInput(txt)) {
+          deliveredImeTexts.push(txt);
+        }
+      });
+      imeNode.addEventListener("input", (ev) => {
+        if (imeStateComposing) return;
+        const txt = ev.data ?? imeNode.value ?? "";
+        if (txt && activeRestty.simulateUserInput(txt)) {
+          deliveredImeTexts.push(`in:${txt}`);
+        }
+      });
+      activeRestty.paneContainer.appendChild(imeTextarea);
+
+      // 1. R7-H2: Ctrl+V on PTY A -> switch to PTY B -> BOTH delayed `paste` AND
+      //    follow-up `beforeinput(insertFromPaste)` are suppressed, AND a brand-new
+      //    Ctrl+V on PTY B right after STILL works independently!
+      await act(async () => {
+        const ctrlVA = new EventCtor("keydown", { bubbles: true, cancelable: true });
+        Object.assign(ctrlVA, { key: "v", code: "KeyV", ctrlKey: true, metaKey: false, altKey: false, shiftKey: false });
+        imeTextarea.dispatchEvent(ctrlVA);
+      });
+      await act(async () => {
+        panel.container
+          .querySelector?.('[data-testid="ghostty-session-tab-sess-r7-b"]')
+          ?.click();
+      });
+      await waitForCondition(
+        () => panel.getTabState().sessionId === "sess-r7-b",
+        1500,
+      );
+      await flushAsync(6);
+
+      harness.rpcCalls.length = 0;
+      const delayedPaste = new EventCtor("paste", { bubbles: true, cancelable: true });
+      Object.assign(delayedPaste, {
+        clipboardData: {
+          items: [],
+          files: [],
+          getData: (fmt: string) => (fmt === "text/plain" ? "LEAK_PASTE_A" : ""),
+        },
+      });
+      const delayedBeforeInput = new EventCtor("beforeinput", { bubbles: true, cancelable: true });
+      Object.assign(delayedBeforeInput, {
+        inputType: "insertFromPaste",
+        data: "LEAK_BI_A",
+        dataTransfer: {
+          items: [],
+          files: [],
+          getData: (fmt: string) => (fmt === "text/plain" ? "LEAK_BI_A" : ""),
+        },
+      });
+      await act(async () => {
+        imeTextarea.dispatchEvent(delayedPaste);
+        imeTextarea.dispatchEvent(delayedBeforeInput);
+      });
+      await flushAsync(6);
+      expect(delayedPaste.defaultPrevented).toBe(true);
+      expect(delayedBeforeInput.defaultPrevented).toBe(true);
+      expect(
+        harness.rpcCalls.filter((c) => c.method === "ghostty.session.write"),
+      ).toEqual([]);
+
+      // Brand-new Ctrl+V on PTY B within 350ms MUST work independently!
+      await act(async () => {
+        const ctrlVB = new EventCtor("keydown", { bubbles: true, cancelable: true });
+        Object.assign(ctrlVB, { key: "v", code: "KeyV", ctrlKey: true, metaKey: false, altKey: false, shiftKey: false });
+        imeTextarea.dispatchEvent(ctrlVB);
+        const freshPasteB = new EventCtor("paste", { bubbles: true, cancelable: true });
+        Object.assign(freshPasteB, {
+          clipboardData: {
+            items: [],
+            files: [],
+            getData: (fmt: string) => (fmt === "text/plain" ? "FRESH_B_OK" : ""),
+          },
+        });
+        imeTextarea.dispatchEvent(freshPasteB);
+      });
+      await flushAsync(6);
+      expect(
+        harness.rpcCalls.filter((c) => c.method === "ghostty.session.write"),
+      ).toEqual([
+        {
+          method: "ghostty.session.write",
+          input: { sessionId: "sess-r7-b", data: "FRESH_B_OK" },
+        },
+      ]);
+
+      // 2. R7-H3: BOTH cross-switch IME orders WITH window blur during switch:
+      //    Order A: `beforeinput(insertFromComposition)` BEFORE `compositionend`
+      imeNode.value = "甲";
+      await act(async () => {
+        imeTextarea.dispatchEvent(new EventCtor("compositionstart", { bubbles: true, cancelable: true }));
+        // Simulate window blur during tab switch!
+        globals.dispatchEvent?.(new EventCtor("blur"));
+        panel.container
+          .querySelector?.('[data-testid="ghostty-session-tab-sess-r7-a"]')
+          ?.click();
+      });
+      await waitForCondition(() => panel.getTabState().sessionId === "sess-r7-a", 1500);
+      await flushAsync(6);
+
+      harness.rpcCalls.length = 0;
+      deliveredImeTexts.length = 0;
+      await act(async () => {
+        const biComp = new EventCtor("beforeinput", { bubbles: true, cancelable: true });
+        Object.assign(biComp, { inputType: "insertFromComposition", data: "甲" });
+        imeTextarea.dispatchEvent(biComp);
+        const compEnd = new EventCtor("compositionend", { bubbles: true, cancelable: true });
+        Object.assign(compEnd, { data: "甲" });
+        imeTextarea.dispatchEvent(compEnd);
+      });
+      await flushAsync(6);
+      expect(imeNode.value).toBe("");
+      expect(imeStateComposing).toBe(false);
+      expect(deliveredImeTexts).toEqual([]);
+      expect(
+        harness.rpcCalls.filter((c) => c.method === "ghostty.session.write"),
+      ).toEqual([]);
+
+      // Normal typing immediately after Order A MUST succeed!
+      imeNode.value = "okA";
+      await act(async () => {
+        const normalInput = new EventCtor("input", { bubbles: true, cancelable: true });
+        Object.assign(normalInput, { inputType: "insertText", data: "okA" });
+        imeTextarea.dispatchEvent(normalInput);
+      });
+      await flushAsync(6);
+      expect(deliveredImeTexts).toEqual(["in:okA"]);
+
+      //    Order B: `compositionend` BEFORE `beforeinput(insertFromComposition)` / `input(insertFromComposition)`
+      imeNode.value = "乙";
+      await act(async () => {
+        imeTextarea.dispatchEvent(new EventCtor("compositionstart", { bubbles: true, cancelable: true }));
+        globals.dispatchEvent?.(new EventCtor("blur"));
+        panel.container
+          .querySelector?.('[data-testid="ghostty-session-tab-sess-r7-b"]')
+          ?.click();
+      });
+      await waitForCondition(() => panel.getTabState().sessionId === "sess-r7-b", 1500);
+      await flushAsync(6);
+
+      harness.rpcCalls.length = 0;
+      deliveredImeTexts.length = 0;
+      await act(async () => {
+        const compEnd2 = new EventCtor("compositionend", { bubbles: true, cancelable: true });
+        Object.assign(compEnd2, { data: "乙" });
+        imeTextarea.dispatchEvent(compEnd2);
+        const biComp2 = new EventCtor("beforeinput", { bubbles: true, cancelable: true });
+        Object.assign(biComp2, { inputType: "insertFromComposition", data: "乙" });
+        imeTextarea.dispatchEvent(biComp2);
+      });
+      await flushAsync(6);
+      expect(imeNode.value).toBe("");
+      expect(imeStateComposing).toBe(false);
+      expect(deliveredImeTexts).toEqual([]);
+      expect(
+        harness.rpcCalls.filter((c) => c.method === "ghostty.session.write"),
+      ).toEqual([]);
+
+      // Normal typing immediately after Order B MUST succeed!
+      imeNode.value = "okB";
+      await act(async () => {
+        const normalInput2 = new EventCtor("input", { bubbles: true, cancelable: true });
+        Object.assign(normalInput2, { inputType: "insertText", data: "okB" });
+        imeTextarea.dispatchEvent(normalInput2);
+      });
+      await flushAsync(6);
+      expect(deliveredImeTexts).toEqual(["in:okB"]);
+
+      // 3. R7-M12: `beforeinput(insertFromPaste)` carrying an image File in `dataTransfer`
+      //    (NO native `paste` event!) routes through the unified file-first handler and uploads it!
+      const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+      const mockPngFile = {
+        name: "bi-shot.png",
+        size: pngBytes.byteLength,
+        type: "image/png",
+        arrayBuffer: async () => pngBytes.slice().buffer,
+        slice: (s = 0, e = pngBytes.byteLength) => ({
+          arrayBuffer: async () => pngBytes.slice(s, e).buffer,
+        }),
+      };
+      harness.rpcCalls.length = 0;
+      const biImageEvt = new EventCtor("beforeinput", { bubbles: true, cancelable: true });
+      Object.assign(biImageEvt, {
+        inputType: "insertFromPaste",
+        data: null,
+        dataTransfer: {
+          items: [{ kind: "file", type: "image/png", getAsFile: () => mockPngFile }],
+          files: [mockPngFile],
+          getData: () => "",
+        },
+      });
+      await act(async () => {
+        imeTextarea.dispatchEvent(biImageEvt);
+      });
+      await waitForCondition(
+        () =>
+          harness.rpcCalls.some(
+            (c) =>
+              c.method === "ghostty.session.write" &&
+              String(c.input.data ?? "").includes("/tmp/ghostty-attachments/bi-shot.png"),
+          ),
+        2000,
+      );
+      expect(biImageEvt.defaultPrevented).toBe(true);
+
+      // 4. R7-M11: When crypto.subtle is unavailable (uncertain image identity),
+      //    native paste arriving after async clipboard.read() commit MUST preserve BOTH events!
+      const prevCryptoSubtleDesc = Object.getOwnPropertyDescriptor(globalThis, "crypto");
+      const currentCrypto = Reflect.get(globalThis, "crypto") as
+        | { readonly getRandomValues?: (arr: Uint8Array) => Uint8Array }
+        | undefined;
+      const getRandomValuesOrig = currentCrypto?.getRandomValues?.bind(currentCrypto);
+      Object.defineProperty(globalThis, "crypto", {
+        configurable: true,
+        writable: true,
+        value: {
+          // Keep CSPRNG for uploadId, remove subtle so SHA-256 digest is unavailable!
+          getRandomValues: getRandomValuesOrig,
+          subtle: undefined,
+        },
+      });
+      try {
+        mockClipboard.read.mockImplementationOnce(async () => [
+          {
+            types: ["image/png"],
+            getType: async () => ({
+              size: pngBytes.byteLength,
+              type: "image/png",
+              arrayBuffer: async () => pngBytes.slice().buffer,
+            }),
+          },
+        ]);
+        harness.rpcCalls.length = 0;
+        await act(async () => {
+          const ctrlVNoCrypto = new EventCtor("keydown", { bubbles: true, cancelable: true });
+          Object.assign(ctrlVNoCrypto, { key: "v", code: "KeyV", ctrlKey: true, metaKey: false, altKey: false, shiftKey: false });
+          imeTextarea.dispatchEvent(ctrlVNoCrypto);
+        });
+        // Wait for 60ms fallback timer -> async clipboard.read() commits image #1
+        await waitForCondition(
+          () =>
+            harness.rpcCalls.filter((c) => c.method === "ghostty.attachment.upload-chunk")
+              .length >= 1,
+          1500,
+        );
+        // Dispatch native paste within 300ms while subtle is unavailable -> MUST NOT be falsely suppressed!
+        const secondImgPaste = new EventCtor("paste", { bubbles: true, cancelable: true });
+        Object.assign(secondImgPaste, {
+          clipboardData: {
+            items: [{ kind: "file", type: "image/png", getAsFile: () => mockPngFile }],
+            files: [mockPngFile],
+            getData: () => "",
+          },
+        });
+        await act(async () => {
+          imeTextarea.dispatchEvent(secondImgPaste);
+        });
+        await waitForCondition(
+          () =>
+            harness.rpcCalls.filter((c) => c.method === "ghostty.attachment.upload-chunk")
+              .length >= 2,
+          1500,
+        );
+      } finally {
+        if (prevCryptoSubtleDesc) {
+          Object.defineProperty(globalThis, "crypto", prevCryptoSubtleDesc);
+        } else {
+          Reflect.deleteProperty(globalThis, "crypto");
+        }
+      }
+
+      await panel.unmount();
+    } finally {
+      if (prevNavDesc) {
+        Object.defineProperty(globalThis, "navigator", prevNavDesc);
+      } else {
+        delete (globalThis as Record<string, unknown>).navigator;
+      }
+    }
+  });
+
+  it("R7-H4 & R7-M9: shares memoized calibrated SFNT ArrayBuffer across panels while charging & releasing unique calibrated bytes in boundedFontCache, and reports corrupt-body & restty-rejected fallback fonts as 'error' (never 'loaded')", async () => {
+    clearClientFontCacheForTests();
+    // 1. R7-H4: Two panels with same primary SFNT (asc=1020, desc=-300, adv=600) + lineHeight=1.25
+    //    share ONE calibrated ArrayBuffer (`===`), charged ONCE in residentBytes (`raw + calibrated`),
+    //    and drop cleanly to 0 when both panels unmount!
+    const calPrimaryRaw = harness.buildMinimalValidSfnt(224, {
+      asc: 1020,
+      desc: -300,
+      adv: 600,
+    });
+    harness.settingsState = {
+      ...harness.settingsState,
+      values: {
+        ...DEFAULT_GHOSTTY_SETTINGS,
+        lineHeight: 1.25,
+        cellWidth: 1.0,
+      },
+    };
+    harness.customRpcHandlers.set("ghostty.fonts.list", () => ({
+      fonts: [
+        {
+          id: "r7-cal-primary",
+          name: "CalSharedMono.ttf",
+          kind: "primary",
+          bytes: calPrimaryRaw.byteLength,
+          revision: "rev-cal-1",
+        },
+      ],
+      diagnostics: [],
+    }));
+    harness.customRpcHandlers.set("ghostty.fonts.read", () => calPrimaryRaw.slice());
+
+    const calPanel1 = createPanelHarness(null, {
+      hostId: "host-r7-h4",
+      minimalMode: true,
+      panelId: "terminal-cal-1",
+    });
+    await calPanel1.mount();
+    await waitForCondition(() => harness.resttyInstances.length === 1, 2000);
+    await flushAsync(8);
+
+    // residentBytes MUST include BOTH raw (224B) AND unique calibrated buffer (224B) = 448B!
+    expect(getGlobalFontMemoryUsage().residentBytes).toBe(
+      calPrimaryRaw.byteLength * 2,
+    );
+
+    const calPanel2 = createPanelHarness(null, {
+      hostId: "host-r7-h4",
+      minimalMode: true,
+      panelId: "terminal-cal-2",
+    });
+    await calPanel2.mount();
+    await waitForCondition(() => harness.resttyInstances.length === 2, 2000);
+    await flushAsync(8);
+
+    const readTermFonts = (inst: MockResttyInstance) => {
+      const term =
+        typeof inst.config.terminal === "function"
+          ? undefined
+          : (inst.config.terminal as {
+              readonly fonts?: readonly { readonly data?: ArrayBuffer | Uint8Array }[];
+            });
+      return term?.fonts ?? [];
+    };
+    const f1 = readTermFonts(harness.resttyInstances[0]!)[0]?.data;
+    const f2 = readTermFonts(harness.resttyInstances[1]!)[0]?.data;
+    expect(f1).toBeInstanceOf(ArrayBuffer);
+    // Memoized LRU shares the EXACT SAME calibrated ArrayBuffer across both canvases!
+    expect(f1).toBe(f2);
+    // Total residentBytes stays 448B (ZERO duplication across panels)!
+    expect(getGlobalFontMemoryUsage().residentBytes).toBe(
+      calPrimaryRaw.byteLength * 2,
+    );
+
+    await calPanel1.unmount();
+    expect(getGlobalFontMemoryUsage().residentBytes).toBe(
+      calPrimaryRaw.byteLength * 2,
+    );
+    await calPanel2.unmount();
+    expect(getGlobalFontMemoryUsage().residentBytes).toBe(0);
+
+    // 2. R7-M9: Valid-magic (`0x00010000`) corrupt-body fallback font AND structurally-valid
+    //    font rejected by `restty.getFontEntries()` are BOTH marked `"error"`, NEVER `"loaded"`!
+    clearClientFontCacheForTests();
+    harness.settingsState = {
+      ...harness.settingsState,
+      values: { ...DEFAULT_GHOSTTY_SETTINGS },
+    };
+    const validPrimary = harness.buildMinimalValidSfnt(188);
+    const validMagicCorruptBody = new Uint8Array(48);
+    validMagicCorruptBody[1] = 0x01; // valid 00010000 magic, zero/corrupt SFNT body!
+    const validForHeaderButResttyFails = harness.buildMinimalValidSfnt(188);
+
+    harness.customRpcHandlers.set("ghostty.fonts.list", () => ({
+      fonts: [
+        {
+          id: "r7-m9-primary",
+          name: "HealthyMono.ttf",
+          kind: "primary",
+          bytes: validPrimary.byteLength,
+          revision: "rev-ok",
+        },
+        {
+          id: "r7-m9-corrupt-body",
+          name: "ValidMagicCorruptBody.ttf",
+          kind: "symbol",
+          bytes: validMagicCorruptBody.byteLength,
+          revision: "rev-corrupt",
+        },
+        {
+          id: "r7-m9-restty-reject",
+          name: "ResttyRejectedFace.ttf",
+          kind: "cjk",
+          bytes: validForHeaderButResttyFails.byteLength,
+          revision: "rev-reject",
+        },
+      ],
+      diagnostics: [
+        {
+          slot: "primary",
+          familyName: "HealthyMono.ttf",
+          faceName: "HealthyMono",
+          filePath: "/fonts/HealthyMono.ttf",
+          faceIndex: 0,
+          fileSizeBytes: validPrimary.byteLength,
+          deliveredSizeBytes: validPrimary.byteLength,
+          sourceFormat: "sfnt",
+          status: "discovered",
+          reason: null,
+        },
+        {
+          slot: "symbol",
+          familyName: "ValidMagicCorruptBody.ttf",
+          faceName: "ValidMagicCorruptBody",
+          filePath: "/fonts/ValidMagicCorruptBody.ttf",
+          faceIndex: 0,
+          fileSizeBytes: validMagicCorruptBody.byteLength,
+          deliveredSizeBytes: validMagicCorruptBody.byteLength,
+          sourceFormat: "sfnt",
+          status: "discovered",
+          reason: null,
+        },
+        {
+          slot: "cjk",
+          familyName: "ResttyRejectedFace.ttf",
+          faceName: "ResttyRejectedFace",
+          filePath: "/fonts/ResttyRejectedFace.ttf",
+          faceIndex: 0,
+          fileSizeBytes: validForHeaderButResttyFails.byteLength,
+          deliveredSizeBytes: validForHeaderButResttyFails.byteLength,
+          sourceFormat: "sfnt",
+          status: "discovered",
+          reason: null,
+        },
+      ],
+    }));
+    harness.customRpcHandlers.set("ghostty.fonts.read", (input) => {
+      if (input.id === "r7-m9-corrupt-body") return validMagicCorruptBody.slice();
+      if (input.id === "r7-m9-restty-reject") return validForHeaderButResttyFails.slice();
+      return validPrimary.slice();
+    });
+    harness.mockFontEntriesResolver = () => [
+      { name: "HealthyMono.ttf", font: { id: 1 }, loaded: true },
+      { name: "ResttyRejectedFace.ttf", font: null, error: "bad glyf outline" },
+    ];
+
+    const m9Panel = createPanelHarness(null, {
+      hostId: "host-r7-m9",
+      minimalMode: true,
+      panelId: "terminal-m9",
+    });
+    await m9Panel.mount();
+    await waitForCondition(() => {
+      const snap = getFontDiagnosticsSnapshot(m9Panel.hostId);
+      const ok = snap.find((e) => e.familyName === "HealthyMono.ttf");
+      const corrupt = snap.find((e) => e.familyName === "ValidMagicCorruptBody.ttf");
+      const rejected = snap.find((e) => e.familyName === "ResttyRejectedFace.ttf");
+      return ok?.status === "loaded" && corrupt?.status === "error" && rejected?.status === "error";
+    }, 2000);
+
+    const m9Snap = getFontDiagnosticsSnapshot(m9Panel.hostId);
+    expect(m9Snap.find((e) => e.familyName === "HealthyMono.ttf")?.status).toBe("loaded");
+    expect(m9Snap.find((e) => e.familyName === "ValidMagicCorruptBody.ttf")?.status).toBe("error");
+    expect(m9Snap.find((e) => e.familyName === "ResttyRejectedFace.ttf")?.status).toBe("error");
+    expect(m9Snap.find((e) => e.familyName === "ResttyRejectedFace.ttf")?.reason).toContain("bad glyf outline");
+    await m9Panel.unmount();
+  });
+
+  it("R7-M1, R7-M2, R7-M10 & R7-L3: keeps solo unresolved saved session in sessionWatchSub & renewTabOwnershipRpc during transient error, retries pendingFinalAckLeases past 4 attempts with exponential backoff while stopping immediately on rejected, gates flushDesiredResize until outputSub is live, and handles missing CSPRNG cleanly inline + reload-stable fallback tabId", async () => {
+    const globals = getTestGlobals();
+    const EventCtor = (
+      globals as unknown as {
+        readonly Event: new (
+          type: string,
+          init?: { bubbles?: boolean; cancelable?: boolean },
+        ) => Record<string, unknown>;
+      }
+    ).Event;
+
+    // 1. R7-M1: Solo 1-session saved tab whose `getSessionRpc` transiently throws
+    //    MUST keep `"sess-solo-saved"` in BOTH `sessionWatchSub` AND `renewTabOwnershipRpc`!
+    let soloGetAttempts = 0;
+    harness.customRpcHandlers.set("ghostty.session.get", (input) => {
+      if (input.sessionId === "sess-solo-saved") {
+        soloGetAttempts += 1;
+        if (soloGetAttempts === 1) {
+          throw new Error("transient daemon restart");
+        }
+        return {
+          exists: true,
+          alive: true,
+          exitCode: null,
+          cwd: "/workspace/demo",
+          shell: "/bin/zsh",
+          cols: 120,
+          rows: 36,
+          backend: "node-pty",
+          streamOffset: 0,
+          replayStartOffset: 0,
+          title: "Solo Saved",
+          initialAttachCompleted: true,
+        };
+      }
+      return {
+        exists: true,
+        alive: true,
+        exitCode: null,
+        cwd: "/workspace/demo",
+        shell: "/bin/zsh",
+        cols: 120,
+        rows: 36,
+        backend: "node-pty",
+        streamOffset: 0,
+        replayStartOffset: 0,
+        title: null,
+        initialAttachCompleted: true,
+      };
+    });
+
+    const soloPanel = createPanelHarness({
+      tabId: "tab-r7-m1-solo",
+      sessionId: "sess-solo-saved",
+      sessionIds: ["sess-solo-saved"],
+      initialized: true,
+    });
+    await soloPanel.mount();
+    await waitForCondition(() => soloGetAttempts >= 1, 1500);
+    await flushAsync(6);
+
+    // While solo saved session is still unresolved after transient error:
+    // BOTH sessionWatchSub AND renewTabOwnershipRpc MUST include "sess-solo-saved"!
+    const watchSub = harness.activeSubscriptions.find(
+      (s) => s.name === "ghostty.session.watch",
+    );
+    expect(watchSub).toBeDefined();
+    expect(watchSub?.input.sessionIds).toContain("sess-solo-saved");
+    const renewCalls = harness.rpcCalls.filter(
+      (c) => c.method === "ghostty.sessions.renew-ownership",
+    );
+    expect(
+      renewCalls.some(
+        (c) =>
+          Array.isArray(c.input.sessionIds) &&
+          (c.input.sessionIds as string[]).includes("sess-solo-saved"),
+      ),
+    ).toBe(true);
+
+    // Wait for automatic restore retry to resolve "sess-solo-saved" authoritatively!
+    await waitForCondition(
+      () => soloGetAttempts >= 2 && soloPanel.getTabState().sessionId === "sess-solo-saved",
+      2500,
+    );
+    await flushAsync(6);
+
+    // 2. R7-M10: ResizeObserver / layout resize while `sessionOutputSub` is STILL
+    //    "connecting" MUST be gated and held in desiredSizeRef (0 resize RPCs), then
+    //    flush immediately once `sessionOutputSub` reaches "live"!
+    const soloRestty = harness.resttyInstances[harness.resttyInstances.length - 1]!;
+    const soloOutSub = requireActiveOutputSub("sess-solo-saved");
+    harness.rpcCalls.length = 0;
+    await act(async () => {
+      soloRestty.simulateResize(110, 32);
+    });
+    await flushAsync(6);
+    expect(
+      harness.rpcCalls.filter((c) => c.method === "ghostty.session.resize"),
+    ).toEqual([]);
+
+    await act(async () => {
+      soloOutSub.setState({ status: "live" });
+    });
+    await flushAsync(8);
+    expect(
+      harness.rpcCalls.filter((c) => c.method === "ghostty.session.resize"),
+    ).toEqual([
+      {
+        method: "ghostty.session.resize",
+        input: { sessionId: "sess-solo-saved", cols: 110, rows: 32 },
+      },
+    ]);
+
+    // 3. R7-L3: Missing `crypto.getRandomValues` during attachment import MUST NOT
+    //    throw an unhandled rejection and MUST surface an inline error notice cleanly;
+    //    AND fallback tabId derived without CSPRNG MUST be stable across reload!
+    const prevCryptoDesc = Object.getOwnPropertyDescriptor(globalThis, "crypto");
+    Object.defineProperty(globalThis, "crypto", {
+      configurable: true,
+      writable: true,
+      value: undefined,
+    });
+    try {
+      const surface = soloPanel.container.querySelector?.(
+        '[data-testid="terminal-surface"]',
+      )!;
+      const samplePng = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+      const sampleFile = {
+        name: "no-csprng.png",
+        size: samplePng.byteLength,
+        type: "image/png",
+        arrayBuffer: async () => samplePng.slice().buffer,
+        slice: (s = 0, e = samplePng.byteLength) => ({
+          arrayBuffer: async () => samplePng.slice(s, e).buffer,
+        }),
+      };
+      const pasteEvt = new EventCtor("paste", { bubbles: true, cancelable: true });
+      Object.assign(pasteEvt, {
+        clipboardData: {
+          items: [{ kind: "file", type: "image/png", getAsFile: () => sampleFile }],
+          files: [sampleFile],
+          getData: () => "",
+        },
+      });
+      await act(async () => {
+        surface.dispatchEvent(pasteEvt);
+      });
+      await flushAsync(8);
+      expect(soloPanel.container.textContent ?? "").toMatch(
+        /crypto\.getRandomValues|import/i,
+      );
+
+      // Reload-stable fallback tabId without CSPRNG across two separate mounts!
+      const fbPanel1 = createPanelHarness(
+        {
+          tabId: null,
+          sessionId: "sess-solo-saved",
+          sessionIds: ["sess-solo-saved"],
+          initialized: true,
+        },
+        { panelId: "terminal-fb-l3" },
+      );
+      await fbPanel1.mount();
+      await waitForCondition(
+        () =>
+          harness.rpcCalls.some(
+            (c) =>
+              c.method === "ghostty.sessions.renew-ownership" &&
+              typeof c.input.tabId === "string" &&
+              String(c.input.tabId).startsWith("tab-fb-terminal-fb-l3-"),
+          ),
+        2000,
+      );
+      const firstFallbackTabId = String(
+        harness.rpcCalls.find(
+          (c) =>
+            c.method === "ghostty.sessions.renew-ownership" &&
+            String(c.input.tabId ?? "").startsWith("tab-fb-terminal-fb-l3-"),
+        )?.input.tabId ?? "",
+      );
+      await fbPanel1.unmount();
+
+      harness.rpcCalls.length = 0;
+      const fbPanel2 = createPanelHarness(
+        {
+          tabId: null,
+          sessionId: "sess-solo-saved",
+          sessionIds: ["sess-solo-saved"],
+          initialized: true,
+        },
+        { panelId: "terminal-fb-l3" },
+      );
+      await fbPanel2.mount();
+      await waitForCondition(
+        () =>
+          harness.rpcCalls.some(
+            (c) =>
+              c.method === "ghostty.sessions.renew-ownership" &&
+              typeof c.input.tabId === "string" &&
+              String(c.input.tabId).startsWith("tab-fb-terminal-fb-l3-"),
+          ),
+        2000,
+      );
+      const secondFallbackTabId = String(
+        harness.rpcCalls.find(
+          (c) =>
+            c.method === "ghostty.sessions.renew-ownership" &&
+            String(c.input.tabId ?? "").startsWith("tab-fb-terminal-fb-l3-"),
+        )?.input.tabId ?? "",
+      );
+      expect(secondFallbackTabId).toBe(firstFallbackTabId);
+      await fbPanel2.unmount();
+    } finally {
+      if (prevCryptoDesc) {
+        Object.defineProperty(globalThis, "crypto", prevCryptoDesc);
+      } else {
+        Reflect.deleteProperty(globalThis, "crypto");
+      }
+    }
+    await soloPanel.unmount();
+
+    // 4. R7-M2: `pendingFinalAckLeases` terminates immediately on authoritative
+    //    `{ ok: false }` (0 retries!) AND retries transient transport errors with
+    //    exponential backoff (`350->700->1400->2800->5000ms`) PAST 4 attempts!
+    clearPendingFinalAckLeasesForTests();
+    const ackPanel = createPanelHarness();
+    await ackPanel.mount();
+    await flushAsync(8);
+
+    const launchQueue = new Map<string, GhosttyLaunchEvent>([
+      [
+        "req-r7-m2-rej",
+        {
+          requestId: "req-r7-m2-rej",
+          workspaceId: "ws-1",
+          sessionId: "sess-r7-m2-rej",
+          title: "Rejected Ack",
+          shell: "/bin/zsh",
+          cwd: "/workspace/demo",
+          backend: "node-pty",
+          createdAt: Date.now(),
+          source: "paseo-terminal",
+        },
+      ],
+      [
+        "req-r7-m2-backoff",
+        {
+          requestId: "req-r7-m2-backoff",
+          workspaceId: "ws-1",
+          sessionId: "sess-r7-m2-backoff",
+          title: "Backoff Ack",
+          shell: "/bin/zsh",
+          cwd: "/workspace/demo",
+          backend: "node-pty",
+          createdAt: Date.now(),
+          source: "paseo-terminal",
+        },
+      ],
+    ]);
+    harness.customRpcHandlers.set("ghostty.launch.claim", (input) => {
+      const reqId = String(input.requestId ?? "");
+      const ev = launchQueue.get(reqId);
+      if (ev) {
+        launchQueue.delete(reqId);
+        return { launch: ev, claimId: `claim-${reqId}` };
+      }
+      return { launch: null, claimId: null, hasActiveLeasedForWorkspace: false };
+    });
+
+    let rejectedAckCalls = 0;
+    let backoffAckCalls = 0;
+    harness.customRpcHandlers.set("ghostty.launch.ack", (input) => {
+      if (input.outcome !== "attached") {
+        return { ok: true };
+      }
+      if (input.claimId === "claim-req-r7-m2-rej") {
+        rejectedAckCalls += 1;
+        return { ok: false }; // authoritative rejection -> MUST NOT retry!
+      }
+      if (input.claimId === "claim-req-r7-m2-backoff") {
+        backoffAckCalls += 1;
+        if (backoffAckCalls <= 5) {
+          throw new Error(`transient ack error #${backoffAckCalls}`);
+        }
+        return { ok: true };
+      }
+      return { ok: true };
+    });
+
+    // Part A: authoritative `{ ok: false }` terminates immediately with 0 retries!
+    setLaunchTargetPanel("req-r7-m2-rej", "terminal", "ws-1", { takeover: true });
+    await act(async () => {
+      wakeMountedPanelForTakeover("ws-1", "req-r7-m2-rej", "terminal");
+    });
+    await waitForCondition(
+      () => ackPanel.getTabState().sessionId === "sess-r7-m2-rej",
+      2000,
+    );
+    const rejOutSub = requireActiveOutputSub("sess-r7-m2-rej");
+    await act(async () => {
+      rejOutSub.setState({ status: "live" });
+    });
+    await new Promise((r) => setTimeout(r, 450));
+    expect(rejectedAckCalls).toBe(1);
+
+    // Part B: transient transport errors keep retrying past 4 attempts (up to attempt #6!)
+    setLaunchTargetPanel("req-r7-m2-backoff", "terminal", "ws-1", { takeover: true });
+    await act(async () => {
+      wakeMountedPanelForTakeover("ws-1", "req-r7-m2-backoff", "terminal");
+    });
+    await waitForCondition(
+      () => ackPanel.getTabState().sessionId === "sess-r7-m2-backoff",
+      2000,
+    );
+    const backoffOutSub = requireActiveOutputSub("sess-r7-m2-backoff");
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        backoffOutSub.setState({ status: "live" });
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(backoffAckCalls).toBe(1);
+      await vi.advanceTimersByTimeAsync(350);
+      expect(backoffAckCalls).toBe(2);
+      await vi.advanceTimersByTimeAsync(700);
+      expect(backoffAckCalls).toBe(3);
+      await vi.advanceTimersByTimeAsync(1_400);
+      expect(backoffAckCalls).toBe(4);
+      // Must continue PAST the old 4-attempt limit!
+      await vi.advanceTimersByTimeAsync(2_800);
+      expect(backoffAckCalls).toBe(5);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(backoffAckCalls).toBe(6);
+      // Settled { ok: true } -> no further retries!
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(backoffAckCalls).toBe(6);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    await ackPanel.unmount();
   });
 });

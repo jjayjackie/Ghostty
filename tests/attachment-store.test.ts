@@ -1385,4 +1385,183 @@ describe("AttachmentStore", () => {
       await swapStore.dispose();
     }
   });
+
+  it("closes late-opened FD and confirm-unlinks .part on abortUpload during pending fsp.open (R7-M3)", async () => {
+    const makePayload = (size: number, fill: number): Uint8Array => {
+      const buf = new Uint8Array(size).fill(fill);
+      buf.set(PNG_HEADER, 0);
+      return buf;
+    };
+
+    let releaseOpen!: () => void;
+    let openGate = new Promise<void>((resolve) => {
+      releaseOpen = resolve;
+    });
+    let signalOpenEntered!: () => void;
+    let openEntered = new Promise<void>((resolve) => {
+      signalOpenEntered = resolve;
+    });
+    let failPartUnlink: "real" | "eacces" | "enoent" = "real";
+    const closedPaths: string[] = [];
+    const openedPartPaths: string[] = [];
+
+    const store = new AttachmentStore({
+      baseTmpDir: tmpBase,
+      maxFileBytes: 128,
+      maxTotalBytes: 128,
+      cleanupIntervalMs: 0,
+      openStagingFile: async (filePath, flags, mode) => {
+        openedPartPaths.push(filePath);
+        signalOpenEntered();
+        await openGate;
+        const realHandle = await fs.open(filePath, flags, mode);
+        const origClose = realHandle.close.bind(realHandle);
+        realHandle.close = async () => {
+          closedPaths.push(filePath);
+          return origClose();
+        };
+        return realHandle;
+      },
+      unlinkFile: async (filePath) => {
+        if (path.basename(filePath).startsWith(".part-")) {
+          if (failPartUnlink === "eacces") {
+            throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+          }
+          if (failPartUnlink === "enoent") {
+            await fs.unlink(filePath).catch(() => {});
+            throw Object.assign(new Error("missing"), { code: "ENOENT" });
+          }
+        }
+        await fs.unlink(filePath);
+      },
+    });
+
+    try {
+      // 1. Abort while openStagingFile is pending (real unlink succeeds)
+      const up1 = store.uploadChunk({
+        uploadId: "r7m3_open_abort_1",
+        ownerToken: "tok-r7m3-1",
+        fileName: "late-open-1.png",
+        mimeType: "image/png",
+        totalSize: 64,
+        offset: 0,
+        chunk: makePayload(32, 0x11),
+        isFinal: false,
+      });
+      await openEntered;
+      expect(store.totalReservedBytes).toBe(64);
+
+      const abort1 = store.abortUpload("r7m3_open_abort_1", "tok-r7m3-1");
+      await new Promise((r) => setTimeout(r, 20));
+      // Cleanup MUST NOT have released reservedBytes before pending open resolves!
+      expect(store.totalReservedBytes).toBe(64);
+
+      releaseOpen();
+      const [aborted1, res1] = await Promise.all([abort1, up1]);
+      expect(aborted1).toBe(true);
+      expect(res1.ok).toBe(false);
+      expect(closedPaths).toEqual([openedPartPaths[0]]);
+      await expect(fs.stat(openedPartPaths[0]!)).rejects.toThrow();
+      expect(store.totalReservedBytes).toBe(0);
+      expect(store.orphanedPartCount).toBe(0);
+
+      // 2. Abort while openStagingFile is pending AND unlink fails with EACCES ->
+      //    late-opened FD is STILL explicitly closed AND bytes stay charged in orphanedParts!
+      openGate = new Promise<void>((resolve) => {
+        releaseOpen = resolve;
+      });
+      openEntered = new Promise<void>((resolve) => {
+        signalOpenEntered = resolve;
+      });
+      failPartUnlink = "eacces";
+
+      const up2 = store.uploadChunk({
+        uploadId: "r7m3_open_abort_2",
+        ownerToken: "tok-r7m3-2",
+        fileName: "late-open-2.png",
+        mimeType: "image/png",
+        totalSize: 64,
+        offset: 0,
+        chunk: makePayload(32, 0x22),
+        isFinal: false,
+      });
+      await openEntered;
+      const abort2 = store.abortUpload("r7m3_open_abort_2", "tok-r7m3-2");
+      await new Promise((r) => setTimeout(r, 20));
+      expect(store.totalReservedBytes).toBe(64);
+
+      releaseOpen();
+      const [aborted2, res2] = await Promise.all([abort2, up2]);
+      expect(aborted2).toBe(true);
+      expect(res2.ok).toBe(false);
+      expect(closedPaths).toHaveLength(2);
+      expect(closedPaths[1]).toBe(openedPartPaths[1]);
+      expect(store.orphanedPartCount).toBe(1);
+      expect(store.totalReservedBytes).toBe(64);
+
+      // Retrying prune with ENOENT releases the orphaned charge cleanly
+      failPartUnlink = "enoent";
+      await store.pruneExpired();
+      expect(store.orphanedPartCount).toBe(0);
+      expect(store.totalReservedBytes).toBe(0);
+    } finally {
+      failPartUnlink = "real";
+      await store.dispose();
+    }
+  });
+
+  it("rejects same-length in-place overwrites during verifyLocalFile via bigint mtimeNs/ctimeNs checks (R7-M4)", async () => {
+    const filePath = path.join(tmpBase, "r7m4-inplace-overwrite.png");
+    const buf = new Uint8Array(96).fill(0x42);
+    buf.set(PNG_HEADER, 0);
+    await fs.writeFile(filePath, buf);
+    const exactSha = crypto.createHash("sha256").update(buf).digest("hex");
+
+    let overwroteInPlace = false;
+    const store = new AttachmentStore({
+      baseTmpDir: tmpBase,
+      maxFileBytes: 256,
+      cleanupIntervalMs: 0,
+      onBeforeFullVerifyHash: async () => {
+        if (!overwroteInPlace) {
+          overwroteInPlace = true;
+          // Overwrite the EXACT SAME inode with identical length & bytes + bumped mtime
+          // so (dev, ino, size, fullSha256) all still match while mtimeNs/ctimeNs changed!
+          const w = await fs.open(filePath, "r+");
+          try {
+            await w.write(buf, 0, buf.byteLength, 0);
+          } finally {
+            await w.close();
+          }
+          const bumped = new Date(Date.now() + 5_000);
+          await fs.utimes(filePath, bumped, bumped);
+        }
+      },
+    });
+    try {
+      expect(
+        await store.verifyLocalFile(filePath, buf.byteLength, {
+          fullSha256: exactSha,
+        }),
+      ).toEqual({
+        exists: false,
+        normalizedPath: null,
+      });
+      expect(overwroteInPlace).toBe(true);
+      expect(store.activeVerifyHashCount).toBe(0);
+
+      // Without concurrent modification, the exact same file now verifies cleanly
+      const canonical = await fs.realpath(filePath);
+      expect(
+        await store.verifyLocalFile(filePath, buf.byteLength, {
+          fullSha256: exactSha,
+        }),
+      ).toEqual({
+        exists: true,
+        normalizedPath: canonical,
+      });
+    } finally {
+      await store.dispose();
+    }
+  });
 });

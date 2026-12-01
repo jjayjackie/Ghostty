@@ -59,6 +59,7 @@ export const MAX_INFLIGHT_FONT_BYTES = 320 * 1024 * 1024; // 320 MiB aggregate i
 export const MAX_EXTRACTED_CACHE_BYTES = 96 * 1024 * 1024; // 96 MiB bounded LRU cache for extracted TTC faces
 export const MAX_EXTRACTED_ARTIFACT_DISK_BYTES = 320 * 1024 * 1024; // 320 MiB bounded on-disk LRU for >96 MiB extracted TTC faces
 export const DEFAULT_ARTIFACT_TRANSFER_LEASE_TTL_MS = 60_000; // 60s active transfer lease preventing eviction mid-stream (R5-M8)
+export const MAX_ACTIVE_TRANSFER_LEASES = 64; // Hard admission cap on concurrent client transferToken leases (R7-M6)
 export const DEFAULT_PERSISTENT_FONT_READER_IDLE_MS = 5_000; // 5s idle close timeout for fallback streaming Python reader (R5-M9)
 export const STREAMING_FONT_HASH_CHUNK_BYTES = 2 * 1024 * 1024; // 2 MiB streaming chunk size for raw disk font SHA-256
 export const EXTRACTED_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minute extracted-face cache TTL
@@ -216,13 +217,19 @@ export interface FontDiscoveryOptions {
   maxExtractedCacheBytes?: number;
   maxExtractedArtifactDiskBytes?: number;
   artifactTransferLeaseTtlMs?: number;
+  maxActiveTransferLeases?: number;
   persistentReaderIdleMs?: number;
   artifactBaseTmpDir?: string;
   /**
    * Optional test hook replacing `fs.unlink` for extracted TTC disk artifacts
-   * (e.g. to deterministically test `R6-M9` byte retention on non-`ENOENT` unlink failure).
+   * (e.g. to deterministically test `R6-M9` & `R7-M5` byte retention on non-`ENOENT` unlink failure).
    */
   unlinkArtifact?: (filePath: string) => Promise<void>;
+  /**
+   * Optional test hook replacing recursive `fs.rm` for retired TTC artifact directories
+   * (e.g. to deterministically test `R7-M5` byte retention across `invalidateCache()`).
+   */
+  removeArtifactDir?: (dirPath: string) => Promise<void>;
   maxInFlightReadBytes?: number;
   maxConcurrentHelpers?: number;
   maxScanDepth?: number;
@@ -1499,9 +1506,9 @@ class PersistentPythonFontReader {
   private closed = false;
   private exited = false;
   private childClosed = false;
+  private shutdownRequested = false;
   private activeRequests = 0;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
-  private forceKillTimer: ReturnType<typeof setTimeout> | null = null;
   private requestChain: Promise<void> = Promise.resolve();
   private pendingFrame: PendingReaderFrame | null = null;
   private resolveExit!: () => void;
@@ -1515,7 +1522,10 @@ class PersistentPythonFontReader {
     private readonly onUntrackChild: () => void,
     private readonly onProcessClosed: (reader: PersistentPythonFontReader) => void,
     private readonly onBecameIdle: () => void,
-    private readonly onRequestGroupCleanup: (pgid: number) => void,
+    private readonly onShutdownRequested: (
+      reader: PersistentPythonFontReader,
+      graceful: boolean,
+    ) => void,
   ) {
     this.exitPromise = new Promise<void>((resolve) => {
       this.resolveExit = resolve;
@@ -1562,6 +1572,10 @@ class PersistentPythonFontReader {
     return this.closed;
   }
 
+  get hasChildClosed(): boolean {
+    return this.childClosed;
+  }
+
   get hasActiveRequest(): boolean {
     return this.activeRequests > 0;
   }
@@ -1569,10 +1583,6 @@ class PersistentPythonFontReader {
   private markExited(): void {
     if (this.exited) return;
     this.exited = true;
-    if (this.forceKillTimer !== null) {
-      clearTimeout(this.forceKillTimer);
-      this.forceKillTimer = null;
-    }
     this.onUntrackChild();
   }
 
@@ -1787,51 +1797,54 @@ class PersistentPythonFontReader {
     }
   }
 
+  private requestSupervisorShutdown(graceful: boolean): void {
+    if (this.shutdownRequested) {
+      // Allow escalating a graceful shutdown to immediate force-termination if needed
+      if (!graceful) {
+        this.onShutdownRequested(this, false);
+      }
+      return;
+    }
+    this.shutdownRequested = true;
+    this.onShutdownRequested(this, graceful);
+  }
+
   private terminateWithError(error: Error): void {
     this.finishClose(error);
     if (!this.exited) {
       terminateHelperChild(this.child, "SIGTERM", true);
-      if (this.pgid !== null) {
-        this.onRequestGroupCleanup(this.pgid);
-      }
     }
+    this.requestSupervisorShutdown(false);
   }
 
   close(reason?: Error): void {
     const err = reason ?? new Error("Persistent font reader closed");
     const wasClosed = this.closed;
     this.finishClose(err);
-    if (wasClosed || this.exited) {
+    if (this.exited) {
+      this.requestSupervisorShutdown(false);
       return;
     }
-    const stdin = this.child.stdin;
-    if (stdin && !stdin.destroyed && stdin.writable) {
-      try {
-        stdin.write('{"op":"close"}\n', "utf8");
-        stdin.end();
-      } catch {
+    if (!wasClosed) {
+      const stdin = this.child.stdin;
+      if (stdin && !stdin.destroyed && stdin.writable) {
+        try {
+          stdin.write('{"op":"close"}\n', "utf8");
+          stdin.end();
+        } catch {
+          terminateHelperChild(this.child, "SIGTERM", true);
+        }
+      } else {
         terminateHelperChild(this.child, "SIGTERM", true);
       }
-    } else {
-      terminateHelperChild(this.child, "SIGTERM", true);
     }
-    if (!this.exited && this.forceKillTimer === null) {
-      this.forceKillTimer = setTimeout(() => {
-        this.forceKillTimer = null;
-        if (!this.exited) {
-          terminateHelperChild(this.child, "SIGTERM", true);
-          if (this.pgid !== null) {
-            this.onRequestGroupCleanup(this.pgid);
-          }
-        }
-      }, 250);
-      this.forceKillTimer.unref?.();
-    }
+    this.requestSupervisorShutdown(true);
   }
 
-  async closeAndWait(reason?: Error): Promise<void> {
-    this.close(reason);
-    await this.exitPromise;
+  forceTerminateChild(signal: NodeJS.Signals = "SIGTERM"): void {
+    if (!this.exited) {
+      terminateHelperChild(this.child, signal, true);
+    }
   }
 }
 
@@ -1843,9 +1856,11 @@ export class FontDiscoveryService {
   private readonly maxExtractedCacheBytes: number;
   private readonly maxExtractedArtifactDiskBytes: number;
   private readonly artifactTransferLeaseTtlMs: number;
+  private readonly maxActiveTransferLeases: number;
   private readonly persistentReaderIdleMs: number;
   private readonly artifactBaseTmpDir: string;
   private readonly unlinkArtifact: (filePath: string) => Promise<void>;
+  private readonly removeArtifactDir: (dirPath: string) => Promise<void>;
   private readonly maxInFlightReadBytes: number;
   private readonly maxConcurrentHelpers: number;
   private readonly maxScanDepth: number;
@@ -1890,13 +1905,20 @@ export class FontDiscoveryService {
   private readonly inFlightCustomInspections = new Map<string, Promise<ValidatedFontFile | null>>();
   private readonly activeArtifactReads = new Map<string, number>();
   private readonly orphanedArtifacts = new Map<string, number>();
+  private readonly retiredArtifactDirs = new Map<string, number>();
   private readonly pendingArtifactDirRemovals = new Set<Promise<void>>();
+  private readonly extractionPins = new Map<string, number>();
   private readonly transferLeases = new Map<
     string,
     { readonly cacheKey: string; expiresAt: number }
   >();
   private readonly persistentReaders = new Map<string, PersistentPythonFontReader>();
   private readonly closingPersistentReaders = new Set<PersistentPythonFontReader>();
+  private readonly quarantinedReaders = new Set<PersistentPythonFontReader>();
+  private readonly quarantinedReaderByPgid = new Map<
+    number,
+    { readonly reader: PersistentPythonFontReader; readonly reclaim: () => void }
+  >();
   private readonly persistentReaderCleanupPromises = new Map<
     PersistentPythonFontReader,
     Promise<void>
@@ -1962,12 +1984,19 @@ export class FontDiscoveryService {
       1,
       Math.floor(options?.artifactTransferLeaseTtlMs ?? DEFAULT_ARTIFACT_TRANSFER_LEASE_TTL_MS),
     );
+    this.maxActiveTransferLeases = Math.max(
+      1,
+      Math.floor(options?.maxActiveTransferLeases ?? MAX_ACTIVE_TRANSFER_LEASES),
+    );
     this.persistentReaderIdleMs = Math.max(
       0,
       Math.floor(options?.persistentReaderIdleMs ?? DEFAULT_PERSISTENT_FONT_READER_IDLE_MS),
     );
     this.artifactBaseTmpDir = options?.artifactBaseTmpDir ?? os.tmpdir();
     this.unlinkArtifact = options?.unlinkArtifact ?? ((filePath) => fs.unlink(filePath));
+    this.removeArtifactDir =
+      options?.removeArtifactDir ??
+      ((dirPath) => fs.rm(dirPath, { recursive: true, force: true }));
     this.maxInFlightReadBytes = Math.max(
       1,
       Math.floor(options?.maxInFlightReadBytes ?? MAX_INFLIGHT_FONT_BYTES),
@@ -2109,6 +2138,11 @@ export class FontDiscoveryService {
   get pinnedArtifactCount(): number {
     this.pruneExpiredTransferLeases();
     const keys = new Set<string>();
+    for (const [key, count] of this.extractionPins) {
+      if (count > 0) {
+        keys.add(key);
+      }
+    }
     for (const lease of this.transferLeases.values()) {
       keys.add(lease.cacheKey);
     }
@@ -2122,6 +2156,10 @@ export class FontDiscoveryService {
 
   get orphanedArtifactCount(): number {
     return this.orphanedArtifacts.size;
+  }
+
+  get retiredArtifactDirCount(): number {
+    return this.retiredArtifactDirs.size;
   }
 
   isArtifactPinned(id: string, revision: string): boolean {
@@ -2146,6 +2184,21 @@ export class FontDiscoveryService {
 
   get closingPersistentReaderCount(): number {
     return this.closingPersistentReaders.size;
+  }
+
+  get quarantinedPersistentReaderCount(): number {
+    return this.quarantinedReaders.size;
+  }
+
+  /**
+   * R7-M5: Awaits currently queued retired artifact/directory deletions on the
+   * serialized disk-quota ledger (useful for deterministic teardown & tests).
+   */
+  async waitForRetiredArtifactCleanups(): Promise<void> {
+    await this.diskQuotaChain;
+    if (this.pendingArtifactDirRemovals.size > 0) {
+      await Promise.allSettled([...this.pendingArtifactDirRemovals]);
+    }
   }
 
   get extractedArtifactDirectory(): string | null {
@@ -2179,16 +2232,36 @@ export class FontDiscoveryService {
     this.rawFontShaCache.clear();
     this.extractedFaceCache.clear();
     this.extractedCacheBytes = 0;
+    this.extractionPins.clear();
     this.transferLeases.clear();
     this.closeAllPersistentReaders();
+
+    // R7-M5: NEVER clear artifact disk byte accounting before deletion confirms!
+    // Move retired artifacts & directory into the serialized quota ledger so their
+    // physical bytes remain charged until unlink/rm confirms success or ENOENT.
+    for (const artifact of this.extractedArtifactCache.values()) {
+      artifact.evicting = true;
+      if (!this.orphanedArtifacts.has(artifact.artifactPath)) {
+        this.orphanedArtifacts.set(artifact.artifactPath, artifact.sizeBytes);
+      }
+    }
     this.extractedArtifactCache.clear();
-    this.orphanedArtifacts.clear();
-    this.extractedArtifactBytes = 0;
+
     const artifactDir = this.extractedArtifactDir;
     this.extractedArtifactDir = null;
     this.initArtifactDirPromise = null;
-    if (artifactDir !== null) {
-      this.queueArtifactDirRemoval(artifactDir);
+    if (artifactDir !== null && !this.retiredArtifactDirs.has(artifactDir)) {
+      this.retiredArtifactDirs.set(artifactDir, 0);
+    }
+
+    if (this.orphanedArtifacts.size > 0 || this.retiredArtifactDirs.size > 0) {
+      const cleanup = this.runSerializedDiskQuota(() =>
+        this.cleanupRetiredArtifactsAndDirs(),
+      ).catch(() => {});
+      this.pendingArtifactDirRemovals.add(cleanup);
+      void cleanup.finally(() => {
+        this.pendingArtifactDirRemovals.delete(cleanup);
+      });
     }
   }
 
@@ -2297,9 +2370,12 @@ export class FontDiscoveryService {
     this.rawFontShaCache.clear();
     this.extractedFaceCache.clear();
     this.extractedCacheBytes = 0;
+    this.extractionPins.clear();
     this.transferLeases.clear();
     this.extractedArtifactCache.clear();
     this.orphanedArtifacts.clear();
+    const retiredDirsToRemove = [...this.retiredArtifactDirs.keys()];
+    this.retiredArtifactDirs.clear();
     this.extractedArtifactBytes = 0;
     this.stopQuarantineWatcher();
     const disposeErr = new Error("Font discovery service is disposed");
@@ -2315,7 +2391,12 @@ export class FontDiscoveryService {
     const artifactDir = this.extractedArtifactDir;
     this.extractedArtifactDir = null;
     if (artifactDir !== null) {
-      await fs.rm(artifactDir, { recursive: true, force: true }).catch(() => {});
+      retiredDirsToRemove.push(artifactDir);
+    }
+    if (retiredDirsToRemove.length > 0) {
+      await Promise.allSettled(
+        retiredDirsToRemove.map((dir) => this.removeArtifactDir(dir).catch(() => {})),
+      );
     }
     if (this.pendingArtifactDirRemovals.size > 0) {
       await Promise.allSettled([...this.pendingArtifactDirRemovals]);
@@ -2327,6 +2408,8 @@ export class FontDiscoveryService {
       ...this.quarantinedHelperGroups,
     ]);
     this.quarantinedHelperGroups.clear();
+    this.quarantinedReaders.clear();
+    this.quarantinedReaderByPgid.clear();
     for (const helper of helpers) {
       if (process.platform !== "win32" && typeof helper.pid === "number" && helper.pid > 0) {
         pgids.add(helper.pid);
@@ -2545,15 +2628,29 @@ export class FontDiscoveryService {
       return;
     }
     for (const pgid of [...this.quarantinedHelperGroups]) {
+      const quarantinedReader = this.quarantinedReaderByPgid.get(pgid);
       if (!isProcessGroupAlive(pgid)) {
-        this.releaseQuarantinedHelperGroup(pgid);
+        if (quarantinedReader) {
+          // R7-M7: Wait for confirmed child `close` before reclaiming a quarantined persistent reader slot
+          if (quarantinedReader.reader.hasChildClosed) {
+            quarantinedReader.reclaim();
+          }
+        } else {
+          this.releaseQuarantinedHelperGroup(pgid);
+        }
         continue;
       }
       try {
         process.kill(-pgid, "SIGKILL");
       } catch {
         if (!isProcessGroupAlive(pgid)) {
-          this.releaseQuarantinedHelperGroup(pgid);
+          if (quarantinedReader) {
+            if (quarantinedReader.reader.hasChildClosed) {
+              quarantinedReader.reclaim();
+            }
+          } else {
+            this.releaseQuarantinedHelperGroup(pgid);
+          }
         }
       }
     }
@@ -3091,14 +3188,6 @@ export class FontDiscoveryService {
     return inspection;
   }
 
-  private queueArtifactDirRemoval(dirPath: string): void {
-    const removal = fs.rm(dirPath, { recursive: true, force: true }).catch(() => {});
-    this.pendingArtifactDirRemovals.add(removal);
-    void removal.finally(() => {
-      this.pendingArtifactDirRemovals.delete(removal);
-    });
-  }
-
   private runSerializedDiskQuota<T>(fn: () => Promise<T>): Promise<T> {
     const next = this.diskQuotaChain.then(fn, fn);
     this.diskQuotaChain = next.then(
@@ -3122,16 +3211,79 @@ export class FontDiscoveryService {
     }
   }
 
-  private async retryOrphanedArtifactDeletions(): Promise<void> {
+  /**
+   * R7-M5: Confirms physical retired-directory removal (`true` ONLY on success or `ENOENT`).
+   */
+  private async tryRemoveArtifactDirConfirmed(dirPath: string): Promise<boolean> {
+    try {
+      await this.removeArtifactDir(dirPath);
+      return true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      return code === "ENOENT";
+    }
+  }
+
+  private findRetiredParentDir(artifactPath: string): string | null {
+    for (const dirPath of this.retiredArtifactDirs.keys()) {
+      if (artifactPath.startsWith(`${dirPath}${path.sep}`)) {
+        return dirPath;
+      }
+    }
+    return null;
+  }
+
+  private async cleanupRetiredArtifactsAndDirs(): Promise<void> {
+    // 1. Confirm-unlink any orphaned/retired artifact files with 0 active readers
     for (const [artifactPath, sizeBytes] of [...this.orphanedArtifacts]) {
       if ((this.activeArtifactReads.get(artifactPath) ?? 0) > 0) {
         continue;
       }
       const unlinked = await this.tryUnlinkArtifactConfirmed(artifactPath);
       if (unlinked && this.orphanedArtifacts.delete(artifactPath)) {
-        this.extractedArtifactBytes = Math.max(0, this.extractedArtifactBytes - sizeBytes);
+        const retiredDir = this.findRetiredParentDir(artifactPath);
+        if (retiredDir !== null) {
+          // Hold bytes on the retired directory ledger until directory removal also confirms
+          this.retiredArtifactDirs.set(
+            retiredDir,
+            (this.retiredArtifactDirs.get(retiredDir) ?? 0) + sizeBytes,
+          );
+        } else {
+          this.extractedArtifactBytes = Math.max(0, this.extractedArtifactBytes - sizeBytes);
+        }
       }
     }
+
+    // 2. Confirm-remove any retired artifact directories that have no remaining files or active reads
+    for (const [dirPath, heldBytes] of [...this.retiredArtifactDirs]) {
+      const prefix = `${dirPath}${path.sep}`;
+      let stillReferenced = false;
+      for (const orphanPath of this.orphanedArtifacts.keys()) {
+        if (orphanPath.startsWith(prefix)) {
+          stillReferenced = true;
+          break;
+        }
+      }
+      if (!stillReferenced) {
+        for (const [readPath, count] of this.activeArtifactReads) {
+          if (count > 0 && readPath.startsWith(prefix)) {
+            stillReferenced = true;
+            break;
+          }
+        }
+      }
+      if (stillReferenced) {
+        continue;
+      }
+      const removed = await this.tryRemoveArtifactDirConfirmed(dirPath);
+      if (removed && this.retiredArtifactDirs.delete(dirPath)) {
+        this.extractedArtifactBytes = Math.max(0, this.extractedArtifactBytes - heldBytes);
+      }
+    }
+  }
+
+  private retryOrphanedArtifactDeletions(): Promise<void> {
+    return this.cleanupRetiredArtifactsAndDirs();
   }
 
   private async confirmedDeleteCachedArtifact(
@@ -3228,6 +3380,9 @@ export class FontDiscoveryService {
   }
 
   private isArtifactCacheKeyPinned(cacheKey: string): boolean {
+    if ((this.extractionPins.get(cacheKey) ?? 0) > 0) {
+      return true;
+    }
     this.pruneExpiredTransferLeases();
     for (const lease of this.transferLeases.values()) {
       if (lease.cacheKey === cacheKey) {
@@ -3237,15 +3392,38 @@ export class FontDiscoveryService {
     return false;
   }
 
-  private acquireArtifactTransferLease(cacheKey: string): string {
-    const token = crypto.randomBytes(16).toString("hex");
-    if (!this.disposed) {
-      this.pruneExpiredTransferLeases();
-      this.transferLeases.set(token, {
-        cacheKey,
-        expiresAt: this.now() + this.artifactTransferLeaseTtlMs,
-      });
+  private acquireExtractionPin(cacheKey: string): void {
+    this.extractionPins.set(cacheKey, (this.extractionPins.get(cacheKey) ?? 0) + 1);
+  }
+
+  private releaseExtractionPin(cacheKey: string): void {
+    const next = (this.extractionPins.get(cacheKey) ?? 0) - 1;
+    if (next <= 0) {
+      this.extractionPins.delete(cacheKey);
+    } else {
+      this.extractionPins.set(cacheKey, next);
     }
+  }
+
+  private assertTransferLeaseCapacity(): void {
+    this.pruneExpiredTransferLeases();
+    if (this.transferLeases.size >= this.maxActiveTransferLeases) {
+      throw new Error(
+        `Too many active font transfer leases (limit ${this.maxActiveTransferLeases})`,
+      );
+    }
+  }
+
+  private acquireArtifactTransferLease(cacheKey: string): string {
+    if (this.disposed) {
+      throw new Error("Font discovery service is disposed");
+    }
+    this.assertTransferLeaseCapacity();
+    const token = crypto.randomBytes(16).toString("hex");
+    this.transferLeases.set(token, {
+      cacheKey,
+      expiresAt: this.now() + this.artifactTransferLeaseTtlMs,
+    });
     return token;
   }
 
@@ -4379,35 +4557,38 @@ export class FontDiscoveryService {
     }
 
     if (entry.sourceFormat === "ttc-extracted") {
-      // R5-M8 & R6-M9: Issue a unique CSPRNG transferToken BEFORE awaiting extraction
-      // so BOTH cold and warm disk artifacts receive an isolated per-transfer lease.
-      const transferToken = this.acquireArtifactTransferLease(cacheKey);
-      let extracted: ExtractedFaceCacheEntry;
-      try {
-        extracted = await this.getOrExtractTtcFace(entry.id, entry);
-      } catch (err) {
-        this.releaseArtifactTransferLease(transferToken, cacheKey);
-        throw err;
+      // R7-M6: Reject early before disk extraction if transferLeases is already at hard cap,
+      // hold a separate internal `extractionPins` pin in try/finally during extraction, and
+      // allocate the client `transferToken` + start its 60s TTL AFTER extraction completes!
+      const expectsDiskArtifact =
+        entry.bytes > this.maxExtractedCacheBytes && this.maxExtractedArtifactDiskBytes > 0;
+      if (expectsDiskArtifact) {
+        this.assertTransferLeaseCapacity();
       }
-      if (extracted.storage === "disk") {
-        this.refreshArtifactTransferLease(transferToken, cacheKey);
+      this.acquireExtractionPin(cacheKey);
+      try {
+        const extracted = await this.getOrExtractTtcFace(entry.id, entry);
+        if (extracted.storage === "disk") {
+          const transferToken = this.acquireArtifactTransferLease(cacheKey);
+          return {
+            id: entry.id,
+            revision: entry.revision,
+            sizeBytes: extracted.sizeBytes,
+            sha256: extracted.sha256,
+            sourceFormat: entry.sourceFormat,
+            transferToken,
+          };
+        }
         return {
           id: entry.id,
           revision: entry.revision,
           sizeBytes: extracted.sizeBytes,
           sha256: extracted.sha256,
           sourceFormat: entry.sourceFormat,
-          transferToken,
         };
+      } finally {
+        this.releaseExtractionPin(cacheKey);
       }
-      this.releaseArtifactTransferLease(transferToken, cacheKey);
-      return {
-        id: entry.id,
-        revision: entry.revision,
-        sizeBytes: extracted.sizeBytes,
-        sha256: extracted.sha256,
-        sourceFormat: entry.sourceFormat,
-      };
     }
 
     const cachedRaw = this.rawFontShaCache.get(cacheKey);
@@ -4819,7 +5000,7 @@ export class FontDiscoveryService {
       }
       if (!renamed) {
         const unlinked = await this.tryUnlinkArtifactConfirmed(partPath);
-        if (!unlinked && !this.disposed && this.cacheEpoch === epoch) {
+        if (!unlinked && !this.disposed) {
           let orphanSize = reservedHeld;
           try {
             const st = await fs.lstat(partPath);
@@ -5406,36 +5587,133 @@ export class FontDiscoveryService {
       const cleanupPromise = new Promise<void>((res) => {
         resolveCleanup = res;
       });
-      let slotFinalized = false;
+      let slotReleased = false;
+      let isQuarantined = false;
+      let supervisorPromise: Promise<void> | null = null;
+      let escalateForceResolve: (() => void) | null = null;
 
-      const finalizeSlot = async (readerRef: PersistentPythonFontReader): Promise<void> => {
-        if (slotFinalized) return;
-        slotFinalized = true;
-        try {
-          if (!this.disposed && pgid !== null) {
-            if (this.quarantinedHelperGroups.has(pgid)) {
+      const reclaimQuarantinedSlot = (readerRef: PersistentPythonFontReader): void => {
+        if (slotReleased) return;
+        slotReleased = true;
+        this.closingPersistentReaders.delete(readerRef);
+        this.quarantinedReaders.delete(readerRef);
+        this.persistentReaderCleanupPromises.delete(readerRef);
+        if (pgid !== null) {
+          this.quarantinedReaderByPgid.delete(pgid);
+          this.quarantinedHelperGroups.delete(pgid);
+          this.activeHelperGroups.delete(pgid);
+        }
+        if (isQuarantined) {
+          isQuarantined = false;
+          this.stuckHelperSlots = Math.max(0, this.stuckHelperSlots - 1);
+          if (this.quarantinedHelperGroups.size === 0) {
+            this.stopQuarantineWatcher();
+          }
+        }
+        this.releaseHelperSlot();
+        resolveCleanup();
+      };
+
+      // R7-M7: Single unified bounded shutdown supervisor owning graceful idle close,
+      // error/timeout termination, child close handling, and stuck-reader quarantine.
+      const superviseShutdown = (
+        readerRef: PersistentPythonFontReader,
+        graceful: boolean,
+      ): Promise<void> => {
+        if (!graceful && escalateForceResolve !== null) {
+          escalateForceResolve();
+        }
+        if (supervisorPromise !== null) {
+          return supervisorPromise;
+        }
+        supervisorPromise = (async (): Promise<void> => {
+          try {
+            if (graceful && !readerRef.hasChildClosed && !this.disposed) {
+              const gracefulMs = Math.min(250, Math.max(25, this.helperCleanupGraceMs));
+              await new Promise<void>((resolve) => {
+                let done = false;
+                const finish = (): void => {
+                  if (done) return;
+                  done = true;
+                  clearTimeout(timer);
+                  if (escalateForceResolve === finish) {
+                    escalateForceResolve = null;
+                  }
+                  resolve();
+                };
+                escalateForceResolve = finish;
+                const timer = setTimeout(finish, gracefulMs);
+                timer.unref?.();
+                void readerRef.exitPromise.then(finish, finish);
+              });
+            }
+
+            let groupConfirmedDead = pgid === null || !isProcessGroupAlive(pgid);
+            if (!this.disposed && (!readerRef.hasChildClosed || !groupConfirmedDead)) {
+              if (!readerRef.hasChildClosed) {
+                readerRef.forceTerminateChild("SIGTERM");
+              }
+              if (pgid !== null) {
+                groupConfirmedDead = await this.terminateHelperGroup(
+                  pgid,
+                  this.helperCleanupGraceMs,
+                  this.helperCleanupTimeoutMs,
+                );
+              }
+              if (groupConfirmedDead && !readerRef.hasChildClosed) {
+                await new Promise<void>((resolve) => {
+                  let done = false;
+                  const finish = (): void => {
+                    if (done) return;
+                    done = true;
+                    clearTimeout(timer);
+                    resolve();
+                  };
+                  const timer = setTimeout(finish, 100);
+                  timer.unref?.();
+                  void readerRef.exitPromise.then(finish, finish);
+                });
+              }
+            }
+
+            if (slotReleased) {
               return;
             }
-            if (isProcessGroupAlive(pgid)) {
-              const terminated = await this.terminateHelperGroup(
-                pgid,
-                this.helperCleanupGraceMs,
-                this.helperCleanupTimeoutMs,
-              );
-              if (!terminated) {
-                this.quarantineHelperGroup(pgid);
-                return;
-              }
-            } else {
-              this.activeHelperGroups.delete(pgid);
+
+            if (this.disposed || (readerRef.hasChildClosed && groupConfirmedDead)) {
+              reclaimQuarantinedSlot(readerRef);
+              return;
             }
+
+            // Cleanup deadline expired with child/group still alive -> quarantine this slot!
+            this.closingPersistentReaders.delete(readerRef);
+            this.quarantinedReaders.add(readerRef);
+            isQuarantined = true;
+            this.stuckHelperSlots++;
+            if (pgid !== null) {
+              this.quarantinedReaderByPgid.set(pgid, {
+                reader: readerRef,
+                reclaim: () => reclaimQuarantinedSlot(readerRef),
+              });
+              this.quarantinedHelperGroups.add(pgid);
+              this.activeHelperGroups.add(pgid);
+              this.ensureQuarantineWatcher();
+            }
+
+            if (this.stuckHelperSlots >= this.maxConcurrentHelpers) {
+              this.rejectAllQueuedHelperSlots(
+                new Error(
+                  "All font discovery helper slots are exhausted by unresponsive process groups",
+                ),
+              );
+            } else {
+              this.tryEvictIdlePersistentReadersForQueue();
+            }
+          } finally {
+            resolveCleanup();
           }
-          this.releaseHelperSlot();
-        } finally {
-          this.closingPersistentReaders.delete(readerRef);
-          this.persistentReaderCleanupPromises.delete(readerRef);
-          resolveCleanup();
-        }
+        })();
+        return supervisorPromise;
       };
 
       const reader = new PersistentPythonFontReader(
@@ -5446,7 +5724,7 @@ export class FontDiscoveryService {
           if (this.persistentReaders.get(readerKey) === closedReader) {
             this.persistentReaders.delete(readerKey);
           }
-          if (!slotFinalized) {
+          if (!slotReleased && !isQuarantined) {
             this.closingPersistentReaders.add(closedReader);
           }
         },
@@ -5464,19 +5742,19 @@ export class FontDiscoveryService {
           resolveExit();
         },
         (exitedReader) => {
-          void finalizeSlot(exitedReader);
+          if (isQuarantined) {
+            if (pgid === null || !isProcessGroupAlive(pgid)) {
+              reclaimQuarantinedSlot(exitedReader);
+            }
+            return;
+          }
+          void superviseShutdown(exitedReader, false);
         },
         () => {
           this.tryEvictIdlePersistentReadersForQueue();
         },
-        (groupId) => {
-          if (!this.disposed) {
-            void this.terminateHelperGroup(
-              groupId,
-              this.helperCleanupGraceMs,
-              this.helperCleanupTimeoutMs,
-            );
-          }
+        (readerRef, graceful) => {
+          void superviseShutdown(readerRef, graceful);
         },
       );
       spawnedReader = reader;
@@ -5498,8 +5776,10 @@ export class FontDiscoveryService {
       return reader;
     } catch (err) {
       if (spawnedReader !== null) {
-        this.closingPersistentReaders.add(spawnedReader);
-        await spawnedReader.closeAndWait(err instanceof Error ? err : undefined);
+        if (!spawnedReader.hasChildClosed && !this.quarantinedReaders.has(spawnedReader)) {
+          this.closingPersistentReaders.add(spawnedReader);
+        }
+        spawnedReader.close(err instanceof Error ? err : undefined);
         const cleanup = this.persistentReaderCleanupPromises.get(spawnedReader);
         if (cleanup) {
           await cleanup;

@@ -54,6 +54,11 @@ export interface AttachmentStoreOptions {
   readonly batchPinTtlMs?: number;
   readonly maxConcurrentVerifyHashes?: number;
   readonly onBeforeFullVerifyHash?: (canonicalPath: string) => Promise<void> | void;
+  readonly openStagingFile?: (
+    filePath: string,
+    flags: number,
+    mode: number,
+  ) => Promise<FileHandle>;
   readonly unlinkFile?: (filePath: string) => Promise<void>;
   readonly now?: () => number;
 }
@@ -80,6 +85,7 @@ interface InFlightUpload {
   busy: boolean;
   aborted: boolean;
   finalized: boolean;
+  pendingOpenPromise: Promise<void> | null;
   cleanupPromise: Promise<void> | null;
 }
 
@@ -219,6 +225,11 @@ export class AttachmentStore {
   private readonly onBeforeFullVerifyHash:
     | ((canonicalPath: string) => Promise<void> | void)
     | undefined;
+  private readonly openStagingFile: (
+    filePath: string,
+    flags: number,
+    mode: number,
+  ) => Promise<FileHandle>;
   private readonly unlinkFile: (filePath: string) => Promise<void>;
   private readonly now: () => number;
   private readonly inFlight = new Map<string, InFlightUpload>();
@@ -269,6 +280,9 @@ export class AttachmentStore {
       Math.floor(options?.maxConcurrentVerifyHashes ?? MAX_CONCURRENT_VERIFY_HASHES),
     );
     this.onBeforeFullVerifyHash = options?.onBeforeFullVerifyHash;
+    this.openStagingFile =
+      options?.openStagingFile ??
+      ((filePath, flags, mode) => fsp.open(filePath, flags, mode));
     this.unlinkFile = options?.unlinkFile ?? ((filePath) => fsp.unlink(filePath));
     this.now = options?.now ?? (() => Date.now());
   }
@@ -458,6 +472,7 @@ export class AttachmentStore {
         busy: true,
         aborted: false,
         finalized: false,
+        pendingOpenPromise: null,
         cleanupPromise: null,
       };
       this.inFlight.set(input.uploadId, upload);
@@ -591,9 +606,32 @@ export class AttachmentStore {
           fsConstants.O_CREAT |
           fsConstants.O_EXCL |
           (fsConstants.O_NOFOLLOW ?? 0);
-        const handle = await fsp.open(partPath, flags, 0o600);
-        upload.partPath = partPath;
-        upload.handle = handle;
+        // R7-M3: Track the in-flight open promise so concurrent abortUpload / dispose
+        // NEVER finalizes cleanup or releases reservedBytes before `handle` & `partPath`
+        // are published (preventing FD and `.part` file leaks on abort-during-open).
+        let resolvePendingOpen!: () => void;
+        upload.pendingOpenPromise = new Promise<void>((resolve) => {
+          resolvePendingOpen = resolve;
+        });
+        let handle: FileHandle;
+        try {
+          handle = await this.openStagingFile(partPath, flags, 0o600);
+          upload.partPath = partPath;
+          upload.handle = handle;
+        } finally {
+          upload.pendingOpenPromise = null;
+          resolvePendingOpen();
+        }
+        if (this.disposed || upload.aborted) {
+          await this.cleanupUploadObject(upload);
+          return {
+            ok: false,
+            completed: false,
+            path: null,
+            sizeBytes: 0,
+            error: "Attachment store is shutting down",
+          };
+        }
         if (process.platform !== "win32") {
           await handle.chmod(0o600).catch(() => {});
         }
@@ -893,14 +931,17 @@ export class AttachmentStore {
     let fh: FileHandle | null = null;
     try {
       fh = await fsp.open(filePath, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
-      const stat = await fh.stat();
-      if (!stat.isFile()) {
+      // R7-M4: Capture high-resolution bigint metadata (`dev`, `ino`, `size`, `mtimeNs`, `ctimeNs`)
+      // before hashing so any same-length in-place overwrite during verification is detected!
+      const stat = await fh.stat({ bigint: true });
+      const fileSize = Number(stat.size);
+      if (!stat.isFile() || !Number.isSafeInteger(fileSize) || fileSize < 0) {
         return { exists: false, normalizedPath: null };
       }
       if (
         expectedSize !== undefined &&
         Number.isFinite(expectedSize) &&
-        stat.size !== expectedSize
+        fileSize !== expectedSize
       ) {
         return { exists: false, normalizedPath: null };
       }
@@ -914,11 +955,14 @@ export class AttachmentStore {
         return { exists: false, normalizedPath: null };
       }
 
-      const realStat = await fsp.stat(canonicalPath);
+      const realStat = await fsp.stat(canonicalPath, { bigint: true });
       if (
         !realStat.isFile() ||
         realStat.dev !== stat.dev ||
-        realStat.ino !== stat.ino
+        realStat.ino !== stat.ino ||
+        realStat.size !== stat.size ||
+        realStat.mtimeNs !== stat.mtimeNs ||
+        realStat.ctimeNs !== stat.ctimeNs
       ) {
         return { exists: false, normalizedPath: null };
       }
@@ -927,8 +971,8 @@ export class AttachmentStore {
         const bytesToRead =
           sampleBytesOpt !== undefined
             ? sampleBytesOpt
-            : Math.min(stat.size, MAX_VERIFY_SAMPLE_BYTES);
-        if (stat.size < bytesToRead) {
+            : Math.min(fileSize, MAX_VERIFY_SAMPLE_BYTES);
+        if (fileSize < bytesToRead) {
           return { exists: false, normalizedPath: null };
         }
         const sampleBuf = new Uint8Array(bytesToRead);
@@ -945,6 +989,17 @@ export class AttachmentStore {
           }
           readPos += bytesRead;
         }
+        const postSampleStat = await fh.stat({ bigint: true });
+        if (
+          !postSampleStat.isFile() ||
+          postSampleStat.dev !== stat.dev ||
+          postSampleStat.ino !== stat.ino ||
+          postSampleStat.size !== stat.size ||
+          postSampleStat.mtimeNs !== stat.mtimeNs ||
+          postSampleStat.ctimeNs !== stat.ctimeNs
+        ) {
+          return { exists: false, normalizedPath: null };
+        }
         const actualSha = crypto.createHash("sha256").update(sampleBuf).digest("hex");
         if (actualSha !== expectedSampleSha) {
           return { exists: false, normalizedPath: null };
@@ -953,7 +1008,7 @@ export class AttachmentStore {
 
       if (expectedFullSha !== undefined) {
         // R6-M7: Enforce maxFileBytes cap BEFORE streaming full-file SHA-256 even when expectedSize is omitted
-        if (stat.size > this.maxFileBytes) {
+        if (fileSize > this.maxFileBytes) {
           return { exists: false, normalizedPath: null };
         }
         // R6-M7: Enforce bounded concurrency cap on full-file SHA-256 streaming
@@ -969,11 +1024,11 @@ export class AttachmentStore {
             return { exists: false, normalizedPath: null };
           }
           const fullHash = crypto.createHash("sha256");
-          const chunkLen = Math.min(VERIFY_FULL_HASH_CHUNK_BYTES, Math.max(1, stat.size));
+          const chunkLen = Math.min(VERIFY_FULL_HASH_CHUNK_BYTES, Math.max(1, fileSize));
           const chunkBuf = new Uint8Array(chunkLen);
           let pos = 0;
-          while (pos < stat.size) {
-            const toRead = Math.min(chunkBuf.byteLength, stat.size - pos);
+          while (pos < fileSize) {
+            const toRead = Math.min(chunkBuf.byteLength, fileSize - pos);
             const { bytesRead } = await fh.read(chunkBuf, 0, toRead, pos);
             if (bytesRead <= 0) {
               return { exists: false, normalizedPath: null };
@@ -981,17 +1036,19 @@ export class AttachmentStore {
             fullHash.update(chunkBuf.subarray(0, bytesRead));
             pos += bytesRead;
           }
-          const postStat = await fh.stat();
+          const postStat = await fh.stat({ bigint: true });
           if (
             !postStat.isFile() ||
             postStat.size !== stat.size ||
             postStat.dev !== stat.dev ||
-            postStat.ino !== stat.ino
+            postStat.ino !== stat.ino ||
+            postStat.mtimeNs !== stat.mtimeNs ||
+            postStat.ctimeNs !== stat.ctimeNs
           ) {
             return { exists: false, normalizedPath: null };
           }
-          // R6-M7: Re-verify canonical realpath + path stat match the exact hashed descriptor
-          // AFTER hashing finishes so a concurrent rename/swap during hashing is caught!
+          // R6-M7 & R7-M4: Re-verify canonical realpath + path stat (dev, ino, size, mtimeNs, ctimeNs)
+          // AFTER hashing finishes so concurrent renames OR same-length in-place overwrites are caught!
           const postRealPath = await fsp.realpath(filePath);
           if (
             postRealPath !== canonicalPath ||
@@ -999,12 +1056,14 @@ export class AttachmentStore {
           ) {
             return { exists: false, normalizedPath: null };
           }
-          const postPathStat = await fsp.stat(postRealPath);
+          const postPathStat = await fsp.stat(postRealPath, { bigint: true });
           if (
             !postPathStat.isFile() ||
             postPathStat.dev !== stat.dev ||
             postPathStat.ino !== stat.ino ||
-            postPathStat.size !== stat.size
+            postPathStat.size !== stat.size ||
+            postPathStat.mtimeNs !== stat.mtimeNs ||
+            postPathStat.ctimeNs !== stat.ctimeNs
           ) {
             return { exists: false, normalizedPath: null };
           }
@@ -1267,6 +1326,12 @@ export class AttachmentStore {
     }
 
     const cleanup = (async (): Promise<void> => {
+      // R7-M3: Wait for any in-flight `openStagingFile` to publish `upload.handle` and
+      // `upload.partPath` (or fail) BEFORE closing, unlinking, and releasing `reservedBytes`!
+      if (upload.pendingOpenPromise !== null) {
+        await upload.pendingOpenPromise;
+      }
+
       const handle = upload.handle;
       upload.handle = null;
       if (handle !== null) {

@@ -150,7 +150,9 @@ export const ghosttySettings = defineSettings({
 export const GhosttyTabStateSchema = z.object({
   tabId: z.string().min(1).max(128).nullable().default(null),
   sessionId: z.string().nullable().default(null),
-  sessionIds: z.array(z.string()).max(8).default([]),
+  // R7-H1: Allow up to 16 persisted sessionIds (matching renewTabOwnershipRpc & sessionWatchSub)
+  // so overflow eviction victims with in-flight/failed closeSessionRpc stay persisted until confirmed closed.
+  sessionIds: z.array(z.string()).max(16).default([]),
   title: z.string().nullable().default(null),
   themeOverride: z.string().nullable().default(null),
   initialized: z.boolean().default(false),

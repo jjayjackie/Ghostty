@@ -5001,6 +5001,71 @@ async function main() {
         `Step A4.6b (R6-H3): expected exact sanitized beforeinput paste "\\x1b[200~biSafeBI_INJECTEDend\\x1b[201~", got ${JSON.stringify(biSafeWrite.data)}`,
       );
     }
+
+    // Step A4.6c (R7-M12): `beforeinput(insertFromPaste)`-only image paste (NO native `paste` event!)
+    // MUST route through the unified file-first handler, upload the PNG over binary 0x22 WS,
+    // and inject the uploaded file path into the live PTY!
+    const uploadsBeforeBiImg = uploadedAttachments.length;
+    const writesBeforeBiImg = writeSessionIds.length;
+    const biImagePasteRes = await cdp.evaluate(`(() => {
+      const surfaces = Array.from(document.querySelectorAll('[data-testid="terminal-surface"]'));
+      const surface = surfaces.find((el) => {
+        const rect = el.getBoundingClientRect();
+        return rect.width > 10 && rect.height > 10;
+      });
+      if (!surface) return { ok: false, reason: "no visible surface" };
+      const ime = surface.querySelector("textarea.ghostty-ime-input, textarea") || surface;
+      if (typeof ime.focus === "function") ime.focus();
+      const pngBytes = new Uint8Array([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+        0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+        0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41,
+        0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+        0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+        0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+        0x42, 0x60, 0x82,
+      ]);
+      const dt = new DataTransfer();
+      dt.items.add(new File([pngBytes], "beforeinput-shot.png", { type: "image/png" }));
+      let biEvt;
+      try {
+        biEvt = new InputEvent("beforeinput", {
+          bubbles: true,
+          cancelable: true,
+          inputType: "insertFromPaste",
+          data: null,
+          dataTransfer: dt,
+        });
+      } catch {
+        biEvt = new Event("beforeinput", { bubbles: true, cancelable: true });
+        Object.defineProperty(biEvt, "inputType", { value: "insertFromPaste", configurable: true });
+      }
+      if (biEvt.dataTransfer !== dt) {
+        Object.defineProperty(biEvt, "dataTransfer", { value: dt, configurable: true });
+      }
+      ime.dispatchEvent(biEvt);
+      return { ok: true, prevented: biEvt.defaultPrevented };
+    })()`);
+    if (!biImagePasteRes?.ok || !biImagePasteRes.prevented) {
+      throw new Error(
+        `Step A4.6c (R7-M12): beforeinput(insertFromPaste) image paste was not intercepted (${JSON.stringify(biImagePasteRes)})`,
+      );
+    }
+    const biImageUploaded = await waitFor(
+      "Step A4.6c (R7-M12): beforeinput(insertFromPaste)-only image uploads & injects attachment path into live PTY",
+      STEP_TIMEOUT_MS,
+      async () => {
+        const uploaded = uploadedAttachments[uploadsBeforeBiImg] || null;
+        if (!uploaded?.path || !uploaded.path.endsWith(".png")) return null;
+        const injected = writeSessionIds
+          .slice(writesBeforeBiImg)
+          .find((w) => w.sessionId === initialSessionId && typeof w.data === "string" && w.data.includes(uploaded.path));
+        return injected ? { uploaded, injected } : null;
+      },
+      getDiagnostics,
+    );
     await invokeWorkerRpc("ghostty.session.write", {
       sessionId: initialSessionId,
       data: "\x15printf '\\033[?2004l\\033[>9u%s_%s\\n' IME_KITTY READY\n",
@@ -5105,7 +5170,7 @@ async function main() {
     await assertMarkersInResttyWasmFind(cdp, ["IME_RESET_DONE"], getDiagnostics);
 
     pass(
-      `Browser E2E Step A4 passed (mixed CJK/English row rendered non-overlapping [${cjkVisualDetail}], ${mCheckDetail}, ${sfntMetricDetail}, chunkedFontReads=${chunkedFontReadCount}, Shift+Enter -> '\\x1b\\r', screenshot PNG pasted over binary 0x22 WS [${binaryInputFrameCount} frame(s)] -> temp file ${path.basename(stepA4ImportState.uploaded.path)} (${uploadedStat.size} B) injected into live PTY, R4-M10 keydown->clipboard.read() vs paste race deduped to 1/1 (${path.basename(raceUploaded.path)}), R5-H6 native text paste + R6-H3 beforeinput(insertFromPaste) ESC-terminator sanitized, #420 Chinese IME under Kitty emitted exact "添加" with 0 leaked 't', 0 toasts)`,
+      `Browser E2E Step A4 passed (mixed CJK/English row rendered non-overlapping [${cjkVisualDetail}], ${mCheckDetail}, ${sfntMetricDetail}, chunkedFontReads=${chunkedFontReadCount}, Shift+Enter -> '\\x1b\\r', screenshot PNG pasted over binary 0x22 WS [${binaryInputFrameCount} frame(s)] -> temp file ${path.basename(stepA4ImportState.uploaded.path)} (${uploadedStat.size} B) injected into live PTY, R4-M10 keydown->clipboard.read() vs paste race deduped to 1/1 (${path.basename(raceUploaded.path)}), R5-H6 native text paste + R6-H3 beforeinput(insertFromPaste) ESC-terminator sanitized, R7-M12 beforeinput-only image paste uploaded (${path.basename(biImageUploaded.uploaded.path)}), #420 Chinese IME under Kitty emitted exact "添加" with 0 leaked 't', 0 toasts)`,
     );
 
     // === Step B: Atomic handover rollback on staging output subscription rpc_error + canvas/sub identity survival ===
@@ -5886,7 +5951,9 @@ async function main() {
       );
     }
 
-    // 2c. R6-H4: Delayed native paste from pre-switch Ctrl/Cmd+V MUST be suppressed cleanly after session switch!
+    // 2c. R6-H4 / R7-H2: BOTH delayed native `paste` AND follow-up `beforeinput(insertFromPaste)`
+    // from pre-switch Ctrl/Cmd+V MUST be suppressed cleanly after session switch, while a brand-new
+    // Ctrl/Cmd+V on replacement PTY B within the expiry window STILL works independently!
     const writesBeforeCrossSwitchPaste = writeSessionIds.length;
     const crossSwitchPasteRes = await cdp.evaluate(`(async () => {
       const surfaces = Array.from(document.querySelectorAll('[data-testid="terminal-surface"]'));
@@ -5929,6 +5996,8 @@ async function main() {
         }
         const switched = window.__paseoE2E?.tabState?.sessionId === ${JSON.stringify(initialSessionId)};
         const switchedInMs = Date.now() - t0;
+
+        // 1st delayed event: native paste -> MUST be dropped AND retain cancelledPasteGestures entry!
         const delayedPaste = new Event("paste", { bubbles: true, cancelable: true });
         Object.defineProperty(delayedPaste, "clipboardData", {
           configurable: true,
@@ -5940,11 +6009,57 @@ async function main() {
           },
         });
         ime.dispatchEvent(delayedPaste);
+
+        // 2nd delayed event: follow-up beforeinput(insertFromPaste) -> MUST ALSO be dropped!
+        const biDt = new DataTransfer();
+        biDt.setData("text/plain", "r7-h2-beforeinput-leak");
+        let delayedBi;
+        try {
+          delayedBi = new InputEvent("beforeinput", {
+            bubbles: true,
+            cancelable: true,
+            inputType: "insertFromPaste",
+            data: "r7-h2-beforeinput-leak",
+            dataTransfer: biDt,
+          });
+        } catch {
+          delayedBi = new Event("beforeinput", { bubbles: true, cancelable: true });
+          Object.defineProperty(delayedBi, "inputType", { value: "insertFromPaste", configurable: true });
+          Object.defineProperty(delayedBi, "data", { value: "r7-h2-beforeinput-leak", configurable: true });
+          Object.defineProperty(delayedBi, "dataTransfer", { value: biDt, configurable: true });
+        }
+        ime.dispatchEvent(delayedBi);
+
+        // Brand-new Ctrl/Cmd+V + paste on replacement PTY within expiry window -> MUST succeed!
+        ime.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "v",
+            code: "KeyV",
+            ctrlKey: !isMac,
+            metaKey: isMac,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+        const freshPaste = new Event("paste", { bubbles: true, cancelable: true });
+        Object.defineProperty(freshPaste, "clipboardData", {
+          configurable: true,
+          value: {
+            items: [],
+            files: [],
+            types: ["text/plain"],
+            getData: (fmt) => (fmt === "text/plain" ? "r7-h2-fresh-pty-ok" : ""),
+          },
+        });
+        ime.dispatchEvent(freshPaste);
+
         return {
           ok: true,
           switched,
           switchedInMs,
           pastePrevented: delayedPaste.defaultPrevented,
+          beforeInputPrevented: delayedBi.defaultPrevented,
+          freshPrevented: freshPaste.defaultPrevented,
         };
       } finally {
         if (hadOwnClipboard && origClipboardDesc) {
@@ -5961,26 +6076,46 @@ async function main() {
     if (
       !crossSwitchPasteRes?.ok ||
       !crossSwitchPasteRes.switched ||
-      !crossSwitchPasteRes.pastePrevented
+      !crossSwitchPasteRes.pastePrevented ||
+      !crossSwitchPasteRes.beforeInputPrevented
     ) {
       throw new Error(
-        `Step C5 (R6-H4): pre-switch paste suppression setup failed (${JSON.stringify(crossSwitchPasteRes)})`,
+        `Step C5 (R7-H2): pre-switch paste + beforeinput suppression setup failed (${JSON.stringify(crossSwitchPasteRes)})`,
       );
     }
-    await sleep(180);
+    await waitFor(
+      "Step C5 (R7-H2): brand-new Ctrl/Cmd+V on replacement PTY still delivers cleanly within cancelled window",
+      STEP_TIMEOUT_MS,
+      async () =>
+        writeSessionIds
+          .slice(writesBeforeCrossSwitchPaste)
+          .find(
+            (w) =>
+              w.sessionId === initialSessionId &&
+              typeof w.data === "string" &&
+              w.data.includes("r7-h2-fresh-pty-ok"),
+          ) || null,
+      getDiagnostics,
+    );
     const leakedCrossSwitchPaste = writeSessionIds
       .slice(writesBeforeCrossSwitchPaste)
-      .filter((w) => typeof w.data === "string" && w.data.includes("r6-h4-cross-switch-leak"));
+      .filter(
+        (w) =>
+          typeof w.data === "string" &&
+          (w.data.includes("r6-h4-cross-switch-leak") ||
+            w.data.includes("r7-h2-beforeinput-leak")),
+      );
     if (leakedCrossSwitchPaste.length > 0) {
       throw new Error(
-        `Step C5 (R6-H4): delayed native paste leaked across session switch (${JSON.stringify(leakedCrossSwitchPaste)})`,
+        `Step C5 (R7-H2): delayed native paste or beforeinput leaked across session switch (${JSON.stringify(leakedCrossSwitchPaste)})`,
       );
     }
 
-    // 2d. R6-H5: Delayed IME compositionend + insertFromComposition started on PTY A MUST be suppressed
-    // cleanly (and imeInput cleared) after switching to PTY B!
+    // 2d. R6-H5 / R7-H3: Test BOTH cross-switch IME orders (compositionend-first AND
+    // beforeinput(insertFromComposition)-first) against real restty@0.3.0:
+    // stale commits MUST be dropped AND real restty MUST remain able to type normally afterward!
     await waitFor(
-      "Step C5 (R6-H5): initialSessionId live before starting cross-switch IME composition",
+      "Step C5 (R7-H3): initialSessionId live before starting cross-switch IME Order 1",
       STEP_TIMEOUT_MS,
       async () => {
         const snap = await cdp.evaluate(`(() => {
@@ -5994,8 +6129,8 @@ async function main() {
       },
       getDiagnostics,
     );
-    const writesBeforeCrossSwitchIme = writeSessionIds.length;
-    const crossSwitchImeStart = await cdp.evaluate(`(() => {
+    const writesBeforeCrossSwitchIme1 = writeSessionIds.length;
+    const crossSwitchImeStart1 = await cdp.evaluate(`(() => {
       const surfaces = Array.from(document.querySelectorAll('[data-testid="terminal-surface"]'));
       const surface = surfaces.find((el) => {
         const rect = el.getBoundingClientRect();
@@ -6023,13 +6158,13 @@ async function main() {
       takeoverTab.click();
       return { ok: true };
     })()`);
-    if (!crossSwitchImeStart?.ok) {
+    if (!crossSwitchImeStart1?.ok) {
       throw new Error(
-        `Step C5 (R6-H5): cross-switch IME start failed (${JSON.stringify(crossSwitchImeStart)})`,
+        `Step C5 (R7-H3 Order 1): cross-switch IME start failed (${JSON.stringify(crossSwitchImeStart1)})`,
       );
     }
     await waitFor(
-      "Step C5 (R6-H5): switched to takeover PTY while IME composition from PTY A was open",
+      "Step C5 (R7-H3 Order 1): switched to takeover PTY while IME composition from PTY A was open",
       STEP_TIMEOUT_MS,
       async () => {
         const snap = await cdp.evaluate(`(() => {
@@ -6043,7 +6178,8 @@ async function main() {
       },
       getDiagnostics,
     );
-    const crossSwitchImeEnd = await cdp.evaluate(`(() => {
+    // Order 1: compositionend BEFORE input(insertFromComposition), followed by normal typing "Q"
+    const crossSwitchImeEnd1 = await cdp.evaluate(`(async () => {
       const surfaces = Array.from(document.querySelectorAll('[data-testid="terminal-surface"]'));
       const surface = surfaces.find((el) => {
         const rect = el.getBoundingClientRect();
@@ -6051,44 +6187,184 @@ async function main() {
       });
       const ime = surface?.querySelector("textarea.ghostty-ime-input, textarea");
       if (!ime) return { ok: false, reason: "missing ime textarea after switch" };
-      ime.value = "跨会话提交";
-      const endEvt = new CompositionEvent("compositionend", {
+      ime.value = "跨会话顺序一";
+      ime.dispatchEvent(new CompositionEvent("compositionend", {
         bubbles: true,
         cancelable: true,
-        data: "跨会话提交",
-      });
-      ime.dispatchEvent(endEvt);
+        data: "跨会话顺序一",
+      }));
       const afterEndVal = ime.value;
-      const compInput = new InputEvent("input", {
+      ime.dispatchEvent(new InputEvent("input", {
         bubbles: true,
-        data: "跨会话提交",
+        data: "跨会话顺序一",
         inputType: "insertFromComposition",
         isComposing: false,
+      }));
+      const finalVal = ime.value;
+      await new Promise((r) => setTimeout(r, 20));
+      // Verify real restty@0.3.0 did NOT stay wedged with imeState.composing=true!
+      ime.focus();
+      const biNorm = new InputEvent("beforeinput", {
+        bubbles: true,
+        cancelable: true,
+        inputType: "insertText",
+        data: "Q",
       });
-      ime.dispatchEvent(compInput);
-      return {
-        ok: true,
-        afterEndVal,
-        finalVal: ime.value,
-        endPrevented: endEvt.defaultPrevented,
-      };
+      ime.dispatchEvent(biNorm);
+      if (!biNorm.defaultPrevented) {
+        ime.value = "Q";
+        ime.dispatchEvent(new InputEvent("input", {
+          bubbles: true,
+          inputType: "insertText",
+          data: "Q",
+          isComposing: false,
+        }));
+      }
+      return { ok: true, afterEndVal, finalVal };
     })()`);
     if (
-      !crossSwitchImeEnd?.ok ||
-      crossSwitchImeEnd.afterEndVal !== "" ||
-      crossSwitchImeEnd.finalVal !== ""
+      !crossSwitchImeEnd1?.ok ||
+      crossSwitchImeEnd1.afterEndVal !== "" ||
+      crossSwitchImeEnd1.finalVal !== ""
     ) {
       throw new Error(
-        `Step C5 (R6-H5): cross-switch IME compositionend did not clear imeInput (${JSON.stringify(crossSwitchImeEnd)})`,
+        `Step C5 (R7-H3 Order 1): cross-switch IME compositionend did not clear imeInput (${JSON.stringify(crossSwitchImeEnd1)})`,
       );
     }
-    await sleep(180);
-    const leakedCrossSwitchIme = writeSessionIds
-      .slice(writesBeforeCrossSwitchIme)
-      .filter((w) => w.sessionId === takeoverSessionId && typeof w.data === "string" && w.data.includes("跨会话提交"));
-    if (leakedCrossSwitchIme.length > 0) {
+    await waitFor(
+      "Step C5 (R7-H3 Order 1): real restty accepts normal typing 'Q' immediately after cross-switch compositionend",
+      STEP_TIMEOUT_MS,
+      async () =>
+        writeSessionIds
+          .slice(writesBeforeCrossSwitchIme1)
+          .find((w) => w.sessionId === takeoverSessionId && w.data === "Q") || null,
+      getDiagnostics,
+    );
+    const leakedCrossSwitchIme1 = writeSessionIds
+      .slice(writesBeforeCrossSwitchIme1)
+      .filter(
+        (w) =>
+          w.sessionId === takeoverSessionId &&
+          typeof w.data === "string" &&
+          w.data.includes("跨会话顺序一"),
+      );
+    if (leakedCrossSwitchIme1.length > 0) {
       throw new Error(
-        `Step C5 (R6-H5): stale IME compositionend leaked into replacement PTY ${takeoverSessionId} (${JSON.stringify(leakedCrossSwitchIme)})`,
+        `Step C5 (R7-H3 Order 1): stale IME compositionend leaked into replacement PTY ${takeoverSessionId} (${JSON.stringify(leakedCrossSwitchIme1)})`,
+      );
+    }
+
+    // Order 2: beforeinput(insertFromComposition) BEFORE compositionend, followed by normal typing "W"
+    const writesBeforeCrossSwitchIme2 = writeSessionIds.length;
+    const crossSwitchImeStart2 = await cdp.evaluate(`(() => {
+      const surfaces = Array.from(document.querySelectorAll('[data-testid="terminal-surface"]'));
+      const surface = surfaces.find((el) => {
+        const rect = el.getBoundingClientRect();
+        return rect.width > 10 && rect.height > 10;
+      });
+      const origTab = document.querySelector('[data-testid="ghostty-session-tab-${initialSessionId}"]');
+      if (!surface || !origTab) return { ok: false, reason: "missing surface or origTab" };
+      const ime = surface.querySelector("textarea.ghostty-ime-input, textarea");
+      if (!ime) return { ok: false, reason: "missing ime textarea" };
+      ime.value = "";
+      ime.focus();
+      ime.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true, data: "" }));
+      ime.value = "w";
+      ime.dispatchEvent(new CompositionEvent("compositionupdate", { bubbles: true, data: "w" }));
+      origTab.click();
+      return { ok: true };
+    })()`);
+    if (!crossSwitchImeStart2?.ok) {
+      throw new Error(
+        `Step C5 (R7-H3 Order 2): cross-switch IME start failed (${JSON.stringify(crossSwitchImeStart2)})`,
+      );
+    }
+    await waitFor(
+      "Step C5 (R7-H3 Order 2): switched back to initial PTY while IME composition was open",
+      STEP_TIMEOUT_MS,
+      async () => {
+        const snap = await cdp.evaluate(`(() => {
+          const e2e = window.__paseoE2E;
+          const outSub = e2e?.getActiveOutputSubInfo?.() || null;
+          return e2e?.tabState?.sessionId === ${JSON.stringify(initialSessionId)} &&
+            outSub?.status === "live" &&
+            outSub?.sessionId === ${JSON.stringify(initialSessionId)};
+        })()`);
+        return snap ? true : null;
+      },
+      getDiagnostics,
+    );
+    const crossSwitchImeEnd2 = await cdp.evaluate(`(async () => {
+      const surfaces = Array.from(document.querySelectorAll('[data-testid="terminal-surface"]'));
+      const surface = surfaces.find((el) => {
+        const rect = el.getBoundingClientRect();
+        return rect.width > 10 && rect.height > 10;
+      });
+      const ime = surface?.querySelector("textarea.ghostty-ime-input, textarea");
+      if (!ime) return { ok: false, reason: "missing ime textarea after Order 2 switch" };
+      ime.value = "跨会话顺序二";
+      ime.dispatchEvent(new InputEvent("beforeinput", {
+        bubbles: true,
+        cancelable: true,
+        inputType: "insertFromComposition",
+        data: "跨会话顺序二",
+      }));
+      const afterBiVal = ime.value;
+      ime.dispatchEvent(new CompositionEvent("compositionend", {
+        bubbles: true,
+        cancelable: true,
+        data: "跨会话顺序二",
+      }));
+      const finalVal = ime.value;
+      await new Promise((r) => setTimeout(r, 20));
+      ime.focus();
+      const biNorm = new InputEvent("beforeinput", {
+        bubbles: true,
+        cancelable: true,
+        inputType: "insertText",
+        data: "W",
+      });
+      ime.dispatchEvent(biNorm);
+      if (!biNorm.defaultPrevented) {
+        ime.value = "W";
+        ime.dispatchEvent(new InputEvent("input", {
+          bubbles: true,
+          inputType: "insertText",
+          data: "W",
+          isComposing: false,
+        }));
+      }
+      return { ok: true, afterBiVal, finalVal };
+    })()`);
+    if (
+      !crossSwitchImeEnd2?.ok ||
+      crossSwitchImeEnd2.afterBiVal !== "" ||
+      crossSwitchImeEnd2.finalVal !== ""
+    ) {
+      throw new Error(
+        `Step C5 (R7-H3 Order 2): cross-switch beforeinput->compositionend did not clear imeInput (${JSON.stringify(crossSwitchImeEnd2)})`,
+      );
+    }
+    await waitFor(
+      "Step C5 (R7-H3 Order 2): real restty accepts normal typing 'W' immediately after beforeinput(insertFromComposition)->compositionend",
+      STEP_TIMEOUT_MS,
+      async () =>
+        writeSessionIds
+          .slice(writesBeforeCrossSwitchIme2)
+          .find((w) => w.sessionId === initialSessionId && w.data === "W") || null,
+      getDiagnostics,
+    );
+    const leakedCrossSwitchIme2 = writeSessionIds
+      .slice(writesBeforeCrossSwitchIme2)
+      .filter(
+        (w) =>
+          w.sessionId === initialSessionId &&
+          typeof w.data === "string" &&
+          w.data.includes("跨会话顺序二"),
+      );
+    if (leakedCrossSwitchIme2.length > 0) {
+      throw new Error(
+        `Step C5 (R7-H3 Order 2): stale beforeinput->compositionend leaked into replacement PTY ${initialSessionId} (${JSON.stringify(leakedCrossSwitchIme2)})`,
       );
     }
 
@@ -6201,7 +6477,7 @@ async function main() {
     }
 
     pass(
-      `Browser E2E Step C5 passed (1 session -> 0px hidden strip; host-backed subscribe -> openPanel('terminal') takeover attached real PTY ${takeoverSessionId}, 2-phase lease ACK=${JSON.stringify(ackOutcomes)}, 28px ghostty-session-strip auto-appeared with 2 pills + [+] -> verified "takeover-live-ok" 1/1 -> pill switch restored ${initialSessionId} & verified "return-orig-ok" 1/1 -> R6-L3 ArrowRight preserved pill focus until Enter -> R6-H4 delayed native paste suppressed across switch -> R6-H5 delayed IME compositionend suppressed across switch -> [+] spawned 3rd live PTY ${addedThirdSession.addedId} -> pill × closed active 3rd & background takeover PTYs -> strip auto-hid cleanly to 0px, 0 uncaught page exceptions)`,
+      `Browser E2E Step C5 passed (1 session -> 0px hidden strip; host-backed subscribe -> openPanel('terminal') takeover attached real PTY ${takeoverSessionId}, 2-phase lease ACK=${JSON.stringify(ackOutcomes)}, 28px ghostty-session-strip auto-appeared with 2 pills + [+] -> verified "takeover-live-ok" 1/1 -> pill switch restored ${initialSessionId} & verified "return-orig-ok" 1/1 -> R6-L3 ArrowRight preserved pill focus until Enter -> R7-H2 delayed paste + beforeinput BOTH suppressed across switch while fresh PTY Ctrl+V succeeded -> R7-H3 BOTH cross-switch IME orders suppressed & verified real restty normal typing 'Q'/'W' right after -> [+] spawned 3rd live PTY ${addedThirdSession.addedId} -> pill × closed active 3rd & background takeover PTYs -> strip auto-hid cleanly to 0px, 0 uncaught page exceptions)`,
     );
 
     // === Step D: Clean DaemonClient + Chrome pipe close + graceful plugin-process.js shutdown (exit code 0) ===

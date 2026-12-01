@@ -116,6 +116,47 @@ function resolveColorGlyphsExpr(content, matchIndex, atlasVar) {
   return null;
 }
 
+const EXPECTED_BUILD_ATLAS_SITES_PER_TARGET = 1;
+const EXPECTED_WEBGL2_ATLAS_SITES_PER_TARGET = 1;
+const EXPECTED_WEBGPU_ATLAS_SITES_PER_TARGET = 1;
+
+function countGlobalMatches(content, re) {
+  const flags = re.flags.includes("g") ? re.flags : `${re.flags}g`;
+  const globalRe = new RegExp(re.source, flags);
+  let count = 0;
+  while (globalRe.exec(content) !== null) {
+    count += 1;
+  }
+  return count;
+}
+
+function countRemainingUntaggedWebGl2Uploads(content) {
+  return countGlobalMatches(content, WEBGL2_ATLAS_UPLOAD_RE);
+}
+
+function countRemainingUntaggedWebGpuUploads(content) {
+  const globalRe = new RegExp(WEBGPU_ATLAS_UPLOAD_RE.source, "g");
+  let count = 0;
+  let m;
+  while ((m = globalRe.exec(content)) !== null) {
+    const match = m[0];
+    const texVar = m[2];
+    const texBinding = m[5];
+    if (texBinding === "texture" && texVar !== "texture") {
+      continue;
+    }
+    const firstCreateIdx = match.indexOf(".createTexture(");
+    if (
+      firstCreateIdx >= 0 &&
+      match.slice(firstCreateIdx + 15).includes(".createTexture(")
+    ) {
+      continue;
+    }
+    count += 1;
+  }
+  return count;
+}
+
 function fail(message) {
   console.error(`patch-restty-types ERROR: ${message}`);
   process.exit(1);
@@ -230,6 +271,7 @@ function main() {
   let atlasPatchedJs = 0;
   let atlasVerifiedJs = 0;
   const atlasHandledFiles = new Set();
+  const atlasVerifiedCounts = new Map();
 
   for (const dir of dtsDirs) {
     for (const filePath of collectFilesBySuffix(dir, ".js")) {
@@ -245,27 +287,37 @@ function main() {
           `${path.relative(ROOT, filePath)} still contains unpatched buildAtlas padding: 0 or legacy hinting forwarding`,
         );
       }
+      const verifiedSiteCount = countGlobalMatches(
+        result.content,
+        BUILD_ATLAS_VERIFIED_RE,
+      );
+      atlasVerifiedCounts.set(filePath, verifiedSiteCount);
       if (result.changed) {
         atlasPatchedJs += 1;
         patchedCount += 1;
-        atlasHandledFiles.add(filePath);
+        if (verifiedSiteCount > 0) {
+          atlasHandledFiles.add(filePath);
+        }
         console.log(
-          `Patched buildAtlas padding: 1 in ${path.relative(ROOT, filePath)}`,
+          `Patched buildAtlas padding: 1 in ${path.relative(ROOT, filePath)} (sites=${verifiedSiteCount})`,
         );
-      } else if (BUILD_ATLAS_VERIFIED_RE.test(result.content)) {
+      } else if (verifiedSiteCount > 0) {
         atlasVerifiedJs += 1;
         atlasHandledFiles.add(filePath);
       }
     }
   }
 
-  // 4. R6-M15: Tag monochrome glyph-atlas RGBA buffers at restty@0.3.0's WebGL2
-  //    and WebGPU upload sites via Symbol.for("ghostty.monoGlyphAtlasBytes") when
-  //    `!colorGlyphs` so stem-contrast LUT never touches Kitty graphics!
+  // 4. R6-M15 / R7-L1: Tag monochrome glyph-atlas RGBA buffers at restty@0.3.0's
+  //    WebGL2 and WebGPU upload sites via Symbol.for("ghostty.monoGlyphAtlasBytes")
+  //    when `!colorGlyphs` so stem-contrast LUT never touches Kitty graphics, AND
+  //    assert ZERO remaining untagged WebGL2/WebGPU glyph-atlas upload blocks!
   let monoAtlasTagPatchedJs = 0;
   let monoAtlasTagVerifiedJs = 0;
   const webglAtlasHandledFiles = new Set();
   const webgpuAtlasHandledFiles = new Set();
+  const webglVerifiedCounts = new Map();
+  const webgpuVerifiedCounts = new Map();
 
   const resttyDistDirForTag = path.join(resttyDir, "dist");
   for (const filePath of collectFilesBySuffix(resttyDistDirForTag, ".js")) {
@@ -318,17 +370,45 @@ function main() {
       return next;
     });
 
-    if (glChanged || WEBGL2_ATLAS_VERIFIED_RE.test(result.content)) {
+    const remainingUntaggedGl = countRemainingUntaggedWebGl2Uploads(
+      result.content,
+    );
+    if (remainingUntaggedGl > 0) {
+      fail(
+        `${path.relative(ROOT, filePath)} still contains ${remainingUntaggedGl} untagged WebGL2 glyph-atlas upload block(s) after patching`,
+      );
+    }
+    const remainingUntaggedGpu = countRemainingUntaggedWebGpuUploads(
+      result.content,
+    );
+    if (remainingUntaggedGpu > 0) {
+      fail(
+        `${path.relative(ROOT, filePath)} still contains ${remainingUntaggedGpu} untagged WebGPU glyph-atlas upload block(s) after patching`,
+      );
+    }
+
+    const glVerifiedCount = countGlobalMatches(
+      result.content,
+      WEBGL2_ATLAS_VERIFIED_RE,
+    );
+    const gpuVerifiedCount = countGlobalMatches(
+      result.content,
+      WEBGPU_ATLAS_VERIFIED_RE,
+    );
+    webglVerifiedCounts.set(filePath, glVerifiedCount);
+    webgpuVerifiedCounts.set(filePath, gpuVerifiedCount);
+
+    if (glVerifiedCount > 0) {
       webglAtlasHandledFiles.add(filePath);
     }
-    if (gpuChanged || WEBGPU_ATLAS_VERIFIED_RE.test(result.content)) {
+    if (gpuVerifiedCount > 0) {
       webgpuAtlasHandledFiles.add(filePath);
     }
     if (result.changed) {
       monoAtlasTagPatchedJs += 1;
       patchedCount += 1;
       console.log(
-        `Patched mono glyph-atlas tagger in ${path.relative(ROOT, filePath)} (webgl2=${glChanged}, webgpu=${gpuChanged})`,
+        `Patched mono glyph-atlas tagger in ${path.relative(ROOT, filePath)} (webgl2=${glChanged} [sites=${glVerifiedCount}], webgpu=${gpuChanged} [sites=${gpuVerifiedCount}])`,
       );
     } else if (
       webglAtlasHandledFiles.has(filePath) ||
@@ -356,47 +436,66 @@ function main() {
       );
     }
 
-    const handledChunkFiles = resttyChunkFiles.filter((filePath) =>
-      atlasHandledFiles.has(filePath),
-    );
-    if (handledChunkFiles.length === 0) {
-      fail(
-        "0 restty/dist/chunk-*.js runtime files matched buildAtlas padding: 1 under --strict",
-      );
-    }
+    let chunkBuildAtlasTotal = 0;
+    let chunkWebGl2Total = 0;
+    let chunkWebGpuTotal = 0;
 
-    // Any chunk file mentioning `hintTarget` and `rasterizeGlyph` must be patched/verified too.
+    // R7-L1: Verify exact per-artifact site counts using global /g counts across
+    // ALL restty/dist/chunk-*.js files!
     for (const chunkFile of resttyChunkFiles) {
       const chunkContent = fs.readFileSync(chunkFile, "utf8");
+      const atlasCount = atlasVerifiedCounts.get(chunkFile) ?? 0;
+      const glCount = webglVerifiedCounts.get(chunkFile) ?? 0;
+      const gpuCount = webgpuVerifiedCounts.get(chunkFile) ?? 0;
+      chunkBuildAtlasTotal += atlasCount;
+      chunkWebGl2Total += glCount;
+      chunkWebGpuTotal += gpuCount;
+
       if (
-        !atlasHandledFiles.has(chunkFile) &&
         /\bhintTarget\b/.test(chunkContent) &&
-        /\brasterizeGlyph\b/.test(chunkContent)
+        /\brasterizeGlyph\b/.test(chunkContent) &&
+        atlasCount !== EXPECTED_BUILD_ATLAS_SITES_PER_TARGET
       ) {
         fail(
-          `${path.relative(ROOT, chunkFile)} contains buildAtlas/hintTarget but matched 0 padding: 1 sites under --strict`,
+          `${path.relative(ROOT, chunkFile)} contains buildAtlas/hintTarget and matched ${atlasCount} padding: 1 sites (expected ${EXPECTED_BUILD_ATLAS_SITES_PER_TARGET}) under --strict`,
         );
       }
       if (
-        !webglAtlasHandledFiles.has(chunkFile) &&
         /\bpreferNearest\b/.test(chunkContent) &&
         /\bcolorGlyphs\b/.test(chunkContent) &&
-        /\.texImage2D\(/.test(chunkContent)
+        /\.texImage2D\(/.test(chunkContent) &&
+        glCount !== EXPECTED_WEBGL2_ATLAS_SITES_PER_TARGET
       ) {
         fail(
-          `${path.relative(ROOT, chunkFile)} contains WebGL2 glyph atlas upload but matched 0 monoGlyphAtlasBytes tagger sites under --strict`,
+          `${path.relative(ROOT, chunkFile)} contains WebGL2 glyph atlas upload and matched ${glCount} monoGlyphAtlasBytes tagger sites (expected ${EXPECTED_WEBGL2_ATLAS_SITES_PER_TARGET}) under --strict`,
         );
       }
       if (
-        !webgpuAtlasHandledFiles.has(chunkFile) &&
         /\bpreferNearest\b/.test(chunkContent) &&
         /\bcolorGlyphs\b/.test(chunkContent) &&
-        /\.queue\.writeTexture\(/.test(chunkContent)
+        /\.queue\.writeTexture\(/.test(chunkContent) &&
+        gpuCount !== EXPECTED_WEBGPU_ATLAS_SITES_PER_TARGET
       ) {
         fail(
-          `${path.relative(ROOT, chunkFile)} contains WebGPU glyph atlas upload but matched 0 monoGlyphAtlasBytes tagger sites under --strict`,
+          `${path.relative(ROOT, chunkFile)} contains WebGPU glyph atlas upload and matched ${gpuCount} monoGlyphAtlasBytes tagger sites (expected ${EXPECTED_WEBGPU_ATLAS_SITES_PER_TARGET}) under --strict`,
         );
       }
+    }
+
+    if (chunkBuildAtlasTotal !== EXPECTED_BUILD_ATLAS_SITES_PER_TARGET) {
+      fail(
+        `restty/dist/chunk-*.js runtime files matched ${chunkBuildAtlasTotal} buildAtlas padding: 1 sites (expected ${EXPECTED_BUILD_ATLAS_SITES_PER_TARGET}) under --strict`,
+      );
+    }
+    if (chunkWebGl2Total !== EXPECTED_WEBGL2_ATLAS_SITES_PER_TARGET) {
+      fail(
+        `restty/dist/chunk-*.js runtime files matched ${chunkWebGl2Total} WebGL2 monoGlyphAtlasBytes tagger sites (expected ${EXPECTED_WEBGL2_ATLAS_SITES_PER_TARGET}) under --strict`,
+      );
+    }
+    if (chunkWebGpuTotal !== EXPECTED_WEBGPU_ATLAS_SITES_PER_TARGET) {
+      fail(
+        `restty/dist/chunk-*.js runtime files matched ${chunkWebGpuTotal} WebGPU monoGlyphAtlasBytes tagger sites (expected ${EXPECTED_WEBGPU_ATLAS_SITES_PER_TARGET}) under --strict`,
+      );
     }
 
     const requiredTargets = [
@@ -409,21 +508,24 @@ function main() {
           `Missing expected runtime file for --strict buildAtlas padding verification: ${path.relative(ROOT, targetFile)}`,
         );
       }
-      if (!atlasHandledFiles.has(targetFile)) {
+      const targetAtlasCount = atlasVerifiedCounts.get(targetFile) ?? 0;
+      if (targetAtlasCount !== EXPECTED_BUILD_ATLAS_SITES_PER_TARGET) {
         fail(
-          `${path.relative(ROOT, targetFile)} matched 0 buildAtlas padding: 1 sites (neither patched nor already verified) under --strict`,
+          `${path.relative(ROOT, targetFile)} matched ${targetAtlasCount} buildAtlas padding: 1 sites (expected ${EXPECTED_BUILD_ATLAS_SITES_PER_TARGET}) under --strict`,
         );
       }
     }
 
-    if (!webglAtlasHandledFiles.has(resttyEsmFile)) {
+    const esmGlCount = webglVerifiedCounts.get(resttyEsmFile) ?? 0;
+    if (esmGlCount !== EXPECTED_WEBGL2_ATLAS_SITES_PER_TARGET) {
       fail(
-        `${path.relative(ROOT, resttyEsmFile)} matched 0 WebGL2 monoGlyphAtlasBytes tagger sites under --strict`,
+        `${path.relative(ROOT, resttyEsmFile)} matched ${esmGlCount} WebGL2 monoGlyphAtlasBytes tagger sites (expected ${EXPECTED_WEBGL2_ATLAS_SITES_PER_TARGET}) under --strict`,
       );
     }
-    if (!webgpuAtlasHandledFiles.has(resttyEsmFile)) {
+    const esmGpuCount = webgpuVerifiedCounts.get(resttyEsmFile) ?? 0;
+    if (esmGpuCount !== EXPECTED_WEBGPU_ATLAS_SITES_PER_TARGET) {
       fail(
-        `${path.relative(ROOT, resttyEsmFile)} matched 0 WebGPU monoGlyphAtlasBytes tagger sites under --strict`,
+        `${path.relative(ROOT, resttyEsmFile)} matched ${esmGpuCount} WebGPU monoGlyphAtlasBytes tagger sites (expected ${EXPECTED_WEBGPU_ATLAS_SITES_PER_TARGET}) under --strict`,
       );
     }
 

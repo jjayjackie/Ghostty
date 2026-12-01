@@ -74,6 +74,7 @@ const PANEL_ID = "terminal";
 const SETTINGS_ID = "settings";
 const HEADER_BUTTON_ID = "ghostty-terminal-launcher";
 const MAX_LAUNCH_SUB_WORKSPACES = 128;
+const LEGACY_COMPAT_OWNER_PANEL_ID_RE = /^terminal-(?:[2-9]|[1-9]\d+)$/;
 
 interface ResolvedTargetSlot extends AvailablePanelResult {
   readonly reservationId: string;
@@ -154,11 +155,13 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
   // cold start so `showHeaderLauncher: false` never flashes visible.
   let settingsHydrated = typeof client.rpc !== "function";
 
-  // R6-M16: Obtain authoritative daemonNamespace from listSessionsRpc /
-  // listTerminalProfilesRpc (falling back to client.host?.id / client.daemonId
-  // only if present); NEVER clear unscoped v1 keys and reconcile v2:<namespace>
-  // ONLY after an authoritative RPC response!
-  let activeDaemonNamespace = resolveClientPersistenceNamespace(client);
+  // R6-M16 / R7-M8: Obtain authoritative daemonNamespace from listSessionsRpc /
+  // listTerminalProfilesRpc (retaining initialHostNamespace so upgrading from
+  // v2:<hostId> -> v2:<daemonNamespace> migrates & cleans BOTH keys without
+  // touching unscoped v1 or any other daemon's keys!), and derive legacy
+  // `terminal-N` compatibility routes directly from live authoritative sessions!
+  const initialHostNamespace = resolveClientPersistenceNamespace(client);
+  let activeDaemonNamespace = initialHostNamespace;
   let legacyReconciledFromRpc = false;
   const legacyCompatPanels = new Map<string, PluginCleanup>();
   let legacyReconcileInFlight = false;
@@ -201,6 +204,26 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
     }
   };
 
+  const syncLegacyOverflowStorage = (
+    liveIds: readonly string[],
+    authoritativeNs: string | undefined,
+  ) => {
+    if (!authoritativeNs) {
+      return;
+    }
+    if (liveIds.length > 0) {
+      retainLegacyOverflowPanelIds(liveIds, authoritativeNs);
+    } else {
+      clearLegacyOverflowPanels(authoritativeNs);
+    }
+    // R7-M8: Once reconciled against authoritative daemonNamespace, migrate
+    // away from and clean any stale host-scoped `v2:<hostId>` key too (never
+    // touching unscoped v1 or unrelated daemons' keys!).
+    if (initialHostNamespace && initialHostNamespace !== authoritativeNs) {
+      clearLegacyOverflowPanels(initialHostNamespace);
+    }
+  };
+
   const pruneClosedLegacyCompatPanels = async () => {
     if (
       disposed ||
@@ -228,7 +251,8 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
         if (
           s?.alive &&
           typeof s.ownerPanelId === "string" &&
-          legacyCompatPanels.has(s.ownerPanelId)
+          (legacyCompatPanels.has(s.ownerPanelId) ||
+            LEGACY_COMPAT_OWNER_PANEL_ID_RE.test(s.ownerPanelId))
         ) {
           liveLegacyOwners.add(s.ownerPanelId);
         }
@@ -241,7 +265,7 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
         }
       }
       if (removedAny && activeDaemonNamespace) {
-        retainLegacyOverflowPanelIds(
+        syncLegacyOverflowStorage(
           [...legacyCompatPanels.keys()],
           activeDaemonNamespace,
         );
@@ -280,17 +304,12 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
     if (authoritativeNs) {
       activeDaemonNamespace = authoritativeNs;
     }
-    // R6-M16: Without a daemon-scoped namespace, never clear unscoped v1 keys!
-    if (!authoritativeNs) {
-      return;
-    }
-    legacyReconciledFromRpc = true;
-    const legacyOverflowPanelIds = readLegacyOverflowPanelIds(authoritativeNs);
-    if (legacyOverflowPanelIds.length === 0) {
-      clearLegacyOverflowPanels(authoritativeNs);
-      return;
-    }
-    const legacySet = new Set<string>(legacyOverflowPanelIds);
+
+    // R7-M8: Derive legacy `terminal-N` compatibility routes DIRECTLY from
+    // authoritative live `listSessionsRpc` sessions whose `ownerPanelId`
+    // matches `/^terminal-(?:[2-9]|[1-9]\d+)$/` (never stranding a live
+    // upgraded `terminal-2` session just because localStorage used `v2:<hostId>`
+    // instead of `v2:<daemonNamespace>`!).
     const sessions = Array.isArray(listed?.sessions) ? listed.sessions : [];
     const liveLegacyIds: string[] = [];
     const seenLive = new Set<string>();
@@ -298,26 +317,41 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
       if (
         s?.alive &&
         typeof s.ownerPanelId === "string" &&
-        legacySet.has(s.ownerPanelId) &&
+        LEGACY_COMPAT_OWNER_PANEL_ID_RE.test(s.ownerPanelId) &&
         !seenLive.has(s.ownerPanelId)
       ) {
         seenLive.add(s.ownerPanelId);
         liveLegacyIds.push(s.ownerPanelId);
       }
     }
-    if (liveLegacyIds.length === 0) {
-      clearLegacyOverflowPanels(authoritativeNs);
-      return;
-    }
+
     for (const legacyId of liveLegacyIds) {
       registerLegacyCompatPanel(legacyId);
     }
-    retainLegacyOverflowPanelIds(liveLegacyIds, authoritativeNs);
-    if (!unsubscribeLegacyOccupancy) {
+    for (const legacyId of [...legacyCompatPanels.keys()]) {
+      if (!seenLive.has(legacyId) && !isPanelIdMountedAnywhere(legacyId)) {
+        disposeLegacyCompatPanel(legacyId);
+      }
+    }
+
+    if (liveLegacyIds.length > 0 && !unsubscribeLegacyOccupancy) {
       unsubscribeLegacyOccupancy = subscribePanelOccupancyChange(() => {
         void pruneClosedLegacyCompatPanels();
       });
+    } else if (legacyCompatPanels.size === 0 && unsubscribeLegacyOccupancy) {
+      unsubscribeLegacyOccupancy();
+      unsubscribeLegacyOccupancy = null;
     }
+
+    // R6-M16: Without a daemon-scoped namespace, never clear unscoped v1 keys!
+    if (!authoritativeNs) {
+      return;
+    }
+    legacyReconciledFromRpc = true;
+    syncLegacyOverflowStorage(
+      liveLegacyIds.length > 0 ? liveLegacyIds : [...legacyCompatPanels.keys()],
+      authoritativeNs,
+    );
   };
 
   const initialScopedLegacyIds = activeDaemonNamespace

@@ -264,14 +264,15 @@ describe("shared/contracts", () => {
     expect(GhosttyTabStateSchema.safeParse({ tabId: "" }).success).toBe(false);
     expect(GhosttyTabStateSchema.safeParse({ tabId: "t".repeat(129) }).success).toBe(false);
 
+    // R7-H1: GhosttyTabStateSchema.sessionIds supports up to 16 IDs (matching renewTabOwnershipRpc & sessionWatchSub)
     expect(
       GhosttyTabStateSchema.safeParse({
-        sessionIds: Array.from({ length: 8 }, (_, i) => `sess-${i}`),
+        sessionIds: Array.from({ length: 16 }, (_, i) => `sess-${i}`),
       }).success,
     ).toBe(true);
     expect(
       GhosttyTabStateSchema.safeParse({
-        sessionIds: Array.from({ length: 9 }, (_, i) => `sess-${i}`),
+        sessionIds: Array.from({ length: 17 }, (_, i) => `sess-${i}`),
       }).success,
     ).toBe(false);
 

@@ -3,6 +3,7 @@ import fs, { type FileHandle } from "node:fs/promises";
 import type { FontMetrics } from "../shared/contracts";
 
 export const MAX_TTC_FACES = 64;
+export const MAX_TTC_VALIDATION_FACES = 128;
 export const MAX_SFNT_TABLES = 256;
 export const MAX_NAME_TABLE_BYTES = 256 * 1024;
 export const MAX_NAME_RECORDS = 512;
@@ -424,7 +425,7 @@ async function loadValidatedTtcFaceDirectory(
   fileSize: number,
   faceIndex: number,
 ): Promise<ParsedSfntDirectory> {
-  if (!Number.isInteger(faceIndex) || faceIndex < 0 || faceIndex >= MAX_TTC_FACES) {
+  if (!Number.isInteger(faceIndex) || faceIndex < 0 || faceIndex >= MAX_TTC_VALIDATION_FACES) {
     throw new Error(`Invalid TTC faceIndex: ${faceIndex}`);
   }
   if (!Number.isFinite(fileSize) || fileSize < 16) {
@@ -451,12 +452,18 @@ async function loadValidatedTtcFaceDirectory(
   if ((majorVersion !== 1 && majorVersion !== 2) || numFonts === 0) {
     throw new Error("Invalid TTC header version or face count");
   }
+  // R7-L2: Reject malformed TTC collections declaring more than MAX_TTC_VALIDATION_FACES
+  // so every sibling face directory in a valid collection is validated against table overlap.
+  if (numFonts > MAX_TTC_VALIDATION_FACES) {
+    throw new Error(
+      `TTC declares too many faces (${numFonts} > ${MAX_TTC_VALIDATION_FACES})`,
+    );
+  }
   if (faceIndex >= numFonts) {
     throw new Error(`TTC faceIndex ${faceIndex} out of range (numFonts=${numFonts})`);
   }
   const ttcHeaderEnd = (majorVersion === 2 ? 24 : 12) + numFonts * 4;
-  const cappedFaces = Math.min(numFonts, MAX_TTC_FACES);
-  const offsetTableLen = cappedFaces * 4;
+  const offsetTableLen = numFonts * 4;
   if (12 + offsetTableLen > fileSize || ttcHeaderEnd > fileSize) {
     throw new Error("TTC header truncated");
   }
@@ -469,7 +476,7 @@ async function loadValidatedTtcFaceDirectory(
   const faceOffsets: number[] = [];
   const validFaceHeaders: Array<{ readonly faceIdx: number; readonly faceOffset: number }> = [];
   const headerRanges: Array<readonly [number, number]> = [];
-  for (let i = 0; i < cappedFaces; i++) {
+  for (let i = 0; i < numFonts; i++) {
     const fOff = readUint32BE(offsetBuf, i * 4);
     faceOffsets.push(fOff);
     if (fOff >= ttcHeaderEnd && fOff + 12 <= fileSize) {
@@ -830,12 +837,17 @@ export async function inspectFontBatched(
   } else if (magic === TTC_MAGIC) {
     const majorVersion = readUint16BE(magicBuf, 4);
     const numFontsRaw = readUint32BE(magicBuf, 8);
-    if ((majorVersion !== 1 && majorVersion !== 2) || numFontsRaw === 0) {
+    // R7-L2: Reject malformed TTC collections declaring > MAX_TTC_VALIDATION_FACES
+    // and read ALL `numFontsRaw` face headers so every sibling directory is protected.
+    if (
+      (majorVersion !== 1 && majorVersion !== 2) ||
+      numFontsRaw === 0 ||
+      numFontsRaw > MAX_TTC_VALIDATION_FACES
+    ) {
       return { format: "unknown", fileSizeBytes, faceCount: 0, faces: [] };
     }
     const ttcHeaderEnd = (majorVersion === 2 ? 24 : 12) + numFontsRaw * 4;
-    const cappedFaces = Math.min(numFontsRaw, MAX_TTC_FACES);
-    const offsetTableLen = cappedFaces * 4;
+    const offsetTableLen = numFontsRaw * 4;
     if (12 + offsetTableLen > fileSizeBytes || ttcHeaderEnd > fileSizeBytes) {
       return { format: "unknown", fileSizeBytes, faceCount: 0, faces: [] };
     }
@@ -846,14 +858,14 @@ export async function inspectFontBatched(
     format = "ttc";
     faceCount = numFontsRaw;
     reservedHeaderEnd = ttcHeaderEnd;
-    for (let i = 0; i < cappedFaces; i++) {
+    for (let i = 0; i < numFontsRaw; i++) {
       faceOffsets.push(readUint32BE(offsetBuf, i * 4));
     }
   } else {
     return { format: "unknown", fileSizeBytes, faceCount: 0, faces: [] };
   }
 
-  // Batch 1: read all face 12-byte SFNT headers
+  // Batch 1: read ALL face 12-byte SFNT headers (up to MAX_TTC_VALIDATION_FACES = 128)
   const validFaceEntries: Array<{ faceIndex: number; faceOffset: number }> = [];
   const headerRanges: Array<readonly [number, number]> = [];
   for (let i = 0; i < faceOffsets.length; i++) {
@@ -870,7 +882,10 @@ export async function inspectFontBatched(
 
   const headerBufs = await readBatch(headerRanges);
 
-  // Batch 2: read all face table directories
+  // Batch 2: collect reserved directory ranges for ALL valid faces (0..numFonts-1),
+  // and read full table directories for inspected faces (0..MAX_TTC_FACES-1).
+  const allFaceDirRanges: Array<readonly [number, number]> =
+    format === "ttc" ? [[0, reservedHeaderEnd]] : [];
   const dirRequests: Array<{
     faceIndex: number;
     faceOffset: number;
@@ -884,6 +899,12 @@ export async function inspectFontBatched(
     const dirBytes = parsedHeader.numTables * 16;
     const dirStart = validFaceEntries[i].faceOffset + 12;
     if (dirStart + dirBytes > fileSizeBytes) continue;
+    if (format === "ttc") {
+      allFaceDirRanges.push([validFaceEntries[i].faceOffset, dirStart + dirBytes]);
+    }
+    if (validFaceEntries[i].faceIndex >= MAX_TTC_FACES) {
+      continue;
+    }
     dirRequests.push({
       faceIndex: validFaceEntries[i].faceIndex,
       faceOffset: validFaceEntries[i].faceOffset,
@@ -897,15 +918,6 @@ export async function inspectFontBatched(
   }
 
   const dirBufs = await readBatch(dirRanges);
-  const allFaceDirRanges: ReadonlyArray<readonly [number, number]> =
-    format === "ttc"
-      ? [
-          [0, reservedHeaderEnd] as const,
-          ...dirRequests.map(
-            (req) => [req.faceOffset, req.faceOffset + 12 + req.numTables * 16] as const,
-          ),
-        ]
-      : [];
 
   // Batch 3: collect all unique (offset, length) metadata table slices across all faces!
   const directories: Array<{ faceIndex: number; dir: ParsedSfntDirectory }> = [];
