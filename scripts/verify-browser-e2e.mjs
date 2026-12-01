@@ -988,7 +988,7 @@ function buildBrowserBootstrapScript(workspaceDir) {
       },
       subscribe(contract, input, onEvent) {
         const method = typeof contract === "string" ? contract : contract?.name;
-        return pluginRpcSubscribe(method, input, {
+        const handle = pluginRpcSubscribe(method, input, {
           event: (evt) => {
             try {
               onEvent(evt);
@@ -998,6 +998,14 @@ function buildBrowserBootstrapScript(workspaceDir) {
           },
           closed: () => {},
         });
+        // Paseo's real PluginClientContext.subscribe() observes owned.ready internally
+        // and returns a plain () => void cleanup handle; attach a rejection sink so
+        // releasing a still-connecting subscription (e.g. make-before-break workspace sync)
+        // never triggers a spurious unhandledrejection while keeping PluginRpcProvider intact.
+        handle.ready.catch(() => {});
+        return () => {
+          handle();
+        };
       },
       openPanel(panelId, opts) {
         E2E.openPanelCalls.push({
