@@ -6,9 +6,9 @@ All notable changes to **Ghostty for Paseo** (`ghostty-terminal`) are documented
 
 ### Added
 
-- **Automatic CJK / Latin typography calibration & sharp rendering**
-  - Switched `restty` to `em` font sizing with automatic optical CJK scaling and 2-cell width normalization so Chinese and Latin characters align naturally with zero manual tuning.
-  - Added 1:1 physical-pixel canvas snapping (`canvas.width / dpr` x `canvas.height / dpr`) to eliminate bilinear blur on fractional Windows/Linux DPI scales (`1.25x`, `1.5x`) and odd pane widths.
+- **Automatic CJK / Latin typography calibration & razor-sharp rendering**
+  - Switched `restty` to `em` font sizing with automatic optical CJK scaling (preventing oversized CJK height downscale blur) and 2-cell width normalization so Chinese and Latin characters align naturally with zero manual tuning.
+  - Added 1:1 physical-pixel canvas snapping (`canvas.width / dpr` x `canvas.height / dpr`), integer-advance primary font snapping for true `NEAREST` 1:1 glyph sampling across all `(fontSize, dpr)` combinations, dark-theme linear WebGPU blending, runtime RGBA mono-glyph stem-contrast LUT (preserving color emoji & Kitty graphics), and build-time `buildAtlas` hinting forwarding for `restty` / `text-shaper`.
   - Added optional typography controls in Settings: **CJK Font Family**, **CJK Font Scale** (`0.75`–`1.35`), **Line Height** (`0.9`–`1.8`), and **Cell Width** (`0.85`–`1.25`), applied live without restarting the GPU renderer.
   - Added macOS `Terminal.app` bundled font root discovery so macOS 14+ hosts automatically pick crisp `SF-Mono-Regular.otf`.
 - **Large font & TTC support (up to 256 MiB) + Font Diagnostics**
@@ -16,10 +16,11 @@ All notable changes to **Ghostty for Paseo** (`ghostty-terminal`) are documented
   - Raised single-font discovery limit to **256 MiB** (with 96 MiB server extracted cache, 320 MiB server in-flight budget, and 160 MiB client LRU cache) while keeping single-shot transfers under 24 MiB and streaming larger fonts in 2 MiB chunks with SHA-256 verification.
   - Preserved compact bundled `Noto Color Emoji` over macOS's 180 MiB `Apple Color Emoji.ttc` for fast native Canvas2D color emoji rendering.
   - Added a live **Font Diagnostics** section in Settings displaying resolved family/face names, paths, TTC face indices, original vs. delivered sizes, formats, and load/fallback statuses.
-- **Custom right-click menu, complete shortcuts & cross-OS image paste**
-  - Added a localized (`en` / `zh-CN`), Paseo-themed floating right-click menu (**Copy**, **Paste**, **Find**, **Clear**) replacing Electron's disabled native canvas Copy menu.
-  - Added IME-safe capture-phase keyboard shortcuts: macOS line/word editing (`Cmd+Left/Right/Backspace`, `Option+Left/Right/Backspace`), `Shift+Enter` (Kitty keyboard protocol + legacy `\x1b\r`) and `Option+Enter` multiline input for Claude Code (`claude`), Codex (`codex`), and Antigravity CLI (`agy`), `Cmd+F` / `Ctrl+Shift+F` search without colliding with Paseo Focus Mode, `Cmd+Shift+K` / `Ctrl+Shift+L` clear scrollback, smart copy, and live `Cmd`/`Ctrl` + `=`/`-`/`0` zoom.
+- **Universal terminal keyboard engine, custom right-click menu & cross-OS image paste**
+  - Built a protocol-level universal terminal keyboard engine (`client/keyboard-engine.ts`) supporting Kitty Keyboard Protocol (`CSI u`), xterm `modifyOtherKeys` (levels `0`/`1`/`2` + `CSI ? 4 m` query reply), `DECCKM` application cursor keys, bracketed paste, and full `Alt`/`Ctrl`/macOS dead-key combinations so every current and future shortcut in `claude`, `codex`, `agy`, `vim`, and `tmux` works automatically while preserving CJK IME and Paseo host shortcuts.
+  - Added a localized (`en` / `zh-CN`), Paseo-themed floating right-click menu (**Copy**, **Paste**, **Find**, **Clear**) replacing Electron's disabled native canvas Copy menu, plus live `Cmd`/`Ctrl` + `=`/`-`/`0` zoom.
   - Added cross-OS clipboard screenshot paste (supporting Windows `Win+V`, Explorer, Snipaste, ShareX, and macOS Paste, Maccy, Raycast, CleanShot, PixPin, Finder) plus drag-and-drop file import, backed by verified local-path fast-path and a private daemon temp attachment store (2 MiB binary chunked uploads, up to 24 MiB/file, 128 MiB quota, 30-minute TTL, `0o700`/`0o600` permissions, magic-byte image sniffing, and daemon-OS-aware path quoting).
+- **Bilingual GitHub documentation**: Added Simplified Chinese `README.zh-CN.md` alongside redesigned `README.md` with centered hero, badges, language switcher, and collapsible settings reference.
 
 ### Changed
 

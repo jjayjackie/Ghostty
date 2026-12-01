@@ -26,6 +26,7 @@
     "OVERVIEW.md",
     "OVERVIEW.*.md",
     "README.md",
+    "README.zh-CN.md",
     "CHANGELOG.md",
     "LICENSE",
     "THIRD_PARTY_LICENSES.md",

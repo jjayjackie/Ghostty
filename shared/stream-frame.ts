@@ -338,6 +338,9 @@ function classifyStartupReplyKind(reply: string): string {
   if (/^\x1b\[\?\d+u$/.test(reply)) {
     return "kitty-kbd";
   }
+  if (/^\x1b\[>4;\d+m$/.test(reply)) {
+    return "mok";
+  }
   return `raw-${fnv1a32Hex(reply)}`;
 }
 
@@ -386,8 +389,9 @@ function formatHexToOscRgb(
 /**
  * R8-H1 + R8-M1: Pure zero-DOM VT startup query parser for out-of-band
  * startup probe payloads (`STREAM_FLAG_STARTUP_PROBE`). Extracts standard
- * terminal queries (DA1, DA2, DSR, CPR, XTVERSION, Kitty keyboard, OSC 10/11/12)
- * and tags each synthesized reply with its canonical `computeStartupReplyKey`.
+ * terminal queries (DA1, DA2, DSR, CPR, XTVERSION, Kitty keyboard, xterm
+ * `modifyOtherKeys`, OSC 10/11/12) and tags each synthesized reply with its
+ * canonical `computeStartupReplyKey`.
  */
 export function extractStartupQueryReplies(
   bytes: Uint8Array,
@@ -476,6 +480,10 @@ export function extractStartupQueryReplies(
         } else if (finalChar === "u") {
           if (params === "?") {
             pushReply("\x1b[?0u");
+          }
+        } else if (finalChar === "m") {
+          if (params === "?4" || /^\?4(?:;[0-9;]*)?$/.test(params)) {
+            pushReply("\x1b[>4;0m");
           }
         }
       }

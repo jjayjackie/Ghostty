@@ -120,7 +120,10 @@ import {
   resolveRecoverySubscribeMode,
 } from "../client/terminal-panel";
 import {
+  applyGlyphContrastLut,
+  applyGlyphContrastLutToRgbaMask,
   buildCjkFontScaleOverrides,
+  buildGlyphContrastLut,
   CANONICAL_EMOJI_FONT_NAME,
   CANONICAL_NERD_SYMBOLS_FONT_NAME,
   clearLegacyOverflowPanels,
@@ -147,8 +150,11 @@ import {
   hasValidFontMagicBytes,
   INITIAL_SYNC_OUTPUT_STATE,
   INITIAL_TERMINAL_MODE_STATE,
+  instrumentWebGl2GlyphContrast,
+  instrumentWebGpuDeviceGlyphContrast,
   isExternalEditableTarget,
   isKittyKeyboardProtocolActive,
+  isMonoGlyphMaskRgba,
   isSingleLineImageFilenameOrUrl,
   isTerminalAutoReply,
   isTerminalKeyTarget,
@@ -165,6 +171,7 @@ import {
   readClipboardImagesFromNavigator,
   reportRendererBackendFailure,
   resetGpuSupportProbeCache,
+  resolveAlphaBlending,
   resolveFontHintTarget,
   resolveGhosttyTheme,
   resolveTerminalShortcutAction,
@@ -3699,6 +3706,7 @@ function buildSyntheticTrueTypeSfnt(options: {
   readonly ascender: number;
   readonly descender: number;
   readonly advances: readonly number[];
+  readonly unitsPerEm?: number;
 }): Uint8Array {
   // 3 tables: head (54 bytes -> padded 56), hhea (36 bytes), hmtx (advances.length * 4)
   const headLen = 54;
@@ -3735,7 +3743,7 @@ function buildSyntheticTrueTypeSfnt(options: {
 
   // head: magicNumber @ +12, unitsPerEm @ +18
   view.setUint32(headOff + 12, 0x5f0f3cf5, false);
-  view.setUint16(headOff + 18, 1000, false);
+  view.setUint16(headOff + 18, options.unitsPerEm ?? 1000, false);
 
   // hhea: ascender @ +4, descender @ +6, advanceWidthMax @ +10, numberOfHMetrics @ +34
   view.setInt16(hheaOff + 4, options.ascender, false);
@@ -3824,25 +3832,35 @@ describe("CJK/English font calibration, SFNT metric patching, and chunked 2 MiB 
     expect(sumSfntWords(patched, 0, patched.byteLength)).toBe(0xb1b0afba);
   });
 
-  it("computeAutoCjkScale, buildCjkFontScaleOverrides, and computeEffectiveFontSize calibrate em-mode CJK optical scale and zoom bounds cleanly", () => {
-    // JetBrains Mono (cap 730/1000) + PingFang SC (cap 860/1000) -> ~1.002 (clean balance)
+  it("computeAutoCjkScale, buildCjkFontScaleOverrides, and computeEffectiveFontSize calibrate em-mode CJK optical scale, hhea height safety, and zoom bounds cleanly", () => {
+    // JetBrains Mono (hhea 1.320, cap 730/1000) + PingFang SC (hhea 1.400, cap 860/1000)
+    // -> height-safe cap ~0.943 prevents PingFang from exceeding JBM cellH and blurring!
     const jbmScale = computeAutoCjkScale(
       { unitsPerEm: 1000, ascent: 1020, descent: -300, lineGap: 0, capHeight: 730 },
       { unitsPerEm: 1000, ascent: 1060, descent: -340, lineGap: 0, capHeight: 860 },
       1.0,
     );
-    expect(jbmScale).toBeGreaterThanOrEqual(0.98);
-    expect(jbmScale).toBeLessThanOrEqual(1.03);
+    expect(jbmScale).toBeGreaterThanOrEqual(0.92);
+    expect(jbmScale).toBeLessThanOrEqual(0.96);
     expect(buildCjkFontScaleOverrides(1.0)).toEqual([]);
 
-    // Consolas (compact cap 1306/2048 = 0.638) + YaHei (cap 1753/2048 = 0.856) -> scales CJK gently down
+    // Menlo (hhea 1.164, 2048 upm) + PingFang.ttc (hhea 1.400) -> avoids oversized bilinear downscale while staying >= 0.86!
+    const menloPingFangScale = computeAutoCjkScale(
+      { unitsPerEm: 2048, ascent: 1901, descent: -483, lineGap: 0, capHeight: 1493 },
+      { unitsPerEm: 1000, ascent: 1060, descent: -340, lineGap: 0, capHeight: 860 },
+      1.0,
+    );
+    expect(menloPingFangScale).toBeGreaterThanOrEqual(0.86);
+    expect(menloPingFangScale).toBeLessThanOrEqual(0.90);
+
+    // Consolas (compact hhea 0.954, cap 0.638) + YaHei (hhea 1.320, cap 0.856) -> scales CJK gently down to 0.86 floor
     const consolasScale = computeAutoCjkScale(
       { unitsPerEm: 2048, ascent: 1521, descent: -432, lineGap: 0, capHeight: 1306 },
       { unitsPerEm: 2048, ascent: 2167, descent: -536, lineGap: 0, capHeight: 1753 },
       1.0,
     );
-    expect(consolasScale).toBeGreaterThanOrEqual(0.88);
-    expect(consolasScale).toBeLessThanOrEqual(0.92);
+    expect(consolasScale).toBeGreaterThanOrEqual(0.86);
+    expect(consolasScale).toBeLessThanOrEqual(0.90);
 
     const overrides = buildCjkFontScaleOverrides(consolasScale);
     expect(overrides).toHaveLength(1);
@@ -4084,6 +4102,13 @@ describe("Terminal mode state, complete keyboard shortcut matrix, and screenshot
         linuxCtx,
       ),
     ).toEqual({ kind: "zoom", delta: -1 });
+    // NEVER steal Ctrl+_ (Ctrl+Shift+- Undo!) as zoom-out!
+    expect(
+      resolveTerminalShortcutAction(
+        makeKeyEvent({ altKey: false, ctrlKey: true, shiftKey: true, key: "_", code: "Minus" }),
+        linuxCtx,
+      ),
+    ).toBeNull();
     expect(
       resolveTerminalShortcutAction(
         makeKeyEvent({ altKey: false, metaKey: true, key: "0", code: "Digit0" }),
@@ -4638,5 +4663,127 @@ describe("Terminal mode state, complete keyboard shortcut matrix, and screenshot
       expect(resources.en.mobile?.title).toBe("Ghostty");
       expect(resources["zh-CN"].mobile?.title).toBe("Ghostty");
     }
+  });
+
+  it("#359/#361 Sharpness: SFNT integer-advance snapping eliminates ASCII bilinear blur, alphaBlending selects linear on dark themes, and WebGL2/WebGPU LUT sharpens mono glyph masks while leaving color emoji untouched", () => {
+    // 1. Menlo (1233/2048) @ 14px x 1.0 DPR -> advancePx = 8.4287 > round(8.4287) = 8 -> snapped so advancePx <= Math.round(advancePx) (9)!
+    const menlo = buildSyntheticTrueTypeSfnt({
+      ascender: 1901,
+      descender: -483,
+      unitsPerEm: 2048,
+      advances: [1233, 0, 1233],
+    });
+    const snapped1x = patchPrimaryFontMetricsSfnt(menlo, 1.0, 1.0, { fontSizePx: 14 });
+    expect(snapped1x).not.toBe(menlo);
+    const view1x = new DataView(snapped1x.buffer, snapped1x.byteOffset, snapped1x.byteLength);
+    const adv1x = view1x.getUint16(152, false);
+    const advPx1x = (adv1x * 14) / 2048;
+    expect(Math.round(advPx1x)).toBe(9);
+    expect(advPx1x).toBeLessThanOrEqual(Math.round(advPx1x));
+    expect(view1x.getUint16(152 + 4, false)).toBe(0); // combining mark stays 0
+    expect(sumSfntWords(snapped1x, 0, snapped1x.byteLength)).toBe(0xb1b0afba);
+
+    // At 14px @ 1.25x (17.5), 1.5x (21), 2.0x (28), Menlo advancePx <= Math.round(advancePx) already -> untouched!
+    expect(patchPrimaryFontMetricsSfnt(menlo, 1.0, 1.0, { fontSizePx: 17.5 })).toBe(menlo);
+    expect(patchPrimaryFontMetricsSfnt(menlo, 1.0, 1.0, { fontSizePx: 21 })).toBe(menlo);
+    expect(patchPrimaryFontMetricsSfnt(menlo, 1.0, 1.0, { fontSizePx: 28 })).toBe(menlo);
+
+    // 2. resolveAlphaBlending: dark -> "linear", light -> "linear-corrected"
+    expect(resolveAlphaBlending("#111318")).toBe("linear");
+    expect(resolveAlphaBlending("#1a1b26")).toBe("linear");
+    expect(resolveAlphaBlending("#f6f8fa")).toBe("linear-corrected");
+    expect(resolveAlphaBlending("#ffffff")).toBe("linear-corrected");
+
+    // 3. buildGlyphContrastLut & applyGlyphContrastLut: monotonic, 0->0, 255->255, midtone boosted, immutable
+    const darkLut = buildGlyphContrastLut(0.78);
+    expect(darkLut.byteLength).toBe(256);
+    expect(darkLut[0]).toBe(0);
+    expect(darkLut[255]).toBe(255);
+    expect(darkLut[128]).toBeGreaterThan(128);
+    for (let i = 1; i < 256; i += 1) {
+      expect(darkLut[i]).toBeGreaterThanOrEqual(darkLut[i - 1]!);
+    }
+    const rawSingle = new Uint8Array([0, 64, 128, 255]);
+    const rawCopy = rawSingle.slice();
+    const boosted = applyGlyphContrastLut(rawSingle, darkLut);
+    expect(rawSingle).toEqual(rawCopy);
+    expect(boosted[0]).toBe(0);
+    expect(boosted[2]).toBe(darkLut[128]);
+    expect(boosted[3]).toBe(255);
+
+    // 4. RGBA mono glyph mask detection (restty@0.3.0 atlasToRGBA format) with 256-byte alignment padding
+    const paddedMono = new Uint8Array(512); // 2 rows x 256-byte stride, width=2, height=2
+    // Row 0: 2 white-RGB pixels with alpha 0 and 128; trailing bytes 8..255 remain 0!
+    paddedMono.set([255, 255, 255, 0, 255, 255, 255, 128], 0);
+    // Row 1: 2 white-RGB pixels with alpha 64 and 255
+    paddedMono.set([255, 255, 255, 64, 255, 255, 255, 255], 256);
+    expect(isMonoGlyphMaskRgba(paddedMono, 2, 2, 256, 0)).toBe(true);
+    const outRgba = applyGlyphContrastLutToRgbaMask(paddedMono, darkLut, 2, 2, 256, 0);
+    expect(outRgba).not.toBeNull();
+    expect(outRgba![0]).toBe(255);
+    expect(outRgba![3]).toBe(0);
+    expect(outRgba![7]).toBe(darkLut[128]);
+    expect(outRgba![256 + 3]).toBe(darkLut[64]);
+    expect(outRgba![256 + 7]).toBe(255);
+    // Original buffer immutable
+    expect(paddedMono[7]).toBe(128);
+
+    // Color emoji RGBA pixel rejected immediately -> untouched!
+    const emojiRgba = new Uint8Array([255, 200, 0, 255, 255, 255, 255, 128]);
+    expect(isMonoGlyphMaskRgba(emojiRgba, 2, 1, 8, 0)).toBe(false);
+    expect(applyGlyphContrastLutToRgbaMask(emojiRgba, darkLut, 2, 1, 8, 0)).toBeNull();
+
+    // 5. WebGL2 instrumentation: transforms gl.RGBA mono glyph mask & gl.RED, skips color emoji gl.RGBA!
+    const glUploads: Array<{ format: number; pixels: Uint8Array }> = [];
+    const mockGl = {
+      RGBA: 0x1908,
+      RED: 0x1903,
+      LUMINANCE: 0x1909,
+      ALPHA: 0x1906,
+      UNSIGNED_BYTE: 0x1401,
+      texImage2D: (...args: unknown[]) => {
+        glUploads.push({
+          format: args[6] as number,
+          pixels: args[8] as Uint8Array,
+        });
+      },
+    };
+    expect(instrumentWebGl2GlyphContrast(mockGl, () => true)).toBe(true);
+
+    const glMonoRgba = new Uint8Array([255, 255, 255, 128, 255, 255, 255, 0]);
+    mockGl.texImage2D(0x0de1, 0, mockGl.RGBA, 2, 1, 0, mockGl.RGBA, mockGl.UNSIGNED_BYTE, glMonoRgba);
+    mockGl.texImage2D(0x0de1, 0, mockGl.RGBA, 2, 1, 0, mockGl.RGBA, mockGl.UNSIGNED_BYTE, emojiRgba);
+    mockGl.texImage2D(0x0de1, 0, mockGl.RED, 2, 1, 0, mockGl.RED, mockGl.UNSIGNED_BYTE, new Uint8Array([128, 255]));
+
+    expect(glUploads[0]!.pixels[3]).toBeGreaterThan(128);
+    expect(glUploads[1]!.pixels).toBe(emojiRgba); // color emoji untouched!
+    expect(glUploads[2]!.pixels[0]).toBeGreaterThan(128);
+
+    // 6. WebGPU instrumentation: transforms "rgba8unorm" 256-byte-padded mono mask & "r8unorm", skips color emoji!
+    const gpuWrites: Uint8Array[] = [];
+    const mockDevice = {
+      createTexture: (desc: { readonly format?: string }) => ({ label: desc.format }),
+      queue: {
+        writeTexture: (
+          _dest: { readonly texture?: unknown },
+          data: unknown,
+          _layout: { readonly offset?: number; readonly bytesPerRow?: number },
+          _size: unknown,
+        ) => {
+          gpuWrites.push(data as Uint8Array);
+        },
+      },
+    };
+    expect(instrumentWebGpuDeviceGlyphContrast(mockDevice, () => true)).toBe(true);
+
+    const rgbaTex = mockDevice.createTexture({ format: "rgba8unorm" });
+    const r8Tex = mockDevice.createTexture({ format: "r8unorm" });
+    mockDevice.queue.writeTexture({ texture: rgbaTex }, paddedMono, { bytesPerRow: 256 }, { width: 2, height: 2 });
+    mockDevice.queue.writeTexture({ texture: rgbaTex }, emojiRgba, { bytesPerRow: 8 }, { width: 2, height: 1 });
+    mockDevice.queue.writeTexture({ texture: r8Tex }, new Uint8Array([128, 255]), { bytesPerRow: 2 }, { width: 2, height: 1 });
+
+    expect(gpuWrites[0]![7]).toBeGreaterThan(128);
+    expect(gpuWrites[1]).toBe(emojiRgba); // color emoji untouched!
+    expect(gpuWrites[2]![0]).toBeGreaterThan(128);
   });
 });

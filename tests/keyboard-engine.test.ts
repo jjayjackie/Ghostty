@@ -1,0 +1,396 @@
+import { describe, expect, it } from "vitest";
+import {
+  encodeTerminalKeyEvent,
+  getActiveKittyKeyboardFlags,
+  INITIAL_TERMINAL_MODE_STATE,
+  isKittyKeyboardProtocolActive,
+  updateTerminalModeState,
+  updateTerminalModeStateWithReplies,
+  type EncodeTerminalKeyOptions,
+  type TerminalKeyEventLike,
+  type TerminalModeState,
+} from "../client/keyboard-engine";
+
+function keyEvt(
+  overrides: Partial<TerminalKeyEventLike>,
+): TerminalKeyEventLike {
+  return {
+    altKey: false,
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false,
+    key: "",
+    code: "",
+    isComposing: false,
+    repeat: false,
+    ...overrides,
+  };
+}
+
+const MAC_OPTS: EncodeTerminalKeyOptions = {
+  isMac: true,
+  macOptionIsMeta: true,
+  eventType: "keydown",
+};
+
+const WIN_OPTS: EncodeTerminalKeyOptions = {
+  isMac: false,
+  macOptionIsMeta: false,
+  eventType: "keydown",
+};
+
+describe("Universal Terminal Keyboard Engine (client/keyboard-engine.ts)", () => {
+  it("tracks Kitty stack, modifyOtherKeys, DECCKM, bracketed paste, split CSI chunks, live CSI ? 4 m replies, and RIS reset", () => {
+    let state: TerminalModeState = INITIAL_TERMINAL_MODE_STATE;
+
+    // 1. Live CSI ? 4 m query replies with current modifyOtherKeys level (0)
+    let upd = updateTerminalModeStateWithReplies(state, "prompt\x1b[?4m");
+    state = upd.state;
+    expect(upd.replies).toEqual(["\x1b[>4;0m"]);
+    expect(state.modifyOtherKeys).toBe(0);
+
+    // 2. Split-chunk modifyOtherKeys=2 (\x1b[>4; + 2m) + split CSI ? 4 m query
+    upd = updateTerminalModeStateWithReplies(state, "\x1b[>4;");
+    state = upd.state;
+    expect(state.modifyOtherKeys).toBe(0);
+    upd = updateTerminalModeStateWithReplies(state, "2m\x1b[?4");
+    state = upd.state;
+    expect(state.modifyOtherKeys).toBe(2);
+    expect(upd.replies).toEqual([]);
+    upd = updateTerminalModeStateWithReplies(state, "m");
+    state = upd.state;
+    expect(upd.replies).toEqual(["\x1b[>4;2m"]);
+
+    // 3. modifyOtherKeys=1 and reset (\x1b[>4m)
+    state = updateTerminalModeState(state, "\x1b[>4;1m");
+    expect(state.modifyOtherKeys).toBe(1);
+    state = updateTerminalModeState(state, "\x1b[>4m");
+    expect(state.modifyOtherKeys).toBe(0);
+
+    // 4. Combined DEC private modes (?1;2004h) -> DECCKM + bracketed paste
+    state = updateTerminalModeState(state, "\x1b[?1;2004h");
+    expect(state.applicationCursorKeys).toBe(true);
+    expect(state.bracketedPaste).toBe(true);
+    state = updateTerminalModeState(state, "\x1b[?1l");
+    expect(state.applicationCursorKeys).toBe(false);
+    expect(state.bracketedPaste).toBe(true);
+
+    // 5. Kitty keyboard stack push / pop / set (modes 1, 2, 3) + cap at 32
+    state = updateTerminalModeState(state, "\x1b[>1u\x1b[>5u");
+    expect(state.kittyStack).toEqual([1, 5]);
+    expect(state.kittyFlagsStack).toEqual([1, 5]);
+    expect(getActiveKittyKeyboardFlags(state)).toBe(5);
+    expect(isKittyKeyboardProtocolActive(state)).toBe(true);
+
+    state = updateTerminalModeState(state, "\x1b[<1u");
+    expect(getActiveKittyKeyboardFlags(state)).toBe(1);
+    state = updateTerminalModeState(state, "\x1b[=2;2u");
+    expect(getActiveKittyKeyboardFlags(state)).toBe(3);
+    state = updateTerminalModeState(state, "\x1b[=1;3u");
+    expect(getActiveKittyKeyboardFlags(state)).toBe(2);
+
+    // 6. RIS (\x1bc) resets all 4 modes cleanly
+    state = updateTerminalModeState(state, "\x1b[>4;2m\x1b[?1h\x1bc");
+    expect(state.kittyStack).toEqual([]);
+    expect(state.modifyOtherKeys).toBe(0);
+    expect(state.applicationCursorKeys).toBe(false);
+    expect(state.bracketedPaste).toBe(false);
+  });
+
+  it("Mode A (Kitty Keyboard Protocol): encodes CSI u flags 1/2/4/8/16, macOS Option dead keys, keyup releases, and respects IME/unmodified typing", () => {
+    const kitty1 = updateTerminalModeState(INITIAL_TERMINAL_MODE_STATE, "\x1b[>1u");
+
+    // Unmodified printable & Enter/Tab/Backspace pass through when !(flags & 8)
+    expect(
+      encodeTerminalKeyEvent(keyEvt({ key: "a", code: "KeyA" }), kitty1, MAC_OPTS),
+    ).toBeNull();
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "A", code: "KeyA", shiftKey: true }),
+        kitty1,
+        MAC_OPTS,
+      ),
+    ).toBeNull();
+    expect(
+      encodeTerminalKeyEvent(keyEvt({ key: "Enter", code: "Enter" }), kitty1, MAC_OPTS),
+    ).toBeNull();
+
+    // Disambiguated modified keys + Escape + macOS Option mutated/Dead keys
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "Enter", code: "Enter", shiftKey: true }),
+        kitty1,
+        MAC_OPTS,
+      ),
+    ).toBe("\x1b[13;2u");
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "Enter", code: "Enter", ctrlKey: true }),
+        kitty1,
+        WIN_OPTS,
+      ),
+    ).toBe("\x1b[13;5u");
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "µ", code: "KeyM", altKey: true }),
+        kitty1,
+        MAC_OPTS,
+      ),
+    ).toBe("\x1b[109;3u");
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "Dead", code: "KeyE", altKey: true }),
+        kitty1,
+        MAC_OPTS,
+      ),
+    ).toBe("\x1b[101;3u");
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "P", code: "KeyP", ctrlKey: true, shiftKey: true }),
+        kitty1,
+        WIN_OPTS,
+      ),
+    ).toBe("\x1b[112;6u");
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "/", code: "Slash", ctrlKey: true }),
+        kitty1,
+        WIN_OPTS,
+      ),
+    ).toBe("\x1b[47;5u");
+    expect(
+      encodeTerminalKeyEvent(keyEvt({ key: "Escape", code: "Escape" }), kitty1, WIN_OPTS),
+    ).toBe("\x1b[27u");
+
+    // keyup ignored when !(flags & 2)
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "m", code: "KeyM", altKey: true }),
+        kitty1,
+        { ...WIN_OPTS, eventType: "keyup" },
+      ),
+    ).toBeNull();
+
+    // Flags 2 (report events): repeat -> :2, keyup -> :3
+    const kitty3 = updateTerminalModeState(INITIAL_TERMINAL_MODE_STATE, "\x1b[>3u");
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "m", code: "KeyM", altKey: true, repeat: true }),
+        kitty3,
+        WIN_OPTS,
+      ),
+    ).toBe("\x1b[109;3:2u");
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "m", code: "KeyM", altKey: true }),
+        kitty3,
+        { ...WIN_OPTS, eventType: "keyup" },
+      ),
+    ).toBe("\x1b[109;3:3u");
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "ArrowRight", code: "ArrowRight", ctrlKey: true }),
+        kitty3,
+        { ...WIN_OPTS, eventType: "keyup" },
+      ),
+    ).toBe("\x1b[1;5:3C");
+
+    // Flags 4 (alternate keys): shifted codepoint included
+    const kitty5 = updateTerminalModeState(INITIAL_TERMINAL_MODE_STATE, "\x1b[>5u");
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "P", code: "KeyP", ctrlKey: true, shiftKey: true }),
+        kitty5,
+        WIN_OPTS,
+      ),
+    ).toBe("\x1b[112:80;6u");
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "_", code: "Minus", ctrlKey: true, shiftKey: true }),
+        kitty5,
+        WIN_OPTS,
+      ),
+    ).toBe("\x1b[45:95;6u");
+
+    // Flags 8 (report all keys) + Flags 16 (associated text)
+    const kitty8 = updateTerminalModeState(INITIAL_TERMINAL_MODE_STATE, "\x1b[>8u");
+    expect(
+      encodeTerminalKeyEvent(keyEvt({ key: "a", code: "KeyA" }), kitty8, WIN_OPTS),
+    ).toBe("\x1b[97u");
+    expect(
+      encodeTerminalKeyEvent(keyEvt({ key: "Enter", code: "Enter" }), kitty8, WIN_OPTS),
+    ).toBe("\x1b[13u");
+
+    const kitty24 = updateTerminalModeState(INITIAL_TERMINAL_MODE_STATE, "\x1b[>24u");
+    expect(
+      encodeTerminalKeyEvent(keyEvt({ key: "a", code: "KeyA" }), kitty24, WIN_OPTS),
+    ).toBe("\x1b[97;1;97u");
+  });
+
+  it("Mode B (xterm modifyOtherKeys levels 1 & 2): encodes modified Enter/Tab/Backspace/punctuation/Ctrl+Shift cleanly", () => {
+    const mok1 = updateTerminalModeState(INITIAL_TERMINAL_MODE_STATE, "\x1b[>4;1m");
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "Enter", code: "Enter", shiftKey: true }),
+        mok1,
+        WIN_OPTS,
+      ),
+    ).toBe("\x1b[27;2;13~");
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "Enter", code: "Enter", ctrlKey: true }),
+        mok1,
+        WIN_OPTS,
+      ),
+    ).toBe("\x1b[27;5;13~");
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "Tab", code: "Tab", shiftKey: true }),
+        mok1,
+        WIN_OPTS,
+      ),
+    ).toBe("\x1b[Z");
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "Tab", code: "Tab", ctrlKey: true }),
+        mok1,
+        WIN_OPTS,
+      ),
+    ).toBe("\x1b[27;5;9~");
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "P", code: "KeyP", ctrlKey: true, shiftKey: true }),
+        mok1,
+        WIN_OPTS,
+      ),
+    ).toBe("\x1b[27;6;80~");
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: ".", code: "Period", ctrlKey: true }),
+        mok1,
+        WIN_OPTS,
+      ),
+    ).toBe("\x1b[27;5;46~");
+    // Level 1 keeps legacy Ctrl+C (\x03) and Alt+M (\x1bm)
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "c", code: "KeyC", ctrlKey: true }),
+        mok1,
+        WIN_OPTS,
+      ),
+    ).toBe("\x03");
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "µ", code: "KeyM", altKey: true }),
+        mok1,
+        MAC_OPTS,
+      ),
+    ).toBe("\x1bm");
+
+    // Level 2 encodes ALL modified printables as CSI 27;mod;code~ while keeping Shift+A normal typing
+    const mok2 = updateTerminalModeState(INITIAL_TERMINAL_MODE_STATE, "\x1b[>4;2m");
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "c", code: "KeyC", ctrlKey: true }),
+        mok2,
+        WIN_OPTS,
+      ),
+    ).toBe("\x1b[27;5;99~");
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "µ", code: "KeyM", altKey: true }),
+        mok2,
+        MAC_OPTS,
+      ),
+    ).toBe("\x1b[27;3;109~");
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "Tab", code: "Tab", shiftKey: true }),
+        mok2,
+        WIN_OPTS,
+      ),
+    ).toBe("\x1b[27;2;9~");
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "A", code: "KeyA", shiftKey: true }),
+        mok2,
+        WIN_OPTS,
+      ),
+    ).toBeNull();
+  });
+
+  it("Mode C (Complete xterm Legacy Mode): full Ctrl table, Ctrl+Alt, Alt/Option dead keys, DECCKM, modified nav/F1-F12, and IME bypass", () => {
+    const legacy = INITIAL_TERMINAL_MODE_STATE;
+
+    // Full Ctrl table
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "a", code: "KeyA", ctrlKey: true }), legacy, WIN_OPTS)).toBe("\x01");
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "z", code: "KeyZ", ctrlKey: true }), legacy, WIN_OPTS)).toBe("\x1a");
+    expect(encodeTerminalKeyEvent(keyEvt({ key: " ", code: "Space", ctrlKey: true }), legacy, WIN_OPTS)).toBe("\x00");
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "2", code: "Digit2", ctrlKey: true }), legacy, WIN_OPTS)).toBe("\x00");
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "[", code: "BracketLeft", ctrlKey: true }), legacy, WIN_OPTS)).toBe("\x1b");
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "\\", code: "Backslash", ctrlKey: true }), legacy, WIN_OPTS)).toBe("\x1c");
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "]", code: "BracketRight", ctrlKey: true }), legacy, WIN_OPTS)).toBe("\x1d");
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "^", code: "Digit6", ctrlKey: true, shiftKey: true }), legacy, WIN_OPTS)).toBe("\x1e");
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "/", code: "Slash", ctrlKey: true }), legacy, WIN_OPTS)).toBe("\x1f");
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "-", code: "Minus", ctrlKey: true }), legacy, WIN_OPTS)).toBe("\x1f");
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "_", code: "Minus", ctrlKey: true, shiftKey: true }), legacy, WIN_OPTS)).toBe("\x1f");
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "8", code: "Digit8", ctrlKey: true }), legacy, WIN_OPTS)).toBe("\x7f");
+
+    // Ctrl+Alt+<key> including macOS mutated/Dead keys
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "µ", code: "KeyM", ctrlKey: true, altKey: true }), legacy, MAC_OPTS)).toBe("\x1b\x0d");
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "Dead", code: "KeyE", ctrlKey: true, altKey: true }), legacy, MAC_OPTS)).toBe("\x1b\x05");
+
+    // Ctrl+Shift+<letter> -> CSI 27;6;upper~
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "Z", code: "KeyZ", ctrlKey: true, shiftKey: true }), legacy, WIN_OPTS)).toBe("\x1b[27;6;90~");
+
+    // Alt/Option+<printable> (Windows always; macOS when macOptionIsMeta=true, including dead keys!)
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "m", code: "KeyM", altKey: true }), legacy, WIN_OPTS)).toBe("\x1bm");
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "t", code: "KeyT", altKey: true }), legacy, WIN_OPTS)).toBe("\x1bt");
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "p", code: "KeyP", altKey: true }), legacy, WIN_OPTS)).toBe("\x1bp");
+    expect(encodeTerminalKeyEvent(keyEvt({ key: ".", code: "Period", altKey: true }), legacy, WIN_OPTS)).toBe("\x1b.");
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "Dead", code: "KeyE", altKey: true }), legacy, MAC_OPTS)).toBe("\x1be");
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "Dead", code: "KeyU", altKey: true }), legacy, MAC_OPTS)).toBe("\x1bu");
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "Π", code: "KeyP", altKey: true, shiftKey: true }), legacy, MAC_OPTS)).toBe("\x1bP");
+    expect(
+      encodeTerminalKeyEvent(keyEvt({ key: "µ", code: "KeyM", altKey: true }), legacy, {
+        ...MAC_OPTS,
+        macOptionIsMeta: false,
+      }),
+    ).toBeNull();
+
+    // Modified Enter / Tab / Backspace / Escape
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "Enter", code: "Enter", shiftKey: true }), legacy, WIN_OPTS)).toBe("\x1b\r");
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "Enter", code: "Enter", altKey: true }), legacy, WIN_OPTS)).toBe("\x1b\r");
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "Enter", code: "Enter", ctrlKey: true }), legacy, WIN_OPTS)).toBe("\x1b[27;5;13~");
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "Tab", code: "Tab", shiftKey: true }), legacy, WIN_OPTS)).toBe("\x1b[Z");
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "Tab", code: "Tab", ctrlKey: true }), legacy, WIN_OPTS)).toBe("\x1b[27;5;9~");
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "Tab", code: "Tab", ctrlKey: true, shiftKey: true }), legacy, WIN_OPTS)).toBe("\x1b[27;6;9~");
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "Backspace", code: "Backspace", ctrlKey: true }), legacy, WIN_OPTS)).toBe("\x08");
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "Backspace", code: "Backspace", altKey: true }), legacy, WIN_OPTS)).toBe("\x1b\x7f");
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "Escape", code: "Escape", altKey: true }), legacy, WIN_OPTS)).toBe("\x1b\x1b");
+
+    // DECCKM arrows & Home/End + Ctrl+ArrowLeft/Right (standard xterm \x1b[1;5D / C) + macOS Option+Arrow
+    const decckm = updateTerminalModeState(legacy, "\x1b[?1h");
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "ArrowUp", code: "ArrowUp" }), legacy, WIN_OPTS)).toBe("\x1b[A");
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "ArrowUp", code: "ArrowUp" }), decckm, WIN_OPTS)).toBe("\x1bOA");
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "Home", code: "Home" }), decckm, WIN_OPTS)).toBe("\x1bOH");
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "ArrowLeft", code: "ArrowLeft", ctrlKey: true }), legacy, WIN_OPTS)).toBe("\x1b[1;5D");
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "ArrowRight", code: "ArrowRight", ctrlKey: true }), legacy, WIN_OPTS)).toBe("\x1b[1;5C");
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "ArrowLeft", code: "ArrowLeft", altKey: true }), legacy, MAC_OPTS)).toBe("\x1bb");
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "ArrowRight", code: "ArrowRight", altKey: true }), legacy, MAC_OPTS)).toBe("\x1bf");
+
+    // Insert / Delete / PageUp / PageDown & F1..F12 with modifiers
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "Delete", code: "Delete", ctrlKey: true }), legacy, WIN_OPTS)).toBe("\x1b[3;5~");
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "PageUp", code: "PageUp", shiftKey: true }), legacy, WIN_OPTS)).toBe("\x1b[5;2~");
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "F1", code: "F1" }), legacy, WIN_OPTS)).toBe("\x1bOP");
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "F1", code: "F1", ctrlKey: true }), legacy, WIN_OPTS)).toBe("\x1b[1;5P");
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "F5", code: "F5" }), legacy, WIN_OPTS)).toBe("\x1b[15~");
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "F12", code: "F12", ctrlKey: true }), legacy, WIN_OPTS)).toBe("\x1b[24;5~");
+
+    // IME composition & modifier-only keys strictly bypassed
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "m", code: "KeyM", altKey: true, isComposing: true }), legacy, WIN_OPTS)).toBeNull();
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "Process", code: "KeyM", keyCode: 229, altKey: true }), legacy, WIN_OPTS)).toBeNull();
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "Shift", code: "ShiftLeft", shiftKey: true }), legacy, WIN_OPTS)).toBeNull();
+    expect(encodeTerminalKeyEvent(keyEvt({ key: "a", code: "KeyA" }), legacy, WIN_OPTS)).toBeNull();
+  });
+});

@@ -28,8 +28,30 @@ import {
 import type { FontKind, GhosttySettings } from "../shared/contracts";
 import {
   buildPaseoGhosttyThemeText,
+  parseCssColorToRgb,
   type PaseoThemePaletteInput,
 } from "../shared/themes";
+import {
+  encodeTerminalKeyEvent,
+  getActiveKittyKeyboardFlags,
+  INITIAL_TERMINAL_MODE_STATE,
+  isKittyKeyboardProtocolActive,
+  updateTerminalModeState,
+  updateTerminalModeStateWithReplies,
+  type ModifyOtherKeysLevel,
+  type TerminalModeState,
+} from "./keyboard-engine";
+
+export {
+  encodeTerminalKeyEvent,
+  getActiveKittyKeyboardFlags,
+  INITIAL_TERMINAL_MODE_STATE,
+  isKittyKeyboardProtocolActive,
+  updateTerminalModeState,
+  updateTerminalModeStateWithReplies,
+  type ModifyOtherKeysLevel,
+  type TerminalModeState,
+};
 
 interface WebTextDecoderLike {
   decode(input?: Uint8Array, options?: { stream?: boolean }): string;
@@ -136,6 +158,11 @@ interface WebGpuCanvasContextLike {
 }
 
 interface WebGlCanvasContextLike {
+  readonly RGBA?: number;
+  readonly RED?: number;
+  readonly LUMINANCE?: number;
+  readonly ALPHA?: number;
+  readonly UNSIGNED_BYTE?: number;
   isContextLost?(): boolean;
   getExtension?(name: string): { loseContext?(): void } | null;
   clear?: (...args: unknown[]) => unknown;
@@ -143,6 +170,8 @@ interface WebGlCanvasContextLike {
   drawElements?: (...args: unknown[]) => unknown;
   drawArraysInstanced?: (...args: unknown[]) => unknown;
   drawElementsInstanced?: (...args: unknown[]) => unknown;
+  texImage2D?: (...args: unknown[]) => unknown;
+  texSubImage2D?: (...args: unknown[]) => unknown;
 }
 
 export interface WebEventTargetLike {
@@ -161,6 +190,7 @@ export interface WebKeyboardEventLike {
   readonly code: string;
   readonly keyCode?: number;
   readonly isComposing?: boolean;
+  readonly repeat?: boolean;
   readonly target?: WebEventTargetLike | null;
   preventDefault(): void;
   stopPropagation(): void;
@@ -942,6 +972,440 @@ export function resolveFontHintTarget(dpr: number): "normal" | "light" {
   return safeDpr < 1.75 ? "normal" : "light";
 }
 
+function isDarkThemeBgHex(themeBgHex: string): boolean {
+  const rgb = parseCssColorToRgb(themeBgHex);
+  if (!rgb) {
+    return true;
+  }
+  const luminance = (0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b) / 255;
+  return luminance < 0.5;
+}
+
+/**
+ * Selects WebGPU `alphaBlending` for crisp CoreText/Ghostty glyph stroke weight:
+ * - Dark themes (`luminance < 0.5`): `"linear"` avoids WebGPU's sRGB swapchain
+ *   over-thinning light-on-dark strokes.
+ * - Light themes (`luminance >= 0.5`): `"linear-corrected"` keeps dark-on-light
+ *   strokes balanced without bloating.
+ */
+export function resolveAlphaBlending(
+  themeBgHex: string,
+): "linear" | "linear-corrected" {
+  return isDarkThemeBgHex(themeBgHex) ? "linear" : "linear-corrected";
+}
+
+/**
+ * Builds a 256-entry perceptual stem-darkening contrast LUT:
+ * `lut[a] = round(255 * (a / 255)^gamma)` with exact endpoints `lut[0] = 0` and
+ * `lut[255] = 255`. With `gamma < 1`, midtone coverage values are boosted cleanly
+ * to compensate for grayscale alpha thinning on dark terminal backgrounds.
+ */
+export function buildGlyphContrastLut(gamma: number): Uint8Array {
+  const safeGamma =
+    typeof gamma === "number" && Number.isFinite(gamma) && gamma > 0
+      ? Math.max(0.25, Math.min(2.5, gamma))
+      : 1.0;
+  const lut = new Uint8Array(256);
+  lut[0] = 0;
+  lut[255] = 255;
+  for (let a = 1; a < 255; a += 1) {
+    lut[a] = Math.max(
+      0,
+      Math.min(255, Math.round(255 * Math.pow(a / 255, safeGamma))),
+    );
+  }
+  return lut;
+}
+
+/**
+ * Pure immutable single-channel LUT application (`out[i] = lut[src[i]]`).
+ */
+export function applyGlyphContrastLut(
+  src: Uint8Array,
+  lut: Uint8Array,
+): Uint8Array {
+  const out = new Uint8Array(src.byteLength);
+  for (let i = 0; i < src.byteLength; i += 1) {
+    out[i] = lut[src[i]!]!;
+  }
+  return out;
+}
+
+/**
+ * Identifies `restty@0.3.0` / `text-shaper@0.1.28` monochrome glyph atlases
+ * uploaded as `RGBA` (`atlasToRGBA` writes `R = G = B = 255, A = coverage` for
+ * every active pixel `(row < height, col < width)`). Rejects color emoji and
+ * Kitty graphics images on the very first non-white RGB pixel (< 1 us) while
+ * respecting WebGPU's 256-byte `bytesPerRow` alignment padding.
+ */
+export function isMonoGlyphMaskRgba(
+  bytes: Uint8Array,
+  width: number,
+  height: number,
+  bytesPerRow: number = width * 4,
+  byteOffset: number = 0,
+): boolean {
+  if (
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    !Number.isFinite(bytesPerRow) ||
+    !Number.isFinite(byteOffset)
+  ) {
+    return false;
+  }
+  const w = Math.floor(width);
+  const h = Math.floor(height);
+  const stride = Math.floor(bytesPerRow);
+  const base = Math.floor(byteOffset);
+  if (w <= 0 || h <= 0 || stride < w * 4 || base < 0) {
+    return false;
+  }
+  const requiredEnd = base + (h - 1) * stride + w * 4;
+  if (requiredEnd > bytes.byteLength) {
+    return false;
+  }
+  let hasIntermediateAlpha = false;
+  for (let row = 0; row < h; row += 1) {
+    const rowStart = base + row * stride;
+    for (let col = 0; col < w; col += 1) {
+      const idx = rowStart + col * 4;
+      if (
+        bytes[idx] !== 255 ||
+        bytes[idx + 1] !== 255 ||
+        bytes[idx + 2] !== 255
+      ) {
+        return false;
+      }
+      const alpha = bytes[idx + 3]!;
+      if (alpha > 0 && alpha < 255) {
+        hasIntermediateAlpha = true;
+      }
+    }
+  }
+  return hasIntermediateAlpha;
+}
+
+/**
+ * Copies `src` and applies `lut` strictly to the alpha channel of a monochrome
+ * RGBA glyph mask atlas (`R=G=B=255`), returning `null` untouched for color
+ * emoji, Kitty graphics, or solid/empty textures.
+ */
+export function applyGlyphContrastLutToRgbaMask(
+  src: Uint8Array,
+  lut: Uint8Array,
+  width: number,
+  height: number,
+  bytesPerRow: number = width * 4,
+  byteOffset: number = 0,
+): Uint8Array | null {
+  if (!isMonoGlyphMaskRgba(src, width, height, bytesPerRow, byteOffset)) {
+    return null;
+  }
+  const w = Math.floor(width);
+  const h = Math.floor(height);
+  const stride = Math.floor(bytesPerRow);
+  const base = Math.floor(byteOffset);
+  const out = src.slice();
+  for (let row = 0; row < h; row += 1) {
+    const rowStart = base + row * stride;
+    for (let col = 0; col < w; col += 1) {
+      const aIdx = rowStart + col * 4 + 3;
+      out[aIdx] = lut[src[aIdx]!]!;
+    }
+  }
+  return out;
+}
+
+const WEBGL2_DARK_GLYPH_LUT = buildGlyphContrastLut(0.78);
+const WEBGL2_LIGHT_GLYPH_LUT = buildGlyphContrastLut(0.94);
+const WEBGPU_DARK_GLYPH_LUT = buildGlyphContrastLut(0.84);
+const WEBGPU_LIGHT_GLYPH_LUT = buildGlyphContrastLut(0.95);
+
+const contrastWrappedWebGlContexts = new WeakMap<object, () => boolean>();
+const contrastWrappedWebGpuDevices = new WeakMap<object, () => boolean>();
+
+const GL_UNSIGNED_BYTE_FALLBACK = 0x1401;
+const GL_ALPHA_FALLBACK = 0x1906;
+const GL_RED_FALLBACK = 0x1903;
+const GL_RGBA_FALLBACK = 0x1908;
+const GL_LUMINANCE_FALLBACK = 0x1909;
+
+/**
+ * Instruments a WebGL2/WebGL context's `texImage2D` and `texSubImage2D` once
+ * (idempotent via `WeakMap`) to apply perceptual stem-darkening contrast ONLY
+ * to monochrome glyph mask atlases (both `restty@0.3.0`'s white-RGB `gl.RGBA`
+ * masks and single-channel `gl.RED`/`gl.LUMINANCE`/`gl.ALPHA` textures), leaving
+ * color emoji and Kitty RGBA textures 100% untouched!
+ */
+export function instrumentWebGl2GlyphContrast(
+  gl: WebGlCanvasContextLike | null | undefined,
+  getIsDarkTheme: () => boolean,
+): boolean {
+  if (!gl || typeof gl !== "object") {
+    return false;
+  }
+  const alreadyWrapped = contrastWrappedWebGlContexts.has(gl);
+  contrastWrappedWebGlContexts.set(gl, getIsDarkTheme);
+  if (alreadyWrapped) {
+    return true;
+  }
+
+  const wrapUpload = (methodName: "texImage2D" | "texSubImage2D"): boolean => {
+    const origFn = gl[methodName];
+    if (typeof origFn !== "function") {
+      return false;
+    }
+    const isSub = methodName === "texSubImage2D";
+    try {
+      gl[methodName] = function wrappedGlyphTexUpload(
+        this: unknown,
+        ...args: unknown[]
+      ): unknown {
+        // texImage2D(target, level, internalformat, width, height, border, format, type, pixels[, srcOffset])
+        // texSubImage2D(target, level, xoffset, yoffset, width, height, format, type, pixels[, srcOffset])
+        if (args.length >= 9) {
+          const width = args[isSub ? 4 : 3];
+          const height = args[isSub ? 5 : 4];
+          const format = args[6];
+          const type = args[7];
+          const pixels = args[8];
+          const unsignedByte = gl.UNSIGNED_BYTE ?? GL_UNSIGNED_BYTE_FALLBACK;
+          if (
+            type === unsignedByte &&
+            pixels instanceof Uint8Array &&
+            typeof width === "number" &&
+            typeof height === "number" &&
+            width > 0 &&
+            height > 0
+          ) {
+            const isDark =
+              contrastWrappedWebGlContexts.get(gl)?.() ?? true;
+            const lut = isDark
+              ? WEBGL2_DARK_GLYPH_LUT
+              : WEBGL2_LIGHT_GLYPH_LUT;
+            const rgbaFmt = gl.RGBA ?? GL_RGBA_FALLBACK;
+            const redFmt = gl.RED ?? GL_RED_FALLBACK;
+            const lumFmt = gl.LUMINANCE ?? GL_LUMINANCE_FALLBACK;
+            const alphaFmt = gl.ALPHA ?? GL_ALPHA_FALLBACK;
+
+            if (format === rgbaFmt) {
+              const byteOffset =
+                typeof args[9] === "number" && Number.isFinite(args[9])
+                  ? Math.max(0, Math.floor(args[9]))
+                  : 0;
+              const transformed = applyGlyphContrastLutToRgbaMask(
+                pixels,
+                lut,
+                width,
+                height,
+                width * 4,
+                byteOffset,
+              );
+              if (transformed) {
+                const nextArgs = [...args];
+                nextArgs[8] = transformed;
+                return origFn.apply(this, nextArgs);
+              }
+            } else if (
+              format === redFmt ||
+              format === lumFmt ||
+              format === alphaFmt
+            ) {
+              const transformed = applyGlyphContrastLut(pixels, lut);
+              const nextArgs = [...args];
+              nextArgs[8] = transformed;
+              return origFn.apply(this, nextArgs);
+            }
+          }
+        }
+        return origFn.apply(this, args);
+      };
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const wrappedMain = wrapUpload("texImage2D");
+  const wrappedSub = wrapUpload("texSubImage2D");
+  return wrappedMain || wrappedSub;
+}
+
+function readWriteTextureExtent(size: unknown): {
+  readonly width: number;
+  readonly height: number;
+} | null {
+  if (Array.isArray(size)) {
+    const w = typeof size[0] === "number" ? size[0] : 0;
+    const h = typeof size[1] === "number" ? size[1] : 1;
+    return w > 0 && h > 0 ? { width: Math.floor(w), height: Math.floor(h) } : null;
+  }
+  if (size && typeof size === "object") {
+    const obj = size as { readonly width?: unknown; readonly height?: unknown };
+    const w = typeof obj.width === "number" ? obj.width : 0;
+    const h = typeof obj.height === "number" ? obj.height : 1;
+    return w > 0 && h > 0 ? { width: Math.floor(w), height: Math.floor(h) } : null;
+  }
+  return null;
+}
+
+function toUint8View(data: unknown): Uint8Array | null {
+  if (data instanceof Uint8Array) {
+    return data;
+  }
+  if (ArrayBuffer.isView(data)) {
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  }
+  if (data instanceof ArrayBuffer) {
+    return new Uint8Array(data);
+  }
+  return null;
+}
+
+/**
+ * Instruments a WebGPU `GPUDevice` (`createTexture` + `queue.writeTexture`)
+ * once (idempotent via `WeakMap`) to apply perceptual stem-darkening contrast
+ * ONLY to monochrome glyph mask atlases (`"rgba8unorm"` white-RGB glyph masks
+ * with 256-byte `bytesPerRow` alignment AND `"r8unorm"` single-channel textures),
+ * keeping color emoji and Kitty `"rgba8unorm"` textures 100% untouched!
+ */
+export function instrumentWebGpuDeviceGlyphContrast(
+  device: WebGpuDeviceLike | null | undefined,
+  getIsDarkTheme: () => boolean,
+): boolean {
+  if (!device || typeof device !== "object") {
+    return false;
+  }
+  const alreadyWrapped = contrastWrappedWebGpuDevices.has(device);
+  contrastWrappedWebGpuDevices.set(device, getIsDarkTheme);
+  if (alreadyWrapped) {
+    return true;
+  }
+
+  const r8Textures = new WeakSet<object>();
+  const textureFormats = new WeakMap<object, string>();
+
+  const origCreateTexture = device.createTexture;
+  if (typeof origCreateTexture === "function") {
+    try {
+      device.createTexture = function wrappedCreateTexture(
+        this: unknown,
+        descriptor: { readonly format?: string },
+      ): unknown {
+        const tex = origCreateTexture.call(this, descriptor);
+        if (tex && typeof tex === "object") {
+          const fmt =
+            typeof descriptor?.format === "string"
+              ? descriptor.format.trim().toLowerCase()
+              : "";
+          if (fmt) {
+            textureFormats.set(tex, fmt);
+          }
+          if (fmt === "r8unorm") {
+            r8Textures.add(tex);
+          }
+        }
+        return tex;
+      };
+    } catch {
+      // Ignore non-writable createTexture properties.
+    }
+  }
+
+  const queue = device.queue;
+  const origWriteTexture = queue?.writeTexture;
+  if (!queue || typeof origWriteTexture !== "function") {
+    return false;
+  }
+
+  try {
+    queue.writeTexture = function wrappedWriteTexture(
+      this: unknown,
+      destination: { readonly texture?: unknown },
+      data: unknown,
+      dataLayout: {
+        readonly offset?: number;
+        readonly bytesPerRow?: number;
+        readonly rowsPerImage?: number;
+      },
+      size: unknown,
+    ): void {
+      const srcBytes = toUint8View(data);
+      const extent = readWriteTextureExtent(size);
+      const texObj =
+        destination?.texture && typeof destination.texture === "object"
+          ? destination.texture
+          : null;
+      if (srcBytes && extent) {
+        const isDark = contrastWrappedWebGpuDevices.get(device)?.() ?? true;
+        const lut = isDark ? WEBGPU_DARK_GLYPH_LUT : WEBGPU_LIGHT_GLYPH_LUT;
+        const offset =
+          typeof dataLayout?.offset === "number" &&
+          Number.isFinite(dataLayout.offset)
+            ? Math.max(0, Math.floor(dataLayout.offset))
+            : 0;
+        const trackedFmt = texObj ? textureFormats.get(texObj) : undefined;
+
+        if (texObj && r8Textures.has(texObj)) {
+          const stride =
+            typeof dataLayout?.bytesPerRow === "number" &&
+            Number.isFinite(dataLayout.bytesPerRow) &&
+            dataLayout.bytesPerRow >= extent.width
+              ? Math.floor(dataLayout.bytesPerRow)
+              : extent.width;
+          const out = srcBytes.slice();
+          for (let row = 0; row < extent.height; row += 1) {
+            const rowStart = offset + row * stride;
+            for (let col = 0; col < extent.width; col += 1) {
+              const idx = rowStart + col;
+              if (idx < out.byteLength) {
+                out[idx] = lut[srcBytes[idx]!]!;
+              }
+            }
+          }
+          origWriteTexture.call(this, destination, out, dataLayout, size);
+          return;
+        }
+
+        if (
+          trackedFmt === undefined ||
+          trackedFmt === "rgba8unorm" ||
+          trackedFmt === "rgba8unorm-srgb"
+        ) {
+          const stride =
+            typeof dataLayout?.bytesPerRow === "number" &&
+            Number.isFinite(dataLayout.bytesPerRow) &&
+            dataLayout.bytesPerRow >= extent.width * 4
+              ? Math.floor(dataLayout.bytesPerRow)
+              : extent.width * 4;
+          const transformed = applyGlyphContrastLutToRgbaMask(
+            srcBytes,
+            lut,
+            extent.width,
+            extent.height,
+            stride,
+            offset,
+          );
+          if (transformed) {
+            origWriteTexture.call(
+              this,
+              destination,
+              transformed,
+              dataLayout,
+              size,
+            );
+            return;
+          }
+        }
+      }
+      origWriteTexture.call(this, destination, data, dataLayout, size);
+    };
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Issue 4: Computes exact 1:1 physical-pixel CSS dimensions (`canvas.width / dpr`
  * and `canvas.height / dpr`) to prevent Chromium compositor bilinear stretching
@@ -1059,11 +1523,26 @@ function enforceFullBleedPaneStyles(
   }
 }
 
-interface WebGpuDeviceLike {
+interface WebGpuQueueLike {
+  writeTexture?: (
+    destination: { readonly texture?: unknown },
+    data: unknown,
+    dataLayout: {
+      readonly offset?: number;
+      readonly bytesPerRow?: number;
+      readonly rowsPerImage?: number;
+    },
+    size: unknown,
+  ) => void;
+}
+
+export interface WebGpuDeviceLike {
   readonly lost?: Promise<{
     readonly reason?: string;
     readonly message?: string;
   }>;
+  createTexture?: (descriptor: { readonly format?: string }) => unknown;
+  readonly queue?: WebGpuQueueLike;
 }
 
 interface WebGpuCoreLike {
@@ -1139,6 +1618,7 @@ interface PaneManagedRuntimeSessionController {
 function createPaneManagedResttyRuntimeSession(options: {
   readonly onAcquireCoreGeneration: (generation: number) => void;
   readonly onCoreGenerationLost: (generation: number, reason: string) => void;
+  readonly getIsDarkTheme?: () => boolean;
 }): PaneManagedRuntimeSessionController {
   const shared = getDefaultResttyRuntimeSession();
   const sharedGetFontResourceStore = shared.getFontResourceStore;
@@ -1233,8 +1713,14 @@ function createPaneManagedResttyRuntimeSession(options: {
               }
               return;
             }
-            const lostPromise = (core as unknown as WebGpuCoreLike).device
-              ?.lost;
+            const coreDevice = (core as unknown as WebGpuCoreLike).device;
+            if (coreDevice && options.getIsDarkTheme) {
+              instrumentWebGpuDeviceGlyphContrast(
+                coreDevice,
+                options.getIsDarkTheme,
+              );
+            }
+            const lostPromise = coreDevice?.lost;
             if (lostPromise && typeof lostPromise.then === "function") {
               void lostPromise.then(
                 (info) => {
@@ -1627,98 +2113,6 @@ export function computeEffectiveFontSize(
   return Math.max(8, Math.min(36, raw));
 }
 
-export interface TerminalModeState {
-  readonly bracketedPaste: boolean;
-  readonly kittyFlagsStack: readonly number[];
-  readonly tail: string;
-}
-
-export const INITIAL_TERMINAL_MODE_STATE: TerminalModeState = {
-  bracketedPaste: false,
-  kittyFlagsStack: [],
-  tail: "",
-};
-
-const MAX_KITTY_FLAGS_STACK_DEPTH = 32;
-
-export function isKittyKeyboardProtocolActive(
-  state: TerminalModeState,
-): boolean {
-  const top =
-    state.kittyFlagsStack.length > 0
-      ? state.kittyFlagsStack[state.kittyFlagsStack.length - 1]
-      : 0;
-  return top > 0;
-}
-
-/**
- * Tracks DEC private mode 2004 (bracketed paste) and Kitty keyboard protocol
- * push/pop/set sequences (`CSI > flags u`, `CSI < n u`, `CSI = flags ; mode u`)
- * plus RIS (`\x1bc`) across arbitrary UTF-8 stream chunk boundaries.
- */
-export function updateTerminalModeState(
-  prev: TerminalModeState,
-  chunk: string,
-): TerminalModeState {
-  if (!chunk) {
-    return prev;
-  }
-  const combined = prev.tail + chunk;
-  let bracketedPaste = prev.bracketedPaste;
-  let stack = [...prev.kittyFlagsStack];
-  let lastMatchEnd = 0;
-  const re =
-    /\x1b\[\?2004([hl])|\x1b\[>(\d*)u|\x1b\[<(\d*)u|\x1b\[=(\d*)(?:;(\d*))?u|\x1bc/g;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(combined)) !== null) {
-    lastMatchEnd = match.index + match[0].length;
-    if (match[1] !== undefined) {
-      bracketedPaste = match[1] === "h";
-    } else if (match[2] !== undefined) {
-      const flags = match[2].length > 0 ? Number.parseInt(match[2], 10) : 0;
-      const safeFlags = Number.isFinite(flags) && flags >= 0 ? flags : 0;
-      stack.push(safeFlags);
-      if (stack.length > MAX_KITTY_FLAGS_STACK_DEPTH) {
-        stack.shift();
-      }
-    } else if (match[3] !== undefined) {
-      const count = match[3].length > 0 ? Number.parseInt(match[3], 10) : 1;
-      const safeCount =
-        Number.isFinite(count) && count > 0 ? Math.min(count, stack.length) : 1;
-      stack.splice(Math.max(0, stack.length - safeCount), safeCount);
-    } else if (match[4] !== undefined) {
-      const flags = match[4].length > 0 ? Number.parseInt(match[4], 10) : 0;
-      const mode =
-        match[5] !== undefined && match[5].length > 0
-          ? Number.parseInt(match[5], 10)
-          : 1;
-      const safeFlags = Number.isFinite(flags) && flags >= 0 ? flags : 0;
-      const current = stack.length > 0 ? stack[stack.length - 1] : 0;
-      let next = safeFlags;
-      if (mode === 2) {
-        next = current | safeFlags;
-      } else if (mode === 3) {
-        next = current & ~safeFlags;
-      }
-      if (stack.length === 0) {
-        stack.push(next);
-      } else {
-        stack[stack.length - 1] = next;
-      }
-    } else {
-      bracketedPaste = false;
-      stack = [];
-    }
-  }
-  const remainder = lastMatchEnd > 0 ? combined.slice(lastMatchEnd) : combined;
-  const tail = remainder.length > 32 ? remainder.slice(-32) : remainder;
-  return {
-    bracketedPaste,
-    kittyFlagsStack: stack,
-    tail,
-  };
-}
-
 export type TerminalShortcutAction =
   | { readonly kind: "send"; readonly data: string }
   | { readonly kind: "toggle_search" }
@@ -1733,6 +2127,7 @@ export interface TerminalShortcutContext {
   readonly isMac: boolean;
   readonly macOptionIsMeta: boolean;
   readonly kittyKeyboardActive: boolean;
+  readonly modifyOtherKeys?: ModifyOtherKeysLevel;
 }
 
 const MAC_HOST_PASSTHROUGH_CODES = new Set<string>([
@@ -1757,11 +2152,33 @@ const MAC_HOST_PASSTHROUGH_CODES = new Set<string>([
   "Digit9",
 ]);
 
+function isMacPaseoHostShortcut(
+  event: WebKeyboardEventLike,
+  isMac: boolean,
+): boolean {
+  if (!isMac || !event.metaKey || event.ctrlKey || event.altKey) {
+    return false;
+  }
+  const code = event.code ?? "";
+  const keyLower = (event.key ?? "").toLowerCase();
+  if (MAC_HOST_PASSTHROUGH_CODES.has(code)) {
+    return true;
+  }
+  // Cmd+K (without Shift) is Paseo Command Center; Cmd+Shift+F is Paseo Focus Mode!
+  if (!event.shiftKey && (code === "KeyK" || keyLower === "k")) {
+    return true;
+  }
+  if (event.shiftKey && (code === "KeyF" || keyLower === "f")) {
+    return true;
+  }
+  return false;
+}
+
 /**
- * Resolves terminal keyboard shortcuts with strict IME composition safety,
- * Paseo host shortcut pass-through, macOS readline editing fixes, `Shift+Enter`
- * / `Option+Enter` multiline support for Claude Code / Codex / Antigravity CLI,
- * non-mac `Ctrl+V` (0x16) pass-through, zoom, search, copy, and clear scrollback.
+ * Resolves terminal emulator chrome shortcuts with strict IME composition safety,
+ * Paseo host shortcut pass-through, copy/paste/search/clear/zoom (without stealing
+ * `Ctrl+_` Undo!), and legacy macOS convenience mappings when Kitty/modifyOtherKeys
+ * are inactive. All other terminal keys flow through `encodeTerminalKeyEvent`.
  */
 export function resolveTerminalShortcutAction(
   event: WebKeyboardEventLike,
@@ -1775,17 +2192,8 @@ export function resolveTerminalShortcutAction(
   const code = event.code ?? "";
 
   // 1. Guaranteed Paseo host shortcut pass-through on macOS (never steal!)
-  if (ctx.isMac && event.metaKey && !event.ctrlKey && !event.altKey) {
-    if (MAC_HOST_PASSTHROUGH_CODES.has(code)) {
-      return null;
-    }
-    // Cmd+K (without Shift) is Paseo Command Center; Cmd+Shift+F is Paseo Focus Mode!
-    if (!event.shiftKey && (code === "KeyK" || keyLower === "k")) {
-      return null;
-    }
-    if (event.shiftKey && (code === "KeyF" || keyLower === "f")) {
-      return null;
-    }
+  if (isMacPaseoHostShortcut(event, ctx.isMac)) {
+    return null;
   }
 
   // 2. Search UI: Cmd+F (macOS, !shiftKey) / Ctrl+Shift+F (non-mac)
@@ -1832,7 +2240,7 @@ export function resolveTerminalShortcutAction(
     return { kind: "clear_screen" };
   }
 
-  // 4. Zoom: Cmd+(=/+/-/0) on macOS, Ctrl+(=/+/-/0) on non-mac
+  // 4. Zoom: Cmd+(=/+/-/0) on macOS, Ctrl+(=/+/-/0) on non-mac (NEVER steal Ctrl+_ Undo!)
   const zoomMod = ctx.isMac
     ? event.metaKey && !event.ctrlKey && !event.altKey
     : event.ctrlKey && !event.metaKey && !event.altKey;
@@ -1845,7 +2253,10 @@ export function resolveTerminalShortcutAction(
     ) {
       return { kind: "zoom", delta: 1 };
     }
-    if (code === "Minus" || code === "NumpadSubtract" || event.key === "-") {
+    if (
+      !event.shiftKey &&
+      (code === "Minus" || code === "NumpadSubtract" || event.key === "-")
+    ) {
       return { kind: "zoom", delta: -1 };
     }
     if (
@@ -1891,11 +2302,6 @@ export function resolveTerminalShortcutAction(
   }
 
   // 7 (Issue 5): Unified clipboard paste with screenshot/image support:
-  // - Non-mac (Windows/Linux): BOTH Ctrl+V and Ctrl+Shift+V trigger image-first
-  //   clipboard paste (NEVER hijacking bare Ctrl+V into \x16!).
-  // - macOS: Cmd+V flows to the capture-phase paste listener; bare Ctrl+V
-  //   checks navigator.clipboard.read() for image/* first (importing screenshots
-  //   for Claude Code / Codex / agy) and falls back to forwarding \x16!
   if (
     !ctx.isMac &&
     event.ctrlKey &&
@@ -1916,8 +2322,9 @@ export function resolveTerminalShortcutAction(
     return { kind: "ctrl_v_image_or_send" };
   }
 
-  // 8. Shift+Enter multiline newline in legacy mode (kittyFlags === 0 -> \x1b\r;
-  // when Kitty keyboard protocol is active, return null so restty sends \x1b[13;2u!)
+  const mokLevel = ctx.modifyOtherKeys ?? 0;
+
+  // 8. Shift+Enter multiline newline in legacy mode (Kitty & modifyOtherKeys use protocol encoder!)
   if (
     event.shiftKey &&
     !event.metaKey &&
@@ -1925,10 +2332,12 @@ export function resolveTerminalShortcutAction(
     !event.altKey &&
     (code === "Enter" || event.key === "Enter")
   ) {
-    return ctx.kittyKeyboardActive ? null : { kind: "send", data: "\x1b\r" };
+    return ctx.kittyKeyboardActive || mokLevel > 0
+      ? null
+      : { kind: "send", data: "\x1b\r" };
   }
 
-  // 9. Option/Alt+Enter -> \x1b\r multiline newline (Claude Code / Codex / agy / zsh)
+  // 9. Option/Alt+Enter -> \x1b\r in legacy mode (Kitty & modifyOtherKeys use protocol encoder!)
   if (
     event.altKey &&
     !event.ctrlKey &&
@@ -1936,11 +2345,19 @@ export function resolveTerminalShortcutAction(
     !event.shiftKey &&
     (code === "Enter" || event.key === "Enter")
   ) {
-    return { kind: "send", data: "\x1b\r" };
+    return ctx.kittyKeyboardActive || mokLevel > 0
+      ? null
+      : { kind: "send", data: "\x1b\r" };
   }
 
-  // 10. macOS editing & navigation fixes (fixing restty@0.3.0 default-mapping bugs)
-  if (ctx.isMac && event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
+  // 10. macOS readline convenience (Cmd+Left/Right/Backspace when Kitty isn't requesting all keys)
+  if (
+    ctx.isMac &&
+    event.metaKey &&
+    !event.ctrlKey &&
+    !event.altKey &&
+    !event.shiftKey
+  ) {
     if (code === "ArrowLeft" || event.key === "ArrowLeft") {
       return { kind: "send", data: "\x01" };
     }
@@ -1952,7 +2369,15 @@ export function resolveTerminalShortcutAction(
     }
   }
 
-  if (ctx.isMac && event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+  if (
+    !ctx.kittyKeyboardActive &&
+    mokLevel === 0 &&
+    ctx.isMac &&
+    event.altKey &&
+    !event.ctrlKey &&
+    !event.metaKey &&
+    !event.shiftKey
+  ) {
     if (code === "ArrowLeft" || event.key === "ArrowLeft") {
       return { kind: "send", data: "\x1bb" };
     }
@@ -1964,8 +2389,13 @@ export function resolveTerminalShortcutAction(
     }
   }
 
-  // 11. macOS Option-as-Meta letters/digits/symbols
-  if (ctx.isMac && ctx.macOptionIsMeta) {
+  // 11. macOS Option-as-Meta letters/digits/symbols ONLY in legacy mode (never intercept Kitty/MOK!)
+  if (
+    !ctx.kittyKeyboardActive &&
+    mokLevel === 0 &&
+    ctx.isMac &&
+    ctx.macOptionIsMeta
+  ) {
     const metaSeq = mapMacOptionKeyToMetaSequence(event);
     if (metaSeq) {
       return { kind: "send", data: metaSeq };
@@ -3024,6 +3454,10 @@ export const GhosttyWebTerminalCanvas = forwardRef<
     null,
   );
   const lastReportedBackendRef = useRef<string>("");
+  const activeThemeIsDarkRef = useRef<boolean>(true);
+  const lastValidFontsRef = useRef<LocalFontBuffer[]>([]);
+  const lastAppliedPrimaryBytesRef = useRef<Uint8Array | null>(null);
+  const resnapFontsForScaleRef = useRef<() => void>(() => undefined);
 
   const autoFocusRef = useRef<boolean>(autoFocus);
   autoFocusRef.current = autoFocus;
@@ -3120,10 +3554,12 @@ export const GhosttyWebTerminalCanvas = forwardRef<
     } catch {
       // Ignore setFontHintTarget errors during teardown.
     }
+    resnapFontsForScaleRef.current();
   };
 
   const applyCurrentTheme = (instance: Restty): string => {
     const { theme, bgHex, label } = resolveCurrentThemeAndBg();
+    activeThemeIsDarkRef.current = isDarkThemeBgHex(bgHex);
     try {
       instance.applyTheme(theme, label);
     } catch {
@@ -3202,15 +3638,26 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       decoded,
       Date.now(),
     );
-    terminalModeStateRef.current = updateTerminalModeState(
+    const modeUpdate = updateTerminalModeStateWithReplies(
       terminalModeStateRef.current,
       decoded,
     );
+    terminalModeStateRef.current = modeUpdate.state;
     const prevSuppress = suppressRepliesForCurrentChunkRef.current;
     processingOutputDepthRef.current += 1;
     suppressRepliesForCurrentChunkRef.current = prevSuppress || suppressReplies;
     try {
       callbacks.onData(decoded);
+      if (
+        modeUpdate.replies.length > 0 &&
+        allowAutoRepliesRef.current &&
+        !suppressRepliesForCurrentChunkRef.current &&
+        ptyConnectedRef.current
+      ) {
+        for (const reply of modeUpdate.replies) {
+          onSendInputRef.current(reply, { isEmulatorReply: true });
+        }
+      }
     } finally {
       processingOutputDepthRef.current = Math.max(
         0,
@@ -4081,6 +4528,15 @@ export const GhosttyWebTerminalCanvas = forwardRef<
                     config: unknown,
                   ): void {
                     paneHealth.lastWebGpuConfig = config;
+                    const cfgDevice = (
+                      config as { readonly device?: WebGpuDeviceLike } | null
+                    )?.device;
+                    if (cfgDevice) {
+                      instrumentWebGpuDeviceGlyphContrast(
+                        cfgDevice,
+                        () => activeThemeIsDarkRef.current,
+                      );
+                    }
                     return origConfigure.call(this, config);
                   };
                 } catch {
@@ -4132,6 +4588,10 @@ export const GhosttyWebTerminalCanvas = forwardRef<
             if (!instrumentedContexts.has(ctx)) {
               instrumentedContexts.add(ctx);
               const gl = ctx as WebGlCanvasContextLike;
+              instrumentWebGl2GlyphContrast(
+                gl,
+                () => activeThemeIsDarkRef.current,
+              );
               const drawMethods = [
                 "clear",
                 "drawArrays",
@@ -4845,14 +5305,35 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         return;
       }
 
+      if (event.isComposing === true || event.keyCode === 229) {
+        return;
+      }
+      if (isMacPaseoHostShortcut(event, macHost)) {
+        return;
+      }
+      const modeState = terminalModeStateRef.current;
       const action = resolveTerminalShortcutAction(event, {
         isMac: macHost,
         macOptionIsMeta: settingsRef.current.macOptionIsMeta,
-        kittyKeyboardActive: isKittyKeyboardProtocolActive(
-          terminalModeStateRef.current,
-        ),
+        kittyKeyboardActive: isKittyKeyboardProtocolActive(modeState),
+        modifyOtherKeys: modeState.modifyOtherKeys,
       });
       if (!action) {
+        if (!inTerminalTarget) {
+          return;
+        }
+        const encoded = encodeTerminalKeyEvent(event, modeState, {
+          isMac: macHost,
+          macOptionIsMeta: settingsRef.current.macOptionIsMeta,
+          eventType: "keydown",
+        });
+        if (encoded !== null) {
+          if (ptyConnectedRef.current) {
+            onSendInputRef.current(encoded, { isEmulatorReply: false });
+          }
+          event.preventDefault();
+          event.stopPropagation();
+        }
         return;
       }
 
@@ -4927,7 +5408,13 @@ export const GhosttyWebTerminalCanvas = forwardRef<
               return;
             }
             if (ptyConnectedRef.current) {
-              onSendInputRef.current("\x16", { isEmulatorReply: false });
+              const fallbackCtrlV =
+                encodeTerminalKeyEvent(event, terminalModeStateRef.current, {
+                  isMac: macHost,
+                  macOptionIsMeta: settingsRef.current.macOptionIsMeta,
+                  eventType: "keydown",
+                }) ?? "\x16";
+              onSendInputRef.current(fallbackCtrlV, { isEmulatorReply: false });
             }
           })();
           return;
@@ -4935,7 +5422,15 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         if (!ptyConnectedRef.current) {
           return;
         }
-        const sent = onSendInputRef.current("\x16", { isEmulatorReply: false });
+        const fallbackCtrlV =
+          encodeTerminalKeyEvent(event, terminalModeStateRef.current, {
+            isMac: macHost,
+            macOptionIsMeta: settingsRef.current.macOptionIsMeta,
+            eventType: "keydown",
+          }) ?? "\x16";
+        const sent = onSendInputRef.current(fallbackCtrlV, {
+          isEmulatorReply: false,
+        });
         if (sent) {
           event.preventDefault();
           event.stopPropagation();
@@ -4973,6 +5468,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         );
         try {
           instance.setFontSize(nextSize);
+          resnapFontsForScaleRef.current();
           if (!safeUpdateSize(true)) {
             hiddenMetricsDirtyRef.current = true;
           }
@@ -4989,6 +5485,41 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         isEmulatorReply: false,
       });
       if (sent) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    };
+
+    const handleKeyUp = (rawEvent: unknown) => {
+      const event = rawEvent as WebKeyboardEventLike | null | undefined;
+      const instance = resttyRef.current;
+      if (!event || !instance || disposed) {
+        return;
+      }
+      const modeState = terminalModeStateRef.current;
+      if ((getActiveKittyKeyboardFlags(modeState) & 2) === 0) {
+        return;
+      }
+      const knownImeTarget = resolvePaneImeTarget(activePaneRef, container);
+      if (
+        !isTerminalKeyTarget(
+          event.target,
+          container,
+          knownImeTarget,
+          activePaneRef?.container,
+        )
+      ) {
+        return;
+      }
+      const encoded = encodeTerminalKeyEvent(event, modeState, {
+        isMac: macHost,
+        macOptionIsMeta: settingsRef.current.macOptionIsMeta,
+        eventType: "keyup",
+      });
+      if (encoded !== null) {
+        if (ptyConnectedRef.current) {
+          onSendInputRef.current(encoded, { isEmulatorReply: false });
+        }
         event.preventDefault();
         event.stopPropagation();
       }
@@ -5267,6 +5798,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
     // keyboard, screenshot paste, drag-drop, and custom right-click context
     // menu handlers ALWAYS run ahead of any internal restty DOM listeners!
     container.addEventListener?.("keydown", handleKeyDown, { capture: true });
+    container.addEventListener?.("keyup", handleKeyUp, { capture: true });
     container.addEventListener?.("paste", handlePaste, { capture: true });
     container.addEventListener?.("contextmenu", handleContextMenu, {
       capture: true,
@@ -5304,6 +5836,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       }
 
       const validFonts = filterValidLocalFonts(loadedFonts);
+      lastValidFontsRef.current = validFonts;
       onFontWarningRef.current?.(!hasPrimaryLocalFont(validFonts));
 
       const initialSettings = settingsRef.current;
@@ -5319,17 +5852,22 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         initialSettings.fontSize,
         zoomDeltaRef.current,
       );
+      const initialDpr = readCurrentDpr();
       const calibratedFonts = applyPrimaryFontMetrics(
         validFonts,
         initialSettings.lineHeight,
         initialSettings.cellWidth,
+        { fontSizePx: effectiveFontSize * initialDpr },
       );
+      lastAppliedPrimaryBytesRef.current =
+        findPrimaryFontBytes(calibratedFonts);
       const resolvedFonts = ensureLocalOnlyFonts(
         calibratedFonts,
         initialSettings.fontFamily,
       );
       const { theme: initialTheme, bgHex: initialBgHex } =
         resolveCurrentThemeAndBg();
+      activeThemeIsDarkRef.current = isDarkThemeBgHex(initialBgHex);
       if (container.style) {
         container.style.backgroundColor = initialBgHex;
       }
@@ -5345,6 +5883,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
           coreLostDuringInitReason = reason;
           triggerAutoRecovery(reason);
         },
+        getIsDarkTheme: () => activeThemeIsDarkRef.current,
       });
 
       const ptyTransport: PtyTransport = {
@@ -5504,12 +6043,13 @@ export const GhosttyWebTerminalCanvas = forwardRef<
           renderer: initialSettings.renderer,
           fontSize: effectiveFontSize,
           fontSizeMode: "em",
+          alphaBlending: resolveAlphaBlending(initialBgHex),
           ...(fontScaleOverrides.length > 0
             ? { fontScaleOverrides: [...fontScaleOverrides] }
             : {}),
           ligatures: initialSettings.ligatures,
           fontHinting: initialSettings.fontHinting,
-          fontHintTarget: resolveFontHintTarget(readCurrentDpr()),
+          fontHintTarget: resolveFontHintTarget(initialDpr),
           fonts: resolvedFonts,
           theme: initialTheme,
           autoResize: false,
@@ -5543,19 +6083,70 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       }
 
       resttyRef.current = restty;
+      const resnapFontsForScale = () => {
+        if (disposed || resttyRef.current !== restty) {
+          return;
+        }
+        const rawFonts = lastValidFontsRef.current;
+        if (rawFonts.length === 0) {
+          return;
+        }
+        const curSettings = settingsRef.current;
+        const curFontSize = computeEffectiveFontSize(
+          curSettings.fontSize,
+          zoomDeltaRef.current,
+        );
+        const curDpr = readCurrentDpr();
+        const nextCalibrated = applyPrimaryFontMetrics(
+          rawFonts,
+          curSettings.lineHeight,
+          curSettings.cellWidth,
+          { fontSizePx: curFontSize * curDpr },
+        );
+        const nextPrimaryBytes = findPrimaryFontBytes(nextCalibrated);
+        const prevPrimaryBytes = lastAppliedPrimaryBytesRef.current;
+        if (bytesEqual(prevPrimaryBytes, nextPrimaryBytes)) {
+          return;
+        }
+        lastAppliedPrimaryBytesRef.current = nextPrimaryBytes;
+        void restty
+          .setFonts(
+            ensureLocalOnlyFonts(nextCalibrated, curSettings.fontFamily),
+          )
+          .then(() => {
+            if (!disposed && resttyRef.current === restty) {
+              if (!safeUpdateSize(true)) {
+                hiddenMetricsDirtyRef.current = true;
+              } else {
+                reconcileVisibleGridIfChanged();
+              }
+            }
+          })
+          .catch(() => undefined);
+      };
+      resnapFontsForScaleRef.current = resnapFontsForScale;
+
       const reconciler = createFontReconciler<LocalFontBuffer[]>(
         async (_key, nextLoadedFonts) => {
           if (disposed || resttyRef.current !== restty) {
             return;
           }
           const nextValid = filterValidLocalFonts(nextLoadedFonts);
+          lastValidFontsRef.current = nextValid;
           onFontWarningRef.current?.(!hasPrimaryLocalFont(nextValid));
           const nextSettings = settingsRef.current;
+          const nextFontSize = computeEffectiveFontSize(
+            nextSettings.fontSize,
+            zoomDeltaRef.current,
+          );
           const nextCalibrated = applyPrimaryFontMetrics(
             nextValid,
             nextSettings.lineHeight,
             nextSettings.cellWidth,
+            { fontSizePx: nextFontSize * readCurrentDpr() },
           );
+          lastAppliedPrimaryBytesRef.current =
+            findPrimaryFontBytes(nextCalibrated);
           await restty.setFonts(
             ensureLocalOnlyFonts(nextCalibrated, nextSettings.fontFamily),
           );
@@ -5591,7 +6182,9 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       activePaneRef = activePane as unknown as ResttyPaneDomLike;
       activePaneDomRef.current = activePaneRef;
       activePaneLifecycleStateFn = () => activePane.runtime.lifecycle.state();
-      enforceFullBleedPaneStyles(container, activePaneRef, initialBgHex);
+      enforceFullBleedPaneStyles(container, activePaneRef, initialBgHex, {
+        snapToDpr: readCurrentDpr(),
+      });
       attachCanvasContextLostListener(activePaneRef);
       instrumentPaneCanvasGetContext(activePaneRef);
 
@@ -5837,6 +6430,11 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         if (!sized || disposed || resttyRef.current !== restty) {
           return;
         }
+        snapPaneCanvasToPhysicalPixels(
+          container,
+          activePaneRef,
+          readCurrentDpr(),
+        );
         restty.connectPty("");
         mountInitialized = true;
         reportSurfaceWidth(readElementRect(container).width);
@@ -5890,6 +6488,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       closeContextMenu();
       setDropHighlight(false);
       safeUpdateSizeRef.current = () => false;
+      resnapFontsForScaleRef.current = () => undefined;
       pasteWithImageSupportRef.current = async () => false;
       stopFrameProbe();
       cancelVisibilityWait?.();
@@ -5941,6 +6540,9 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       }
 
       container.removeEventListener?.("keydown", handleKeyDown, {
+        capture: true,
+      });
+      container.removeEventListener?.("keyup", handleKeyUp, {
         capture: true,
       });
       container.removeEventListener?.("paste", handlePaste, {
@@ -6001,6 +6603,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
     instance.setFontSize(
       computeEffectiveFontSize(settings.fontSize, zoomDeltaRef.current),
     );
+    resnapFontsForScaleRef.current();
     if (!safeUpdateSizeRef.current(true)) {
       hiddenMetricsDirtyRef.current = true;
     }
@@ -6187,6 +6790,151 @@ function computeSfntChecksum(
   return sum >>> 0;
 }
 
+const SFNT_TAG_CMAP = 0x636d6170;
+
+function lookupCmapGlyphId(
+  bytes: Uint8Array,
+  view: DataView,
+  cmapOffset: number,
+  cmapLength: number,
+  codePoint: number,
+): number | null {
+  if (cmapLength < 4 || cmapOffset + cmapLength > bytes.byteLength) {
+    return null;
+  }
+  const numTables = view.getUint16(cmapOffset + 2, false);
+  if (4 + numTables * 8 > cmapLength) {
+    return null;
+  }
+  let bestFormat4Offset: number | null = null;
+  let bestFormat12Offset: number | null = null;
+  for (let i = 0; i < numTables; i += 1) {
+    const rec = cmapOffset + 4 + i * 8;
+    const platformId = view.getUint16(rec, false);
+    const encodingId = view.getUint16(rec + 2, false);
+    const subRel = view.getUint32(rec + 4, false);
+    if (subRel + 2 > cmapLength) {
+      continue;
+    }
+    const subOff = cmapOffset + subRel;
+    const format = view.getUint16(subOff, false);
+    const isUnicode =
+      platformId === 0 || (platformId === 3 && (encodingId === 1 || encodingId === 10));
+    if (!isUnicode) {
+      continue;
+    }
+    if (format === 12 && bestFormat12Offset === null) {
+      bestFormat12Offset = subOff;
+    } else if (format === 4 && bestFormat4Offset === null) {
+      bestFormat4Offset = subOff;
+    }
+  }
+
+  if (bestFormat12Offset !== null && bestFormat12Offset + 16 <= cmapOffset + cmapLength) {
+    const numGroups = view.getUint32(bestFormat12Offset + 12, false);
+    const groupsEnd = bestFormat12Offset + 16 + numGroups * 12;
+    if (groupsEnd <= cmapOffset + cmapLength) {
+      for (let i = 0; i < numGroups; i += 1) {
+        const gOff = bestFormat12Offset + 16 + i * 12;
+        const startCode = view.getUint32(gOff, false);
+        const endCode = view.getUint32(gOff + 4, false);
+        if (codePoint >= startCode && codePoint <= endCode) {
+          const startGid = view.getUint32(gOff + 8, false);
+          return startGid + (codePoint - startCode);
+        }
+      }
+    }
+  }
+
+  if (
+    bestFormat4Offset !== null &&
+    codePoint <= 0xffff &&
+    bestFormat4Offset + 14 <= cmapOffset + cmapLength
+  ) {
+    const segCountX2 = view.getUint16(bestFormat4Offset + 6, false);
+    const segCount = segCountX2 >>> 1;
+    const endCodeBase = bestFormat4Offset + 14;
+    const startCodeBase = endCodeBase + segCountX2 + 2;
+    const idDeltaBase = startCodeBase + segCountX2;
+    const idRangeOffsetBase = idDeltaBase + segCountX2;
+    if (idRangeOffsetBase + segCountX2 <= cmapOffset + cmapLength) {
+      for (let i = 0; i < segCount; i += 1) {
+        const endCode = view.getUint16(endCodeBase + i * 2, false);
+        if (codePoint > endCode) {
+          continue;
+        }
+        const startCode = view.getUint16(startCodeBase + i * 2, false);
+        if (codePoint < startCode) {
+          break;
+        }
+        const idDelta = view.getInt16(idDeltaBase + i * 2, false);
+        const idRangeOff = view.getUint16(idRangeOffsetBase + i * 2, false);
+        if (idRangeOff === 0) {
+          return (codePoint + idDelta) & 0xffff;
+        }
+        const glyphIdxPos =
+          idRangeOffsetBase + i * 2 + idRangeOff + (codePoint - startCode) * 2;
+        if (glyphIdxPos + 2 <= cmapOffset + cmapLength) {
+          const rawGid = view.getUint16(glyphIdxPos, false);
+          return rawGid === 0 ? 0 : (rawGid + idDelta) & 0xffff;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function readPrimaryMonospaceAdvanceUnits(
+  bytes: Uint8Array,
+  view: DataView,
+  hheaOffset: number,
+  hmtxOffset: number,
+  hmtxLength: number,
+  cmapOffset: number | null,
+  cmapLength: number,
+): number {
+  const numberOfHMetrics = view.getUint16(hheaOffset + 34, false);
+  if (numberOfHMetrics === 0 || numberOfHMetrics * 4 > hmtxLength) {
+    return 0;
+  }
+  // 1. Prefer exact 'M' (0x4d) advanceWidth via cmap -> hmtx.
+  if (cmapOffset !== null) {
+    const gid = lookupCmapGlyphId(bytes, view, cmapOffset, cmapLength, 0x4d);
+    if (gid !== null && gid > 0) {
+      const idx = Math.min(gid, numberOfHMetrics - 1);
+      const adv = view.getUint16(hmtxOffset + idx * 4, false);
+      if (adv > 0) {
+        return adv;
+      }
+    }
+  }
+  // 2. Fallback: modal non-zero advanceWidth across first 256 hMetrics entries.
+  const counts = new Map<number, number>();
+  const sampleLimit = Math.min(numberOfHMetrics, 256);
+  let bestAdv = 0;
+  let bestCount = 0;
+  for (let i = 0; i < sampleLimit; i += 1) {
+    const adv = view.getUint16(hmtxOffset + i * 4, false);
+    if (adv === 0) {
+      continue;
+    }
+    const nextCount = (counts.get(adv) ?? 0) + 1;
+    counts.set(adv, nextCount);
+    if (nextCount > bestCount) {
+      bestCount = nextCount;
+      bestAdv = adv;
+    }
+  }
+  if (bestAdv > 0) {
+    return bestAdv;
+  }
+  return view.getUint16(hheaOffset + 10, false);
+}
+
+export interface PrimaryFontSnapOptions {
+  readonly fontSizePx?: number;
+}
+
 /**
  * Pure SFNT metric calibrator for `restty@0.3.0` (`fontSizeMode: "em"`):
  * - Clones the input buffer (never mutating cached font bytes in place).
@@ -6194,17 +6942,18 @@ function computeSfntChecksum(
  *   symmetrically around the vertical center when `lineHeight !== 1.0`,
  *   producing real, vertically centered `cellH` changes in `text-shaper`.
  * - Scales every non-zero `advanceWidth` in `hmtx` (`0..hhea.numberOfHMetrics-1`)
- *   and updates `hhea.advanceWidthMax` (offset 10) when `cellWidth !== 1.0`,
- *   producing real `cellW` changes across primary glyphs, ligatures, and
- *   fallback alignment (preserving zero-width combining marks).
+ *   and updates `hhea.advanceWidthMax` (offset 10) when `cellWidth !== 1.0` OR
+ *   when `snapOptions.fontSizePx` would otherwise produce `advancePx > Math.round(advancePx)`
+ *   (eliminating `restty@0.3.0`'s ~50% `(fontSize, dpr)` ASCII bilinear downscale blur!).
  * - Recomputes patched SFNT table checksums and `head.checkSumAdjustment`.
  * - Safely returns the original buffer untouched for non-SFNT inputs
- *   (WOFF2, TTC, truncated data) or neutral `1.0 / 1.0` settings.
+ *   (WOFF2, TTC, truncated data) or neutral `1.0 / 1.0` settings when no snap is needed.
  */
 export function patchPrimaryFontMetricsSfnt(
   bytes: Uint8Array,
   lineHeight: number = 1.0,
   cellWidth: number = 1.0,
+  snapOptions?: PrimaryFontSnapOptions,
 ): Uint8Array {
   const safeLineHeight =
     typeof lineHeight === "number" && Number.isFinite(lineHeight)
@@ -6214,10 +6963,16 @@ export function patchPrimaryFontMetricsSfnt(
     typeof cellWidth === "number" && Number.isFinite(cellWidth)
       ? Math.max(0.85, Math.min(1.25, cellWidth))
       : 1.0;
+  const fontSizePx =
+    typeof snapOptions?.fontSizePx === "number" &&
+    Number.isFinite(snapOptions.fontSizePx) &&
+    snapOptions.fontSizePx > 0
+      ? snapOptions.fontSizePx
+      : null;
 
   const patchLineHeight = Math.abs(safeLineHeight - 1.0) >= 0.001;
   const patchCellWidth = Math.abs(safeCellWidth - 1.0) >= 0.001;
-  if (!patchLineHeight && !patchCellWidth) {
+  if (!patchLineHeight && !patchCellWidth && fontSizePx === null) {
     return bytes;
   }
   if (bytes.byteLength < 12) {
@@ -6248,6 +7003,7 @@ export function patchPrimaryFontMetricsSfnt(
   let head: SfntTableEntry | null = null;
   let hhea: SfntTableEntry | null = null;
   let hmtx: SfntTableEntry | null = null;
+  let cmap: SfntTableEntry | null = null;
 
   for (let i = 0; i < numTables; i += 1) {
     const entryOffset = 12 + i * 16;
@@ -6263,10 +7019,47 @@ export function patchPrimaryFontMetricsSfnt(
       hhea = { entryOffset, offset, length };
     } else if (tag === SFNT_TAG_HMTX) {
       hmtx = { entryOffset, offset, length };
+    } else if (tag === SFNT_TAG_CMAP) {
+      cmap = { entryOffset, offset, length };
     }
   }
 
   if (!head || head.length < 54 || !hhea || hhea.length < 36) {
+    return bytes;
+  }
+
+  let effectiveCellWidth = safeCellWidth;
+  let snappedAdvance = false;
+  if (fontSizePx !== null && hmtx) {
+    const unitsPerEm = inView.getUint16(head.offset + 18, false);
+    const baseAdvUnits = readPrimaryMonospaceAdvanceUnits(
+      bytes,
+      inView,
+      hhea.offset,
+      hmtx.offset,
+      hmtx.length,
+      cmap ? cmap.offset : null,
+      cmap ? cmap.length : 0,
+    );
+    if (unitsPerEm > 0 && baseAdvUnits > 0) {
+      const scaledBaseAdv = Math.max(1, Math.round(baseAdvUnits * safeCellWidth));
+      const advancePx = (scaledBaseAdv * fontSizePx) / unitsPerEm;
+      const roundedCellW = Math.round(advancePx);
+      if (roundedCellW >= 1 && advancePx > roundedCellW + 0.001) {
+        const targetCellW = Math.ceil(advancePx);
+        const targetUnits = Math.floor(
+          (targetCellW * unitsPerEm) / fontSizePx + 1e-6,
+        );
+        if (targetUnits > scaledBaseAdv && targetUnits <= 65535) {
+          effectiveCellWidth = safeCellWidth * (targetUnits / scaledBaseAdv);
+          snappedAdvance = true;
+        }
+      }
+    }
+  }
+
+  const needHmtxPatch = patchCellWidth || snappedAdvance;
+  if (!patchLineHeight && !needHmtxPatch) {
     return bytes;
   }
 
@@ -6293,7 +7086,7 @@ export function patchPrimaryFontMetricsSfnt(
     }
   }
 
-  if (patchCellWidth && hmtx) {
+  if (needHmtxPatch && hmtx) {
     const numberOfHMetrics = outView.getUint16(hhea.offset + 34, false);
     if (numberOfHMetrics > 0 && numberOfHMetrics * 4 <= hmtx.length) {
       let maxAdv = 0;
@@ -6303,7 +7096,15 @@ export function patchPrimaryFontMetricsSfnt(
         const scaledAdv =
           adv === 0
             ? 0
-            : Math.max(1, Math.min(65535, Math.round(adv * safeCellWidth)));
+            : Math.max(
+                1,
+                Math.min(
+                  65535,
+                  snappedAdvance
+                    ? Math.floor(adv * effectiveCellWidth + 1e-6)
+                    : Math.round(adv * safeCellWidth),
+                ),
+              );
         outView.setUint16(metricPos, scaledAdv, false);
         if (scaledAdv > maxAdv) {
           maxAdv = scaledAdv;
@@ -6347,14 +7148,51 @@ export function patchPrimaryFontMetricsSfnt(
   return out;
 }
 
+function findPrimaryFontBytes(
+  fonts: readonly LocalFontBuffer[],
+): Uint8Array | null {
+  for (const font of fonts) {
+    if (
+      font.kind === "primary" ||
+      (font.kind === undefined &&
+        !NERD_SYMBOLS_FONT_NAME_RE.test(font.name) &&
+        !NOTO_EMOJI_FONT_NAME_RE.test(font.name))
+    ) {
+      return font.data;
+    }
+  }
+  return null;
+}
+
+function bytesEqual(a: Uint8Array | null, b: Uint8Array | null): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (!a || !b || a.byteLength !== b.byteLength) {
+    return false;
+  }
+  for (let i = 0; i < a.byteLength; i += 1) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function applyPrimaryFontMetrics(
   fonts: readonly LocalFontBuffer[],
   lineHeight: number,
   cellWidth: number,
+  snapOptions?: PrimaryFontSnapOptions,
 ): LocalFontBuffer[] {
+  const hasSnap =
+    typeof snapOptions?.fontSizePx === "number" &&
+    Number.isFinite(snapOptions.fontSizePx) &&
+    snapOptions.fontSizePx > 0;
   if (
     Math.abs(lineHeight - 1.0) < 0.001 &&
-    Math.abs(cellWidth - 1.0) < 0.001
+    Math.abs(cellWidth - 1.0) < 0.001 &&
+    !hasSnap
   ) {
     return [...fonts];
   }
@@ -6374,7 +7212,12 @@ function applyPrimaryFontMetrics(
     }
     return {
       ...font,
-      data: patchPrimaryFontMetricsSfnt(font.data, lineHeight, cellWidth),
+      data: patchPrimaryFontMetricsSfnt(
+        font.data,
+        lineHeight,
+        cellWidth,
+        snapOptions,
+      ),
     };
   });
 }
@@ -6382,12 +7225,11 @@ function applyPrimaryFontMetrics(
 /**
  * Computes a balanced optical scale factor for CJK fallback glyphs relative to
  * the active Latin primary monospace font under `fontSizeMode: "em"`, balancing
- * Latin `capHeight / unitsPerEm` against CJK ideographic body proportion and
- * multiplying by the user's `cjkFontScale` override (`1.0` = pure auto).
- *
- * Clamped conservatively to `[0.88, 1.15]` before user multiplier and `[0.75, 1.35]`
- * overall so 2-cell CJK glyphs stay crisp, optically matched to Latin caps, and
- * never clip or overflow their 2-cell bounding box.
+ * Latin `capHeight / unitsPerEm` against CJK ideographic body proportion,
+ * capping gently against `primaryHheaRatio / cjkHheaRatio` (floor `0.86`) so
+ * taller CJK faces like `PingFang.ttc` (`1.40 em`) do not trigger `restty`'s
+ * `metrics.height > cellH` bilinear GPU downscale blur, and multiplying by the
+ * user's `cjkFontScale` override (`1.0` = pure auto).
  */
 export function computeAutoCjkScale(
   primaryMetrics?: FontMetricsLike | null,
@@ -6422,6 +7264,19 @@ export function computeAutoCjkScale(
       const rawAuto = targetCjkRatio / cjkCapRatio;
       if (Number.isFinite(rawAuto) && rawAuto > 0) {
         autoScale = Math.max(0.88, Math.min(1.15, rawAuto));
+      }
+    }
+
+    // Prevent CJK hhea vertical box from exceeding primary cellH and forcing
+    // restty's bilinear GPU downscale blur (clamped cleanly to floor 0.86).
+    const primaryHhea = primaryMetrics.ascent - primaryMetrics.descent;
+    const cjkHhea = cjkMetrics.ascent - cjkMetrics.descent;
+    if (primaryHhea > 0 && cjkHhea > 0) {
+      const primaryHheaRatio = primaryHhea / primaryMetrics.unitsPerEm;
+      const cjkHheaRatio = cjkHhea / cjkMetrics.unitsPerEm;
+      if (cjkHheaRatio > primaryHheaRatio) {
+        const heightSafeCap = Math.max(0.86, primaryHheaRatio / cjkHheaRatio);
+        autoScale = Math.min(autoScale, heightSafeCap);
       }
     }
   }

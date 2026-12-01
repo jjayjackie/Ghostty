@@ -8064,7 +8064,14 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       });
       await flushAsync();
 
-      // With Kitty active, Shift+Enter passes through to restty (NO legacy "\x1b\r" write!)
+      // With Kitty active (\x1b[>1u), Shift+Enter encodes Kitty CSI u ("\x1b[13;2u") and
+      // macOS Option+M ("µ") encodes Kitty CSI u ("\x1b[109;3u")!
+      const termCfg =
+        typeof inst.config.terminal === "function"
+          ? undefined
+          : inst.config.terminal;
+      expect(termCfg?.alphaBlending).toBe("linear");
+
       harness.rpcCalls.length = 0;
       dispatchKey({
         key: "Enter",
@@ -8075,10 +8082,49 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
         metaKey: false,
         isComposing: false,
       });
+      dispatchKey({
+        key: "µ",
+        code: "KeyM",
+        altKey: true,
+        shiftKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        isComposing: false,
+      });
       await flushAsync();
       expect(
-        harness.rpcCalls.filter((c) => c.method === "ghostty.session.write"),
-      ).toEqual([]);
+        harness.rpcCalls
+          .filter((c) => c.method === "ghostty.session.write")
+          .map((c) => c.input.data),
+      ).toEqual(["\x1b[13;2u", "\x1b[109;3u"]);
+
+      // Switch to modifyOtherKeys=2 (\x1b[<1u\x1b[>4;2m) and verify live CSI ? 4 m reply + Ctrl+Enter!
+      harness.rpcCalls.length = 0;
+      await act(async () => {
+        outSub.onEventRef.current(
+          makeFrame(
+            13,
+            "\x1b[<1u\x1b[>4;2m\x1b[?4m",
+            STREAM_FLAG_SESSION_ALIVE | STREAM_FLAG_PRIMARY_VIEWER,
+          ),
+        );
+      });
+      await flushAsync();
+      dispatchKey({
+        key: "Enter",
+        code: "Enter",
+        ctrlKey: true,
+        shiftKey: false,
+        altKey: false,
+        metaKey: false,
+        isComposing: false,
+      });
+      await flushAsync();
+      expect(
+        harness.rpcCalls
+          .filter((c) => c.method === "ghostty.session.write")
+          .map((c) => c.input.data),
+      ).toEqual(["\x1b[>4;2m", "\x1b[27;5;13~"]);
 
       // 5. Screenshot clipboard paste -> uploads via ghostty.attachment.upload-chunk -> bracketed paste path injection!
       const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);

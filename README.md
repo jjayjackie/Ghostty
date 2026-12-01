@@ -1,78 +1,90 @@
-# Ghostty for Paseo
+<div align="center">
 
-<p align="center">
-  <img src="assets/icon.png" alt="Ghostty icon" width="96" height="96" />
+<img src="assets/icon.png" alt="Ghostty for Paseo" width="88" height="88" />
+
+<h1>Ghostty for Paseo</h1>
+
+<p>GPU-accelerated <strong>Ghostty WebAssembly</strong> terminal for <a href="https://paseo.sh">Paseo</a> workspaces — razor-sharp typography, offline CJK &amp; Nerd Fonts, universal CLI shortcuts, and effortless screenshot paste.</p>
+
+<p>
+  <a href="https://github.com/jjayjackie/paseo-ghostty-terminal/actions/workflows/ci.yml"><img src="https://github.com/jjayjackie/paseo-ghostty-terminal/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <img src="https://img.shields.io/badge/Paseo-%3E%3D%200.18.0-6366f1" alt="Paseo >= 0.18.0" />
+  <img src="https://img.shields.io/badge/Renderer-WebGPU%20%2F%20WebGL2-0ea5e9" alt="WebGPU / WebGL2" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-22c55e" alt="MIT License" /></a>
 </p>
 
-A GPU-accelerated **Ghostty WebAssembly** terminal panel for [Paseo](https://paseo.sh) (`>= 0.18.0`), powered by [`restty`](https://github.com/wiedymi/restty) (`libghostty-vt` WASM) with crisp fractional-DPI rendering, offline CJK/Nerd/Emoji fonts, and seamless clipboard screenshot import.
+<p>
+  <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a>
+</p>
 
-> 简体中文简介请参阅 [OVERVIEW.zh-CN.md](OVERVIEW.zh-CN.md) · 更新日志请参阅 [CHANGELOG.md](CHANGELOG.md)
+<p>
+  <a href="#features">Features</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#shortcuts">Shortcuts</a> ·
+  <a href="#settings">Settings</a> ·
+  <a href="docs/ARCHITECTURE.md">Architecture</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
 
-![Ghostty terminal workspace pane in Paseo](assets/screenshot-main.png)
+<br />
 
-## Highlights
+<img src="assets/screenshot-main.png" alt="Ghostty workspace terminal in Paseo" width="100%" />
 
-- **GPU-accelerated WebAssembly terminal**: Runs Ghostty's `libghostty-vt` state machine offline with WebGPU (automatic WebGL2 fallback), 1:1 physical-pixel canvas snapping for sharp fractional-DPI text, DPR-adaptive font hinting, Kitty Graphics Protocol images, OSC 8 hyperlinks, and automatic recovery from GPU context loss or stalled frames.
-- **Balanced CJK & Latin typography out of the box**: Automatically discovers local daemon fonts up to **256 MiB** (including macOS `SF Mono`, `Menlo`, `PingFang SC`, `Songti`, and Linux CJK families) via streaming TTC header inspection and single-face extraction, paired with bundled `Symbols Nerd Font`, `Noto Color Emoji`, and `Noto Sans Symbols 2` for zero-CDN Powerline, Nerd icons, Color Emoji, and Unicode symbols.
-- **Built for AI coding CLIs (`claude`, `codex`, `agy`)**: Full terminal shortcut matrix with `Shift+Enter` / `Option+Enter` multiline input, macOS line/word editing, live zoom, whole-terminal search, clear scrollback, strict CJK IME protection, and a Paseo-themed right-click context menu (**Copy**, **Paste**, **Find**, **Clear**).
-- **Cross-OS screenshot paste & file drag-and-drop**: Paste screenshots from Windows (`Win+V`, Snipaste, ShareX, Explorer) or macOS clipboard managers (Paste, Maccy, Raycast, CleanShot, PixPin, Finder) or drag files straight into the terminal. Local files resolve directly with zero upload; clipboard images and remote files stream safely to a private daemon temp folder and insert daemon-OS-aware paths.
-- **Clean Paseo workspace integration**: Registers a single **Ghostty** item in Paseo's `+` New Tab menu (zero menu clutter, zero nested sub-tab bar, zero host-overlay floating toasts), defaults to edge-to-edge **Minimal Mode**, syncs with Paseo light/dark themes, supports optional `tmux` sessions, and includes opt-in **Launch Paseo Terminals in Ghostty** takeover.
-- **Bilingual UI & live diagnostics**: Native English (`en`) and Simplified Chinese (`zh-CN`) interface with conflict-safe host settings and a live **Font Diagnostics** panel.
+</div>
 
-## Installation
+---
 
-Install directly from GitHub with the Paseo CLI:
+## Features
+
+- **GPU-Accelerated & Razor-Sharp:** Powered by `libghostty-vt` WASM on WebGPU/WebGL2 with 1:1 physical-pixel snapping, integer-advance `NEAREST` rendering, stem-contrast optimization, and automatic GPU recovery.
+- **Native-Grade CJK & Icons:** Auto-calibrated CJK/Latin typography (`SF Mono`, `Menlo`, `PingFang SC`, up to 256 MiB TTC with streaming single-face extraction & 2 MiB chunked transfer) plus zero-CDN bundled Nerd Fonts, Powerline, and Color Emoji.
+- **Universal Terminal Keyboard Engine:** Full Kitty Keyboard Protocol (`CSI u`), xterm `modifyOtherKeys`, `DECCKM`, and complete `Alt`/`Ctrl` support — every current and future shortcut in `claude`, `codex`, `agy`, `vim`, and `tmux` works out of the box.
+- **Effortless Screenshot & File Import:** Paste screenshots from Windows (`Win+V`, Snipaste, ShareX) or macOS clipboard managers (Paste, Maccy, Raycast, CleanShot, PixPin) or drag-and-drop files across local and remote hosts.
+- **Minimal Paseo-Native Design:** Clean single **Ghostty** item in Paseo's `+` menu, edge-to-edge Minimal Mode, Paseo theme sync, themed right-click menu (**Copy**, **Paste**, **Find**, **Clear**), and zero top-bar-blocking toasts.
+- **Bilingual & Built-in Diagnostics:** Native English & 简体中文 interface with live **Font Diagnostics** right inside Settings.
+
+---
+
+## Quick Start
 
 ```bash
 paseo plugin install https://github.com/jjayjackie/paseo-ghostty-terminal
 ```
 
-After installation:
+1. Open any workspace in **Paseo** (`>= 0.18.0`, macOS or Linux daemon).
+2. Click **`+` → Ghostty**, click the workspace header **Ghostty** button, or press `Cmd+K` / `Ctrl+K` → **Open Ghostty**.
+3. Open **Settings → Plugins → Ghostty** to customize themes, typography, `tmux`, or Paseo Terminal takeover.
 
-1. Open any workspace in Paseo.
-2. Click **`+`** in the workspace tab bar and choose **Ghostty**, click the workspace header **Ghostty** button, or press `Cmd+K` / `Ctrl+K` and run **Open Ghostty**.
-3. Customize preferences in **Settings > Plugins > Ghostty**.
+---
 
-> **Forking for npm**: This repo sets `"private": true` for Git distribution. To publish a fork to npm instead, follow Paseo's publishing guide: set `"private": false`, remove `["npm", "ci", "--omit=dev", "--ignore-scripts"]` from `paseo-plugin.json#build` (keeping `["node", "scripts/patch-restty-types.mjs"]`), and generate `npm-shrinkwrap.json`.
+## Shortcuts
 
-![Ghostty settings screen in Paseo](assets/screenshot-settings.png)
-
-## Keyboard Shortcuts
-
-All shortcuts automatically yield during CJK IME composition (`isComposing`) and preserve global Paseo shortcuts (`Cmd+K`, `Cmd+W`, `Cmd+Shift+W`, `Cmd+T`, `Cmd+Shift+T`, `Cmd+Shift+F`, `Cmd+1`–`Cmd+9`, `Cmd+,`, `Cmd+B`, `Cmd+E`, `Cmd+[`/`]`, `Cmd+\`).
+Full **Kitty Keyboard Protocol (`CSI u`)**, xterm **`modifyOtherKeys`**, and **`DECCKM`** pass every agent CLI shortcut (`Shift+Enter`, `Alt+M`, `Ctrl+/`, `Ctrl+Shift+*`, etc.) straight to the terminal while yielding cleanly to CJK IME composition and Paseo host shortcuts.
 
 | Action | macOS | Windows / Linux |
 | --- | --- | --- |
 | Search scrollback | `Cmd+F` | `Ctrl+Shift+F` |
 | Copy selection | `Cmd+C` or Right-Click **Copy** | `Ctrl+Shift+C` or Right-Click **Copy** |
 | Paste text or screenshot | `Cmd+V`, `Ctrl+V` (images), or Right-Click **Paste** | `Ctrl+V`, `Ctrl+Shift+V`, or Right-Click **Paste** |
-| Multiline newline (`claude`, `codex`, `agy`) | `Shift+Enter` / `Option+Enter` | `Shift+Enter` / `Alt+Enter` |
-| Line start / end / delete to start | `Cmd+Left` / `Cmd+Right` / `Cmd+Backspace` | Shell default |
-| Word backward / forward / delete word | `Option+Left` / `Option+Right` / `Option+Backspace` | Shell default |
 | Clear scrollback | `Cmd+Shift+K` or Right-Click **Clear** | `Ctrl+Shift+L` or Right-Click **Clear** |
-| Zoom in / out / reset (`8`–`36` px) | `Cmd+=` / `Cmd+-` / `Cmd+0` | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` |
-| Context menu | Right-click terminal canvas | Right-click terminal canvas |
+| Zoom in / out / reset | `Cmd+=` / `Cmd+-` / `Cmd+0` | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` |
+| Multiline newline (`claude` / `codex` / `agy`) | `Shift+Enter` / `Option+Enter` | `Shift+Enter` / `Alt+Enter` |
+| Line & word editing | `Cmd`/`Option` + `←`/`→`/`⌫` | Shell / TUI native |
 
-- **`Ctrl+C`** always sends `SIGINT` (`0x03`) to the shell.
-- **macOS `Ctrl+V`** imports a clipboard image when one is available, and forwards `0x16` to the shell otherwise.
-- **`Shift+Enter`** uses native Kitty keyboard protocol (`\x1b[13;2u`) when enabled by the active CLI, falling back to `\x1b\r` in legacy mode.
+---
 
-## Fonts & Clipboard Image Import
+## Settings
 
-### Automatic CJK / Latin Typography & Font Diagnostics
+<p align="center">
+  <img src="assets/screenshot-settings.png" alt="Ghostty settings in Paseo" width="100%" />
+</p>
 
-- Works cleanly out of the box with zero manual adjustment: primary monospace + CJK fallback metrics are optically calibrated under `em` sizing, with 1:1 physical-pixel canvas snapping and DPR-adaptive hinting.
-- Supports local `.ttf`, `.otf`, and `.ttc` collections up to **256 MiB** on the daemon host (streaming only font headers during scans, extracting the exact Regular/Bold face, and transferring large fonts in 2 MiB chunks with SHA-256 verification).
-- Open **Settings > Plugins > Ghostty > Font Diagnostics** at any time to inspect the active family/face name, file path, TTC face index, file vs. delivered size, format, and status for every font slot.
+Sensible defaults require zero tuning: **Minimal Mode** on, **Paseo Theme Sync** on, **Font Hinting** on, and **auto-calibrated CJK & Latin fonts** with a live **Font Diagnostics** panel.
 
-### Screenshot Paste & Drag-and-Drop
+<details>
+<summary><strong>Full Settings Reference (22 host-scoped options)</strong></summary>
 
-- **Clipboard images**: Paste screenshots directly from Windows (`Win+V`, Snipaste, ShareX, Explorer) or macOS clipboard managers (Paste, Maccy, Raycast, CleanShot, PixPin, Finder) via keyboard shortcut or Right-Click **Paste** — even when clipboard tools also include a single-line filename or briefly steal window focus.
-- **Drag and drop**: Drop one or more files onto the terminal canvas. Local files are verified on the daemon and inserted with zero upload overhead; clipboard screenshots and remote-host files upload in 2 MiB chunks into a private daemon temp folder (`0o700`/`0o600`, max 24 MiB per file, 30-minute auto-expiry) and insert safely formatted paths matching the daemon's OS.
-
-## Settings Reference
-
-Stored at host scope (`ghostty_terminal_settings`) with field-level conflict detection:
+<br />
 
 | Setting | Values | Default | Description |
 | --- | --- | --- | --- |
@@ -97,17 +109,22 @@ Stored at host scope (`ghostty_terminal_settings`) with field-level conflict det
 | `showResizeOverlay` | `boolean` | `true` | Briefly display terminal grid dimensions while resizing. |
 | `minimalMode` | `boolean` | `true` | Hide the top status/action toolbar for an edge-to-edge terminal canvas. |
 | `showHeaderLauncher` | `boolean` | `true` | Show the one-click **Ghostty** button in each workspace header. |
-| `useGhosttyForPaseoTerminal` | `boolean` | `false` | Route interactive Paseo `Terminal` and `Terminal profiles` launches into Ghostty (`PASEO_GHOSTTY_BYPASS=1` opts out; agent/script/worktree terminals untouched). |
+| `useGhosttyForPaseoTerminal` | `boolean` | `false` | Route interactive Paseo `Terminal` & `Terminal profiles` launches into Ghostty (`PASEO_GHOSTTY_BYPASS=1` opts out; agent/script/worktree terminals untouched). |
 
-## Architecture & Verification
+</details>
 
-- **Dual-bundle Paseo plugin**: Compiles into strict isolated `client/` (React Native Web + `restty` WASM) and `server/` (POSIX PTY + font discovery + attachment store) bundles sharing runtime-neutral Zod contracts and binary framing in `shared/`. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the technical overview.
-- **Automated CI/CD (`.github/workflows/ci.yml`)**: Every push and pull request runs on Ubuntu and macOS (Node 22): strict no-DOM `tsc`, PNG/SVG validation, real `@getpaseo/server` plugin compilation, Vitest unit & mounted DOM lifecycle suites, clean production-only fixture + 9-module client sandbox + real `plugin-process.js` worker IPC smoke, and real headless Chromium E2E over private `--remote-debugging-pipe`.
-- **Release history**: See [CHANGELOG.md](CHANGELOG.md).
+---
 
-## Requirements & License
+## Documentation & License
 
-- **Paseo**: `>= 0.18.0`
-- **Client**: Desktop or web host with WebGPU or WebGL2 (mobile displays an informational fallback)
-- **Daemon**: macOS or Linux POSIX host (native Windows ConPTY is not currently supported)
-- **License**: MIT ([LICENSE](LICENSE)) · Bundled font licenses in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)
+- [Architecture Overview](docs/ARCHITECTURE.md) — Runtime boundaries, GPU rendering, keyboard engine, font pipeline, attachment store & CI
+- [Changelog](CHANGELOG.md) — Release history and recent improvements
+- [Third-Party Licenses](THIRD_PARTY_LICENSES.md) — MIT `Symbols Nerd Font` & SIL OFL 1.1 `Noto` bundled server fonts
+- [MIT License](LICENSE)
+
+<details>
+<summary>Notes for forking or publishing to npm</summary>
+
+This repository sets `"private": true` for direct Git installation via `paseo plugin install`. If you fork and publish to npm instead, set `"private": false`, remove `["npm", "ci", "--omit=dev", "--ignore-scripts"]` from `paseo-plugin.json#build` (keeping `["node", "scripts/patch-restty-types.mjs"]`), and generate `npm-shrinkwrap.json` per Paseo's plugin publishing guide.
+
+</details>

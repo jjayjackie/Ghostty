@@ -2025,6 +2025,8 @@ describe("shared/stream-frame", () => {
     );
     expect(computeStartupReplyKey("\x1b[?0u", 0)).toBe("startup:kitty-kbd:0");
     expect(computeStartupReplyKey("\x1b[?1u", 1)).toBe("startup:kitty-kbd:1");
+    expect(computeStartupReplyKey("\x1b[>4;0m", 0)).toBe("startup:mok:0");
+    expect(computeStartupReplyKey("\x1b[>4;2m", 1)).toBe("startup:mok:1");
 
     // Fallback FNV-1a hex is deterministic and clamps invalid occurrenceIndex to 0
     const fallbackA = computeStartupReplyKey("\x1b[?2004;2$y", 0);
@@ -2108,6 +2110,17 @@ describe("shared/stream-frame", () => {
       { reply: "\x1b]10;rgb:e6e6/eded/f3f3\x1b\\", replyId: "startup:osc10:0" },
       { reply: "\x1b]11;rgb:1111/1313/1818\x1b\\", replyId: "startup:osc11:0" },
       { reply: "\x1b]12;rgb:e6e6/eded/f3f3\x1b\\", replyId: "startup:osc12:0" },
+    ]);
+
+    // xterm modifyOtherKeys query (ESC [ ? 4 m) -> ESC [ > 4 ; 0 m (ignoring normal SGR & unrelated ?40m)
+    const mokExtracted = extractStartupQueryReplies(
+      encoder.encode(
+        "\x1b[4munderline\x1b[0m\x1b[>4;2m\x1b[?40m\x1b[?4m\x1b[?4;0m",
+      ),
+    );
+    expect(mokExtracted).toEqual([
+      { reply: "\x1b[>4;0m", replyId: "startup:mok:0" },
+      { reply: "\x1b[>4;0m", replyId: "startup:mok:1" },
     ]);
   });
 });

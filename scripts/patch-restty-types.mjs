@@ -21,23 +21,34 @@ const RELATIVE_TS_SPECIFIER_RE =
 const RELATIVE_TS_SPECIFIER_CHECK_RE =
   /\b(?:from\s+|import\s+|import\s*\(\s*|require\s*\(\s*)["']\.\.?\/[^"']+?(?<!\.d)\.(?:ts|tsx)["']/;
 
+// Forward `hinting` option in text-shaper@0.1.28's `buildAtlas` (and restty's
+// inlined `dist/chunk-*.js` copy) down into `rasterizeGlyph` so `fontHinting: true`
+// activates real TrueType grid-fitted hinting. Idempotent & safe no-op if upstream
+// fixes or changes the signature in a future version.
+const BUILD_ATLAS_HINTING_RE =
+  /(function\s+[A-Za-z0-9_$]+\s*\(\s*[A-Za-z0-9_$]+\s*,\s*[A-Za-z0-9_$]+\s*,\s*([A-Za-z0-9_$]+)\s*\)\s*\{\s*let\s*\{\s*fontSize\s*:[^}]*\bhintTarget\s*:\s*([A-Za-z0-9_$]+)\s*=\s*["']auto["']\s*\}\s*=\s*\2[\s\S]{0,320}?\{\s*padding\s*:\s*0\s*,\s*pixelMode\s*:\s*[A-Za-z0-9_$]+\s*,\s*)(hintTarget\s*:\s*\3\s*,\s*sizeMode\s*:\s*[A-Za-z0-9_$]+\s*\})/g;
+
 function fail(message) {
   console.error(`patch-restty-types ERROR: ${message}`);
   process.exit(1);
 }
 
-function collectDtsFiles(dir) {
+function collectFilesBySuffix(dir, suffix) {
   if (!fs.existsSync(dir)) return [];
   const results = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      results.push(...collectDtsFiles(full));
-    } else if (entry.isFile() && entry.name.endsWith(".d.ts")) {
+      results.push(...collectFilesBySuffix(full, suffix));
+    } else if (entry.isFile() && entry.name.endsWith(suffix)) {
       results.push(full);
     }
   }
   return results.sort();
+}
+
+function collectDtsFiles(dir) {
+  return collectFilesBySuffix(dir, ".d.ts");
 }
 
 function patchFile(filePath, transform) {
@@ -121,8 +132,28 @@ function main() {
     fail("Expected at least one .d.ts file in text-shaper/dist during --strict verification");
   }
 
+  // 3. Patch text-shaper@0.1.28 `buildAtlas` (and restty@0.3.0's inlined dist JS)
+  //    to forward `options.hinting` into `rasterizeGlyph` (idempotent, silent no-op if
+  //    upstream already forwards hinting).
+  let hintingPatchedJs = 0;
+  for (const dir of dtsDirs) {
+    for (const filePath of collectFilesBySuffix(dir, ".js")) {
+      const result = patchFile(filePath, (content) =>
+        content.replace(
+          BUILD_ATLAS_HINTING_RE,
+          "$1hinting: Boolean($2?.hinting), $4",
+        ),
+      );
+      if (result.changed) {
+        hintingPatchedJs += 1;
+        patchedCount += 1;
+        console.log(`Patched buildAtlas hinting forwarding in ${path.relative(ROOT, filePath)}`);
+      }
+    }
+  }
+
   console.log(
-    `patch-restty-types: completed (${patchedCount} file(s) updated, ${verifiedCount} declaration file(s) verified, strict=${STRICT}).`,
+    `patch-restty-types: completed (${patchedCount} file(s) updated, ${verifiedCount} declaration file(s) verified, ${hintingPatchedJs} buildAtlas hinting patch(es), strict=${STRICT}).`,
   );
 }
 
