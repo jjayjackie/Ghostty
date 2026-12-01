@@ -6044,6 +6044,14 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
         requireActiveOutputSub("sess-server-reconnect").input.sessionId,
       ).toBe("sess-server-reconnect");
       expect(panel.getTabState().sessionId).toBe("sess-server-reconnect");
+      // Dead client launch was attempted only once (backed off & no self-wake loop)
+      expect(
+        harness.rpcCalls.filter(
+          (c) =>
+            c.method === "ghostty.session.get" &&
+            c.input.sessionId === deadClientLaunch.sessionId,
+        ),
+      ).toHaveLength(1);
     } finally {
       // Confirm dead client launch was released back to queue and clear it for test isolation
       const releasedDead = claimPendingClientLaunch(
@@ -6058,6 +6066,206 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
           releasedDead.claimId,
           "attached",
         );
+      }
+    }
+  });
+
+  it("R2-M5 (backoff & self-wake guard): skips backed-off dead launches to reach the next distinct client/server launch without looping on release echoes", async () => {
+    const deadClient = publishPendingClientLaunch({
+      workspaceId: "ws-1",
+      sessionId: "sess-client-dead-skip",
+      title: "Dead Client First",
+      shell: "/bin/zsh",
+      cwd: "/workspace/demo",
+      backend: "node-pty",
+      streamOffset: 0,
+    });
+    const liveClient = publishPendingClientLaunch({
+      workspaceId: "ws-1",
+      sessionId: "sess-client-live-next",
+      title: "Live Client Second",
+      shell: "/usr/local/bin/claude",
+      cwd: "/workspace/demo",
+      backend: "node-pty",
+      streamOffset: 0,
+    });
+
+    const deadServer: GhosttyLaunchEvent = {
+      requestId: "req-server-dead-echo",
+      workspaceId: "ws-1",
+      sessionId: "sess-server-dead-echo",
+      title: "Dead Server First",
+      shell: "/bin/zsh",
+      cwd: "/workspace/demo",
+      backend: "node-pty",
+      createdAt: Date.now(),
+      source: "paseo-terminal",
+    };
+    const liveServer: GhosttyLaunchEvent = {
+      requestId: "req-server-live-next",
+      workspaceId: "ws-1",
+      sessionId: "sess-server-live-next",
+      title: "Live Server Second",
+      shell: "/usr/local/bin/codex",
+      cwd: "/workspace/demo",
+      backend: "node-pty",
+      createdAt: Date.now(),
+      source: "paseo-terminal",
+    };
+
+    const serverEntries = new Map<
+      string,
+      {
+        readonly launch: GhosttyLaunchEvent;
+        claimId: string | null;
+      }
+    >();
+    let claimSeq = 1;
+    let deadServerReleasedCount = 0;
+
+    harness.customRpcHandlers.set("ghostty.launch.claim", (input) => {
+      const reqId =
+        typeof input.requestId === "string" ? input.requestId : undefined;
+      if (reqId) {
+        const entry = serverEntries.get(reqId);
+        if (!entry || entry.claimId !== null) {
+          return { launch: null, claimId: null };
+        }
+        entry.claimId = `srv-claim-${claimSeq++}`;
+        return { launch: entry.launch, claimId: entry.claimId };
+      }
+      for (const entry of serverEntries.values()) {
+        if (entry.claimId === null) {
+          entry.claimId = `srv-claim-${claimSeq++}`;
+          return { launch: entry.launch, claimId: entry.claimId };
+        }
+      }
+      return { launch: null, claimId: null };
+    });
+
+    harness.customRpcHandlers.set("ghostty.launch.ack", (input) => {
+      const reqId =
+        typeof input.requestId === "string" ? input.requestId : "";
+      const claimId =
+        typeof input.claimId === "string" ? input.claimId : "";
+      const outcome = input.outcome;
+      const entry = serverEntries.get(reqId);
+      if (!entry || entry.claimId !== claimId) {
+        return { ok: false };
+      }
+      if (outcome === "attached") {
+        serverEntries.delete(reqId);
+        return { ok: true };
+      }
+      entry.claimId = null;
+      if (reqId === deadServer.requestId) {
+        deadServerReleasedCount += 1;
+      }
+      // Simulate real daemon broadcast echo on server launch release.
+      for (const sub of getActiveLaunchSubs("ws-1")) {
+        sub.onEventRef.current(entry.launch);
+      }
+      return { ok: true };
+    });
+
+    harness.customRpcHandlers.set("ghostty.session.get", (input) => {
+      if (
+        input.sessionId === deadClient.sessionId ||
+        input.sessionId === deadServer.sessionId
+      ) {
+        return {
+          exists: false,
+          alive: false,
+          exitCode: null,
+          cwd: null,
+          shell: null,
+          cols: null,
+          rows: null,
+          backend: null,
+          title: null,
+          streamOffset: null,
+          replayStartOffset: null,
+          initialAttachCompleted: true,
+        };
+      }
+      return {
+        exists: true,
+        alive: true,
+        exitCode: null,
+        cwd: "/workspace/demo",
+        shell:
+          input.sessionId === liveServer.sessionId
+            ? "/usr/local/bin/codex"
+            : "/usr/local/bin/claude",
+        cols: 120,
+        rows: 36,
+        backend: "node-pty",
+        title:
+          input.sessionId === liveServer.sessionId
+            ? liveServer.title
+            : liveClient.title,
+        streamOffset: 0,
+        replayStartOffset: 0,
+        initialAttachCompleted: false,
+      };
+    });
+
+    try {
+      const panel = createPanelHarness(null, { initialized: false });
+      await panel.mount();
+
+      // Part A: Skipped deadClient without self-wake loop and attached liveClient in same pass.
+      expect(requireActiveOutputSub(liveClient.sessionId).input.sessionId).toBe(
+        liveClient.sessionId,
+      );
+      expect(panel.getTabState().sessionId).toBe(liveClient.sessionId);
+      expect(
+        harness.rpcCalls.filter(
+          (c) =>
+            c.method === "ghostty.session.get" &&
+            c.input.sessionId === deadClient.sessionId,
+        ),
+      ).toHaveLength(1);
+
+      // Part B: Server queue [deadServer, liveServer] with release echo skips deadServer -> attaches liveServer without looping.
+      serverEntries.set(deadServer.requestId, {
+        launch: deadServer,
+        claimId: null,
+      });
+      serverEntries.set(liveServer.requestId, {
+        launch: liveServer,
+        claimId: null,
+      });
+
+      const launchSub = getActiveLaunchSubs("ws-1")[0];
+      await act(async () => {
+        launchSub.onEventRef.current(deadServer);
+      });
+      await flushAsync(20);
+
+      expect(requireActiveOutputSub(liveServer.sessionId).input.sessionId).toBe(
+        liveServer.sessionId,
+      );
+      expect(panel.getTabState().sessionId).toBe(liveServer.sessionId);
+      expect(deadServerReleasedCount).toBe(1);
+      expect(
+        harness.rpcCalls.filter(
+          (c) =>
+            c.method === "ghostty.session.get" &&
+            c.input.sessionId === deadServer.sessionId,
+        ),
+      ).toHaveLength(1);
+    } finally {
+      for (const id of [deadClient.id, liveClient.id]) {
+        const remaining = claimPendingClientLaunch("ws-1", id);
+        if (remaining) {
+          ackPendingClientLaunch(
+            "ws-1",
+            remaining.launch.id,
+            remaining.claimId,
+            "attached",
+          );
+        }
       }
     }
   });

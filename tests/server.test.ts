@@ -6275,14 +6275,21 @@ describe("index.server.ts contribute()", () => {
       expect(replayResult.stderr).toMatch(/NAK|rejected/i);
       expect(harness.spawned).toHaveLength(2);
 
-      // R2-H2: Oversized wrapper environment (> 256 KiB) fails visibly (exit 1) without truncating!
+      // R2-H2: Oversized wrapper environment (> 256 KiB total) fails visibly (exit 1) without truncating!
+      // Split across 6 x 50 KiB vars (= 300 KiB total) so each individual entry stays well under
+      // Linux's 128 KiB per-string `MAX_ARG_STRLEN` execve limit while exceeding 256 KiB IPC cap.
       const oversizeComposed = await runPaseoHookChain([ghosttyHook], baseReq, paseoWithProfiles);
       expect(oversizeComposed.wrap).toBeDefined();
+      const oversizedEnv: NodeJS.ProcessEnv = { ...process.env };
+      const chunk50k = "a".repeat(50 * 1024);
+      for (let i = 0; i < 6; i++) {
+        oversizedEnv[`HUGE_POLICY_PAYLOAD_${i}`] = chunk50k;
+      }
       const oversizeResult = await executeWrappedLaunch(
         oversizeComposed.wrap!,
         "/mock/bin/claude-limited",
         ["--permission-mode", "plan"],
-        { ...process.env, HUGE_POLICY_PAYLOAD: "a".repeat(270 * 1024) },
+        oversizedEnv,
       );
       expect(oversizeResult.code).toBe(1);
       expect(oversizeResult.stderr).toMatch(/256 KiB/i);

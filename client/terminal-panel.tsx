@@ -302,6 +302,8 @@ export const MAX_CONCURRENT_FONT_FETCHES = 2;
 export const STARTUP_REPLY_BACKOFF_MS: readonly number[] = [50, 100, 200, 400];
 export const ACK_INITIAL_BACKOFF_MS: readonly number[] = [50, 100, 200, 400];
 export const RESIZE_RETRY_BACKOFF_MS: readonly number[] = [100, 250, 500, 1000];
+export const LAUNCH_RETRY_BACKOFF_MS: readonly number[] = [250, 500, 1000];
+export const MAX_LAUNCH_ATTACH_ATTEMPTS = LAUNCH_RETRY_BACKOFF_MS.length;
 
 const MAX_FONT_CACHE_BYTES = 32 * 1024 * 1024;
 const FONT_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -309,6 +311,9 @@ const MAX_CONSECUTIVE_RESYNC_ATTEMPTS = 5;
 const MAX_CONSECUTIVE_STATUS_SUB_RETRIES = 5;
 const MAX_STARTUP_REPLY_ATTEMPTS = 4;
 const MAX_ACK_INITIAL_ATTEMPTS = 4;
+const MAX_DRAIN_CLAIMS_PER_PASS = 16;
+const MAX_CONSECUTIVE_DRAIN_PASSES = 4;
+const MAX_TRACKED_LAUNCH_ATTEMPTS = 128;
 const INPUT_ERROR_TOAST_COOLDOWN_MS = 3000;
 
 let nextPanelInstanceId = 0;
@@ -1092,12 +1097,31 @@ function SlotSessionSubscriber({
   );
 }
 
-interface PendingLaunchLease {
+interface LaunchLeaseDescriptor {
   readonly requestId: string;
   readonly claimId: string;
   readonly sessionId: string;
-  readonly sessionGen: number;
   readonly source: "server" | "client";
+}
+
+interface PendingLaunchLease extends LaunchLeaseDescriptor {
+  readonly sessionGen: number;
+}
+
+interface LaunchAttemptState {
+  readonly source: "server" | "client";
+  readonly requestId: string;
+  readonly sessionId: string;
+  attempts: number;
+  nextRetryAt: number;
+}
+
+function getLaunchAttemptKey(
+  source: "server" | "client",
+  requestId: string,
+  sessionId: string,
+): string {
+  return `${source}:${requestId}:${sessionId}`;
 }
 
 interface PendingTabCloseState {
@@ -1427,6 +1451,16 @@ export function GhosttyTerminalPanel({
   const launchDrainInFlightRef = useRef<boolean>(false);
   const launchDrainQueuedRef = useRef<boolean>(false);
   const launchDrainHintRequestIdRef = useRef<string | undefined>(undefined);
+  const launchAttemptCountsRef = useRef<Map<string, LaunchAttemptState>>(
+    new Map(),
+  );
+  const releasingLaunchCountsRef = useRef<Map<string, number>>(new Map());
+  const launchRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
+  const scheduleLaunchDrainRef = useRef<(preferredRequestId?: string) => void>(
+    () => undefined,
+  );
   const freshTabCleanedRef = useRef<boolean>(false);
   const [initialBootstrapCleanupDone, setInitialBootstrapCleanupDone] =
     useState<boolean>(
@@ -1779,22 +1813,144 @@ export function GhosttyTerminalPanel({
     }
   }, [abortProvisionalHandover]);
 
-  const settleLaunchLease = useCallback(
+  const clearLaunchRetryTimer = useCallback(() => {
+    if (launchRetryTimerRef.current !== null) {
+      clearTimeout(launchRetryTimerRef.current);
+      launchRetryTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleLaunchRetryTimer = useCallback(
+    (delayMs: number) => {
+      if (unmountedRef.current) {
+        return;
+      }
+      const clampedDelay = Math.max(10, Math.round(delayMs));
+      clearLaunchRetryTimer();
+      launchRetryTimerRef.current = setTimeout(() => {
+        launchRetryTimerRef.current = null;
+        if (!unmountedRef.current) {
+          scheduleLaunchDrainRef.current();
+        }
+      }, clampedDelay);
+    },
+    [clearLaunchRetryTimer],
+  );
+
+  const isLaunchIneligible = useCallback(
     (
-      lease: {
-        readonly requestId: string;
-        readonly claimId: string;
-        readonly source: "server" | "client";
-      },
-      outcome: "attached" | "release",
-    ) => {
+      source: "server" | "client",
+      requestId: string,
+      sessionId: string,
+      now: number = Date.now(),
+    ): boolean => {
+      const state = launchAttemptCountsRef.current.get(
+        getLaunchAttemptKey(source, requestId, sessionId),
+      );
+      if (!state) {
+        return false;
+      }
+      return (
+        state.attempts >= MAX_LAUNCH_ATTACH_ATTEMPTS ||
+        state.nextRetryAt > now
+      );
+    },
+    [],
+  );
+
+  const recordLaunchAttachFailure = useCallback(
+    (
+      source: "server" | "client",
+      requestId: string,
+      sessionId: string,
+    ): LaunchAttemptState => {
+      const key = getLaunchAttemptKey(source, requestId, sessionId);
+      const map = launchAttemptCountsRef.current;
+      const existing = map.get(key);
+      const nextAttempts = (existing?.attempts ?? 0) + 1;
+      const backoffIdx = Math.min(
+        nextAttempts - 1,
+        LAUNCH_RETRY_BACKOFF_MS.length - 1,
+      );
+      const nextState: LaunchAttemptState = {
+        source,
+        requestId,
+        sessionId,
+        attempts: nextAttempts,
+        nextRetryAt: Date.now() + LAUNCH_RETRY_BACKOFF_MS[backoffIdx],
+      };
+      map.delete(key);
+      map.set(key, nextState);
+      while (map.size > MAX_TRACKED_LAUNCH_ATTEMPTS) {
+        const oldestKey = map.keys().next().value;
+        if (oldestKey === undefined) {
+          break;
+        }
+        map.delete(oldestKey);
+      }
+      return nextState;
+    },
+    [],
+  );
+
+  const clearLaunchAttachFailure = useCallback(
+    (source: "server" | "client", requestId: string, sessionId: string) => {
+      launchAttemptCountsRef.current.delete(
+        getLaunchAttemptKey(source, requestId, sessionId),
+      );
+    },
+    [],
+  );
+
+  const settleLaunchLease = useCallback(
+    (lease: LaunchLeaseDescriptor, outcome: "attached" | "release") => {
+      const releaseKey = getLaunchAttemptKey(
+        lease.source,
+        lease.requestId,
+        lease.sessionId,
+      );
+      const markReleasing = () => {
+        const map = releasingLaunchCountsRef.current;
+        map.set(releaseKey, (map.get(releaseKey) ?? 0) + 1);
+      };
+      const unmarkReleasing = () => {
+        const map = releasingLaunchCountsRef.current;
+        const prev = map.get(releaseKey) ?? 0;
+        if (prev <= 1) {
+          map.delete(releaseKey);
+        } else {
+          map.set(releaseKey, prev - 1);
+        }
+      };
+
       if (lease.source === "server") {
+        if (outcome === "release") {
+          markReleasing();
+        }
         void ackLaunchRequest({
           workspaceId,
           requestId: lease.requestId,
           claimId: lease.claimId,
           outcome,
-        }).catch(() => undefined);
+        })
+          .catch(() => undefined)
+          .finally(() => {
+            if (outcome === "release") {
+              unmarkReleasing();
+            }
+          });
+      } else if (outcome === "release") {
+        markReleasing();
+        try {
+          ackPendingClientLaunch(
+            workspaceId,
+            lease.requestId,
+            lease.claimId,
+            outcome,
+          );
+        } finally {
+          unmarkReleasing();
+        }
       } else {
         ackPendingClientLaunch(
           workspaceId,
@@ -1875,20 +2031,25 @@ export function GhosttyTerminalPanel({
         readonly toastMessage?: string;
         readonly outerBootstrapAttempt?: number;
         readonly userInitiated?: boolean;
-        readonly launchLease?: {
-          readonly requestId: string;
-          readonly claimId: string;
-          readonly source: "server" | "client";
-        };
+        readonly launchLease?: LaunchLeaseDescriptor;
+        readonly deferLeaseRelease?: boolean;
+        readonly onAttachFailure?: (
+          reason: "missing_or_dead" | "rpc_error",
+        ) => void;
       },
     ): Promise<boolean> => {
       const releaseLeaseOnAbort = () => {
-        if (opts.launchLease) {
+        if (opts.launchLease && !opts.deferLeaseRelease) {
           settleLaunchLease(opts.launchLease, "release");
         }
       };
 
-      if (unmountedRef.current || !targetSessionId) {
+      if (unmountedRef.current) {
+        releaseLeaseOnAbort();
+        return false;
+      }
+      if (!targetSessionId) {
+        opts.onAttachFailure?.("missing_or_dead");
         releaseLeaseOnAbort();
         return false;
       }
@@ -1914,6 +2075,7 @@ export function GhosttyTerminalPanel({
           return false;
         }
         if (!existing.exists || !existing.alive) {
+          opts.onAttachFailure?.("missing_or_dead");
           releaseLeaseOnAbort();
           void refreshWorkspaceSessions();
           return false;
@@ -1930,6 +2092,13 @@ export function GhosttyTerminalPanel({
         const startOffset = existing.replayStartOffset ?? 0;
         const nextGen = ++nextSessionGenRef.current;
 
+        if (opts.launchLease) {
+          clearLaunchAttachFailure(
+            opts.launchLease.source,
+            opts.launchLease.requestId,
+            opts.launchLease.sessionId,
+          );
+        }
         releasePendingLaunchLease();
         if (opts.launchLease) {
           pendingLaunchLeaseRef.current = {
@@ -2008,6 +2177,7 @@ export function GhosttyTerminalPanel({
         void refreshWorkspaceSessions();
         return true;
       } catch {
+        opts.onAttachFailure?.("rpc_error");
         releaseLeaseOnAbort();
         return false;
       }
@@ -2016,6 +2186,7 @@ export function GhosttyTerminalPanel({
       bumpStatusSubNonce,
       bumpSubNonce,
       cancelActiveProvisionalHandover,
+      clearLaunchAttachFailure,
       flushDesiredResize,
       getSession,
       refreshWorkspaceSessions,
@@ -2070,6 +2241,7 @@ export function GhosttyTerminalPanel({
       bootstrapAttemptRef.current += 1;
       releasePendingLaunchLeaseRef.current();
       clearResizeRetryTimer();
+      clearLaunchRetryTimer();
       for (const timer of pendingRetryTimersRef.current) {
         clearTimeout(timer);
       }
@@ -2084,7 +2256,7 @@ export function GhosttyTerminalPanel({
         );
       }
     };
-  }, [clearResizeRetryTimer, closeSession]);
+  }, [clearLaunchRetryTimer, clearResizeRetryTimer, closeSession]);
 
   useEffect(() => {
     if (settingsState.status === "loading" || !webSupported) {
@@ -2375,10 +2547,11 @@ export function GhosttyTerminalPanel({
 
   /**
    * R2-M4 & R2-M5: Single serialized launch drainer checking both the client
-   * FIFO queue and the daemon server claim queue in order. If attaching a
-   * claimed launch fails, releases its exact `claimId` and continues draining
-   * the next eligible launch (including falling through from client -> server)
-   * before returning false.
+   * FIFO queue and the daemon server claim queue in order. Tracks bounded
+   * per-launch failure backoff (`[250, 500, 1000]` ms, max 3 attempts per panel),
+   * skips backed-off/exhausted launches cleanly to reach the NEXT distinct
+   * eligible launch (including client -> server fallthrough), caps claims per
+   * pass (`MAX_DRAIN_CLAIMS_PER_PASS`), and avoids self-wake loops on release.
    */
   const drainPendingLaunchesOnce = useCallback(
     async (opts?: {
@@ -2417,44 +2590,75 @@ export function GhosttyTerminalPanel({
 
       const attemptedClientIds = new Set<string>();
       const attemptedServerIds = new Set<string>();
-      let nextPreferredRequestId = opts?.preferredRequestId;
-      const MAX_DRAIN_ITERATIONS = 16;
+      const excludedClientIds = new Set<string>();
+      const nowAtStart = Date.now();
+      for (const state of launchAttemptCountsRef.current.values()) {
+        if (
+          state.source === "client" &&
+          (state.attempts >= MAX_LAUNCH_ATTACH_ATTEMPTS ||
+            state.nextRetryAt > nowAtStart)
+        ) {
+          excludedClientIds.add(state.requestId);
+        }
+      }
 
-      // 1. Drain client-bridge FIFO queue first; if a claimed launch fails to
-      // attach, release its exact claimId and continue to next launch & server queue.
-      for (let i = 0; i < MAX_DRAIN_ITERATIONS; i += 1) {
+      let nextPreferredRequestId = opts?.preferredRequestId;
+      let totalClaims = 0;
+      const transientRetry = { earliestAt: null as number | null };
+      const recordTransientRetry = (state: LaunchAttemptState) => {
+        if (state.attempts < MAX_LAUNCH_ATTACH_ATTEMPTS) {
+          if (
+            transientRetry.earliestAt === null ||
+            state.nextRetryAt < transientRetry.earliestAt
+          ) {
+            transientRetry.earliestAt = state.nextRetryAt;
+          }
+        }
+      };
+
+      // 1. Drain client-bridge FIFO queue first; skip backed-off/exhausted
+      // launches via excludedClientIds so we immediately continue to the next
+      // distinct eligible launch and then fall through to the server queue.
+      while (totalClaims < MAX_DRAIN_CLAIMS_PER_PASS) {
         if (!checkAttemptValid()) {
           return false;
         }
-        const claimedClient = claimPendingClientLaunch(workspaceId);
+        const claimedClient = claimPendingClientLaunch(
+          workspaceId,
+          undefined,
+          excludedClientIds,
+        );
         if (!claimedClient) {
           break;
         }
-        if (attemptedClientIds.has(claimedClient.launch.id)) {
-          settleLaunchLease(
-            {
-              requestId: claimedClient.launch.id,
-              claimId: claimedClient.claimId,
-              source: "client",
-            },
-            "release",
-          );
-          break;
+        totalClaims += 1;
+        const clientLease: LaunchLeaseDescriptor = {
+          requestId: claimedClient.launch.id,
+          claimId: claimedClient.claimId,
+          sessionId: claimedClient.launch.sessionId,
+          source: "client",
+        };
+        if (
+          attemptedClientIds.has(claimedClient.launch.id) ||
+          isLaunchIneligible(
+            "client",
+            claimedClient.launch.id,
+            claimedClient.launch.sessionId,
+            Date.now(),
+          )
+        ) {
+          excludedClientIds.add(claimedClient.launch.id);
+          settleLaunchLease(clientLease, "release");
+          continue;
         }
         attemptedClientIds.add(claimedClient.launch.id);
+        excludedClientIds.add(claimedClient.launch.id);
 
         const stillValidAfterCleanup = await runFreshOrphanCleanupOnce([
           claimedClient.launch.sessionId,
         ]);
         if (!stillValidAfterCleanup) {
-          settleLaunchLease(
-            {
-              requestId: claimedClient.launch.id,
-              claimId: claimedClient.claimId,
-              source: "client",
-            },
-            "release",
-          );
+          settleLaunchLease(clientLease, "release");
           return false;
         }
 
@@ -2469,14 +2673,21 @@ export function GhosttyTerminalPanel({
                 })
               : undefined,
             outerBootstrapAttempt: opts?.outerBootstrapAttempt,
-            launchLease: {
-              requestId: claimedClient.launch.id,
-              claimId: claimedClient.claimId,
-              source: "client",
+            launchLease: clientLease,
+            onAttachFailure: (reason) => {
+              const failureState = recordLaunchAttachFailure(
+                "client",
+                claimedClient.launch.id,
+                claimedClient.launch.sessionId,
+              );
+              if (reason === "rpc_error") {
+                recordTransientRetry(failureState);
+              }
             },
           },
         );
         if (attached) {
+          clearLaunchRetryTimer();
           return true;
         }
         if (!checkAttemptValid()) {
@@ -2485,87 +2696,114 @@ export function GhosttyTerminalPanel({
       }
 
       // 2. Drain daemon server claim queue (including fallthrough from failed client claim).
-      for (let i = 0; i < MAX_DRAIN_ITERATIONS; i += 1) {
-        if (!checkAttemptValid()) {
-          return false;
-        }
-        const reqId = nextPreferredRequestId;
-        nextPreferredRequestId = undefined;
-        const claimedServer = await claimLaunchRequest(
-          reqId ? { workspaceId, requestId: reqId } : { workspaceId },
-        ).catch(() => null);
-        if (!checkAttemptValid()) {
-          if (claimedServer?.launch && claimedServer.claimId) {
-            settleLaunchLease(
-              {
+      // Hold skipped/failed server leases in deferredServerReleases until the end of this
+      // pass so subsequent claimLaunchRequest() calls skip them and reach the next distinct
+      // eligible server launch, then release all deferred leases in finally.
+      const deferredServerReleases: LaunchLeaseDescriptor[] = [];
+      try {
+        while (totalClaims < MAX_DRAIN_CLAIMS_PER_PASS) {
+          if (!checkAttemptValid()) {
+            return false;
+          }
+          const reqId = nextPreferredRequestId;
+          nextPreferredRequestId = undefined;
+          const claimedServer = await claimLaunchRequest(
+            reqId ? { workspaceId, requestId: reqId } : { workspaceId },
+          ).catch(() => null);
+          if (!checkAttemptValid()) {
+            if (claimedServer?.launch && claimedServer.claimId) {
+              deferredServerReleases.push({
                 requestId: claimedServer.launch.requestId,
                 claimId: claimedServer.claimId,
+                sessionId: claimedServer.launch.sessionId,
                 source: "server",
-              },
-              "release",
-            );
+              });
+            }
+            return false;
           }
-          return false;
-        }
-        if (!claimedServer?.launch) {
-          if (reqId) {
-            // Preferred requestId already claimed or expired; do one generic pass.
+          if (!claimedServer?.launch) {
+            if (reqId) {
+              // Preferred requestId already claimed or expired; do one generic pass.
+              continue;
+            }
+            break;
+          }
+          totalClaims += 1;
+          const serverClaimId =
+            claimedServer.claimId ?? claimedServer.launch.requestId;
+          const serverLease: LaunchLeaseDescriptor = {
+            requestId: claimedServer.launch.requestId,
+            claimId: serverClaimId,
+            sessionId: claimedServer.launch.sessionId,
+            source: "server",
+          };
+          if (attemptedServerIds.has(claimedServer.launch.requestId)) {
+            deferredServerReleases.push(serverLease);
+            break;
+          }
+          attemptedServerIds.add(claimedServer.launch.requestId);
+          if (
+            isLaunchIneligible(
+              "server",
+              claimedServer.launch.requestId,
+              claimedServer.launch.sessionId,
+              Date.now(),
+            )
+          ) {
+            deferredServerReleases.push(serverLease);
             continue;
           }
-          break;
-        }
-        const serverClaimId =
-          claimedServer.claimId ?? claimedServer.launch.requestId;
-        if (attemptedServerIds.has(claimedServer.launch.requestId)) {
-          settleLaunchLease(
-            {
-              requestId: claimedServer.launch.requestId,
-              claimId: serverClaimId,
-              source: "server",
-            },
-            "release",
-          );
-          break;
-        }
-        attemptedServerIds.add(claimedServer.launch.requestId);
 
-        const stillValidAfterCleanup = await runFreshOrphanCleanupOnce([
-          claimedServer.launch.sessionId,
-        ]);
-        if (!stillValidAfterCleanup) {
-          settleLaunchLease(
-            {
-              requestId: claimedServer.launch.requestId,
-              claimId: serverClaimId,
-              source: "server",
-            },
-            "release",
-          );
-          return false;
-        }
+          const stillValidAfterCleanup = await runFreshOrphanCleanupOnce([
+            claimedServer.launch.sessionId,
+          ]);
+          if (!stillValidAfterCleanup) {
+            deferredServerReleases.push(serverLease);
+            return false;
+          }
 
-        const attached = await attachExistingSession(
-          claimedServer.launch.sessionId,
-          {
-            mode: "initial",
-            titleHint: claimedServer.launch.title,
-            toastMessage: t("status.launchedFromPaseo", {
-              name: claimedServer.launch.title,
-            }),
-            outerBootstrapAttempt: opts?.outerBootstrapAttempt,
-            launchLease: {
-              requestId: claimedServer.launch.requestId,
-              claimId: serverClaimId,
-              source: "server",
+          const attached = await attachExistingSession(
+            claimedServer.launch.sessionId,
+            {
+              mode: "initial",
+              titleHint: claimedServer.launch.title,
+              toastMessage: t("status.launchedFromPaseo", {
+                name: claimedServer.launch.title,
+              }),
+              outerBootstrapAttempt: opts?.outerBootstrapAttempt,
+              launchLease: serverLease,
+              deferLeaseRelease: true,
+              onAttachFailure: (reason) => {
+                const failureState = recordLaunchAttachFailure(
+                  "server",
+                  claimedServer.launch.requestId,
+                  claimedServer.launch.sessionId,
+                );
+                if (reason === "rpc_error") {
+                  recordTransientRetry(failureState);
+                }
+              },
             },
-          },
+          );
+          if (attached) {
+            clearLaunchRetryTimer();
+            return true;
+          }
+          deferredServerReleases.push(serverLease);
+          if (!checkAttemptValid()) {
+            return false;
+          }
+        }
+      } finally {
+        for (const lease of deferredServerReleases) {
+          settleLaunchLease(lease, "release");
+        }
+      }
+
+      if (transientRetry.earliestAt !== null && checkAttemptValid()) {
+        scheduleLaunchRetryTimer(
+          Math.max(10, transientRetry.earliestAt - Date.now()),
         );
-        if (attached) {
-          return true;
-        }
-        if (!checkAttemptValid()) {
-          return false;
-        }
       }
 
       if (!orphansCleaned) {
@@ -2579,6 +2817,10 @@ export function GhosttyTerminalPanel({
       attachExistingSession,
       claimLaunchRequest,
       cleanupDetachedSessions,
+      clearLaunchRetryTimer,
+      isLaunchIneligible,
+      recordLaunchAttachFailure,
+      scheduleLaunchRetryTimer,
       settleLaunchLease,
       t,
       workspaceId,
@@ -2599,22 +2841,37 @@ export function GhosttyTerminalPanel({
       }
       launchDrainInFlightRef.current = true;
       void (async () => {
+        let passes = 0;
         try {
           do {
             launchDrainQueuedRef.current = false;
+            passes += 1;
             const hint = launchDrainHintRequestIdRef.current;
             launchDrainHintRequestIdRef.current = undefined;
             await drainPendingLaunchesOnce(
               hint ? { preferredRequestId: hint } : undefined,
             );
-          } while (!unmountedRef.current && launchDrainQueuedRef.current);
+          } while (
+            !unmountedRef.current &&
+            launchDrainQueuedRef.current &&
+            passes < MAX_CONSECUTIVE_DRAIN_PASSES
+          );
+          if (
+            !unmountedRef.current &&
+            launchDrainQueuedRef.current &&
+            passes >= MAX_CONSECUTIVE_DRAIN_PASSES
+          ) {
+            launchDrainQueuedRef.current = false;
+            scheduleLaunchRetryTimer(50);
+          }
         } finally {
           launchDrainInFlightRef.current = false;
         }
       })();
     },
-    [drainPendingLaunchesOnce],
+    [drainPendingLaunchesOnce, scheduleLaunchRetryTimer],
   );
+  scheduleLaunchDrainRef.current = scheduleLaunchDrain;
 
   const bootstrapSession = useCallback(
     async (initialSize: GridDimensions) => {
@@ -5432,9 +5689,16 @@ export function GhosttyTerminalPanel({
       if (unmountedRef.current || event.workspaceId !== workspaceId) {
         return;
       }
+      const key = getLaunchAttemptKey("server", event.requestId, event.sessionId);
+      if (
+        (releasingLaunchCountsRef.current.get(key) ?? 0) > 0 ||
+        isLaunchIneligible("server", event.requestId, event.sessionId, Date.now())
+      ) {
+        return;
+      }
       scheduleLaunchDrain(event.requestId);
     },
-    [scheduleLaunchDrain, workspaceId],
+    [isLaunchIneligible, scheduleLaunchDrain, workspaceId],
   );
 
   const handleLaunchSubLive = useCallback(() => {
@@ -5450,14 +5714,21 @@ export function GhosttyTerminalPanel({
     }
     return subscribePendingClientLaunch(
       workspaceId,
-      (_launch: LeasedPendingClientLaunch) => {
+      (launch: LeasedPendingClientLaunch) => {
         if (unmountedRef.current) {
+          return;
+        }
+        const key = getLaunchAttemptKey("client", launch.id, launch.sessionId);
+        if (
+          (releasingLaunchCountsRef.current.get(key) ?? 0) > 0 ||
+          isLaunchIneligible("client", launch.id, launch.sessionId, Date.now())
+        ) {
           return;
         }
         scheduleLaunchDrain();
       },
     );
-  }, [scheduleLaunchDrain, webSupported, workspaceId]);
+  }, [isLaunchIneligible, scheduleLaunchDrain, webSupported, workspaceId]);
 
   useEffect(() => {
     if (

@@ -231,6 +231,7 @@ export function publishPendingClientLaunch(
 export function claimPendingClientLaunch(
   workspaceId: string,
   launchId?: string,
+  excludeIds?: ReadonlySet<string>,
 ): ClaimedPendingClientLaunch | null {
   const queue = pendingClientLaunchQueues.get(workspaceId);
   if (!queue || queue.length === 0) {
@@ -241,7 +242,10 @@ export function claimPendingClientLaunch(
   const entry = queue.find(
     (item) =>
       item.activeClaimId === null &&
-      (launchId === undefined || item.launch.id === launchId),
+      (launchId === undefined || item.launch.id === launchId) &&
+      (!excludeIds ||
+        (!excludeIds.has(item.launch.id) &&
+          !excludeIds.has(item.launch.sessionId))),
   );
   if (!entry) {
     return null;
