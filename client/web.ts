@@ -194,9 +194,16 @@ interface WebDocumentLike {
   removeEventListener?(type: string, listener: () => void): void;
 }
 
+interface WebStorageLike {
+  getItem?(key: string): string | null;
+  setItem?(key: string, value: string): void;
+  removeItem?(key: string): void;
+}
+
 interface WebGlobalScope {
   readonly document?: WebDocumentLike;
   readonly navigator?: WebNavigatorLike;
+  readonly localStorage?: WebStorageLike;
   readonly devicePixelRatio?: number;
   readonly visualViewport?: WebVisualViewportLike;
   readonly ResizeObserver?: WebResizeObserverConstructorLike;
@@ -3495,3 +3502,94 @@ export const GhosttyWebTerminalCanvas = forwardRef<
     style: CONTAINER_STYLE,
   });
 });
+
+export interface PersistedOverflowPanelEntry {
+  readonly id: string;
+  readonly title: string;
+  readonly workspaceId: string;
+}
+
+const OVERFLOW_PANELS_STORAGE_KEY = "paseo.ghostty.overflowPanels.v1";
+const OVERFLOW_PANEL_ID_PATTERN = /^terminal-[2-9]\d*$/;
+const MAX_PERSISTED_OVERFLOW_PANELS = 8;
+const MAX_OVERFLOW_PANEL_TITLE_LEN = 64;
+
+function sanitizeOverflowPanelEntries(
+  rawEntries: readonly unknown[],
+): PersistedOverflowPanelEntry[] {
+  const seenIds = new Set<string>();
+  const sanitized: PersistedOverflowPanelEntry[] = [];
+  for (const item of rawEntries) {
+    if (sanitized.length >= MAX_PERSISTED_OVERFLOW_PANELS) {
+      break;
+    }
+    if (!item || typeof item !== "object") {
+      continue;
+    }
+    const record = item as Record<string, unknown>;
+    const id = typeof record.id === "string" ? record.id.trim() : "";
+    const title = typeof record.title === "string" ? record.title.trim() : "";
+    const workspaceId =
+      typeof record.workspaceId === "string" ? record.workspaceId.trim() : "";
+    if (
+      !OVERFLOW_PANEL_ID_PATTERN.test(id) ||
+      seenIds.has(id) ||
+      title.length === 0 ||
+      workspaceId.length === 0
+    ) {
+      continue;
+    }
+    seenIds.add(id);
+    sanitized.push({
+      id,
+      title: title.slice(0, MAX_OVERFLOW_PANEL_TITLE_LEN),
+      workspaceId,
+    });
+  }
+  return sanitized;
+}
+
+export function loadPersistedOverflowPanels(): readonly PersistedOverflowPanelEntry[] {
+  if (!isWebHost()) {
+    return [];
+  }
+  try {
+    const storage = getWebGlobals().localStorage;
+    if (!storage || typeof storage.getItem !== "function") {
+      return [];
+    }
+    const raw = storage.getItem(OVERFLOW_PANELS_STORAGE_KEY);
+    if (!raw) {
+      return [];
+    }
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+    return sanitizeOverflowPanelEntries(parsed);
+  } catch {
+    return [];
+  }
+}
+
+export function savePersistedOverflowPanels(
+  entries: readonly PersistedOverflowPanelEntry[],
+): void {
+  if (!isWebHost()) {
+    return;
+  }
+  try {
+    const storage = getWebGlobals().localStorage;
+    if (!storage || typeof storage.setItem !== "function") {
+      return;
+    }
+    const sanitized = sanitizeOverflowPanelEntries(entries);
+    if (sanitized.length === 0 && typeof storage.removeItem === "function") {
+      storage.removeItem(OVERFLOW_PANELS_STORAGE_KEY);
+      return;
+    }
+    storage.setItem(OVERFLOW_PANELS_STORAGE_KEY, JSON.stringify(sanitized));
+  } catch {
+    // Ignore storage quota or restricted context errors.
+  }
+}

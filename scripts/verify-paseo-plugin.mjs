@@ -3714,6 +3714,70 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
     );
   }
 
+  // #286 + #287: When "terminal" is mounted & busy, pressing the top-right header quick-launch
+  // button dynamically registers "terminal-2" and opens a brand-new Paseo top-level tab;
+  // and a subsequent Paseo takeover launch when "terminal" & "terminal-2" are busy registers
+  // "terminal-3" titled "Antigravity Limited" and opens it cleanly!
+  const registerMountedPanelFn = Reflect.get(exportsObj, "registerMountedPanel");
+  if (typeof registerMountedPanelFn !== "function") {
+    throw new Error("Compiled clientBundle did not export registerMountedPanel");
+  }
+  const unregBusy1 = registerMountedPanelFn({
+    instanceId: "sandbox-busy-terminal-1",
+    workspaceId: "ws-sandbox-2",
+    panelId: "terminal",
+    isBusy: () => true,
+    wakeForLaunch: () => {},
+  });
+  let unregBusy2 = () => {};
+  try {
+    ws2Button.button.behavior.onPress();
+    if (
+      !panels.has("terminal-2") ||
+      openedPanelsByClient.length !== 4 ||
+      openedPanelsByClient[3].panelId !== "terminal-2" ||
+      openedPanelsByClient[3].opts?.workspaceId !== "ws-sandbox-2"
+    ) {
+      throw new Error(
+        `#287: Header quick-launch button did not register & open overflow "terminal-2" while "terminal" was busy (panels=${JSON.stringify([...panels.keys()])}, opened=${JSON.stringify(openedPanelsByClient)})`,
+      );
+    }
+    unregBusy2 = registerMountedPanelFn({
+      instanceId: "sandbox-busy-terminal-2",
+      workspaceId: "ws-sandbox-2",
+      panelId: "terminal-2",
+      isBusy: () => true,
+      wakeForLaunch: () => {},
+    });
+    launchSubCallback({
+      requestId: "req-sandbox-overflow-3",
+      workspaceId: "ws-sandbox-2",
+      sessionId: "sess-sandbox-overflow-3",
+      title: "Antigravity Limited",
+      shell: "/bin/sh",
+      cwd: "/tmp",
+      backend: "node-pty",
+      createdAt: Date.now(),
+      source: "paseo-terminal",
+      reason: "launch",
+    });
+    const overflow3 = panels.get("terminal-3");
+    if (
+      !overflow3 ||
+      overflow3.title !== "Antigravity Limited" ||
+      openedPanelsByClient.length !== 5 ||
+      openedPanelsByClient[4].panelId !== "terminal-3" ||
+      openedPanelsByClient[4].opts?.workspaceId !== "ws-sandbox-2"
+    ) {
+      throw new Error(
+        `#286: launchEventsSub did not register & open titled overflow "terminal-3" (overflow3=${JSON.stringify(overflow3?.title)}, opened=${JSON.stringify(openedPanelsByClient)})`,
+      );
+    }
+  } finally {
+    unregBusy2();
+    unregBusy1();
+  }
+
   const terminalPanel = panels.get("terminal");
   if (!terminalPanel || typeof terminalPanel.Component !== "function") {
     throw new Error('Compiled clientBundle did not register workspace panel "terminal" with a Component');
@@ -3752,6 +3816,8 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
   await cleanup();
   if (
     !removedPanels.includes("terminal") ||
+    !removedPanels.includes("terminal-2") ||
+    !removedPanels.includes("terminal-3") ||
     !removedCommands.includes("open-ghostty-terminal") ||
     !expectedProfileCmdIds.every((id) => removedCommands.includes(id)) ||
     activeCommandIds.size !== 0 ||

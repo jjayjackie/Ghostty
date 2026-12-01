@@ -5,9 +5,17 @@ import type {
   PluginClientContext,
   PluginSubscriptionHandle,
   PluginText,
+  PluginWorkspacePanelProps,
 } from "@getpaseo/plugin/client";
 import { ghosttyMessages } from "./client/i18n";
 import { GHOSTTY_PLUGIN_ICON } from "./client/icon";
+import {
+  findAvailablePanelForWorkspace,
+  isPanelIdMountedAnywhere,
+  setLaunchTargetPanel,
+  wakeMountedPanelForLaunch,
+  type AvailablePanelResult,
+} from "./client/panel-registry";
 import {
   GhosttySettingsScreen,
   getGhosttyLauncherSettingsSnapshot,
@@ -18,7 +26,12 @@ import {
   subscribeGhosttyLauncherSettings,
 } from "./client/settings-screen";
 import { GhosttyTerminalPanel } from "./client/terminal-panel";
-import { isWebHost, probeWebGpuOrWebGl2Support } from "./client/web";
+import {
+  isWebHost,
+  loadPersistedOverflowPanels,
+  probeWebGpuOrWebGl2Support,
+  savePersistedOverflowPanels,
+} from "./client/web";
 import {
   GhosttySettingsSchema,
   createSessionRpc,
@@ -27,12 +40,31 @@ import {
   listTerminalProfilesRpc,
   patchLauncherSettingsRpc,
   type PatchLauncherSettingsInput,
+  type PtyBackend,
   type TerminalProfileInfo,
 } from "./shared/contracts";
+
+export { registerMountedPanel } from "./client/panel-registry";
 
 const PANEL_ID = "terminal";
 const SETTINGS_ID = "settings";
 const HEADER_BUTTON_ID = "ghostty-terminal-launcher";
+const MAX_OVERFLOW_PANELS = 8;
+const OVERFLOW_PANEL_IDS: readonly string[] = Array.from(
+  { length: MAX_OVERFLOW_PANELS },
+  (_, index) => `terminal-${index + 2}`,
+);
+const DEFAULT_PERSISTED_PANEL_TITLE = "Ghostty Terminal";
+const MAX_OVERFLOW_TITLE_LEN = 64;
+const RECENT_OVERFLOW_ALLOCATION_GUARD_MS = 5_000;
+
+interface RegisteredOverflowPanel {
+  readonly id: string;
+  readonly title: string;
+  readonly workspaceId: string;
+  readonly remove: PluginCleanup;
+  readonly allocatedAt: number;
+}
 
 interface WorkspaceDescriptorLike {
   readonly id?: string;
@@ -94,7 +126,165 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
   let settingsHydrated = typeof client.rpc !== "function";
 
   const headerButtons = new Map<string, PluginButtonRegistration<PluginText>>();
+  const overflowPanels = new Map<string, RegisteredOverflowPanel>();
+  const boundPanelComponents = new Map<
+    string,
+    (props: PluginWorkspacePanelProps) => ReturnType<typeof GhosttyTerminalPanel>
+  >();
   let profileCommandCleanups: PluginCleanup[] = [];
+
+  let launchInGhosttyRef: (
+    workspaceId: string,
+    profileId?: string,
+  ) => Promise<void> = async () => undefined;
+
+  const getBoundPanelComponent = (panelId: string) => {
+    let Component = boundPanelComponents.get(panelId);
+    if (!Component) {
+      const BoundGhosttyTerminalPanel = (props: PluginWorkspacePanelProps) => (
+        <GhosttyTerminalPanel
+          {...props}
+          panelId={panelId}
+          onOpenNewTab={(wsId, profileId) =>
+            launchInGhosttyRef(wsId, profileId)
+          }
+        />
+      );
+      BoundGhosttyTerminalPanel.displayName = `GhosttyTerminalPanel(${panelId})`;
+      Component = BoundGhosttyTerminalPanel;
+      boundPanelComponents.set(panelId, Component);
+    }
+    return Component;
+  };
+
+  const persistCurrentOverflowPanels = () => {
+    savePersistedOverflowPanels(
+      [...overflowPanels.values()].map((entry) => ({
+        id: entry.id,
+        title: entry.title,
+        workspaceId: entry.workspaceId,
+      })),
+    );
+  };
+
+  const unregisterOverflowPanel = (
+    slotId: string,
+    persist: boolean = true,
+  ) => {
+    const existing = overflowPanels.get(slotId);
+    if (!existing) {
+      return;
+    }
+    overflowPanels.delete(slotId);
+    try {
+      void existing.remove();
+    } catch {
+      // Ignore cleanup errors on already-removed overflow panels.
+    }
+    if (persist) {
+      persistCurrentOverflowPanels();
+    }
+  };
+
+  const registerOverflowPanel = (
+    slotId: string,
+    workspaceId: string,
+    title?: string | null,
+    persist: boolean = true,
+  ): boolean => {
+    if (disposed || typeof client.addWorkspacePanel !== "function") {
+      return false;
+    }
+    const trimmed =
+      typeof title === "string"
+        ? title.trim().slice(0, MAX_OVERFLOW_TITLE_LEN)
+        : "";
+    const isDefaultTitle =
+      trimmed.length === 0 || trimmed === DEFAULT_PERSISTED_PANEL_TITLE;
+    const panelTitle: PluginText = isDefaultTitle
+      ? ghosttyMessages.message("panel.title")
+      : trimmed;
+    const persistedTitle = isDefaultTitle
+      ? DEFAULT_PERSISTED_PANEL_TITLE
+      : trimmed;
+
+    try {
+      const remove = client.addWorkspacePanel({
+        id: slotId,
+        title: panelTitle,
+        icon: GHOSTTY_PLUGIN_ICON,
+        locations: ["workspace"],
+        Component: getBoundPanelComponent(slotId),
+      });
+      overflowPanels.set(slotId, {
+        id: slotId,
+        title: persistedTitle,
+        workspaceId,
+        remove,
+        allocatedAt: Date.now(),
+      });
+      if (persist) {
+        persistCurrentOverflowPanels();
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  /**
+   * Resolves the Paseo top-level panel ID for a new Ghostty terminal tab or launch:
+   * 1. Reuses an idle/ended mounted panel OR primary `"terminal"` when unmounted.
+   * 2. Otherwise allocates the first unregistered overflow slot (`terminal-2`..`terminal-9`)
+   *    so Paseo's `openPanel` (`intent: "reveal"`) opens a brand-new top-level tab.
+   * 3. Only once all 8 overflow slots are registered, reuses the oldest unmounted slot.
+   */
+  const resolveTargetPanelForNewLaunch = (
+    workspaceId: string,
+    title?: string | null,
+  ): AvailablePanelResult => {
+    const available = findAvailablePanelForWorkspace(workspaceId);
+    if (available) {
+      return available;
+    }
+
+    for (const slotId of OVERFLOW_PANEL_IDS) {
+      if (!overflowPanels.has(slotId) && !isPanelIdMountedAnywhere(slotId)) {
+        if (registerOverflowPanel(slotId, workspaceId, title, true)) {
+          return { panelId: slotId, alreadyMountedIdle: false };
+        }
+        return { panelId: PANEL_ID, alreadyMountedIdle: false };
+      }
+    }
+
+    const now = Date.now();
+    let candidate: RegisteredOverflowPanel | null = null;
+    for (const entry of overflowPanels.values()) {
+      if (isPanelIdMountedAnywhere(entry.id)) {
+        continue;
+      }
+      if (now - entry.allocatedAt < RECENT_OVERFLOW_ALLOCATION_GUARD_MS) {
+        continue;
+      }
+      if (
+        candidate === null ||
+        (entry.workspaceId === workspaceId &&
+          candidate.workspaceId !== workspaceId) ||
+        (entry.workspaceId === candidate.workspaceId &&
+          entry.allocatedAt < candidate.allocatedAt)
+      ) {
+        candidate = entry;
+      }
+    }
+    if (candidate) {
+      unregisterOverflowPanel(candidate.id, false);
+      if (registerOverflowPanel(candidate.id, workspaceId, title, true)) {
+        return { panelId: candidate.id, alreadyMountedIdle: false };
+      }
+    }
+
+    return { panelId: PANEL_ID, alreadyMountedIdle: false };
+  };
 
   const clearProfileCommands = () => {
     const cleanups = profileCommandCleanups;
@@ -159,21 +349,48 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
     }
   };
 
-  const openWorkspaceGhosttyPanel = (workspaceId: string) => {
+  const openWorkspaceGhosttyPanel = (
+    workspaceId: string,
+    panelId: string = PANEL_ID,
+  ) => {
     if (disposed || !workspaceId || typeof client.openPanel !== "function") {
       return;
     }
     try {
-      client.openPanel(PANEL_ID, { workspaceId });
+      client.openPanel(panelId, { workspaceId });
     } catch {
       // Ignore panel open errors if workspace closed concurrently.
     }
+  };
+
+  const openNewGhosttyTab = (
+    workspaceId: string,
+    title?: string | null,
+  ) => {
+    if (disposed || !workspaceId) {
+      return;
+    }
+    const resolved = resolveTargetPanelForNewLaunch(workspaceId, title);
+    openWorkspaceGhosttyPanel(workspaceId, resolved.panelId);
   };
 
   const launchInGhostty = async (workspaceId: string, profileId?: string) => {
     if (disposed || !workspaceId) {
       return;
     }
+    const matchedProfile = profileId
+      ? cachedProfiles.find((p) => p.id === profileId)
+      : undefined;
+    let resolvedTitle: string | null = matchedProfile?.name ?? null;
+    let createdLaunch: {
+      readonly sessionId: string;
+      readonly title: string | null;
+      readonly shell: string;
+      readonly cwd: string;
+      readonly backend: PtyBackend;
+      readonly streamOffset: number;
+    } | null = null;
+
     if (typeof client.rpc === "function") {
       try {
         const created = await client.rpc(createSessionRpc, {
@@ -183,22 +400,46 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
           ...(profileId ? { profileId } : {}),
         });
         if (!disposed && created.ready) {
-          publishPendingClientLaunch({
-            workspaceId,
+          resolvedTitle = created.title ?? resolvedTitle;
+          createdLaunch = {
             sessionId: created.sessionId,
-            title: created.title ?? null,
+            title: resolvedTitle,
             shell: created.shell,
             cwd: created.cwd,
             backend: created.backend,
             streamOffset: created.streamOffset,
-          });
+          };
         }
       } catch {
         // Still open the panel even if pre-creation fails so the user can retry.
       }
     }
-    openWorkspaceGhosttyPanel(workspaceId);
+    if (disposed) {
+      return;
+    }
+    const resolved = resolveTargetPanelForNewLaunch(workspaceId, resolvedTitle);
+    if (createdLaunch) {
+      publishPendingClientLaunch({
+        workspaceId,
+        sessionId: createdLaunch.sessionId,
+        title: createdLaunch.title,
+        shell: createdLaunch.shell,
+        cwd: createdLaunch.cwd,
+        backend: createdLaunch.backend,
+        streamOffset: createdLaunch.streamOffset,
+        targetPanelId: resolved.panelId,
+      });
+    }
+    if (resolved.alreadyMountedIdle) {
+      if (resolved.wakeForLaunch) {
+        resolved.wakeForLaunch();
+      } else {
+        wakeMountedPanelForLaunch(workspaceId, resolved.panelId);
+      }
+    }
+    openWorkspaceGhosttyPanel(workspaceId, resolved.panelId);
   };
+  launchInGhosttyRef = launchInGhostty;
 
   const updateAllHeaderButtons = () => {
     if (disposed) {
@@ -385,7 +626,7 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
     behavior: {
       kind: "action",
       onPress: () => {
-        openWorkspaceGhosttyPanel(workspaceId);
+        openNewGhosttyTab(workspaceId);
       },
     },
   });
@@ -437,8 +678,22 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
     title: ghosttyMessages.message("panel.title"),
     icon: GHOSTTY_PLUGIN_ICON,
     locations: ["workspace"],
-    Component: GhosttyTerminalPanel,
+    Component: getBoundPanelComponent(PANEL_ID),
   });
+
+  // Synchronously restore persisted overflow panel registrations so Cmd+R /
+  // restart never renders "Plugin unavailable" for open overflow Ghostty tabs.
+  for (const persisted of loadPersistedOverflowPanels()) {
+    if (overflowPanels.size >= MAX_OVERFLOW_PANELS) {
+      break;
+    }
+    registerOverflowPanel(
+      persisted.id,
+      persisted.workspaceId,
+      persisted.title,
+      false,
+    );
+  }
 
   const removeOpenCommand = client.addCommandCenterItem({
     id: "open-ghostty-terminal",
@@ -447,6 +702,11 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
     keywords: ["ghostty", "terminal", "shell", "wasm", "gpu", "profiles"],
     context: "workspace",
     onSelect(ctx) {
+      const wsId = ctx?.workspace?.id;
+      if (wsId && typeof client.openPanel === "function") {
+        openNewGhosttyTab(wsId);
+        return;
+      }
       ctx.openPanel(PANEL_ID);
     },
   });
@@ -556,7 +816,23 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
           } else {
             ensureHeaderButton(event.workspaceId);
           }
-          openWorkspaceGhosttyPanel(event.workspaceId);
+          const resolved = resolveTargetPanelForNewLaunch(
+            event.workspaceId,
+            event.title,
+          );
+          setLaunchTargetPanel(event.requestId, resolved.panelId);
+          if (resolved.alreadyMountedIdle) {
+            if (resolved.wakeForLaunch) {
+              resolved.wakeForLaunch(event.requestId);
+            } else {
+              wakeMountedPanelForLaunch(
+                event.workspaceId,
+                resolved.panelId,
+                event.requestId,
+              );
+            }
+          }
+          openWorkspaceGhosttyPanel(event.workspaceId, resolved.panelId);
         },
       );
     } catch {
@@ -608,6 +884,16 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
           if (payload?.kind === "remove" || ws?.archivedAt) {
             const removed = knownWorkspaceIds.delete(workspaceId);
             removeHeaderButton(workspaceId);
+            let overflowChanged = false;
+            for (const [slotId, entry] of [...overflowPanels.entries()]) {
+              if (entry.workspaceId === workspaceId) {
+                unregisterOverflowPanel(slotId, false);
+                overflowChanged = true;
+              }
+            }
+            if (overflowChanged) {
+              persistCurrentOverflowPanels();
+            }
             if (removed) {
               syncLaunchSubscription();
             }
@@ -656,6 +942,9 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
     }
     for (const workspaceId of [...headerButtons.keys()]) {
       removeHeaderButton(workspaceId);
+    }
+    for (const slotId of [...overflowPanels.keys()]) {
+      unregisterOverflowPanel(slotId, false);
     }
     clearProfileCommands();
     void removeSettings();

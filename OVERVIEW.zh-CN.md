@@ -19,7 +19,7 @@ Ghostty 终端为 Paseo 工作区提供基于 WebAssembly 与 GPU 加速的 Ghos
 ## 功能与设置
 
 - 支持从工作区 `+` 标签页菜单、可选的一键式工作区顶栏 **Ghostty** 按钮或命令中心（打开 Ghostty 终端与按配置启动项）快速创建终端面板。
-- 支持直接读取并启动 Paseo 的 `Terminal profiles` 终端配置，并通过面板内的 **配置** 与 **会话标签栏** 在多个运行中的工作区终端之间一键切换而不关闭已有会话。
+- 支持直接读取并启动 Paseo 的 `Terminal profiles` 终端配置，并将多个并行工作区终端统一展示在 Paseo 顶栏标签页中（不再显示嵌套的内部子标签栏）。当已有 Ghostty 标签页正在运行时，点击顶栏 **Ghostty** 快捷按钮、运行打开命令或启动新终端配置会自动打开全新的 Paseo 顶栏标签页。
 - 支持 WebGPU / WebGL2 渲染后端切换（`auto`、`webgpu`、`webgl2`）、GPU 上下文丢失与渲染停滞自动恢复、工具栏 **重载渲染** 操作、编程连字、字体微调、离线 Powerline 分隔符、Nerd Fonts 图标、彩色 Emoji 与 Unicode 符号渲染、Kitty 图形协议图像显示、跟随光标的 IME 输入法组合、OSC 8 超链接以及全终端搜索。
 - 提供健壮的会话生命周期控制：带就绪验证的原子化重启与 `tmux` 切换（直到新流就绪前始终保留当前 Shell）、需服务端确认的显式 **结束** 按钮，以及重新打开已关闭的 Ghostty 标签页时自动清理遗留无视图的分离会话。
 - 提供三种主题模式：自动同步当前 Paseo 主题（自适应深色与浅色界面）、内置 Ghostty 配色方案（如 TokyoNight、Catppuccin Mocha、Gruvbox Dark、Dracula、Nord 等）或自定义 Ghostty 主题配置文本。

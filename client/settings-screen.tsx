@@ -44,6 +44,7 @@ export interface GhosttyPendingClientLaunch {
   readonly cwd: string;
   readonly backend: PtyBackend;
   readonly streamOffset: number;
+  readonly targetPanelId?: string;
 }
 
 export interface LeasedPendingClientLaunch extends GhosttyPendingClientLaunch {
@@ -232,6 +233,7 @@ export function claimPendingClientLaunch(
   workspaceId: string,
   launchId?: string,
   excludeIds?: ReadonlySet<string>,
+  panelId?: string,
 ): ClaimedPendingClientLaunch | null {
   const queue = pendingClientLaunchQueues.get(workspaceId);
   if (!queue || queue.length === 0) {
@@ -243,6 +245,9 @@ export function claimPendingClientLaunch(
     (item) =>
       item.activeClaimId === null &&
       (launchId === undefined || item.launch.id === launchId) &&
+      (panelId === undefined ||
+        item.launch.targetPanelId === undefined ||
+        item.launch.targetPanelId === panelId) &&
       (!excludeIds ||
         (!excludeIds.has(item.launch.id) &&
           !excludeIds.has(item.launch.sessionId))),

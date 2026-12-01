@@ -25,7 +25,6 @@ import {
   ghosttySettings,
   launchEventsSub,
   listFontsRpc,
-  listSessionsRpc,
   listTerminalProfilesRpc,
   listTmuxSessionsRpc,
   parseStreamRecoveryError,
@@ -33,7 +32,6 @@ import {
   resizeSessionRpc,
   sessionOutputSub,
   sessionStatusSub,
-  workspaceSessionsSub,
   writeInputRpc,
   type GhosttyLaunchEvent,
   type GhosttyRenderer,
@@ -41,12 +39,10 @@ import {
   type GhosttyTabState,
   type PtyBackend,
   type SessionStatusEvent,
-  type SessionSummary,
   type StreamRecoveryError,
   type StreamSubscribeMode,
   type TerminalProfileInfo,
   type TmuxSessionInfo,
-  type WorkspaceSessionsEvent,
 } from "../shared/contracts";
 import {
   computeStartupReplyKey,
@@ -57,6 +53,11 @@ import {
 import { CURATED_GHOSTTY_THEMES } from "../shared/themes";
 import { useGhosttyTranslation } from "./i18n";
 import { GHOSTTY_PLUGIN_ICON } from "./icon";
+import {
+  clearLaunchTargetPanel,
+  getLaunchTargetPanel,
+  registerMountedPanel,
+} from "./panel-registry";
 import {
   ackPendingClientLaunch,
   claimPendingClientLaunch,
@@ -1125,12 +1126,6 @@ function getLaunchAttemptKey(
   return `${source}:${requestId}:${sessionId}`;
 }
 
-interface PendingTabCloseState {
-  readonly sessionId: string;
-  readonly sessionGen: number;
-  readonly baselineUserSelectionSeq: number;
-}
-
 interface InlinePanelNotice {
   readonly text: string;
   readonly variant: "info" | "warning" | "success";
@@ -1178,30 +1173,6 @@ function WorkspaceLaunchSubscriber({
     }
   }, [subState.status]);
 
-  return null;
-}
-
-interface WorkspaceSessionsWatcherProps {
-  readonly workspaceId: string;
-  readonly onSessionsUpdate: (sessions: readonly SessionSummary[]) => void;
-}
-
-function WorkspaceSessionsWatcher({
-  workspaceId,
-  onSessionsUpdate,
-}: WorkspaceSessionsWatcherProps) {
-  const onSessionsUpdateRef = useRef(onSessionsUpdate);
-  onSessionsUpdateRef.current = onSessionsUpdate;
-
-  const watchInput = useMemo(() => ({ workspaceId }), [workspaceId]);
-
-  const handleEvent = useCallback((event: WorkspaceSessionsEvent) => {
-    if (Array.isArray(event?.sessions)) {
-      onSessionsUpdateRef.current(event.sessions);
-    }
-  }, []);
-
-  useSubscription(workspaceSessionsSub, watchInput, handleEvent);
   return null;
 }
 
@@ -1257,13 +1228,23 @@ function ToolbarButton({
   );
 }
 
+export interface GhosttyTerminalPanelProps extends PluginWorkspacePanelProps {
+  readonly panelId?: string;
+  readonly onOpenNewTab?: (
+    workspaceId: string,
+    profileId?: string,
+  ) => Promise<void> | void;
+}
+
 export function GhosttyTerminalPanel({
   workspaceId,
   tab,
   theme,
   host,
   layout,
-}: PluginWorkspacePanelProps) {
+  panelId = "terminal",
+  onOpenNewTab,
+}: GhosttyTerminalPanelProps) {
   const { locale, t } = useGhosttyTranslation();
   const toast = useToast();
   const workspace = useWorkspace(workspaceId);
@@ -1276,7 +1257,6 @@ export function GhosttyTerminalPanel({
 
   const createSession = useRpc(createSessionRpc);
   const getSession = useRpc(getSessionRpc);
-  const listSessions = useRpc(listSessionsRpc);
   const writeInput = useRpc(writeInputRpc);
   const resizeSession = useRpc(resizeSessionRpc);
   const closeSession = useRpc(closeSessionRpc);
@@ -1450,14 +1430,6 @@ export function GhosttyTerminalPanel({
   const [terminalProfiles, setTerminalProfiles] = useState<
     readonly TerminalProfileInfo[]
   >([]);
-  const [workspaceSessions, setWorkspaceSessions] = useState<
-    readonly SessionSummary[]
-  >([]);
-  const workspaceSessionsRef =
-    useRef<readonly SessionSummary[]>(workspaceSessions);
-  workspaceSessionsRef.current = workspaceSessions;
-  const userSelectionSeqRef = useRef<number>(0);
-  const pendingTabCloseRef = useRef<PendingTabCloseState | null>(null);
   const pendingLaunchLeaseRef = useRef<PendingLaunchLease | null>(null);
   const bootstrapInFlightRef = useRef<boolean>(false);
   const launchDrainInFlightRef = useRef<boolean>(false);
@@ -1474,12 +1446,16 @@ export function GhosttyTerminalPanel({
     () => undefined,
   );
   const freshTabCleanedRef = useRef<boolean>(false);
-  const [initialBootstrapCleanupDone, setInitialBootstrapCleanupDone] =
-    useState<boolean>(
-      () => tabState.initialized || tabState.sessionId !== null,
-    );
   const [sessionTitle, setSessionTitle] = useState<string | null>(null);
   const [togglingTakeover, setTogglingTakeover] = useState<boolean>(false);
+
+  const isPanelBusy = useCallback((): boolean => {
+    return (
+      activeSessionIdRef.current !== null &&
+      connectionStatusRef.current !== "ended" &&
+      connectionStatusRef.current !== "exited"
+    );
+  }, []);
 
   const getSlotRefCallback = useCallback((slotId: number) => {
     let cb = slotRefCallbacksRef.current.get(slotId);
@@ -2053,36 +2029,9 @@ export function GhosttyTerminalPanel({
     [settleLaunchLease],
   );
 
-  const handleWorkspaceSessionsUpdate = useCallback(
-    (sessions: readonly SessionSummary[]) => {
-      if (unmountedRef.current) {
-        return;
-      }
-      setWorkspaceSessions(sessions.filter((session) => session.alive));
-    },
-    [],
-  );
-
-  const refreshWorkspaceSessions = useCallback(async () => {
-    if (unmountedRef.current) {
-      return;
-    }
-    try {
-      const res = await listSessions({ workspaceId });
-      if (unmountedRef.current) {
-        return;
-      }
-      setWorkspaceSessions(res.sessions.filter((session) => session.alive));
-    } catch {
-      // Ignore transient workspace session listing failures.
-    }
-  }, [listSessions, workspaceId]);
-
   /**
-   * Attaches the terminal panel to an already-running workspace PTY session
-   * (e.g. claimed Paseo Terminal launch, header launcher pre-created session,
-   * or switching between live sessions in the Session Tabs bar) WITHOUT
-   * closing any other live workspace sessions.
+   * Attaches this 1-to-1 Ghostty terminal panel to an already-running workspace
+   * PTY session (e.g. claimed Paseo Terminal takeover or pre-created profile launch).
    */
   const attachExistingSession = useCallback(
     async (
@@ -2091,7 +2040,6 @@ export function GhosttyTerminalPanel({
         readonly mode: StreamSubscribeMode;
         readonly titleHint?: string | null;
         readonly outerBootstrapAttempt?: number;
-        readonly userInitiated?: boolean;
         readonly launchLease?: LaunchLeaseDescriptor;
         readonly deferLeaseRelease?: boolean;
         readonly onAttachFailure?: (
@@ -2119,13 +2067,6 @@ export function GhosttyTerminalPanel({
         opts.outerBootstrapAttempt !== undefined
           ? opts.outerBootstrapAttempt
           : ++bootstrapAttemptRef.current;
-      if (
-        opts.outerBootstrapAttempt === undefined &&
-        opts.userInitiated !== false
-      ) {
-        userSelectionSeqRef.current += 1;
-        pendingTabCloseRef.current = null;
-      }
       const cols = clampInt(gridSizeRef.current.cols, 10, 500);
       const rows = clampInt(gridSizeRef.current.rows, 4, 200);
 
@@ -2138,7 +2079,6 @@ export function GhosttyTerminalPanel({
         if (!existing.exists || !existing.alive) {
           opts.onAttachFailure?.("missing_or_dead");
           releaseLeaseOnAbort();
-          void refreshWorkspaceSessions();
           return false;
         }
 
@@ -2159,6 +2099,9 @@ export function GhosttyTerminalPanel({
             opts.launchLease.requestId,
             opts.launchLease.sessionId,
           );
+          if (opts.launchLease.source === "server") {
+            clearLaunchTargetPanel(opts.launchLease.requestId);
+          }
         }
         releasePendingLaunchLease();
         clearInlineNotice();
@@ -2230,7 +2173,6 @@ export function GhosttyTerminalPanel({
           flushDesiredResize(true);
         }
 
-        void refreshWorkspaceSessions();
         return true;
       } catch {
         opts.onAttachFailure?.("rpc_error");
@@ -2246,7 +2188,6 @@ export function GhosttyTerminalPanel({
       clearLaunchAttachFailure,
       flushDesiredResize,
       getSession,
-      refreshWorkspaceSessions,
       releasePendingLaunchLease,
       resetActiveStartupDelivery,
       resetResizeSync,
@@ -2623,10 +2564,14 @@ export function GhosttyTerminalPanel({
         return false;
       }
       const isBootstrap = opts?.outerBootstrapAttempt !== undefined;
+      if (!isBootstrap && isPanelBusy()) {
+        return false;
+      }
       const checkAttemptValid = (): boolean =>
         !unmountedRef.current &&
-        (!isBootstrap ||
-          opts?.outerBootstrapAttempt === bootstrapAttemptRef.current);
+        (isBootstrap
+          ? opts?.outerBootstrapAttempt === bootstrapAttemptRef.current
+          : !isPanelBusy());
 
       let orphansCleaned = !opts?.cleanupFreshOrphans;
       const runFreshOrphanCleanupOnce = async (
@@ -2641,11 +2586,7 @@ export function GhosttyTerminalPanel({
           workspaceId,
           excludeSessionIds,
         }).catch(() => undefined);
-        if (!checkAttemptValid()) {
-          return false;
-        }
-        setInitialBootstrapCleanupDone(true);
-        return true;
+        return checkAttemptValid();
       };
 
       const attemptedClientIds = new Set<string>();
@@ -2687,6 +2628,7 @@ export function GhosttyTerminalPanel({
           workspaceId,
           undefined,
           excludedClientIds,
+          panelId,
         );
         if (!claimedClient) {
           break;
@@ -2798,6 +2740,11 @@ export function GhosttyTerminalPanel({
             break;
           }
           attemptedServerIds.add(serverLaunch.requestId);
+          const routedPanelId = getLaunchTargetPanel(serverLaunch.requestId);
+          if (routedPanelId !== undefined && routedPanelId !== panelId) {
+            deferredServerReleases.push(serverLease);
+            continue;
+          }
           if (
             isLaunchIneligible(
               "server",
@@ -2861,8 +2808,6 @@ export function GhosttyTerminalPanel({
 
       if (!orphansCleaned) {
         await runFreshOrphanCleanupOnce([]);
-      } else if (isBootstrap) {
-        setInitialBootstrapCleanupDone(true);
       }
       return false;
     },
@@ -2872,6 +2817,8 @@ export function GhosttyTerminalPanel({
       cleanupDetachedSessions,
       clearLaunchRetryTimer,
       isLaunchIneligible,
+      isPanelBusy,
+      panelId,
       recordLaunchAttachFailure,
       scheduleLaunchRetryTimer,
       settleLaunchLease,
@@ -2928,8 +2875,6 @@ export function GhosttyTerminalPanel({
   const bootstrapSession = useCallback(
     async (initialSize: GridDimensions) => {
       const attempt = ++bootstrapAttemptRef.current;
-      userSelectionSeqRef.current += 1;
-      pendingTabCloseRef.current = null;
       bootstrapInFlightRef.current = true;
       const cols = clampInt(initialSize.cols, 10, 500);
       const rows = clampInt(initialSize.rows, 4, 200);
@@ -2946,22 +2891,9 @@ export function GhosttyTerminalPanel({
       setIsResyncing(false);
 
       try {
-        const isFreshTabAfterClose =
-          !freshTabCleanedRef.current &&
-          !tabStateRef.current.initialized &&
-          tabStateRef.current.sessionId === null;
-
-        // 1 & 2 (R2-M4, R2-M5, Bug #230): Drain client & server launch queues
-        // cleanly (falling through from failed client claim -> server queue)
-        // and clean up detached workspace orphans on fresh-tab reopen.
-        const attachedFromLaunch = await drainPendingLaunchesOnce({
-          outerBootstrapAttempt: attempt,
-          cleanupFreshOrphans: isFreshTabAfterClose,
-        });
-        if (attachedFromLaunch || attempt !== bootstrapAttemptRef.current) {
-          return;
-        }
-
+        // 1. If this Paseo tab already owns a persisted sessionId (e.g. Cmd+R
+        // reload or tab revisit), restore its own live session FIRST so it
+        // never steals a pending launch targeted for another Ghostty tab.
         const savedSessionId = tabStateRef.current.sessionId;
         if (savedSessionId && savedSessionId.length > 0) {
           try {
@@ -3037,12 +2969,27 @@ export function GhosttyTerminalPanel({
                 };
                 flushDesiredResize(true);
               }
-              void refreshWorkspaceSessions();
               return;
             }
           } catch {
-            // Existing session lookup failed; fall through to creating a new session.
+            // Existing session lookup failed; fall through to launch drain / new session.
           }
+        }
+
+        const isFreshTabAfterClose =
+          !freshTabCleanedRef.current &&
+          !tabStateRef.current.initialized &&
+          tabStateRef.current.sessionId === null;
+
+        // 2 (R2-M4, R2-M5, Bug #230): Drain client & server launch queues
+        // cleanly for this panel (falling through from failed client claim ->
+        // server queue) and clean up detached workspace orphans on fresh-tab reopen.
+        const attachedFromLaunch = await drainPendingLaunchesOnce({
+          outerBootstrapAttempt: attempt,
+          cleanupFreshOrphans: isFreshTabAfterClose,
+        });
+        if (attachedFromLaunch || attempt !== bootstrapAttemptRef.current) {
+          return;
         }
 
         const created = await createSession({
@@ -3107,7 +3054,6 @@ export function GhosttyTerminalPanel({
         });
         terminalRef.current?.notifyConnected(created.shell);
         terminalRef.current?.focus();
-        void refreshWorkspaceSessions();
       } catch (err) {
         if (attempt !== bootstrapAttemptRef.current) {
           return;
@@ -3125,8 +3071,14 @@ export function GhosttyTerminalPanel({
       } finally {
         if (attempt === bootstrapAttemptRef.current) {
           bootstrapInFlightRef.current = false;
-          if (launchDrainQueuedRef.current && !unmountedRef.current) {
+          if (
+            launchDrainQueuedRef.current &&
+            !unmountedRef.current &&
+            !isPanelBusy()
+          ) {
             scheduleLaunchDrain();
+          } else {
+            launchDrainQueuedRef.current = false;
           }
         }
       }
@@ -3139,7 +3091,7 @@ export function GhosttyTerminalPanel({
       drainPendingLaunchesOnce,
       flushDesiredResize,
       getSession,
-      refreshWorkspaceSessions,
+      isPanelBusy,
       releasePendingLaunchLease,
       resetActiveStartupDelivery,
       resetResizeSync,
@@ -3872,9 +3824,7 @@ export function GhosttyTerminalPanel({
   );
 
   /**
-   * R5-M3 + R2-M6: Marks the current active session terminally ended without
-   * incrementing `userSelectionSeqRef` (reserved strictly for user actions so
-   * automatic stream termination never blocks convergent active-tab-close fallback).
+   * R5-M3: Marks the current active session terminally ended.
    */
   const markSessionTerminallyEnded = useCallback(() => {
     bootstrapAttemptRef.current += 1;
@@ -3917,49 +3867,6 @@ export function GhosttyTerminalPanel({
     setTabState,
     tab,
   ]);
-
-  /**
-   * R2-M6: Convergent active-tab-close fallback shared by both stream-first
-   * close notifications (output SESSION_EXITED, status exit, stream closed !exists)
-   * and closeSession RPC confirmation. Selects a surviving live tab unless a
-   * real newer user action already switched tabs (`userSelectionSeqRef`).
-   */
-  const tryConvergePendingTabClose = useCallback(
-    (closedSessionId: string, sessionGen?: number): boolean => {
-      const pending = pendingTabCloseRef.current;
-      if (
-        !pending ||
-        pending.sessionId !== closedSessionId ||
-        (sessionGen !== undefined && pending.sessionGen !== sessionGen)
-      ) {
-        return false;
-      }
-      pendingTabCloseRef.current = null;
-      setWorkspaceSessions((prev) =>
-        prev.filter((session) => session.sessionId !== closedSessionId),
-      );
-      if (unmountedRef.current) {
-        return true;
-      }
-      if (userSelectionSeqRef.current !== pending.baselineUserSelectionSeq) {
-        return true;
-      }
-      const liveFallback = workspaceSessionsRef.current.find(
-        (session) => session.alive && session.sessionId !== closedSessionId,
-      );
-      if (liveFallback) {
-        void attachExistingSession(liveFallback.sessionId, {
-          mode: "reconstruct",
-          titleHint: liveFallback.title,
-          userInitiated: false,
-        });
-      } else {
-        markSessionTerminallyEnded();
-      }
-      return true;
-    },
-    [attachExistingSession, markSessionTerminallyEnded],
-  );
 
   /**
    * R8-H1 + R8-M1: Waits for ALL tracked active startup replies to resolve
@@ -4204,9 +4111,6 @@ export function GhosttyTerminalPanel({
         connectionStatusRef.current !== "ended"
       ) {
         consumePendingLaunchLeaseForSession(sessionId);
-        if (tryConvergePendingTabClose(sessionId, sessionGen)) {
-          return;
-        }
         isResyncingRef.current = false;
         clearResizeRetryTimer();
         connectionStatusRef.current = "exited";
@@ -4233,7 +4137,6 @@ export function GhosttyTerminalPanel({
       setTabState,
       tab,
       triggerStreamRecovery,
-      tryConvergePendingTabClose,
       writeStartupReplyWithRetry,
     ],
   );
@@ -4263,9 +4166,6 @@ export function GhosttyTerminalPanel({
 
       if (event.type === "exit") {
         consumePendingLaunchLeaseForSession(sessionId);
-        if (tryConvergePendingTabClose(sessionId, sessionGen)) {
-          return;
-        }
         isResyncingRef.current = false;
         clearResizeRetryTimer();
         connectionStatusRef.current = "exited";
@@ -4308,7 +4208,6 @@ export function GhosttyTerminalPanel({
       setTabState,
       tab,
       triggerStreamRecovery,
-      tryConvergePendingTabClose,
     ],
   );
 
@@ -4374,9 +4273,7 @@ export function GhosttyTerminalPanel({
             return;
           }
           if (!info.exists) {
-            if (!tryConvergePendingTabClose(sessionId, sessionGen)) {
-              markSessionTerminallyEnded();
-            }
+            markSessionTerminallyEnded();
             return;
           }
           if (info.alive && connectionStatusRef.current === "connected") {
@@ -4419,7 +4316,6 @@ export function GhosttyTerminalPanel({
       markSessionTerminallyEnded,
       setTabState,
       tab,
-      tryConvergePendingTabClose,
     ],
   );
 
@@ -5503,13 +5399,18 @@ export function GhosttyTerminalPanel({
   }, [listTerminalProfiles, profilesBarOpen, toast]);
 
   /**
-   * Spawns a new Ghostty PTY session (either Default Shell or a configured
-   * Paseo Terminal profile via `profileId`) and switches active focus to it
-   * WITHOUT closing existing live workspace sessions.
+   * Opens a new Ghostty PTY session (Default Shell or a Paseo Terminal profile).
+   * When this tab already owns a live session and `onOpenNewTab` is provided,
+   * delegates to Paseo top-level tab allocation instead of overwriting the active PTY.
    */
   const handleLaunchNewSession = useCallback(
     async (profile?: { readonly id: string; readonly name: string }) => {
       if (isSwitchingSession || endingSession) {
+        return;
+      }
+      if (isPanelBusy() && onOpenNewTab) {
+        setProfilesBarOpen(false);
+        await onOpenNewTab(workspaceId, profile?.id);
         return;
       }
       if (!rendererReadyRef.current || rendererError !== null) {
@@ -5542,8 +5443,6 @@ export function GhosttyTerminalPanel({
 
         cancelActiveProvisionalHandover();
         releasePendingLaunchLease();
-        userSelectionSeqRef.current += 1;
-        pendingTabCloseRef.current = null;
         const nextGen = ++nextSessionGenRef.current;
         terminalRef.current?.setAllowAutoReplies(false);
         terminalRef.current?.resetForReplay();
@@ -5591,8 +5490,6 @@ export function GhosttyTerminalPanel({
         clearInlineNotice();
         terminalRef.current?.notifyConnected(created.shell);
         terminalRef.current?.focus();
-
-        void refreshWorkspaceSessions();
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         toast.error(t("status.switchFailed", { message }));
@@ -5611,8 +5508,9 @@ export function GhosttyTerminalPanel({
       createSession,
       endingSession,
       gpuBackend,
+      isPanelBusy,
       isSwitchingSession,
-      refreshWorkspaceSessions,
+      onOpenNewTab,
       releasePendingLaunchLease,
       rendererError,
       resetActiveStartupDelivery,
@@ -5625,121 +5523,17 @@ export function GhosttyTerminalPanel({
     ],
   );
 
-  const handleCloseWorkspaceSessionTab = useCallback(
-    async (targetSessionId: string) => {
-      if (!targetSessionId || isSwitchingSession || endingSession) {
-        return;
-      }
-      const isClosingActive = targetSessionId === activeSessionIdRef.current;
-      const activeGenAtStart = activeSessionGenRef.current;
-      const baselineUserSelectionSeq = userSelectionSeqRef.current;
-
-      if (isClosingActive) {
-        const currentFallback = workspaceSessionsRef.current.find(
-          (session) => session.alive && session.sessionId !== targetSessionId,
-        );
-        if (!currentFallback) {
-          await handleEndSession();
-          return;
-        }
-        pendingTabCloseRef.current = {
-          sessionId: targetSessionId,
-          sessionGen: activeGenAtStart,
-          baselineUserSelectionSeq,
-        };
-        setEndingSession(true);
-      }
-
-      // M5 + R2-M6: Acknowledged & convergent close-and-confirm pattern.
-      // Never switch away or drop a tab if close fails and the session still
-      // exists on the daemon; if stream-first termination already converged
-      // fallback, do not double-switch or strand the panel.
-      let confirmedClosed = false;
-      let failureMessage = "";
-      try {
-        try {
-          const result = await closeSession({ sessionId: targetSessionId });
-          if (result.ok) {
-            confirmedClosed = true;
-          } else {
-            failureMessage = "Session close rejected by daemon";
-          }
-        } catch (err) {
-          failureMessage = err instanceof Error ? err.message : String(err);
-        }
-
-        if (!confirmedClosed) {
-          try {
-            const check = await getSession({ sessionId: targetSessionId });
-            if (!check.exists) {
-              confirmedClosed = true;
-            }
-          } catch (checkErr) {
-            if (!failureMessage) {
-              failureMessage =
-                checkErr instanceof Error ? checkErr.message : String(checkErr);
-            }
-          }
-        }
-
-        if (unmountedRef.current) {
-          return;
-        }
-
-        if (!confirmedClosed) {
-          if (pendingTabCloseRef.current?.sessionId === targetSessionId) {
-            pendingTabCloseRef.current = null;
-          }
-          toast.error(
-            t("status.endFailed", {
-              message: failureMessage || "Session is still active",
-            }),
-          );
-          return;
-        }
-
-        consumePendingLaunchLeaseForSession(targetSessionId);
-        clearInlineNotice();
-        setWorkspaceSessions((prev) =>
-          prev.filter((session) => session.sessionId !== targetSessionId),
-        );
-
-        if (isClosingActive) {
-          // Converge via pendingTabCloseRef if stream-first close has not
-          // already selected the surviving live tab.
-          tryConvergePendingTabClose(targetSessionId, activeGenAtStart);
-        }
-
-        void refreshWorkspaceSessions();
-      } finally {
-        if (isClosingActive) {
-          if (pendingTabCloseRef.current?.sessionId === targetSessionId) {
-            pendingTabCloseRef.current = null;
-          }
-          if (!unmountedRef.current) {
-            setEndingSession(false);
-          }
-        }
-      }
-    },
-    [
-      clearInlineNotice,
-      closeSession,
-      consumePendingLaunchLeaseForSession,
-      endingSession,
-      getSession,
-      handleEndSession,
-      isSwitchingSession,
-      refreshWorkspaceSessions,
-      t,
-      toast,
-      tryConvergePendingTabClose,
-    ],
-  );
-
   const handleLaunchEvent = useCallback(
     (event: GhosttyLaunchEvent) => {
-      if (unmountedRef.current || event.workspaceId !== workspaceId) {
+      if (
+        unmountedRef.current ||
+        event.workspaceId !== workspaceId ||
+        isPanelBusy()
+      ) {
+        return;
+      }
+      const routedPanelId = getLaunchTargetPanel(event.requestId);
+      if (routedPanelId !== undefined && routedPanelId !== panelId) {
         return;
       }
       const key = getLaunchAttemptKey("server", event.requestId, event.sessionId);
@@ -5751,15 +5545,15 @@ export function GhosttyTerminalPanel({
       }
       scheduleLaunchDrain(event.requestId);
     },
-    [isLaunchIneligible, scheduleLaunchDrain, workspaceId],
+    [isLaunchIneligible, isPanelBusy, panelId, scheduleLaunchDrain, workspaceId],
   );
 
   const handleLaunchSubLive = useCallback(() => {
-    if (unmountedRef.current) {
+    if (unmountedRef.current || isPanelBusy()) {
       return;
     }
     scheduleLaunchDrain();
-  }, [scheduleLaunchDrain]);
+  }, [isPanelBusy, scheduleLaunchDrain]);
 
   useEffect(() => {
     if (!webSupported) {
@@ -5768,7 +5562,13 @@ export function GhosttyTerminalPanel({
     return subscribePendingClientLaunch(
       workspaceId,
       (launch: LeasedPendingClientLaunch) => {
-        if (unmountedRef.current) {
+        if (unmountedRef.current || isPanelBusy()) {
+          return;
+        }
+        if (
+          launch.targetPanelId !== undefined &&
+          launch.targetPanelId !== panelId
+        ) {
           return;
         }
         const key = getLaunchAttemptKey("client", launch.id, launch.sessionId);
@@ -5781,17 +5581,32 @@ export function GhosttyTerminalPanel({
         scheduleLaunchDrain();
       },
     );
-  }, [isLaunchIneligible, scheduleLaunchDrain, webSupported, workspaceId]);
+  }, [
+    isLaunchIneligible,
+    isPanelBusy,
+    panelId,
+    scheduleLaunchDrain,
+    webSupported,
+    workspaceId,
+  ]);
 
   useEffect(() => {
-    if (
-      !webSupported ||
-      (connectionStatus !== "exited" && connectionStatus !== "ended")
-    ) {
+    if (!webSupported) {
       return;
     }
-    void refreshWorkspaceSessions();
-  }, [connectionStatus, refreshWorkspaceSessions, webSupported]);
+    return registerMountedPanel({
+      instanceId: `panel-${panelIdRef.current}`,
+      workspaceId,
+      panelId,
+      isBusy: () => isPanelBusy(),
+      wakeForLaunch: (requestId?: string) => {
+        if (unmountedRef.current || isPanelBusy()) {
+          return;
+        }
+        scheduleLaunchDrainRef.current(requestId);
+      },
+    });
+  }, [isPanelBusy, panelId, webSupported, workspaceId]);
 
   if (!webSupported) {
     const workspaceName = workspace?.title ?? workspace?.name ?? workspaceId;
@@ -6021,13 +5836,6 @@ export function GhosttyTerminalPanel({
         onLaunchEvent={handleLaunchEvent}
         onLive={handleLaunchSubLive}
       />
-
-      {initialBootstrapCleanupDone ? (
-        <WorkspaceSessionsWatcher
-          workspaceId={workspaceId}
-          onSessionsUpdate={handleWorkspaceSessionsUpdate}
-        />
-      ) : null}
 
       {!isMinimalMode ? (
         <View
@@ -6390,84 +6198,6 @@ export function GhosttyTerminalPanel({
               </Text>
             </Pressable>
           </View>
-        </View>
-      ) : null}
-
-      {workspaceSessions.length > 1 ? (
-        <View
-          style={[
-            styles.sessionTabsBar,
-            {
-              backgroundColor: theme.colors.surface1,
-              borderBottomColor: theme.colors.border,
-            },
-          ]}
-        >
-          {workspaceSessions.map((session) => {
-            const isCurrent = session.sessionId === activeSessionId;
-            const tabLabel =
-              session.title ||
-              basenameFromPath(session.shell) ||
-              session.sessionId.slice(0, 8);
-            return (
-              <View
-                key={session.sessionId}
-                style={[
-                  styles.sessionTabItem,
-                  {
-                    backgroundColor: isCurrent
-                      ? theme.colors.surface0
-                      : theme.colors.surface2,
-                    borderColor: isCurrent
-                      ? theme.colors.accent
-                      : theme.colors.border,
-                  },
-                ]}
-              >
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={tabLabel}
-                  disabled={isCurrent || isSwitchingSession || endingSession}
-                  onPress={() => {
-                    void attachExistingSession(session.sessionId, {
-                      mode: "reconstruct",
-                      titleHint: session.title,
-                    });
-                  }}
-                  style={styles.sessionTabSelect}
-                >
-                  <Text
-                    numberOfLines={1}
-                    style={[
-                      styles.tmuxChipText,
-                      {
-                        color: isCurrent
-                          ? theme.colors.foreground
-                          : theme.colors.foregroundMuted,
-                      },
-                    ]}
-                  >
-                    {tabLabel}
-                  </Text>
-                </Pressable>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={`Close ${tabLabel}`}
-                  disabled={isSwitchingSession || endingSession}
-                  onPress={() => {
-                    void handleCloseWorkspaceSessionTab(session.sessionId);
-                  }}
-                  style={styles.sessionTabClose}
-                >
-                  <Icon
-                    name="X"
-                    size={11}
-                    color={theme.colors.foregroundMuted}
-                  />
-                </Pressable>
-              </View>
-            );
-          })}
         </View>
       ) : null}
 
@@ -7032,34 +6762,6 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontFamily: "monospace",
     fontWeight: "500",
-  },
-  sessionTabsBar: {
-    flexDirection: "row",
-    alignItems: "center",
-    flexWrap: "wrap",
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderBottomWidth: 1,
-    gap: 6,
-  },
-  sessionTabItem: {
-    flexDirection: "row",
-    alignItems: "center",
-    borderRadius: 6,
-    borderWidth: 1,
-    overflow: "hidden",
-    maxWidth: 180,
-  },
-  sessionTabSelect: {
-    paddingLeft: 8,
-    paddingRight: 4,
-    paddingVertical: 3,
-  },
-  sessionTabClose: {
-    paddingHorizontal: 5,
-    paddingVertical: 3,
-    alignItems: "center",
-    justifyContent: "center",
   },
   statusBanner: {
     flexDirection: "row",

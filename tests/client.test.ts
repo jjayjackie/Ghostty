@@ -63,6 +63,11 @@ vi.mock("restty/internal/runtime", () => {
 import contribute, { sanitizeButtonMenuId } from "../index.client";
 import { GHOSTTY_PLUGIN_ICON, GHOSTTY_SVG } from "../client/icon";
 import {
+  getLaunchTargetPanel,
+  registerMountedPanel,
+  resetPanelRegistryForTests,
+} from "../client/panel-registry";
+import {
   ackPendingClientLaunch,
   claimPendingClientLaunch,
   createReloadCoordinator,
@@ -106,6 +111,7 @@ import {
   isTerminalAutoReply,
   isTerminalKeyTarget,
   isWebHost,
+  loadPersistedOverflowPanels,
   mapMacOptionKeyToMetaSequence,
   MAX_PENDING_OUTPUT_BYTES,
   MIN_RENDERABLE_CONTAINER_PX,
@@ -113,6 +119,7 @@ import {
   probeWebGpuOrWebGl2Support,
   resetGpuSupportProbeCache,
   resolveGhosttyTheme,
+  savePersistedOverflowPanels,
   updateSynchronizedOutputState,
   VT_FULL_RESET_SEQUENCE,
   type LocalFontBuffer,
@@ -2830,5 +2837,312 @@ describe("index.client.tsx registration contract", () => {
     }
 
     void cleanup();
+  });
+
+  it("#286 & #287: top-right header quick-launch, Command Center open, and Paseo takeover launches allocate dynamic Paseo overflow tabs when 'terminal' is busy, reuse idle tabs, persist across reload, and clean up", async () => {
+    resetPanelRegistryForTests();
+    mockPlatform.OS = "web";
+    const storageMap = new Map<string, string>();
+    const prevDoc = Reflect.get(globalThis, "document");
+    const prevStorage = Reflect.get(globalThis, "localStorage");
+    Reflect.set(globalThis, "document", {});
+    Reflect.set(globalThis, "localStorage", {
+      getItem: (key: string) => storageMap.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        storageMap.set(key, value);
+      },
+      removeItem: (key: string) => {
+        storageMap.delete(key);
+      },
+    });
+
+    try {
+      const registeredPanels = new Map<
+        string,
+        { readonly id: string; readonly title: unknown }
+      >();
+      const removedPanelIds: string[] = [];
+      const openedPanels: Array<{
+        readonly panelId: string;
+        readonly opts?: unknown;
+      }> = [];
+      const headerButtons = new Map<
+        string,
+        { button: { behavior: { kind: string; onPress?: () => void } } }
+      >();
+      const commandItems = new Map<
+        string,
+        { onSelect: (ctx: Record<string, unknown>) => unknown }
+      >();
+      let launchCallback:
+        | ((event: Record<string, unknown>) => void)
+        | undefined;
+      let workspaceSubCallback:
+        | ((update: Record<string, unknown>) => void)
+        | undefined;
+
+      const makeMockClient = () =>
+        ({
+          addWorkspacePanel: vi.fn(
+            (def: { readonly id: string; readonly title: unknown }) => {
+              registeredPanels.set(def.id, def);
+              return () => {
+                registeredPanels.delete(def.id);
+                removedPanelIds.push(def.id);
+              };
+            },
+          ),
+          addCommandCenterItem: vi.fn(
+            (def: {
+              readonly id: string;
+              readonly onSelect: (ctx: Record<string, unknown>) => unknown;
+            }) => {
+              commandItems.set(def.id, def);
+              return () => {
+                commandItems.delete(def.id);
+              };
+            },
+          ),
+          addSettingsScreen: vi.fn(() => vi.fn()),
+          addHeaderButton: vi.fn(
+            (def: {
+              readonly workspaceId: string;
+              readonly button: {
+                behavior: { kind: string; onPress?: () => void };
+              };
+            }) => {
+              const entry = { button: def.button };
+              headerButtons.set(def.workspaceId, entry);
+              return {
+                update: (next: {
+                  behavior: { kind: string; onPress?: () => void };
+                }) => {
+                  entry.button = next;
+                },
+                remove: () => {
+                  headerButtons.delete(def.workspaceId);
+                },
+              };
+            },
+          ),
+          openPanel: vi.fn((panelId: string, opts?: unknown) => {
+            openedPanels.push({ panelId, opts });
+          }),
+          subscribe: vi.fn(
+            (
+              contract: { name?: string },
+              _input: Record<string, unknown>,
+              cb: (event: Record<string, unknown>) => void,
+            ) => {
+              if (contract?.name === "ghostty.launch.events") {
+                launchCallback = cb;
+              }
+              return vi.fn();
+            },
+          ),
+          paseo: {
+            workspaces: {
+              list: async () => ({
+                entries: [{ id: "ws-overflow", archivedAt: null }],
+              }),
+              subscribe: (cb: (update: Record<string, unknown>) => void) => {
+                workspaceSubCallback = cb;
+                return vi.fn();
+              },
+            },
+          },
+        }) as unknown as PluginClientContext;
+
+      const cleanup1 = contribute(makeMockClient());
+      for (let i = 0; i < 6; i += 1) {
+        await Promise.resolve();
+      }
+      expect(registeredPanels.has("terminal")).toBe(true);
+      expect(headerButtons.has("ws-overflow")).toBe(true);
+
+      // 1. When "terminal" is mounted and IDLE, header button reuses "terminal" without registering overflow slots
+      let primaryBusy = false;
+      const wakePrimary = vi.fn();
+      const unregPrimary = registerMountedPanel({
+        instanceId: "inst-primary",
+        workspaceId: "ws-overflow",
+        panelId: "terminal",
+        isBusy: () => primaryBusy,
+        wakeForLaunch: wakePrimary,
+      });
+
+      headerButtons.get("ws-overflow")!.button.behavior.onPress!();
+      expect(openedPanels).toEqual([
+        { panelId: "terminal", opts: { workspaceId: "ws-overflow" } },
+      ]);
+      expect(registeredPanels.has("terminal-2")).toBe(false);
+
+      // Idle "terminal" also reuses "terminal" on incoming Paseo takeover launch and wakes directly
+      launchCallback!({
+        requestId: "req-idle-reuse",
+        workspaceId: "ws-overflow",
+        sessionId: "sess-idle-reuse",
+        title: "Antigravity Limited",
+        shell: "/usr/local/bin/antigravity",
+        cwd: "/tmp",
+        backend: "node-pty",
+        createdAt: Date.now(),
+        source: "paseo-terminal",
+        reason: "launch",
+      });
+      expect(wakePrimary).toHaveBeenCalledWith("req-idle-reuse");
+      expect(getLaunchTargetPanel("req-idle-reuse")).toBe("terminal");
+      expect(registeredPanels.has("terminal-2")).toBe(false);
+
+      // 2. #287: Now "terminal" is BUSY -> pressing top-right header [👻] allocates & opens "terminal-2"!
+      primaryBusy = true;
+      openedPanels.length = 0;
+      headerButtons.get("ws-overflow")!.button.behavior.onPress!();
+      expect(registeredPanels.has("terminal-2")).toBe(true);
+      expect(openedPanels).toEqual([
+        { panelId: "terminal-2", opts: { workspaceId: "ws-overflow" } },
+      ]);
+      expect(loadPersistedOverflowPanels()).toEqual([
+        {
+          id: "terminal-2",
+          title: "Ghostty Terminal",
+          workspaceId: "ws-overflow",
+        },
+      ]);
+
+      // 3. #287: Command Center "open-ghostty-terminal" while "terminal" & "terminal-2" are busy opens "terminal-3"!
+      const unregSlot2 = registerMountedPanel({
+        instanceId: "inst-slot-2",
+        workspaceId: "ws-overflow",
+        panelId: "terminal-2",
+        isBusy: () => true,
+        wakeForLaunch: vi.fn(),
+      });
+      openedPanels.length = 0;
+      commandItems.get("open-ghostty-terminal")!.onSelect({
+        workspace: { id: "ws-overflow" },
+        openPanel: vi.fn(),
+      });
+      expect(registeredPanels.has("terminal-3")).toBe(true);
+      expect(openedPanels).toEqual([
+        { panelId: "terminal-3", opts: { workspaceId: "ws-overflow" } },
+      ]);
+
+      // 4. #286: Paseo takeover launch while "terminal", "terminal-2", "terminal-3" are busy opens titled "terminal-4"!
+      const unregSlot3 = registerMountedPanel({
+        instanceId: "inst-slot-3",
+        workspaceId: "ws-overflow",
+        panelId: "terminal-3",
+        isBusy: () => true,
+        wakeForLaunch: vi.fn(),
+      });
+      openedPanels.length = 0;
+      launchCallback!({
+        requestId: "req-busy-overflow",
+        workspaceId: "ws-overflow",
+        sessionId: "sess-busy-overflow",
+        title: "Antigravity Limited",
+        shell: "/usr/local/bin/antigravity",
+        cwd: "/tmp",
+        backend: "node-pty",
+        createdAt: Date.now(),
+        source: "paseo-terminal",
+        reason: "launch",
+      });
+      expect(registeredPanels.get("terminal-4")?.title).toBe(
+        "Antigravity Limited",
+      );
+      expect(getLaunchTargetPanel("req-busy-overflow")).toBe("terminal-4");
+      expect(openedPanels).toEqual([
+        { panelId: "terminal-4", opts: { workspaceId: "ws-overflow" } },
+      ]);
+
+      // 5. Teardown removes all dynamic overflow panels cleanly while preserving persistence for Cmd+R reload
+      unregSlot3();
+      unregSlot2();
+      unregPrimary();
+      void cleanup1();
+      expect(removedPanelIds).toEqual(
+        expect.arrayContaining([
+          "terminal",
+          "terminal-2",
+          "terminal-3",
+          "terminal-4",
+        ]),
+      );
+      expect(loadPersistedOverflowPanels().map((e) => e.id)).toEqual([
+        "terminal-2",
+        "terminal-3",
+        "terminal-4",
+      ]);
+
+      // 6. Startup reload synchronously re-registers persisted overflow panels (no "Plugin unavailable")
+      registeredPanels.clear();
+      removedPanelIds.length = 0;
+      const cleanup2 = contribute(makeMockClient());
+      expect(registeredPanels.has("terminal")).toBe(true);
+      expect(registeredPanels.has("terminal-2")).toBe(true);
+      expect(registeredPanels.has("terminal-3")).toBe(true);
+      expect(registeredPanels.get("terminal-4")?.title).toBe(
+        "Antigravity Limited",
+      );
+
+      // 7. Workspace archive/removal unregisters that workspace's overflow panels & updates storage
+      workspaceSubCallback!({
+        kind: "remove",
+        workspace: { id: "ws-overflow" },
+      });
+      expect(registeredPanels.has("terminal-2")).toBe(false);
+      expect(registeredPanels.has("terminal-3")).toBe(false);
+      expect(registeredPanels.has("terminal-4")).toBe(false);
+      expect(loadPersistedOverflowPanels()).toEqual([]);
+
+      // Also verify client launch queue targetPanelId routing
+      const targetedLaunch = publishPendingClientLaunch({
+        workspaceId: "ws-target",
+        sessionId: "sess-target-2",
+        title: "Codex Limited",
+        shell: "/usr/local/bin/codex",
+        cwd: "/tmp",
+        backend: "node-pty",
+        streamOffset: 0,
+        targetPanelId: "terminal-2",
+      });
+      expect(
+        claimPendingClientLaunch("ws-target", undefined, undefined, "terminal"),
+      ).toBeNull();
+      const matched = claimPendingClientLaunch(
+        "ws-target",
+        undefined,
+        undefined,
+        "terminal-2",
+      );
+      expect(matched?.launch.id).toBe(targetedLaunch.id);
+      if (matched) {
+        expect(
+          ackPendingClientLaunch(
+            "ws-target",
+            matched.launch.id,
+            matched.claimId,
+            "attached",
+          ),
+        ).toBe(true);
+      }
+
+      void cleanup2();
+    } finally {
+      savePersistedOverflowPanels([]);
+      resetPanelRegistryForTests();
+      if (prevDoc === undefined) {
+        Reflect.deleteProperty(globalThis, "document");
+      } else {
+        Reflect.set(globalThis, "document", prevDoc);
+      }
+      if (prevStorage === undefined) {
+        Reflect.deleteProperty(globalThis, "localStorage");
+      } else {
+        Reflect.set(globalThis, "localStorage", prevStorage);
+      }
+    }
   });
 });
