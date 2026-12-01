@@ -866,6 +866,38 @@ function parseHelperErrorMessage(stderrText: string, fallback: string): string {
   return fallback;
 }
 
+function terminateHelperChild(
+  child: ChildProcess,
+  signal: NodeJS.Signals,
+  destroyPipes: boolean,
+): void {
+  if (destroyPipes) {
+    try {
+      child.stdout?.destroy();
+    } catch {
+      // Ignore
+    }
+    try {
+      child.stderr?.destroy();
+    } catch {
+      // Ignore
+    }
+  }
+  if (process.platform !== "win32" && typeof child.pid === "number" && child.pid > 0) {
+    try {
+      process.kill(-child.pid, signal);
+      return;
+    } catch {
+      // Fall back to direct child.kill below
+    }
+  }
+  try {
+    child.kill(signal);
+  } catch {
+    // Ignore if already exited
+  }
+}
+
 export class FontDiscoveryService {
   private readonly fontDirs: readonly string[];
   private readonly homeDir: string;
@@ -1004,11 +1036,7 @@ export class FontDiscoveryService {
       if (exitPromise) {
         exitPromises.push(exitPromise);
       }
-      try {
-        helper.kill("SIGTERM");
-      } catch {
-        // Ignore if already exited
-      }
+      terminateHelperChild(helper, "SIGTERM", true);
     }
 
     const boundedMs = Math.max(0, Math.floor(timeoutMs));
@@ -1036,11 +1064,7 @@ export class FontDiscoveryService {
         graceTimer = null;
         for (const helper of helpers) {
           if (this.activeHelpers.has(helper)) {
-            try {
-              helper.kill("SIGKILL");
-            } catch {
-              // Ignore
-            }
+            terminateHelperChild(helper, "SIGKILL", true);
           }
         }
       }, graceMs);
@@ -1154,6 +1178,7 @@ export class FontDiscoveryService {
         ["-I", "-S", "-u", "-c", options.script, ...options.args],
         {
           cwd: "/",
+          detached: process.platform !== "win32",
           env: {
             PATH: "/usr/bin:/bin",
             LANG:
@@ -1164,6 +1189,8 @@ export class FontDiscoveryService {
           stdio: ["ignore", "pipe", "pipe"],
         },
       );
+      child.stdout?.on("error", () => {});
+      child.stderr?.on("error", () => {});
 
       let resolveExit!: () => void;
       const exitPromise = new Promise<void>((res) => {
@@ -1205,11 +1232,7 @@ export class FontDiscoveryService {
       };
 
       const timer = setTimeout(() => {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // Ignore
-        }
+        terminateHelperChild(child, "SIGKILL", true);
         finishReject(new Error("Font discovery helper timed out"));
       }, Math.max(250, options.timeoutMs));
       timer.unref?.();
@@ -1219,11 +1242,7 @@ export class FontDiscoveryService {
         stdoutBytes += chunk.byteLength;
         if (stdoutBytes > options.maxStdoutBytes) {
           exceededCap = true;
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // Ignore
-          }
+          terminateHelperChild(child, "SIGKILL", true);
           finishReject(new Error("Font discovery helper output exceeded maximum size cap"));
           return;
         }
@@ -1238,6 +1257,23 @@ export class FontDiscoveryService {
       child.on("error", (err) => {
         untrackChild();
         finishReject(err);
+      });
+
+      child.on("exit", () => {
+        untrackChild();
+        if (this.disposed) {
+          try {
+            child.stdout?.destroy();
+          } catch {
+            // Ignore
+          }
+          try {
+            child.stderr?.destroy();
+          } catch {
+            // Ignore
+          }
+          finishReject(new Error("Font discovery service is disposed"));
+        }
       });
 
       child.on("close", (code) => {
