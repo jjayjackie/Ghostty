@@ -11780,9 +11780,8 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       "sess-r7h1-7",
       "sess-r7h1-8",
     ];
-    const panel = createPanelHarness({
+    const panel = createPanelHarness("sess-r7h1-8", {
       tabId: "tab-r7-h1",
-      sessionId: "sess-r7h1-8",
       sessionIds: initialEight,
       initialized: true,
     });
@@ -11945,9 +11944,8 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
         };
       });
 
-      const panel = createPanelHarness({
+      const panel = createPanelHarness("sess-r7-a", {
         tabId: "tab-r7-input",
-        sessionId: "sess-r7-a",
         sessionIds: ["sess-r7-a", "sess-r7-b"],
         initialized: true,
       });
@@ -12503,9 +12501,8 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       };
     });
 
-    const soloPanel = createPanelHarness({
+    const soloPanel = createPanelHarness("sess-solo-saved", {
       tabId: "tab-r7-m1-solo",
-      sessionId: "sess-solo-saved",
       sessionIds: ["sess-solo-saved"],
       initialized: true,
     });
@@ -12605,15 +12602,12 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       );
 
       // Reload-stable fallback tabId without CSPRNG across two separate mounts!
-      const fbPanel1 = createPanelHarness(
-        {
-          tabId: null,
-          sessionId: "sess-solo-saved",
-          sessionIds: ["sess-solo-saved"],
-          initialized: true,
-        },
-        { panelId: "terminal-fb-l3" },
-      );
+      const fbPanel1 = createPanelHarness("sess-solo-saved", {
+        tabId: null,
+        sessionIds: ["sess-solo-saved"],
+        initialized: true,
+        panelId: "terminal-fb-l3",
+      });
       await fbPanel1.mount();
       await waitForCondition(
         () =>
@@ -12635,15 +12629,12 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       await fbPanel1.unmount();
 
       harness.rpcCalls.length = 0;
-      const fbPanel2 = createPanelHarness(
-        {
-          tabId: null,
-          sessionId: "sess-solo-saved",
-          sessionIds: ["sess-solo-saved"],
-          initialized: true,
-        },
-        { panelId: "terminal-fb-l3" },
-      );
+      const fbPanel2 = createPanelHarness("sess-solo-saved", {
+        tabId: null,
+        sessionIds: ["sess-solo-saved"],
+        initialized: true,
+        panelId: "terminal-fb-l3",
+      });
       await fbPanel2.mount();
       await waitForCondition(
         () =>

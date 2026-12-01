@@ -6143,7 +6143,7 @@ describe("Terminal mode state, complete keyboard shortcut matrix, and screenshot
     const fpA = await computeImportedFileFingerprint(makeSampledFile(0xaa));
     const fpB = await computeImportedFileFingerprint(makeSampledFile(0xbb));
     const fpA2 = await computeImportedFileFingerprint(makeSampledFile(0xaa));
-    expect(fpA).toMatch(/^sha256\0256\0image\/png\0[0-9a-f]{64}$/);
+    expect(fpA).toMatch(/^sha256\x00256\x00image\/png\x00[0-9a-f]{64}$/);
     expect(fpA).toBe(fpA2);
     expect(fpA).not.toBe(fpB);
     const fps = await computeImportedFilesFingerprints([makeSampledFile(0xaa)]);
