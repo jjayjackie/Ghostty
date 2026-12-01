@@ -10,6 +10,8 @@ export const MAX_NAME_STRING_BYTES = 1024;
 export const MAX_NAME_DECODED_BYTES = 64 * 1024;
 export const STREAMING_TTC_COPY_CHUNK_BYTES = 2 * 1024 * 1024; // 2 MiB (4-byte aligned)
 export const DEFAULT_MAX_EXTRACTED_FACE_BYTES = 256 * 1024 * 1024;
+export const REQUIRED_SFNT_TABLES = ["head", "maxp", "hhea", "hmtx"] as const;
+const MIN_HEAD_TABLE_BYTES = 54;
 
 export interface StreamedTtcExtractionResult {
   readonly sizeBytes: number;
@@ -223,11 +225,23 @@ function parseSfntTablesFromDirBytes(
   numTables: number,
   dirBuf: Uint8Array,
   fileSize: number,
+  faceOffset = 0,
+  reservedHeaderEnd = 12,
+  reservedRanges?: ReadonlyArray<readonly [start: number, end: number]>,
 ): ParsedSfntDirectory | null {
   const dirBytes = numTables * 16;
   if (dirBuf.byteLength < dirBytes) {
     return null;
   }
+  const faceDirEnd = faceOffset + 12 + dirBytes;
+  if (faceOffset < 0 || faceDirEnd > fileSize) {
+    return null;
+  }
+  // R5-L1: Standalone SFNT tables must start after the SFNT header + table directory.
+  // TTC face tables must start after the TTC collection header and must never point
+  // into or overlap the face's own directory (or any sibling face directory).
+  const minOffset =
+    faceOffset === 0 ? Math.max(reservedHeaderEnd, faceDirEnd) : Math.max(12, reservedHeaderEnd);
 
   const tables: RawTableRecord[] = [];
   const seenTags = new Set<number>();
@@ -241,12 +255,28 @@ function parseSfntTablesFromDirBytes(
     const length = readUint32BE(dirBuf, recOff + 12);
 
     if (
-      offset < 12 ||
+      offset < minOffset ||
       offset > fileSize ||
       length > fileSize ||
       offset + length > fileSize
     ) {
       return null;
+    }
+    if (
+      (offset >= faceOffset && offset < faceDirEnd) ||
+      (length > 0 && offset < faceDirEnd && offset + length > faceOffset)
+    ) {
+      return null;
+    }
+    if (reservedRanges) {
+      for (const [rStart, rEnd] of reservedRanges) {
+        if (
+          (offset >= rStart && offset < rEnd) ||
+          (length > 0 && offset < rEnd && offset + length > rStart)
+        ) {
+          return null;
+        }
+      }
     }
     // R4-M15: Reject duplicate table tags in a single face directory
     if (seenTags.has(tagInt)) {
@@ -288,12 +318,32 @@ function parseSfntTablesFromDirBytes(
   };
 }
 
+function getMissingRequiredSfntTables(directory: ParsedSfntDirectory): string[] {
+  const byTag = new Map<string, RawTableRecord>();
+  for (const table of directory.tables) {
+    byTag.set(table.tag, table);
+  }
+  const missing: string[] = [];
+  for (const tag of REQUIRED_SFNT_TABLES) {
+    const rec = byTag.get(tag);
+    if (!rec || rec.length === 0 || (tag === "head" && rec.length < MIN_HEAD_TABLE_BYTES)) {
+      missing.push(tag);
+    }
+  }
+  return missing;
+}
+
 async function parseSfntDirectoryFromReader(
   readAt: AsyncByteRangeReader,
   fileSize: number,
   faceOffset: number,
+  reservedHeaderEnd = 12,
 ): Promise<ParsedSfntDirectory | null> {
-  if (faceOffset < 0 || faceOffset + 12 > fileSize) {
+  if (
+    faceOffset < 0 ||
+    (faceOffset > 0 && faceOffset < reservedHeaderEnd) ||
+    faceOffset + 12 > fileSize
+  ) {
     return null;
   }
 
@@ -314,6 +364,8 @@ async function parseSfntDirectoryFromReader(
     parsedHeader.numTables,
     dirBuf,
     fileSize,
+    faceOffset,
+    reservedHeaderEnd,
   );
 }
 
@@ -573,20 +625,23 @@ export async function inspectFontBatched(
   let format: InspectedFontFormat;
   let faceCount = 0;
   let faceOffsets: number[] = [];
+  let reservedHeaderEnd = 12;
 
   if (isSupportedSfntMagic(magic)) {
     format = "sfnt";
     faceCount = 1;
     faceOffsets = [0];
+    reservedHeaderEnd = 12;
   } else if (magic === TTC_MAGIC) {
     const majorVersion = readUint16BE(magicBuf, 4);
     const numFontsRaw = readUint32BE(magicBuf, 8);
     if ((majorVersion !== 1 && majorVersion !== 2) || numFontsRaw === 0) {
       return { format: "unknown", fileSizeBytes, faceCount: 0, faces: [] };
     }
+    const ttcHeaderEnd = (majorVersion === 2 ? 24 : 12) + numFontsRaw * 4;
     const cappedFaces = Math.min(numFontsRaw, MAX_TTC_FACES);
     const offsetTableLen = cappedFaces * 4;
-    if (12 + offsetTableLen > fileSizeBytes) {
+    if (12 + offsetTableLen > fileSizeBytes || ttcHeaderEnd > fileSizeBytes) {
       return { format: "unknown", fileSizeBytes, faceCount: 0, faces: [] };
     }
     const [offsetBuf] = await readBatch([[12, offsetTableLen]]);
@@ -595,6 +650,7 @@ export async function inspectFontBatched(
     }
     format = "ttc";
     faceCount = numFontsRaw;
+    reservedHeaderEnd = ttcHeaderEnd;
     for (let i = 0; i < cappedFaces; i++) {
       faceOffsets.push(readUint32BE(offsetBuf, i * 4));
     }
@@ -607,7 +663,8 @@ export async function inspectFontBatched(
   const headerRanges: Array<readonly [number, number]> = [];
   for (let i = 0; i < faceOffsets.length; i++) {
     const faceOffset = faceOffsets[i];
-    if (faceOffset >= 0 && faceOffset + 12 <= fileSizeBytes) {
+    const minFaceOffset = format === "ttc" ? reservedHeaderEnd : 0;
+    if (faceOffset >= minFaceOffset && faceOffset + 12 <= fileSizeBytes) {
       validFaceEntries.push({ faceIndex: i, faceOffset });
       headerRanges.push([faceOffset, 12]);
     }
@@ -621,6 +678,7 @@ export async function inspectFontBatched(
   // Batch 2: read all face table directories
   const dirRequests: Array<{
     faceIndex: number;
+    faceOffset: number;
     sfntVersion: number;
     numTables: number;
   }> = [];
@@ -633,6 +691,7 @@ export async function inspectFontBatched(
     if (dirStart + dirBytes > fileSizeBytes) continue;
     dirRequests.push({
       faceIndex: validFaceEntries[i].faceIndex,
+      faceOffset: validFaceEntries[i].faceOffset,
       sfntVersion: parsedHeader.sfntVersion,
       numTables: parsedHeader.numTables,
     });
@@ -643,6 +702,12 @@ export async function inspectFontBatched(
   }
 
   const dirBufs = await readBatch(dirRanges);
+  const allFaceDirRanges: ReadonlyArray<readonly [number, number]> =
+    format === "ttc"
+      ? dirRequests.map(
+          (req) => [req.faceOffset, req.faceOffset + 12 + req.numTables * 16] as const,
+        )
+      : [];
 
   // Batch 3: collect all unique (offset, length) metadata table slices across all faces!
   const directories: Array<{ faceIndex: number; dir: ParsedSfntDirectory }> = [];
@@ -682,8 +747,15 @@ export async function inspectFontBatched(
       req.numTables,
       dirBufs[i] ?? new Uint8Array(0),
       fileSizeBytes,
+      req.faceOffset,
+      reservedHeaderEnd,
+      allFaceDirRanges.length > 0 ? allFaceDirRanges : undefined,
     );
     if (!dir) continue;
+    // R5-L1: Require essential SFNT tables (head, maxp, hhea, hmtx) before emitting a TTC face
+    if (format === "ttc" && getMissingRequiredSfntTables(dir).length > 0) {
+      continue;
+    }
     const byTag = new Map<string, RawTableRecord>();
     for (const t of dir.tables) {
       byTag.set(t.tag, t);
@@ -1089,15 +1161,30 @@ export async function extractSingleFaceFromTtcBatched(
   if (faceIndex >= numFonts) {
     throw new Error(`TTC faceIndex ${faceIndex} out of range (numFonts=${numFonts})`);
   }
+  const ttcHeaderEnd = (majorVersion === 2 ? 24 : 12) + numFonts * 4;
+  if (ttcHeaderEnd > fileSize) {
+    throw new Error("TTC header truncated");
+  }
 
   const faceOffset = readUint32BE(headerAndOffset, offsetEntryPos);
   const singleRead: AsyncByteRangeReader = async (offset, length) => {
     const [buf] = await readBatch([[offset, length]]);
     return buf ?? new Uint8Array(0);
   };
-  const directory = await parseSfntDirectoryFromReader(singleRead, fileSize, faceOffset);
+  const directory = await parseSfntDirectoryFromReader(
+    singleRead,
+    fileSize,
+    faceOffset,
+    ttcHeaderEnd,
+  );
   if (!directory) {
     throw new Error(`Invalid SFNT table directory for TTC faceIndex=${faceIndex}`);
+  }
+  const missingTables = getMissingRequiredSfntTables(directory);
+  if (missingTables.length > 0) {
+    throw new Error(
+      `TTC faceIndex=${faceIndex} is missing required SFNT tables: ${missingTables.join(", ")}`,
+    );
   }
 
   // Sort tables strictly ascending by 4-byte unsigned tag per OpenType spec
@@ -1324,15 +1411,30 @@ export async function extractSingleFaceFromTtcToFileHandle(
   if (faceIndex >= numFonts) {
     throw new Error(`TTC faceIndex ${faceIndex} out of range (numFonts=${numFonts})`);
   }
+  const ttcHeaderEnd = (majorVersion === 2 ? 24 : 12) + numFonts * 4;
+  if (ttcHeaderEnd > fileSize) {
+    throw new Error("TTC header truncated");
+  }
 
   const faceOffset = readUint32BE(headerAndOffset, offsetEntryPos);
   const singleRead: AsyncByteRangeReader = async (offset, length) => {
     const [buf] = await readBatch([[offset, length]]);
     return buf ?? new Uint8Array(0);
   };
-  const directory = await parseSfntDirectoryFromReader(singleRead, fileSize, faceOffset);
+  const directory = await parseSfntDirectoryFromReader(
+    singleRead,
+    fileSize,
+    faceOffset,
+    ttcHeaderEnd,
+  );
   if (!directory) {
     throw new Error(`Invalid SFNT table directory for TTC faceIndex=${faceIndex}`);
+  }
+  const missingTables = getMissingRequiredSfntTables(directory);
+  if (missingTables.length > 0) {
+    throw new Error(
+      `TTC faceIndex=${faceIndex} is missing required SFNT tables: ${missingTables.join(", ")}`,
+    );
   }
 
   const sortedTables = [...directory.tables].sort((a, b) => a.tagInt - b.tagInt);

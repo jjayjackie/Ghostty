@@ -60,9 +60,44 @@ export interface TerminalKeyEventLike {
   readonly key: string;
   readonly code: string;
   readonly keyCode?: number;
+  readonly which?: number;
   readonly isComposing?: boolean;
   readonly repeat?: boolean;
   readonly getModifierState?: (key: string) => boolean;
+}
+
+export interface ImeCompositionCheckOptions {
+  readonly isMac?: boolean;
+  readonly macOptionIsMeta?: boolean;
+}
+
+/**
+ * Detects IME / dead-key composition keyboard events (`isComposing`, `keyCode === 229`,
+ * `which === 229`, `key === "Process"`, or `key === "Dead"` — preserving macOS
+ * `Option+<key>` dead-key Meta shortcuts when `isMac && macOptionIsMeta && altKey`).
+ * Prevents Chinese/Japanese/Korean IME's initial `keydown` (`key: "Process"`,
+ * `keyCode: 229`, `isComposing: false`) from leaking raw pinyin letters under
+ * Kitty keyboard protocol!
+ */
+export function isImeCompositionKeyEvent(
+  event: TerminalKeyEventLike,
+  options?: ImeCompositionCheckOptions,
+): boolean {
+  if (
+    event.isComposing === true ||
+    event.keyCode === 229 ||
+    event.which === 229 ||
+    event.key === "Process"
+  ) {
+    return true;
+  }
+  if (event.key === "Dead") {
+    if (options?.isMac === true && options?.macOptionIsMeta === true && event.altKey) {
+      return false;
+    }
+    return true;
+  }
+  return false;
 }
 
 export interface EncodeTerminalKeyOptions {
@@ -159,16 +194,22 @@ export function updateTerminalModeStateWithReplies(
 
     if (finalChar === "m") {
       if (body.startsWith(">")) {
-        const parts = body.slice(1).split(";");
-        const key = parseOptionalNonNegInt(parts[0]);
-        if (key === 4) {
-          const rawLevel = parseOptionalNonNegInt(parts[1]);
-          if (rawLevel === null || rawLevel === 0) {
-            modifyOtherKeys = 0;
-          } else if (rawLevel === 1) {
-            modifyOtherKeys = 1;
-          } else if (rawLevel >= 2) {
-            modifyOtherKeys = 2;
+        const rawParams = body.slice(1);
+        if (rawParams === "") {
+          // R5-L2: Parameterless `CSI > m` resets all XTMODKEYS resources including modifyOtherKeys
+          modifyOtherKeys = 0;
+        } else {
+          const parts = rawParams.split(";");
+          const key = parseOptionalNonNegInt(parts[0]);
+          if (key === 4) {
+            const rawLevel = parseOptionalNonNegInt(parts[1]);
+            if (rawLevel === null || rawLevel === 0) {
+              modifyOtherKeys = 0;
+            } else if (rawLevel === 1) {
+              modifyOtherKeys = 1;
+            } else if (rawLevel >= 2) {
+              modifyOtherKeys = 2;
+            }
           }
         }
       } else if (body.startsWith("?")) {
@@ -181,13 +222,28 @@ export function updateTerminalModeStateWithReplies(
       return;
     }
 
-    // R4-L2: xterm `CSI > 4 n` resets modifyOtherKeys to 0
+    // R4-L2 / R5-L2: xterm `CSI > 4 n` and parameterless `CSI > n` reset modifyOtherKeys to 0
     if (finalChar === "n" && body.startsWith(">")) {
-      const parts = body.slice(1).split(";");
-      const key = parseOptionalNonNegInt(parts[0]);
-      if (key === 4) {
+      const rawParams = body.slice(1);
+      if (rawParams === "") {
         modifyOtherKeys = 0;
+      } else {
+        const parts = rawParams.split(";");
+        const key = parseOptionalNonNegInt(parts[0]);
+        if (key === 4) {
+          modifyOtherKeys = 0;
+        }
       }
+      return;
+    }
+
+    // R5-L2: DECSTR (`CSI ! p` soft terminal reset) resets keyboard modes
+    if (finalChar === "p" && body === "!") {
+      mainKittyStack = [];
+      altKittyStack = [];
+      bracketedPaste = false;
+      modifyOtherKeys = 0;
+      applicationCursorKeys = false;
       return;
     }
 
@@ -546,11 +602,12 @@ type ResolvedKey =
     };
 
 /**
- * R4-M7: Detects AltGr / international layout character composition on Windows &
- * Linux (where AltGr reports `getModifierState("AltGraph") === true` OR sets
- * `ctrlKey && altKey && !metaKey` while `event.key` is a layout symbol like
- * `@`, `€`, `~`, `\`, `{`, `}`, `[`, `]`, `|` that does NOT match the plain US
- * ASCII letter/digit of `event.code`).
+ * R4-M7 / R5-M12: Detects AltGr / international layout character composition on
+ * Windows & Linux. Trusts explicit `getModifierState("AltGraph")`, `isComposing`,
+ * and `key === "AltGraph"` — when `getModifierState("AltGraph") === false`,
+ * left `Ctrl+Alt+<letter>` on AZERTY / QWERTZ / Dvorak is NEVER misclassified
+ * as AltGr. Only falls back heuristically when `getModifierState` is absent AND
+ * the produced key is a non-ASCII or layout-composed non-letter symbol.
  */
 export function isAltGrLayoutComposition(
   event: TerminalKeyEventLike,
@@ -559,12 +616,15 @@ export function isAltGrLayoutComposition(
   if (isMac) {
     return false;
   }
-  try {
-    if (event.getModifierState?.("AltGraph") === true) {
-      return true;
+  if (event.isComposing || event.key === "AltGraph") {
+    return true;
+  }
+  if (typeof event.getModifierState === "function") {
+    try {
+      return event.getModifierState("AltGraph") === true;
+    } catch {
+      // Ignore broken mock getModifierState and fall through to heuristic.
     }
-  } catch {
-    // Ignore mock getModifierState errors.
   }
   if (
     event.ctrlKey &&
@@ -572,12 +632,26 @@ export function isAltGrLayoutComposition(
     !event.metaKey &&
     event.key.length === 1
   ) {
+    const keyChar = event.key;
+    // Never classify ASCII letters (`a-z`, `A-Z`) as AltGr composition: on
+    // AZERTY / QWERTZ / Dvorak, left `Ctrl+Alt+<letter>` yields an ASCII letter
+    // differing from the physical US `event.code`.
+    if (
+      (keyChar >= "a" && keyChar <= "z") ||
+      (keyChar >= "A" && keyChar <= "Z")
+    ) {
+      return false;
+    }
     const codePair = CODE_TO_ASCII_PAIR[event.code ?? ""];
     if (codePair) {
-      const keyChar = event.key;
       const matchesBaseCode =
         keyChar.toLowerCase() === codePair[0] || keyChar === codePair[1];
       if (!matchesBaseCode) {
+        return true;
+      }
+    } else {
+      const cp = keyChar.codePointAt(0) ?? 0;
+      if (cp > 0x7f) {
         return true;
       }
     }
@@ -815,9 +889,10 @@ function encodeKittyKey(
     return `\x1b[${resolved.codePoint};${modParam}${eventSuffix}u`;
   }
 
-  // R4-M9: Distinct keypad keycodes when (flags & 8) is active or modified!
+  // R4-M9 / R5-M13: Distinct keypad keycodes when (flags & 8) is active or modified;
+  // without report-all-keys, unmodified keypad keys stay on the plain-text path on press AND repeat.
   if (resolved.kind === "keypad") {
-    if (!reportAllKeys && bits === 0 && !eventSuffix) {
+    if (!reportAllKeys && bits === 0 && eventType === "keydown") {
       return null;
     }
     const textSuffix =
@@ -858,7 +933,10 @@ function encodeKittyKey(
     return `\x1b[${resolved.num};${modParam}${eventSuffix}~`;
   }
 
-  if (eventType === "keydown" && !eventSuffix && !reportAllKeys) {
+  // R5-M13: Without `report-all-keys` (`flags & 8`), unmodified printable text and
+  // plain Enter/Tab/Backspace/Space MUST stay on the plain-text path on BOTH press
+  // AND `event.repeat` (never emitting CSI-u `:2` repeats for plain typing!).
+  if (eventType === "keydown" && !reportAllKeys) {
     if (
       bits === 0 &&
       (resolved.kind === "enter" ||
@@ -1257,7 +1335,7 @@ export function encodeTerminalKeyEvent(
   modeState: TerminalModeState,
   options: EncodeTerminalKeyOptions,
 ): string | null {
-  if (event.isComposing || event.keyCode === 229) {
+  if (isImeCompositionKeyEvent(event, options)) {
     return null;
   }
   if (isAltGrLayoutComposition(event, options.isMac)) {

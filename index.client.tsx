@@ -10,7 +10,6 @@ import type {
 import { ghosttyMessages } from "./client/i18n";
 import { GHOSTTY_PLUGIN_ICON } from "./client/icon";
 import {
-  clearEvictedPanelSession,
   clearLaunchTargetPanel,
   clearWorkspacePanelState,
   findAvailablePanelForWorkspace,
@@ -20,6 +19,7 @@ import {
   isPanelIdMountedInWorkspace,
   listEvictedPanelSessionsForWorkspace,
   markRevealOpen,
+  pruneDeadEvictedPanelSessionIds,
   releasePanelSlotReservation,
   reservePanelSlot,
   setLaunchTargetPanel,
@@ -251,8 +251,13 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
     }
   };
 
-  if (legacyOverflowPanelIds.length === 0 || typeof client.rpc !== "function") {
+  if (legacyOverflowPanelIds.length === 0) {
     clearLegacyOverflowPanels(persistenceNamespace);
+  } else if (typeof client.rpc !== "function") {
+    // R5-M16: Without an RPC channel to verify live PTYs, preserve legacy routes & keys.
+    for (const legacyId of legacyOverflowPanelIds) {
+      registerLegacyCompatPanel(legacyId);
+    }
   } else {
     const legacySet = new Set<string>(legacyOverflowPanelIds);
     void client
@@ -288,8 +293,18 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
         });
       })
       .catch(() => {
-        if (!disposed) {
-          clearLegacyOverflowPanels(persistenceNamespace);
+        // R5-M16: Preserve legacy overflow panel routes & storage keys on
+        // transient listSessionsRpc failure (never wiping them on error!).
+        if (disposed) {
+          return;
+        }
+        for (const legacyId of legacyOverflowPanelIds) {
+          registerLegacyCompatPanel(legacyId);
+        }
+        if (!unsubscribeLegacyOccupancy) {
+          unsubscribeLegacyOccupancy = subscribePanelOccupancyChange(() => {
+            void pruneClosedLegacyCompatPanels();
+          });
         }
       });
   }
@@ -303,8 +318,9 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
   BoundGhosttyTerminalPanel.displayName = `GhosttyTerminalPanel(${PANEL_ID})`;
 
   /**
-   * R3-H2: Verifies evicted-alive sessions for `workspaceId` via `getSessionRpc`
-   * and clears any whose PTY already exited so `"terminal"` can be reused cleanly.
+   * R3-H2 / R5-H2: Verifies EVERY evicted session in each evicted tab entry for
+   * `workspaceId` via `getSessionRpc`, pruning only confirmed-dead session IDs
+   * and deleting an evicted entry ONLY when all its sessions are dead!
    */
   const pruneDeadEvictedSessionsForWorkspace = async (
     workspaceId: string,
@@ -320,15 +336,31 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
       if (disposed) {
         return;
       }
-      try {
-        const info = await client.rpc(getSessionRpc, {
-          sessionId: entry.sessionId,
-        });
-        if (!info?.exists || !info.alive) {
-          clearEvictedPanelSession(workspaceId, entry.panelId, entry.sessionId);
+      const idsToCheck =
+        entry.sessionIds.length > 0 ? entry.sessionIds : [entry.sessionId];
+      const deadIds: string[] = [];
+      for (const sid of idsToCheck) {
+        if (disposed) {
+          return;
         }
-      } catch {
-        // Keep conservative evicted protection if daemon liveness probe fails.
+        try {
+          const info = await client.rpc(getSessionRpc, {
+            sessionId: sid,
+          });
+          if (!info?.exists || !info.alive) {
+            deadIds.push(sid);
+          }
+        } catch {
+          // Keep conservative evicted protection if daemon liveness probe fails.
+        }
+      }
+      if (!disposed && deadIds.length > 0) {
+        pruneDeadEvictedPanelSessionIds(
+          workspaceId,
+          entry.panelId,
+          entry.tabInstanceId,
+          deadIds,
+        );
       }
     }
   };
@@ -676,9 +708,13 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
       }
     } else if (resolved?.alreadyMountedIdle) {
       if (resolved.wakeForLaunch) {
-        resolved.wakeForLaunch();
+        resolved.wakeForLaunch(publishedClientLaunchId ?? undefined);
       } else {
-        wakeMountedPanelForLaunch(workspaceId, resolved.panelId);
+        wakeMountedPanelForLaunch(
+          workspaceId,
+          resolved.panelId,
+          publishedClientLaunchId ?? undefined,
+        );
       }
     }
   };

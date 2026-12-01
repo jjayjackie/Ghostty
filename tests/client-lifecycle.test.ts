@@ -106,6 +106,8 @@ interface TestGlobalScope {
     removeEventListener(type: string, listener: () => void): void;
   };
   dispatchEvent?: (event: unknown) => boolean;
+  addEventListener?: (type: string, listener: (event: unknown) => void) => void;
+  removeEventListener?: (type: string, listener: (event: unknown) => void) => void;
   Event?: new (
     type: string,
     init?: { bubbles?: boolean; cancelable?: boolean },
@@ -156,6 +158,7 @@ interface MockResttyInstance {
   readonly updateSizeHistory: boolean[];
   readonly fontSizeHistory: number[];
   readonly fontHintTargetHistory: string[];
+  readonly fontHintingHistory: boolean[];
   copyCalls: number;
   pasteCalls: number;
   toggleSearchCalls: number;
@@ -268,7 +271,7 @@ const { harness } = vi.hoisted(() => {
       | ((inst: MockResttyInstance, size: number) => void)
       | null,
     onMockSetFonts: null as
-      | ((inst: MockResttyInstance, fonts: unknown) => void)
+      | ((inst: MockResttyInstance, fonts: unknown) => Promise<void> | void)
       | null,
     onMockUpdateSize: null as
       | ((inst: MockResttyInstance, force: boolean) => void)
@@ -386,6 +389,8 @@ const { harness } = vi.hoisted(() => {
                 error: null,
               };
             }
+            case "ghostty.attachment.abort-upload":
+              return { ok: true };
             case "ghostty.attachment.verify-local":
               return { exists: false, normalizedPath: null };
             case "ghostty.session.create": {
@@ -604,26 +609,34 @@ vi.mock("react-native", async () => {
     },
     Text: ({ children }: { children?: ReactNode }) =>
       React.createElement("span", { "data-rn": "Text" }, children),
-    Pressable: ({
-      children,
-      testID,
-      onPress,
-      disabled,
-      accessibilityRole,
-      accessibilityLabel,
-      accessibilityState,
-    }: {
-      children?: ReactNode;
-      testID?: string;
-      onPress?: () => void;
-      disabled?: boolean;
-      accessibilityRole?: string;
-      accessibilityLabel?: string;
-      accessibilityState?: { readonly selected?: boolean };
-    }) =>
-      React.createElement(
+    Pressable: React.forwardRef(function MockPressable(
+      {
+        children,
+        testID,
+        onPress,
+        onKeyDown,
+        tabIndex,
+        disabled,
+        accessibilityRole,
+        accessibilityLabel,
+        accessibilityState,
+      }: {
+        children?: ReactNode;
+        testID?: string;
+        onPress?: () => void;
+        onKeyDown?: (event: unknown) => void;
+        tabIndex?: number;
+        disabled?: boolean;
+        accessibilityRole?: string;
+        accessibilityLabel?: string;
+        accessibilityState?: { readonly selected?: boolean };
+      },
+      ref: ForwardedRef<unknown>,
+    ) {
+      return React.createElement(
         "button",
         {
+          ref,
           type: "button",
           role:
             accessibilityRole && accessibilityRole !== "button"
@@ -631,11 +644,13 @@ vi.mock("react-native", async () => {
               : undefined,
           disabled: Boolean(disabled),
           "aria-label": accessibilityLabel,
+          ...(typeof tabIndex === "number" ? { tabIndex } : {}),
           ...(accessibilityState &&
           typeof accessibilityState.selected === "boolean"
             ? { "aria-selected": String(accessibilityState.selected) }
             : {}),
           ...(testID ? { "data-testid": testID } : {}),
+          onKeyDown,
           onClick: () => {
             if (!disabled) {
               onPress?.();
@@ -643,7 +658,8 @@ vi.mock("react-native", async () => {
           },
         },
         children,
-      ),
+      );
+    }),
   };
 });
 
@@ -970,6 +986,7 @@ vi.mock("restty", async (importOriginal) => {
     readonly updateSizeHistory: boolean[] = [];
     readonly fontSizeHistory: number[] = [];
     readonly fontHintTargetHistory: string[] = [];
+    readonly fontHintingHistory: boolean[] = [];
     copyCalls = 0;
     pasteCalls = 0;
     toggleSearchCalls = 0;
@@ -1159,13 +1176,15 @@ vi.mock("restty", async (importOriginal) => {
       harness.onMockSetFontSize?.(this, size);
     }
     setLigatures(): void {}
-    setFontHinting(): void {}
+    setFontHinting(enabled: boolean): void {
+      this.fontHintingHistory.push(Boolean(enabled));
+    }
     setFontHintTarget(target: string): void {
       this.fontHintTargetHistory.push(target);
     }
     async setFonts(fonts: unknown): Promise<void> {
       this.setFontsCalls.push(fonts);
-      harness.onMockSetFonts?.(this, fonts);
+      await harness.onMockSetFonts?.(this, fonts);
     }
     applyTheme(theme: unknown, label?: string): void {
       this.applyThemeCalls.push({ theme, label });
@@ -7098,7 +7117,8 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       ),
     ).toHaveLength(1);
 
-    // Immediately close/unmount panel BEFORE any REPLAY_END arrives -> settles "attached" and NEVER "release"!
+    // R5-M2: Unmounting BEFORE output stream goes live (indistinguishable from
+    // involuntary cap:3 LRU eviction) MUST NOT prematurely emit `"attached"` or `"release"`!
     await panelPostBind.unmount();
 
     expect(
@@ -7109,7 +7129,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
           c.input.claimId === "claim-postbind-close" &&
           c.input.outcome === "attached",
       ),
-    ).toHaveLength(1);
+    ).toEqual([]);
     expect(
       harness.rpcCalls.filter(
         (c) =>
@@ -9348,8 +9368,8 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       2000,
     );
     expect(verifyInputs.length).toBe(1);
-    expect(verifyInputs[0]!.sampleBytes).toBe(remoteFileBytes.byteLength);
-    expect(String(verifyInputs[0]!.sampleSha256 ?? "")).toMatch(/^[a-f0-9]{64}$/);
+    expect(verifyInputs[0]!.expectedSize).toBe(remoteFileBytes.byteLength);
+    expect(String(verifyInputs[0]!.fullSha256 ?? "")).toMatch(/^[a-f0-9]{64}$/);
     expect(
       harness.rpcCalls.some((c) => c.method === "ghostty.attachment.upload-chunk"),
     ).toBe(true);
@@ -9608,5 +9628,700 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
         Reflect.deleteProperty(globalThis, "navigator");
       }
     }
+  });
+
+  it("R5-H1, R5-H3, R5-H4, R5-M3, R5-L7: sessionWatchSub ownership + live updates, remount hydration vs takeover merge, discriminated switch errors, confirmed background close, late + unmount close, and ARIA tablist roving navigation", async () => {
+    const globals = getTestGlobals();
+    const EventCtor = (
+      globals as unknown as {
+        readonly Event: new (
+          type: string,
+          init?: { bubbles?: boolean; cancelable?: boolean },
+        ) => Record<string, unknown>;
+      }
+    ).Event;
+
+    // 1. R5-H3: Remount with saved background sessions while a concurrent takeover races BEFORE hydration completes
+    let resolveBgGet!: (val: unknown) => void;
+    const savedBgPending = new Promise((resolve) => {
+      resolveBgGet = resolve;
+    });
+    harness.customRpcHandlers.set("ghostty.session.get", (input) => {
+      const sid = String(input.sessionId ?? "");
+      if (sid === "sess-bg-saved") {
+        return savedBgPending;
+      }
+      return {
+        exists: true,
+        alive: true,
+        exitCode: null,
+        cwd: "/workspace/demo",
+        shell: "/bin/zsh",
+        cols: 120,
+        rows: 36,
+        backend: "node-pty",
+        title: sid,
+        streamOffset: 0,
+        replayStartOffset: 0,
+        initialAttachCompleted: true,
+      };
+    });
+
+    const panel = createPanelHarness("sess-main-saved", {
+      initialized: true,
+      sessionIds: ["sess-main-saved", "sess-bg-saved"],
+      minimalMode: true,
+    });
+    await panel.mount();
+    await flushAsync(8);
+
+    // Concurrent takeover races while `sess-bg-saved` hydration is still pending!
+    const publishedTakeover = publishPendingClientLaunch({
+      workspaceId: "ws-1",
+      sessionId: "sess-takeover-race",
+      title: "Codex Race",
+      shell: "/usr/local/bin/codex",
+      cwd: "/workspace/demo",
+      backend: "node-pty",
+      streamOffset: 0,
+      targetPanelId: "terminal",
+    });
+    setLaunchTargetPanel(publishedTakeover.id, "terminal", "ws-1", {
+      takeover: true,
+    });
+    await act(async () => {
+      wakeMountedPanelForTakeover("ws-1", publishedTakeover.id, "terminal");
+    });
+    await flushAsync(12);
+
+    // Even BEFORE hydration resolves, saved background ID MUST NOT be dropped from tabState.sessionIds!
+    expect(panel.getTabState().sessionId).toBe("sess-takeover-race");
+    expect(panel.getTabState().sessionIds).toContain("sess-bg-saved");
+    expect(panel.getTabState().sessionIds).toContain("sess-main-saved");
+    expect(panel.getTabState().sessionIds).toContain("sess-takeover-race");
+
+    // Now resolve background hydration -> merges all 3 sessions cleanly in ONE authoritative commit!
+    await act(async () => {
+      resolveBgGet({
+        exists: true,
+        alive: true,
+        exitCode: null,
+        cwd: "/workspace/demo",
+        shell: "/bin/bash",
+        cols: 120,
+        rows: 36,
+        backend: "node-pty",
+        title: "BG Saved",
+        streamOffset: 0,
+        replayStartOffset: 0,
+        initialAttachCompleted: true,
+      });
+    });
+    await flushAsync(14);
+    expect(panel.getTabState().sessionId).toBe("sess-takeover-race");
+    expect(panel.getTabState().sessionIds).toEqual([
+      "sess-main-saved",
+      "sess-bg-saved",
+      "sess-takeover-race",
+    ]);
+
+    // 2. R5-H1: ghostty.session.watch subscription holds ownership on ALL 3 sessions & updates/prunes live!
+    const watchSub = harness.activeSubscriptions.find(
+      (s) => s.name === "ghostty.session.watch",
+    );
+    expect(watchSub).toBeDefined();
+    expect(watchSub!.input.workspaceId).toBe("ws-1");
+    expect([...(watchSub!.input.sessionIds as string[])].sort()).toEqual([
+      "sess-bg-saved",
+      "sess-main-saved",
+      "sess-takeover-race",
+    ]);
+
+    // Live title + exit update on background session updates pill label in place!
+    await act(async () => {
+      watchSub!.onEventRef.current({
+        sessionId: "sess-bg-saved",
+        exists: true,
+        alive: true,
+        exitCode: null,
+        title: "Renamed Job",
+      });
+    });
+    await flushAsync(6);
+    expect(
+      panel.container.querySelector?.('[data-testid="ghostty-session-tab-sess-bg-saved"]')
+        ?.textContent,
+    ).toContain("Renamed Job");
+
+    // 3. R5-L7: ARIA tablist roving tabIndex (active=0, inactive=-1) + ArrowRight/Home navigation!
+    const tabTakeover = panel.container.querySelector?.(
+      '[data-testid="ghostty-session-tab-sess-takeover-race"]',
+    );
+    const tabMain = panel.container.querySelector?.(
+      '[data-testid="ghostty-session-tab-sess-main-saved"]',
+    );
+    expect(tabTakeover?.getAttribute("tabindex")).toBe("0");
+    expect(tabMain?.getAttribute("tabindex")).toBe("-1");
+
+    // Dispatch Home on active tab -> switches to first pill (`sess-main-saved`)!
+    await act(async () => {
+      const homeEvt = new EventCtor("keydown", { bubbles: true, cancelable: true });
+      Object.assign(homeEvt, { key: "Home", code: "Home" });
+      tabTakeover!.dispatchEvent(homeEvt);
+    });
+    await flushAsync(14);
+    expect(panel.getTabState().sessionId).toBe("sess-main-saved");
+
+    // 4. R5-H4: Transient getSession RPC error on pill click preserves pill & shows inline error (NEVER drops live PTY!)
+    harness.customRpcHandlers.set("ghostty.session.get", (input) => {
+      if (input.sessionId === "sess-bg-saved") {
+        throw new Error("transient network glitch");
+      }
+      return {
+        exists: true,
+        alive: true,
+        exitCode: null,
+        cwd: "/workspace/demo",
+        shell: "/bin/zsh",
+        cols: 120,
+        rows: 36,
+        backend: "node-pty",
+        title: String(input.sessionId),
+        streamOffset: 0,
+        replayStartOffset: 0,
+        initialAttachCompleted: true,
+      };
+    });
+    await act(async () => {
+      panel.container
+        .querySelector?.('[data-testid="ghostty-session-tab-sess-bg-saved"]')
+        ?.click();
+    });
+    await flushAsync(12);
+    expect(
+      panel.container.querySelector?.('[data-testid="ghostty-session-pill-sess-bg-saved"]'),
+    ).toBeTruthy();
+    expect(panel.getTabState().sessionIds).toContain("sess-bg-saved");
+
+    // 5. R5-M3: Background pill '×' close failing transiently preserves live pill & shows error!
+    harness.customRpcHandlers.set("ghostty.session.close", () => ({ ok: false }));
+    await act(async () => {
+      panel.container
+        .querySelector?.('[data-testid="ghostty-session-close-sess-takeover-race"]')
+        ?.click();
+    });
+    await flushAsync(12);
+    expect(
+      panel.container.querySelector?.('[data-testid="ghostty-session-pill-sess-takeover-race"]'),
+    ).toBeTruthy();
+
+    // Once daemon confirms close { ok: true }, background pill is removed cleanly!
+    harness.customRpcHandlers.delete("ghostty.session.close");
+    await act(async () => {
+      panel.container
+        .querySelector?.('[data-testid="ghostty-session-close-sess-takeover-race"]')
+        ?.click();
+    });
+    await flushAsync(12);
+    expect(
+      panel.container.querySelector?.('[data-testid="ghostty-session-pill-sess-takeover-race"]'),
+    ).toBeNull();
+
+    // Confirmed !exists event from sessionWatchSub prunes background pill cleanly!
+    const latestWatchSub = harness.activeSubscriptions.find(
+      (s) => s.name === "ghostty.session.watch",
+    );
+    expect(latestWatchSub).toBeDefined();
+    await act(async () => {
+      latestWatchSub!.onEventRef.current({
+        sessionId: "sess-bg-saved",
+        exists: false,
+        alive: false,
+        exitCode: 0,
+        title: null,
+      });
+    });
+    await flushAsync(10);
+    expect(
+      panel.container.querySelector?.('[data-testid="ghostty-session-pill-sess-bg-saved"]'),
+    ).toBeNull();
+
+    // 6. R5-M3: Unmounting while `+` createSessionRpc is in-flight immediately closes late-arriving sessionId!
+    let resolveLateCreate!: (val: unknown) => void;
+    harness.customRpcHandlers.set(
+      "ghostty.session.create",
+      () =>
+        new Promise((resolve) => {
+          resolveLateCreate = resolve;
+        }),
+    );
+    harness.rpcCalls.length = 0;
+    const panelAddUnmount = createPanelHarness("sess-stay-1", {
+      initialized: true,
+      sessionIds: ["sess-stay-1", "sess-stay-2"],
+      minimalMode: true,
+    });
+    await panelAddUnmount.mount();
+    await flushAsync(8);
+    await act(async () => {
+      panelAddUnmount.container
+        .querySelector?.('[data-testid="ghostty-session-add"]')
+        ?.click();
+    });
+    await flushAsync(4);
+    await panelAddUnmount.unmount();
+    await act(async () => {
+      resolveLateCreate({
+        sessionId: "sess-late-orphan",
+        cwd: "/workspace/demo",
+        shell: "/bin/zsh",
+        backend: "node-pty",
+        createdAt: Date.now(),
+        tmuxSession: null,
+        streamOffset: 0,
+        ready: true,
+        title: null,
+      });
+    });
+    await flushAsync(8);
+    expect(
+      harness.rpcCalls.some(
+        (c) =>
+          c.method === "ghostty.session.close" &&
+          c.input.sessionId === "sess-late-orphan",
+      ),
+    ).toBe(true);
+
+    await panel.unmount();
+  });
+
+  it("R5-M1 & R5-M2: FIFO takeover queue retains entries across transient claim errors and retries pendingFinalAckLease until { ok: true }", async () => {
+    const panel = createPanelHarness("sess-base", {
+      initialized: true,
+      minimalMode: true,
+    });
+    await panel.mount();
+    await flushAsync(10);
+
+    // 1. R5-M1: Transient claim error on req-fifo-1 MUST retain req-fifo-1 AND req-fifo-2 in FIFO order!
+    let failClaimOnce = true;
+    const claimedOrder: string[] = [];
+    const serverQueue = new Map<string, GhosttyLaunchEvent>([
+      [
+        "req-fifo-1",
+        {
+          requestId: "req-fifo-1",
+          workspaceId: "ws-1",
+          sessionId: "sess-fifo-1",
+          title: "FIFO One",
+          shell: "/bin/zsh",
+          cwd: "/workspace/demo",
+          backend: "node-pty",
+          createdAt: Date.now(),
+          source: "profile-launcher",
+        },
+      ],
+      [
+        "req-fifo-2",
+        {
+          requestId: "req-fifo-2",
+          workspaceId: "ws-1",
+          sessionId: "sess-fifo-2",
+          title: "FIFO Two",
+          shell: "/bin/zsh",
+          cwd: "/workspace/demo",
+          backend: "node-pty",
+          createdAt: Date.now(),
+          source: "profile-launcher",
+        },
+      ],
+    ]);
+
+    harness.customRpcHandlers.set("ghostty.launch.claim", (input) => {
+      const reqId = String(input.requestId ?? "");
+      if (reqId === "req-fifo-1" && failClaimOnce) {
+        failClaimOnce = false;
+        throw new Error("transient claim rpc error");
+      }
+      const ev = serverQueue.get(reqId);
+      if (ev) {
+        serverQueue.delete(reqId);
+        claimedOrder.push(reqId);
+        return { launch: ev, claimId: `claim-${reqId}` };
+      }
+      return { launch: null, claimId: null, hasActiveLeasedForWorkspace: false };
+    });
+
+    // R5-M2: Fail the FIRST `"attached"` ACK transiently, succeed on retry #2!
+    let failFirstAttachedAck = true;
+    const attachedAckAttempts: Array<Record<string, unknown>> = [];
+    harness.customRpcHandlers.set("ghostty.launch.ack", (input) => {
+      if (input.outcome === "attached") {
+        attachedAckAttempts.push(input);
+        if (failFirstAttachedAck) {
+          failFirstAttachedAck = false;
+          return { ok: false };
+        }
+      }
+      return { ok: true };
+    });
+
+    setLaunchTargetPanel("req-fifo-1", "terminal", "ws-1", { takeover: true });
+    setLaunchTargetPanel("req-fifo-2", "terminal", "ws-1", { takeover: true });
+
+    await act(async () => {
+      wakeMountedPanelForTakeover("ws-1", "req-fifo-1", "terminal");
+      wakeMountedPanelForTakeover("ws-1", "req-fifo-2", "terminal");
+    });
+
+    // Wait until BOTH req-fifo-1 (after transient claim retry!) and req-fifo-2 attach cleanly!
+    await waitForCondition(
+      () =>
+        claimedOrder.includes("req-fifo-1") &&
+        claimedOrder.includes("req-fifo-2"),
+      3000,
+    );
+    expect(panel.getTabState().sessionIds).toContain("sess-fifo-1");
+    expect(panel.getTabState().sessionIds).toContain("sess-fifo-2");
+
+    // Now drive output sub live for the active bound launch -> first "attached" returns { ok: false },
+    // pendingFinalAckLease stays retained and retries idempotently until { ok: true }!
+    const activeSid = panel.getTabState().sessionId!;
+    const outSub = requireActiveOutputSub(activeSid);
+    await act(async () => {
+      outSub.setState({ status: "live" });
+    });
+    await waitForCondition(() => attachedAckAttempts.length >= 2, 2000);
+    expect(attachedAckAttempts[0]!.claimId).toBe(attachedAckAttempts[1]!.claimId);
+
+    await panel.unmount();
+  });
+
+  it("R5-H5, R5-H6, R5-M4, R5-M6, R5-M17, #420: native text paste ESC sanitization, reverse paste dedup, session switch aborts clipboard & calls abort-upload, strict button focus guard, and Chinese IME Kitty capture suppression", async () => {
+    const globals = getTestGlobals();
+    const EventCtor = (
+      globals as unknown as {
+        readonly Event: new (
+          type: string,
+          init?: { bubbles?: boolean; cancelable?: boolean },
+        ) => Record<string, unknown>;
+      }
+    ).Event;
+    const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+
+    let clipboardReadImpl: () => Promise<unknown[]> = async () => [];
+    const readTextSpy = vi.fn(async () => "from-60ms-fallback");
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: {
+        platform: "Win32",
+        userAgent: "Mozilla/5.0 Windows NT 10.0",
+        clipboard: {
+          read: vi.fn(() => clipboardReadImpl()),
+          readText: readTextSpy,
+        },
+      },
+    });
+
+    try {
+      const panel = createPanelHarness(null, { minimalMode: false });
+      await panel.mount();
+      const surface = panel.container.querySelector?.(
+        '[data-testid="terminal-surface"]',
+      );
+      expect(surface).toBeTruthy();
+
+      // Enable bracketed paste (?2004h) + Kitty flags=9 (>9u)
+      const outSub = requireActiveOutputSub("sess-1");
+      await act(async () => {
+        outSub.setState({ status: "live" });
+        outSub.onEventRef.current(
+          makeFrame(
+            0,
+            "\x1b[?2004h\x1b[>9u",
+            STREAM_FLAG_REPLAY_END |
+              STREAM_FLAG_SESSION_ALIVE |
+              STREAM_FLAG_PRIMARY_VIEWER,
+            1,
+          ),
+        );
+      });
+      await flushAsync(8);
+
+      // 1. R5-H6: Native text-only paste with ESC terminator MUST be intercepted & sanitized!
+      harness.rpcCalls.length = 0;
+      const evilTextPaste = new EventCtor("paste", {
+        bubbles: true,
+        cancelable: true,
+      });
+      Object.defineProperty(evilTextPaste, "clipboardData", {
+        configurable: true,
+        value: {
+          items: [],
+          files: [],
+          getData: (fmt: string) =>
+            fmt === "text/plain" ? "ok\x1b[201~EVIL\x1b[200~end" : "",
+        },
+      });
+      await act(async () => {
+        surface!.dispatchEvent(evilTextPaste);
+      });
+      await flushAsync(8);
+      expect(evilTextPaste.defaultPrevented).toBe(true);
+      expect(
+        harness.rpcCalls
+          .filter((c) => c.method === "ghostty.session.write")
+          .map((c) => c.input.data),
+      ).toEqual(["\x1b[200~okEVILend\x1b[201~"]);
+
+      // 2. #420: Chinese IME initial `keydown { key: "Process", keyCode: 229, code: "KeyT" }`
+      // under Kitty flags=9 MUST stopPropagation() WITHOUT preventDefault() and emit ZERO PTY writes!
+      harness.rpcCalls.length = 0;
+      const imeKd = new EventCtor("keydown", { bubbles: true, cancelable: true });
+      Object.assign(imeKd, {
+        key: "Process",
+        code: "KeyT",
+        keyCode: 229,
+        which: 229,
+        altKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        isComposing: false,
+        repeat: false,
+      });
+      let windowSawImeKeydown = false;
+      const winListener = () => {
+        windowSawImeKeydown = true;
+      };
+      globals.addEventListener?.("keydown", winListener);
+      try {
+        await act(async () => {
+          surface!.dispatchEvent(imeKd);
+        });
+      } finally {
+        globals.removeEventListener?.("keydown", winListener);
+      }
+      await flushAsync(6);
+      expect(imeKd.defaultPrevented).toBe(false);
+      expect(windowSawImeKeydown).toBe(false);
+      expect(
+        harness.rpcCalls.filter((c) => c.method === "ghostty.session.write"),
+      ).toEqual([]);
+
+      // 3. R5-M4 (reverse direction): 60ms fallback commits BEFORE delayed native `paste` fires ->
+      // delayed native `paste` MUST be suppressed with ZERO double-paste!
+      harness.rpcCalls.length = 0;
+      clipboardReadImpl = async () => [];
+      readTextSpy.mockResolvedValueOnce("fallback-once");
+      await act(async () => {
+        const ctrlV = new EventCtor("keydown", { bubbles: true, cancelable: true });
+        Object.assign(ctrlV, {
+          key: "v",
+          code: "KeyV",
+          ctrlKey: true,
+          altKey: false,
+          metaKey: false,
+          shiftKey: false,
+          isComposing: false,
+        });
+        surface!.dispatchEvent(ctrlV);
+      });
+      // Wait 90ms so 60ms fallback timer fires & commits "fallback-once" first!
+      await act(async () => {
+        await new Promise<void>((r) => setTimeout(r, 90));
+      });
+      await flushAsync(10);
+      // Delayed native paste arrives right after at ~95ms!
+      const delayedNativePaste = new EventCtor("paste", {
+        bubbles: true,
+        cancelable: true,
+      });
+      Object.defineProperty(delayedNativePaste, "clipboardData", {
+        configurable: true,
+        value: {
+          items: [],
+          files: [],
+          getData: (fmt: string) => (fmt === "text/plain" ? "fallback-once" : ""),
+        },
+      });
+      await act(async () => {
+        surface!.dispatchEvent(delayedNativePaste);
+      });
+      await flushAsync(10);
+      expect(delayedNativePaste.defaultPrevented).toBe(true);
+      expect(
+        harness.rpcCalls
+          .filter((c) => c.method === "ghostty.session.write")
+          .map((c) => c.input.data),
+      ).toEqual(["\x1b[200~fallback-once\x1b[201~"]);
+
+      // 4. R5-M17: Pressing Ctrl+V while a Paseo <button> has focus MUST NOT paste into terminal!
+      harness.rpcCalls.length = 0;
+      const paseoBtn = globals.document.createElement("button");
+      globals.document.body.appendChild(paseoBtn);
+      try {
+        (paseoBtn as unknown as { focus?: () => void }).focus?.();
+        await act(async () => {
+          const btnCtrlV = new EventCtor("keydown", { bubbles: true, cancelable: true });
+          Object.assign(btnCtrlV, {
+            key: "v",
+            code: "KeyV",
+            ctrlKey: true,
+            altKey: false,
+            metaKey: false,
+            shiftKey: false,
+            isComposing: false,
+          });
+          paseoBtn.dispatchEvent(btnCtrlV);
+        });
+        await act(async () => {
+          await new Promise<void>((r) => setTimeout(r, 90));
+        });
+        await flushAsync(8);
+        expect(
+          harness.rpcCalls.filter((c) => c.method === "ghostty.session.write"),
+        ).toEqual([]);
+      } finally {
+        paseoBtn.remove();
+      }
+
+      // 5. R5-H5 + R5-M6: Session ending mid-chunked-upload immediately calls `ghostty.attachment.abort-upload`!
+      let resolveChunk!: (val: unknown) => void;
+      harness.customRpcHandlers.set(
+        "ghostty.attachment.upload-chunk",
+        () =>
+          new Promise((resolve) => {
+            resolveChunk = resolve;
+          }),
+      );
+      harness.rpcCalls.length = 0;
+      const dropEvt = new EventCtor("drop", { bubbles: true, cancelable: true });
+      Object.defineProperty(dropEvt, "dataTransfer", {
+        configurable: true,
+        value: {
+          getData: () => "",
+          items: [
+            {
+              kind: "file",
+              type: "image/png",
+              getAsFile: () => ({
+                name: "abort-me.png",
+                size: 16,
+                type: "image/png",
+                arrayBuffer: async () => new Uint8Array(16).buffer,
+              }),
+            },
+          ],
+        },
+      });
+      await act(async () => {
+        surface!.dispatchEvent(dropEvt);
+      });
+      await flushAsync(8);
+      await act(async () => {
+        findButton(panel.container, "End").click();
+      });
+      await flushAsync(10);
+      await act(async () => {
+        resolveChunk({
+          ok: true,
+          completed: false,
+          path: null,
+          sizeBytes: 16,
+          error: null,
+        });
+      });
+      await flushAsync(10);
+      const abortCalls = harness.rpcCalls.filter(
+        (c) => c.method === "ghostty.attachment.abort-upload",
+      );
+      expect(abortCalls).toHaveLength(1);
+      expect(String(abortCalls[0]!.input.uploadId ?? "")).toMatch(/^up-[0-9a-f]{32}$/);
+      expect(String(abortCalls[0]!.input.ownerToken ?? "")).toMatch(/^own-[0-9a-f]{32}$/);
+
+      await panel.unmount();
+    } finally {
+      if (prevNavDesc) {
+        Object.defineProperty(globalThis, "navigator", prevNavDesc);
+      } else {
+        Reflect.deleteProperty(globalThis, "navigator");
+      }
+    }
+  });
+
+  it("R5-L6 & R5-M11: forces effective runtime fontHinting=false even when settings.fontHinting=true, and publishes Font Diagnostics 'error' when restty.setFonts rejects", async () => {
+    harness.settingsState = {
+      ...harness.settingsState,
+      values: {
+        ...(harness.settingsState.values as Record<string, unknown>),
+        fontHinting: true,
+      },
+    };
+    const panel = createPanelHarness(null, { minimalMode: true });
+    await panel.mount();
+    await flushAsync(12);
+
+    // 1. R5-L6: Initial ResttyConfig AND setFontHinting effect MUST pass false even with saved fontHinting: true!
+    const resttyInst = harness.resttyInstances[0];
+    expect(resttyInst).toBeDefined();
+    const termCfg =
+      typeof resttyInst!.config.terminal === "function"
+        ? resttyInst!.config.terminal({} as never)
+        : resttyInst!.config.terminal;
+    expect(termCfg?.fontHinting).toBe(false);
+    expect(resttyInst!.fontHintingHistory.every((v) => v === false)).toBe(true);
+
+    // 2. R5-M11: When restty.setFonts rejects on font family change, Font Diagnostics publishes "error" (NOT "loaded")!
+    harness.customRpcHandlers.set("ghostty.fonts.list", () => ({
+      fonts: [
+        {
+          id: "font-reject",
+          name: "BrokenFont.ttf",
+          kind: "primary",
+          bytes: 32,
+          revision: "rev-reject-1",
+          faceIndex: 0,
+          faceName: null,
+          weight: 400,
+          sourceFormat: "sfnt",
+          chunkedRecommended: false,
+        },
+      ],
+      diagnostics: [
+        {
+          slot: "primary",
+          familyName: "BrokenFont.ttf",
+          faceName: null,
+          filePath: "/fonts/BrokenFont.ttf",
+          faceIndex: 0,
+          fileSizeBytes: 32,
+          deliveredSizeBytes: 32,
+          sourceFormat: "sfnt",
+          status: "discovered",
+          reason: null,
+        },
+      ],
+    }));
+    harness.onMockSetFonts = async () => {
+      throw new Error("text-shaper rejected font table");
+    };
+    harness.settingsState = {
+      ...harness.settingsState,
+      values: {
+        ...(harness.settingsState.values as Record<string, unknown>),
+        fontFamily: "BrokenFont",
+      },
+    };
+    await panel.rerender();
+    await waitForCondition(() => {
+      const snap = getFontDiagnosticsSnapshot(panel.hostId);
+      return snap.some((entry) => entry.familyName === "BrokenFont.ttf" && entry.status === "error");
+    }, 2000);
+    const snap = getFontDiagnosticsSnapshot(panel.hostId);
+    expect(snap[0]?.status).toBe("error");
+    expect(snap[0]?.reason).toContain("text-shaper rejected font table");
+
+    await panel.unmount();
   });
 });

@@ -223,6 +223,16 @@ export const SessionStatusEventSchema = z.discriminatedUnion("type", [
 
 export type SessionStatusEvent = z.output<typeof SessionStatusEventSchema>;
 
+export const SessionWatchEventSchema = z.object({
+  sessionId: z.string(),
+  exists: z.boolean(),
+  alive: z.boolean(),
+  exitCode: z.number().int().nullable(),
+  title: z.string().nullable().default(null),
+});
+
+export type SessionWatchEvent = z.output<typeof SessionWatchEventSchema>;
+
 export const FontMetricsSchema = z.object({
   unitsPerEm: z.number().int().positive(),
   ascent: z.number().int(),
@@ -426,6 +436,15 @@ export const sessionStatusSub = defineSubscription({
   event: SessionStatusEventSchema,
 });
 
+export const sessionWatchSub = defineSubscription({
+  name: "ghostty.session.watch",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    sessionIds: z.array(z.string().min(1)).max(16),
+  }),
+  event: SessionWatchEventSchema,
+});
+
 export const listFontsRpc = defineRpc({
   name: "ghostty.fonts.list",
   input: z.object({
@@ -474,12 +493,14 @@ export const statFontTransferRpc = defineRpc({
 });
 
 export const UploadAttachmentChunkMetaSchema = z.object({
-  uploadId: z.string().min(8).max(64),
+  uploadId: z.string().min(8).max(128),
   fileName: z.string().min(1).max(255),
   mimeType: z.string().max(128).default("application/octet-stream"),
   totalSize: z.number().int().min(1).max(24 * 1024 * 1024),
   offset: z.number().int().min(0).max(24 * 1024 * 1024),
   isFinal: z.boolean(),
+  ownerToken: z.string().min(1).max(128).optional(),
+  batchId: z.string().min(1).max(128).optional(),
 });
 
 export type UploadAttachmentChunkMeta = z.output<
@@ -511,6 +532,17 @@ export const uploadAttachmentChunkRpc = defineRpc({
   }),
 });
 
+export const abortAttachmentUploadRpc = defineRpc({
+  name: "ghostty.attachment.abort-upload",
+  input: z.object({
+    uploadId: z.string().min(1).max(128),
+    ownerToken: z.string().min(1).max(128).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+  }),
+});
+
 export const verifyLocalFileRpc = defineRpc({
   name: "ghostty.attachment.verify-local",
   input: z.object({
@@ -518,6 +550,7 @@ export const verifyLocalFileRpc = defineRpc({
     expectedSize: z.number().int().min(0).optional(),
     sampleSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
     sampleBytes: z.number().int().min(1).max(65536).optional(),
+    fullSha256: z.string().regex(/^[0-9a-f]{64}$/i).optional(),
   }),
   output: z.object({
     exists: z.boolean(),
@@ -645,6 +678,7 @@ export type ConfirmHandoverOutput = RpcOutput<typeof confirmHandoverRpc>;
 export type SessionOutputInput = SubscriptionInput<typeof sessionOutputSub>;
 export type SessionOutputEvent = SubscriptionEvent<typeof sessionOutputSub>;
 export type SessionStatusInput = SubscriptionInput<typeof sessionStatusSub>;
+export type SessionWatchInput = SubscriptionInput<typeof sessionWatchSub>;
 export type ListFontsInput = RpcInput<typeof listFontsRpc>;
 export type ListFontsOutput = RpcOutput<typeof listFontsRpc>;
 export type ReadFontFileInput = RpcInput<typeof readFontFileRpc>;
@@ -655,6 +689,8 @@ export type StatFontTransferInput = RpcInput<typeof statFontTransferRpc>;
 export type StatFontTransferOutput = RpcOutput<typeof statFontTransferRpc>;
 export type UploadAttachmentChunkInput = RpcInput<typeof uploadAttachmentChunkRpc>;
 export type UploadAttachmentChunkOutput = RpcOutput<typeof uploadAttachmentChunkRpc>;
+export type AbortAttachmentUploadInput = RpcInput<typeof abortAttachmentUploadRpc>;
+export type AbortAttachmentUploadOutput = RpcOutput<typeof abortAttachmentUploadRpc>;
 export type VerifyLocalFileInput = RpcInput<typeof verifyLocalFileRpc>;
 export type VerifyLocalFileOutput = RpcOutput<typeof verifyLocalFileRpc>;
 export type ListTmuxSessionsInput = RpcInput<typeof listTmuxSessionsRpc>;

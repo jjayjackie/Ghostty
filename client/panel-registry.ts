@@ -22,9 +22,17 @@ export interface AvailablePanelResult {
 export interface EvictedPanelSessionEntry {
   readonly workspaceId: string;
   readonly panelId: string;
+  readonly tabInstanceId: string;
   readonly sessionId: string;
-  readonly sessionIds?: readonly string[];
+  readonly sessionIds: readonly string[];
   readonly evictedAt: number;
+}
+
+export interface ClearEvictedPanelSessionOptions {
+  readonly tabInstanceId?: string;
+  readonly sessionId?: string;
+  readonly sessionIds?: readonly string[];
+  readonly clearAll?: boolean;
 }
 
 interface SlotReservationEntry {
@@ -83,8 +91,69 @@ export function notifyPanelBusyStateChanged(): void {
   notifyPanelOccupancyChange();
 }
 
+const DEFAULT_TAB_INSTANCE_ID = "default";
+
 function slotKey(workspaceId: string, panelId: string): string {
   return `${workspaceId}\0${panelId}`;
+}
+
+function evictedSlotKey(
+  workspaceId: string,
+  panelId: string,
+  tabInstanceId: string = DEFAULT_TAB_INSTANCE_ID,
+): string {
+  return `${workspaceId}\0${panelId}\0${tabInstanceId}`;
+}
+
+function hasEvictedAlivePanel(workspaceId: string, panelId: string): boolean {
+  for (const entry of evictedAlivePanels.values()) {
+    if (
+      entry.workspaceId === workspaceId &&
+      entry.panelId === panelId &&
+      entry.sessionIds.length > 0
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function removeSessionIdsFromEvictedEntries(
+  workspaceId: string,
+  panelId: string,
+  removeIds: ReadonlySet<string>,
+  restrictToTabInstanceId?: string,
+): boolean {
+  if (removeIds.size === 0) {
+    return false;
+  }
+  let changed = false;
+  for (const [key, entry] of [...evictedAlivePanels.entries()]) {
+    if (entry.workspaceId !== workspaceId || entry.panelId !== panelId) {
+      continue;
+    }
+    if (
+      restrictToTabInstanceId !== undefined &&
+      entry.tabInstanceId !== restrictToTabInstanceId
+    ) {
+      continue;
+    }
+    const remaining = entry.sessionIds.filter((id) => !removeIds.has(id));
+    if (remaining.length === entry.sessionIds.length) {
+      continue;
+    }
+    changed = true;
+    if (remaining.length === 0) {
+      evictedAlivePanels.delete(key);
+    } else {
+      evictedAlivePanels.set(key, {
+        ...entry,
+        sessionId: remaining[0]!,
+        sessionIds: remaining,
+      });
+    }
+  }
+  return changed;
 }
 
 function pruneExpiredReservations(now: number): void {
@@ -115,7 +184,40 @@ export function registerMountedPanel(
   entry: MountedPanelRegistration,
 ): () => void {
   mountedPanels.set(entry.instanceId, entry);
-  evictedAlivePanels.delete(slotKey(entry.workspaceId, entry.panelId));
+  // R5-H2: Never wipe a sibling tab instance's evicted protection just because
+  // another tab with the same `panelId` mounted! Only clear THIS instance's own
+  // eviction entry or session IDs explicitly reclaimed by this mounted panel.
+  evictedAlivePanels.delete(
+    evictedSlotKey(entry.workspaceId, entry.panelId, entry.instanceId),
+  );
+  const reclaimedIds = new Set<string>();
+  try {
+    const active = entry.getActiveSessionId?.();
+    if (typeof active === "string" && active.trim()) {
+      reclaimedIds.add(active.trim());
+    }
+  } catch {
+    // Isolate getter errors.
+  }
+  try {
+    const owned = entry.getOwnedSessionIds?.();
+    if (Array.isArray(owned)) {
+      for (const id of owned) {
+        if (typeof id === "string" && id.trim()) {
+          reclaimedIds.add(id.trim());
+        }
+      }
+    }
+  } catch {
+    // Isolate getter errors.
+  }
+  if (reclaimedIds.size > 0) {
+    removeSessionIdsFromEvictedEntries(
+      entry.workspaceId,
+      entry.panelId,
+      reclaimedIds,
+    );
+  }
   notifyPanelOccupancyChange();
   return () => {
     if (mountedPanels.get(entry.instanceId) === entry) {
@@ -126,9 +228,10 @@ export function registerMountedPanel(
 }
 
 /**
- * R3-H2: Records a live session belonging to a panel that unmounted (e.g. Paseo
- * `cap: 3` tab retention eviction) so overflow allocation never recycles that
- * slot while the evicted tab's PTY is still alive.
+ * R3-H2 / R5-H2: Records live sessions belonging to a panel tab that unmounted
+ * (e.g. Paseo `cap: 3` tab retention eviction) keyed by `(workspaceId, panelId,
+ * tabInstanceId)` so multiple evicted `"terminal"` tabs NEVER overwrite or clear
+ * each other's protected sessions!
  */
 export function recordEvictedPanelSession(
   workspaceId: string,
@@ -139,6 +242,7 @@ export function recordEvictedPanelSession(
     | {
         readonly now?: number;
         readonly sessionIds?: readonly string[];
+        readonly tabInstanceId?: string;
       } = Date.now(),
 ): void {
   const ws = workspaceId.trim();
@@ -155,6 +259,14 @@ export function recordEvictedPanelSession(
     typeof nowOrOptions === "object" && nowOrOptions !== null
       ? (nowOrOptions.sessionIds ?? [])
       : [];
+  const rawTabInstanceId =
+    typeof nowOrOptions === "object" && nowOrOptions !== null
+      ? nowOrOptions.tabInstanceId
+      : undefined;
+  const tabInstanceId =
+    typeof rawTabInstanceId === "string" && rawTabInstanceId.trim()
+      ? rawTabInstanceId.trim()
+      : DEFAULT_TAB_INSTANCE_ID;
   const dedupedIds: string[] = [sid];
   const seen = new Set<string>([sid]);
   for (const candidate of extraIds) {
@@ -164,9 +276,10 @@ export function recordEvictedPanelSession(
       dedupedIds.push(trimmed);
     }
   }
-  evictedAlivePanels.set(slotKey(ws, pid), {
+  evictedAlivePanels.set(evictedSlotKey(ws, pid, tabInstanceId), {
     workspaceId: ws,
     panelId: pid,
+    tabInstanceId,
     sessionId: sid,
     sessionIds: dedupedIds,
     evictedAt: now,
@@ -177,28 +290,169 @@ export function recordEvictedPanelSession(
 export function clearEvictedPanelSession(
   workspaceId: string,
   panelId: string,
-  expectedSessionId?: string,
+  expectedSessionIdOrOptions?: string | ClearEvictedPanelSessionOptions,
 ): void {
-  const key = slotKey(workspaceId, panelId);
+  let changed = false;
+  if (typeof expectedSessionIdOrOptions === "string") {
+    const trimmed = expectedSessionIdOrOptions.trim();
+    if (!trimmed) {
+      return;
+    }
+    changed = removeSessionIdsFromEvictedEntries(
+      workspaceId,
+      panelId,
+      new Set([trimmed]),
+    );
+  } else if (
+    expectedSessionIdOrOptions &&
+    typeof expectedSessionIdOrOptions === "object"
+  ) {
+    const { tabInstanceId, sessionId, sessionIds, clearAll } =
+      expectedSessionIdOrOptions;
+    if (clearAll) {
+      for (const [key, entry] of [...evictedAlivePanels.entries()]) {
+        if (entry.workspaceId === workspaceId && entry.panelId === panelId) {
+          evictedAlivePanels.delete(key);
+          changed = true;
+        }
+      }
+    } else {
+      const removeIds = new Set<string>();
+      if (typeof sessionId === "string" && sessionId.trim()) {
+        removeIds.add(sessionId.trim());
+      }
+      if (Array.isArray(sessionIds)) {
+        for (const candidate of sessionIds) {
+          if (typeof candidate === "string" && candidate.trim()) {
+            removeIds.add(candidate.trim());
+          }
+        }
+      }
+      const trimmedInstance =
+        typeof tabInstanceId === "string" && tabInstanceId.trim()
+          ? tabInstanceId.trim()
+          : undefined;
+      if (removeIds.size > 0) {
+        if (
+          removeSessionIdsFromEvictedEntries(workspaceId, panelId, removeIds)
+        ) {
+          changed = true;
+        }
+      }
+      if (trimmedInstance) {
+        if (
+          evictedAlivePanels.delete(
+            evictedSlotKey(workspaceId, panelId, trimmedInstance),
+          )
+        ) {
+          changed = true;
+        }
+      }
+    }
+  } else {
+    // Legacy 2-arg call clears ONLY the unscoped default entry, never sibling named instances.
+    changed = evictedAlivePanels.delete(
+      evictedSlotKey(workspaceId, panelId, DEFAULT_TAB_INSTANCE_ID),
+    );
+  }
+  if (changed) {
+    notifyPanelOccupancyChange();
+  }
+}
+
+export function updateEvictedPanelSessions(
+  workspaceId: string,
+  panelId: string,
+  tabInstanceId: string,
+  remainingSessionIds: readonly string[],
+): void {
+  const key = evictedSlotKey(
+    workspaceId,
+    panelId,
+    tabInstanceId || DEFAULT_TAB_INSTANCE_ID,
+  );
   const existing = evictedAlivePanels.get(key);
   if (!existing) {
     return;
   }
-  if (
-    expectedSessionId !== undefined &&
-    existing.sessionId !== expectedSessionId
-  ) {
+  const deduped: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of remainingSessionIds) {
+    const trimmed = typeof raw === "string" ? raw.trim() : "";
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      deduped.push(trimmed);
+    }
+  }
+  if (deduped.length === 0) {
+    evictedAlivePanels.delete(key);
+    notifyPanelOccupancyChange();
     return;
   }
-  evictedAlivePanels.delete(key);
+  const unchanged =
+    deduped.length === existing.sessionIds.length &&
+    deduped.every((id, idx) => existing.sessionIds[idx] === id);
+  if (unchanged) {
+    return;
+  }
+  evictedAlivePanels.set(key, {
+    ...existing,
+    sessionId: deduped[0]!,
+    sessionIds: deduped,
+  });
   notifyPanelOccupancyChange();
+}
+
+export function pruneDeadEvictedPanelSessionIds(
+  workspaceId: string,
+  panelId: string,
+  tabInstanceId: string,
+  deadSessionIds: readonly string[],
+): void {
+  if (deadSessionIds.length === 0) {
+    return;
+  }
+  const removeIds = new Set<string>();
+  for (const id of deadSessionIds) {
+    const trimmed = typeof id === "string" ? id.trim() : "";
+    if (trimmed) {
+      removeIds.add(trimmed);
+    }
+  }
+  if (
+    removeSessionIdsFromEvictedEntries(
+      workspaceId,
+      panelId,
+      removeIds,
+      tabInstanceId || DEFAULT_TAB_INSTANCE_ID,
+    )
+  ) {
+    notifyPanelOccupancyChange();
+  }
 }
 
 export function getEvictedPanelSession(
   workspaceId: string,
   panelId: string,
+  tabInstanceId?: string,
 ): EvictedPanelSessionEntry | undefined {
-  return evictedAlivePanels.get(slotKey(workspaceId, panelId));
+  if (tabInstanceId !== undefined) {
+    return evictedAlivePanels.get(
+      evictedSlotKey(workspaceId, panelId, tabInstanceId),
+    );
+  }
+  const defaultEntry = evictedAlivePanels.get(
+    evictedSlotKey(workspaceId, panelId, DEFAULT_TAB_INSTANCE_ID),
+  );
+  if (defaultEntry) {
+    return defaultEntry;
+  }
+  for (const entry of evictedAlivePanels.values()) {
+    if (entry.workspaceId === workspaceId && entry.panelId === panelId) {
+      return entry;
+    }
+  }
+  return undefined;
 }
 
 export function listEvictedPanelSessionsForWorkspace(
@@ -443,9 +697,17 @@ export function markRevealOpen(
   panelId: string,
   ttlMs: number = DEFAULT_REVEAL_OPEN_TTL_MS,
   now: number = Date.now(),
+  tabInstanceId?: string,
 ): void {
   pruneExpiredRevealMarkers(now);
-  revealOpenMarkers.set(slotKey(workspaceId, panelId), {
+  const trimmedInstance =
+    typeof tabInstanceId === "string" && tabInstanceId.trim()
+      ? tabInstanceId.trim()
+      : undefined;
+  const key = trimmedInstance
+    ? evictedSlotKey(workspaceId, panelId, trimmedInstance)
+    : slotKey(workspaceId, panelId);
+  revealOpenMarkers.set(key, {
     expiresAt: now + Math.max(100, ttlMs),
   });
 }
@@ -454,8 +716,21 @@ export function consumeRevealOpen(
   workspaceId: string,
   panelId: string,
   now: number = Date.now(),
+  tabInstanceId?: string,
 ): boolean {
   pruneExpiredRevealMarkers(now);
+  const trimmedInstance =
+    typeof tabInstanceId === "string" && tabInstanceId.trim()
+      ? tabInstanceId.trim()
+      : undefined;
+  if (trimmedInstance) {
+    const scopedKey = evictedSlotKey(workspaceId, panelId, trimmedInstance);
+    const scoped = revealOpenMarkers.get(scopedKey);
+    if (scoped) {
+      revealOpenMarkers.delete(scopedKey);
+      return scoped.expiresAt > now;
+    }
+  }
   const key = slotKey(workspaceId, panelId);
   const entry = revealOpenMarkers.get(key);
   if (!entry) {
@@ -524,7 +799,7 @@ export function findAvailablePanelForWorkspace(
   if (
     !primaryMountedInWorkspace &&
     !isPanelSlotReserved(workspaceId, PRIMARY_PANEL_ID, now) &&
-    !evictedAlivePanels.has(slotKey(workspaceId, PRIMARY_PANEL_ID))
+    !hasEvictedAlivePanel(workspaceId, PRIMARY_PANEL_ID)
   ) {
     return {
       panelId: PRIMARY_PANEL_ID,
@@ -555,7 +830,7 @@ export function isPanelIdOccupiedInWorkspace(
   if (isPanelSlotReserved(workspaceId, panelId, now)) {
     return true;
   }
-  if (evictedAlivePanels.has(slotKey(workspaceId, panelId))) {
+  if (hasEvictedAlivePanel(workspaceId, panelId)) {
     return true;
   }
   for (const entry of mountedPanels.values()) {

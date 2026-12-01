@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  abortAttachmentUploadRpc,
   ackInitialAttachRpc,
   ackLaunchRequestRpc,
   claimLaunchRequestRpc,
@@ -30,6 +31,8 @@ import {
   resizeSessionRpc,
   sessionOutputSub,
   sessionStatusSub,
+  SessionWatchEventSchema,
+  sessionWatchSub,
   statFontTransferRpc,
   STREAM_ERROR_OFFSET_GAP_PREFIX,
   STREAM_ERROR_OVERFLOW_PREFIX,
@@ -282,11 +285,13 @@ describe("shared/contracts", () => {
       confirmHandoverRpc,
       sessionOutputSub,
       sessionStatusSub,
+      sessionWatchSub,
       listFontsRpc,
       readFontFileRpc,
       readFontChunkRpc,
       statFontTransferRpc,
       uploadAttachmentChunkRpc,
+      abortAttachmentUploadRpc,
       verifyLocalFileRpc,
       listTmuxSessionsRpc,
       listTerminalProfilesRpc,
@@ -1559,6 +1564,153 @@ describe("shared/contracts", () => {
         sampleBytes: 65537,
       }).success,
     ).toBe(false);
+    // R5-M7: fullSha256 validation
+    expect(
+      verifyLocalFileRpc.input.parse({
+        filePath: "/Users/dev/Desktop/shot.png",
+        expectedSize: 1024,
+        fullSha256: "d".repeat(64),
+      }),
+    ).toEqual({
+      filePath: "/Users/dev/Desktop/shot.png",
+      expectedSize: 1024,
+      fullSha256: "d".repeat(64),
+    });
+    expect(
+      verifyLocalFileRpc.input.safeParse({
+        filePath: "/Users/dev/Desktop/shot.png",
+        fullSha256: "D".repeat(64),
+      }).success,
+    ).toBe(true);
+    expect(
+      verifyLocalFileRpc.input.safeParse({
+        filePath: "/Users/dev/Desktop/shot.png",
+        fullSha256: "not-a-sha256",
+      }).success,
+    ).toBe(false);
+
+    // R5-M5 / R5-M6: 128-char uploadId, ownerToken, batchId & abortAttachmentUploadRpc
+    expect(abortAttachmentUploadRpc.name).toBe("ghostty.attachment.abort-upload");
+    const longUploadId = `u_${"a".repeat(126)}`;
+    expect(
+      UploadAttachmentChunkMetaSchema.parse({
+        uploadId: longUploadId,
+        fileName: "batch-item.png",
+        totalSize: 4,
+        offset: 0,
+        isFinal: true,
+        ownerToken: "owner-tok-123",
+        batchId: "batch-001",
+      }),
+    ).toEqual({
+      uploadId: longUploadId,
+      fileName: "batch-item.png",
+      mimeType: "application/octet-stream",
+      totalSize: 4,
+      offset: 0,
+      isFinal: true,
+      ownerToken: "owner-tok-123",
+      batchId: "batch-001",
+    });
+    expect(
+      UploadAttachmentChunkMetaSchema.safeParse({
+        uploadId: "x".repeat(129),
+        fileName: "a.png",
+        totalSize: 4,
+        offset: 0,
+        isFinal: true,
+      }).success,
+    ).toBe(false);
+    const taggedFrame = encodeAttachmentChunkFrame(
+      {
+        uploadId: longUploadId,
+        fileName: "batch-item.png",
+        totalSize: 4,
+        offset: 0,
+        isFinal: true,
+        ownerToken: "owner-tok-123",
+        batchId: "batch-001",
+      },
+      sampleChunk,
+    );
+    expect(decodeAttachmentChunkFrame(taggedFrame)?.meta).toEqual({
+      uploadId: longUploadId,
+      fileName: "batch-item.png",
+      mimeType: "application/octet-stream",
+      totalSize: 4,
+      offset: 0,
+      isFinal: true,
+      ownerToken: "owner-tok-123",
+      batchId: "batch-001",
+    });
+    expect(
+      abortAttachmentUploadRpc.input.parse({
+        uploadId: longUploadId,
+        ownerToken: "owner-tok-123",
+      }),
+    ).toEqual({
+      uploadId: longUploadId,
+      ownerToken: "owner-tok-123",
+    });
+    expect(abortAttachmentUploadRpc.input.safeParse({ uploadId: "" }).success).toBe(false);
+    expect(abortAttachmentUploadRpc.input.safeParse({ uploadId: "x".repeat(129) }).success).toBe(
+      false,
+    );
+    expect(abortAttachmentUploadRpc.output.parse({ ok: true })).toEqual({ ok: true });
+
+    // R5-H1: sessionWatchSub ("ghostty.session.watch") bounds & schema
+    expect(sessionWatchSub.name).toBe("ghostty.session.watch");
+    expect(sessionWatchSub.name).not.toBe(workspaceSessionsSub.name);
+    expect(
+      sessionWatchSub.input.parse({
+        workspaceId: "ws-1",
+        sessionIds: ["sess-1", "sess-2"],
+      }),
+    ).toEqual({
+      workspaceId: "ws-1",
+      sessionIds: ["sess-1", "sess-2"],
+    });
+    expect(
+      sessionWatchSub.input.safeParse({ workspaceId: "ws-1", sessionIds: [] }).success,
+    ).toBe(true);
+    expect(
+      sessionWatchSub.input.safeParse({ workspaceId: "ws-1", sessionIds: [""] }).success,
+    ).toBe(false);
+    expect(
+      sessionWatchSub.input.safeParse({
+        workspaceId: "ws-1",
+        sessionIds: Array.from({ length: 17 }, (_, i) => `s-${i}`),
+      }).success,
+    ).toBe(false);
+    expect(
+      SessionWatchEventSchema.parse({
+        sessionId: "sess-1",
+        exists: true,
+        alive: true,
+        exitCode: null,
+        title: "Build",
+      }),
+    ).toEqual({
+      sessionId: "sess-1",
+      exists: true,
+      alive: true,
+      exitCode: null,
+      title: "Build",
+    });
+    expect(
+      sessionWatchSub.event.parse({
+        sessionId: "sess-1",
+        exists: false,
+        alive: false,
+        exitCode: 0,
+      }),
+    ).toEqual({
+      sessionId: "sess-1",
+      exists: false,
+      alive: false,
+      exitCode: 0,
+      title: null,
+    });
     expect(
       verifyLocalFileRpc.input.safeParse({ filePath: "" }).success,
     ).toBe(false);

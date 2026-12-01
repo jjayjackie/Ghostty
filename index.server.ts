@@ -9,6 +9,7 @@ import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin
 import {
   DEFAULT_GHOSTTY_SETTINGS,
   TerminalProfileInfoSchema,
+  abortAttachmentUploadRpc,
   ackInitialAttachRpc,
   ackLaunchRequestRpc,
   claimLaunchRequestRpc,
@@ -29,6 +30,7 @@ import {
   resizeSessionRpc,
   sessionOutputSub,
   sessionStatusSub,
+  sessionWatchSub,
   statFontTransferRpc,
   uploadAttachmentChunkRpc,
   verifyLocalFileRpc,
@@ -2021,6 +2023,15 @@ export function createServerPlugin(
     });
   });
 
+  // R5-H1: Holds daemon-side ownership leases (`watchRefs`) on all active & background
+  // sessions owned by an open Ghostty tab and pushes live exit/title/deletion updates.
+  server.handle(sessionWatchSub, (input, { push, signal }) => {
+    return sessionManager.subscribeSessionWatch(input.workspaceId, input.sessionIds, {
+      push,
+      signal,
+    });
+  });
+
   // Security (M3): `customFontPath` is read EXCLUSIVELY from host settings, never RPC input.
   server.handle(listFontsRpc, async (input) => {
     if (fontDiscovery.isDisposed) {
@@ -2065,11 +2076,18 @@ export function createServerPlugin(
     });
   });
 
+  server.handle(abortAttachmentUploadRpc, async (input) => {
+    assertNotDisposed();
+    const ok = await attachmentStore.abortUpload(input.uploadId, input.ownerToken);
+    return { ok };
+  });
+
   server.handle(verifyLocalFileRpc, async (input) => {
     assertNotDisposed();
     return attachmentStore.verifyLocalFile(input.filePath, input.expectedSize, {
       sampleSha256: input.sampleSha256,
       sampleBytes: input.sampleBytes,
+      fullSha256: input.fullSha256,
     });
   });
 

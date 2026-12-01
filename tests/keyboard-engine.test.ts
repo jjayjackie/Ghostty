@@ -4,6 +4,7 @@ import {
   getActiveKittyKeyboardFlags,
   INITIAL_TERMINAL_MODE_STATE,
   isAltGrLayoutComposition,
+  isImeCompositionKeyEvent,
   isKittyKeyboardProtocolActive,
   updateTerminalModeState,
   updateTerminalModeStateWithReplies,
@@ -687,5 +688,195 @@ describe("Universal Terminal Keyboard Engine (client/keyboard-engine.ts)", () =>
         WIN_OPTS,
       ),
     ).toBe("\x1b\r");
+  });
+
+  it("R5-M12: AZERTY/QWERTZ/Dvorak left Ctrl+Alt+<letter> is NEVER misclassified as AltGr while explicit AltGraph & non-letter symbols still pass through", () => {
+    const legacy = INITIAL_TERMINAL_MODE_STATE;
+    const kitty1 = updateTerminalModeState(legacy, "\x1b[>1u");
+
+    // 1. AZERTY left Ctrl+Alt+A (physical KeyQ produces 'a') with getModifierState("AltGraph") === false
+    const azertyLeftCtrlAltA = keyEvt({
+      key: "a",
+      code: "KeyQ",
+      ctrlKey: true,
+      altKey: true,
+      getModifierState: (m) => m !== "AltGraph" && (m === "Control" || m === "Alt"),
+    });
+    expect(isAltGrLayoutComposition(azertyLeftCtrlAltA, false)).toBe(false);
+    expect(encodeTerminalKeyEvent(azertyLeftCtrlAltA, legacy, WIN_OPTS)).toBe("\x1b\x01");
+    expect(encodeTerminalKeyEvent(azertyLeftCtrlAltA, kitty1, WIN_OPTS)).toBe("\x1b[97;7u");
+
+    // 2. Even without getModifierState, ASCII letters ('a'..'z', 'A'..'Z') on AZERTY/Dvorak are NOT AltGr!
+    const azertyNoModState = keyEvt({
+      key: "a",
+      code: "KeyQ",
+      ctrlKey: true,
+      altKey: true,
+    });
+    expect(isAltGrLayoutComposition(azertyNoModState, false)).toBe(false);
+    expect(encodeTerminalKeyEvent(azertyNoModState, legacy, WIN_OPTS)).toBe("\x1b\x01");
+
+    // 3. Explicit getModifierState("AltGraph") === false overrides symbol heuristic too
+    const explicitNonAltGrSymbol = keyEvt({
+      key: "@",
+      code: "KeyQ",
+      ctrlKey: true,
+      altKey: true,
+      getModifierState: () => false,
+    });
+    expect(isAltGrLayoutComposition(explicitNonAltGrSymbol, false)).toBe(false);
+
+    // 4. Explicit AltGraph, key === "AltGraph", isComposing, and non-ASCII Polish 'ą' without getModifierState -> true!
+    expect(
+      isAltGrLayoutComposition(
+        keyEvt({ key: "AltGraph", code: "AltRight" }),
+        false,
+      ),
+    ).toBe(true);
+    expect(
+      isAltGrLayoutComposition(
+        keyEvt({ key: "ą", code: "KeyA", ctrlKey: true, altKey: true }),
+        false,
+      ),
+    ).toBe(true);
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "ą", code: "KeyA", ctrlKey: true, altKey: true }),
+        legacy,
+        WIN_OPTS,
+      ),
+    ).toBeNull();
+  });
+
+  it("R5-M13: under Kitty report-event-types (flags & 2) WITHOUT report-all-keys (flags & 8), unmodified printable text & plain Enter/Tab/Space/Numpad stay null on BOTH press AND repeat", () => {
+    const kitty3 = updateTerminalModeState(INITIAL_TERMINAL_MODE_STATE, "\x1b[>3u");
+    const kitty10 = updateTerminalModeState(INITIAL_TERMINAL_MODE_STATE, "\x1b[>10u");
+
+    // flags = 3 (disambiguate | report-event-types, NO report-all-keys):
+    // Unmodified printable text & Shift+printable stay null on initial press AND repeat!
+    expect(
+      encodeTerminalKeyEvent(keyEvt({ key: "a", code: "KeyA", repeat: false }), kitty3, WIN_OPTS),
+    ).toBeNull();
+    expect(
+      encodeTerminalKeyEvent(keyEvt({ key: "a", code: "KeyA", repeat: true }), kitty3, WIN_OPTS),
+    ).toBeNull();
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "A", code: "KeyA", shiftKey: true, repeat: true }),
+        kitty3,
+        WIN_OPTS,
+      ),
+    ).toBeNull();
+    expect(
+      encodeTerminalKeyEvent(keyEvt({ key: "Enter", code: "Enter", repeat: true }), kitty3, WIN_OPTS),
+    ).toBeNull();
+    expect(
+      encodeTerminalKeyEvent(keyEvt({ key: "Tab", code: "Tab", repeat: true }), kitty3, WIN_OPTS),
+    ).toBeNull();
+    expect(
+      encodeTerminalKeyEvent(keyEvt({ key: "Backspace", code: "Backspace", repeat: true }), kitty3, WIN_OPTS),
+    ).toBeNull();
+    expect(
+      encodeTerminalKeyEvent(keyEvt({ key: " ", code: "Space", repeat: true }), kitty3, WIN_OPTS),
+    ).toBeNull();
+    expect(
+      encodeTerminalKeyEvent(keyEvt({ key: "5", code: "Numpad5", repeat: true }), kitty3, WIN_OPTS),
+    ).toBeNull();
+
+    // Modified Ctrl+A still reports :2 repeat and :3 keyup under flags=3!
+    expect(
+      encodeTerminalKeyEvent(
+        keyEvt({ key: "a", code: "KeyA", ctrlKey: true, repeat: true }),
+        kitty3,
+        WIN_OPTS,
+      ),
+    ).toBe("\x1b[97;5:2u");
+
+    // flags = 10 (report-event-types | report-all-keys): unmodified 'a' DOES report press & :2 repeat!
+    expect(
+      encodeTerminalKeyEvent(keyEvt({ key: "a", code: "KeyA", repeat: false }), kitty10, WIN_OPTS),
+    ).toBe("\x1b[97u");
+    expect(
+      encodeTerminalKeyEvent(keyEvt({ key: "a", code: "KeyA", repeat: true }), kitty10, WIN_OPTS),
+    ).toBe("\x1b[97;1:2u");
+  });
+
+  it("R5-L2: DECSTR (CSI ! p) resets DECCKM, modifyOtherKeys, main/alt Kitty stacks, and bracketed paste; parameterless CSI > m / CSI > 4 m / CSI > n reset modifyOtherKeys", () => {
+    let state: TerminalModeState = INITIAL_TERMINAL_MODE_STATE;
+
+    // Arm all keyboard modes across main & alt screens
+    state = updateTerminalModeState(
+      state,
+      "\x1b[>5u\x1b[?1049h\x1b[>15u\x1b[?1;2004h\x1b[>4;2m",
+    );
+    expect(state.mainKittyStack).toEqual([5]);
+    expect(state.altKittyStack).toEqual([15]);
+    expect(state.applicationCursorKeys).toBe(true);
+    expect(state.bracketedPaste).toBe(true);
+    expect(state.modifyOtherKeys).toBe(2);
+
+    // Split DECSTR (\x1b[ + ! + p) resets ALL keyboard modes cleanly!
+    state = updateTerminalModeState(state, "\x1b[");
+    state = updateTerminalModeState(state, "!");
+    state = updateTerminalModeState(state, "p");
+    expect(state.mainKittyStack).toEqual([]);
+    expect(state.altKittyStack).toEqual([]);
+    expect(state.kittyStack).toEqual([]);
+    expect(state.applicationCursorKeys).toBe(false);
+    expect(state.bracketedPaste).toBe(false);
+    expect(state.modifyOtherKeys).toBe(0);
+
+    // Parameterless CSI > m resets modifyOtherKeys, while CSI > 1 m does NOT touch modifyOtherKeys
+    state = updateTerminalModeState(state, "\x1b[>4;2m");
+    expect(state.modifyOtherKeys).toBe(2);
+    state = updateTerminalModeState(state, "\x1b[>1m");
+    expect(state.modifyOtherKeys).toBe(2);
+    state = updateTerminalModeState(state, "\x1b[>m");
+    expect(state.modifyOtherKeys).toBe(0);
+
+    // Parameterless CSI > 4 m and CSI > n also reset modifyOtherKeys
+    state = updateTerminalModeState(state, "\x1b[>4;1m");
+    expect(state.modifyOtherKeys).toBe(1);
+    state = updateTerminalModeState(state, "\x1b[>4m");
+    expect(state.modifyOtherKeys).toBe(0);
+
+    state = updateTerminalModeState(state, "\x1b[>4;2m");
+    expect(state.modifyOtherKeys).toBe(2);
+    state = updateTerminalModeState(state, "\x1b[>n");
+    expect(state.modifyOtherKeys).toBe(0);
+  });
+
+  it("#420: isImeCompositionKeyEvent & encodeTerminalKeyEvent block Chinese/CJK IME Process/229/Dead events across Kitty flags 1/9/31 while preserving macOS Option+Dead shortcuts", () => {
+    const kittyModes = [1, 9, 31].map((f) =>
+      updateTerminalModeState(INITIAL_TERMINAL_MODE_STATE, `\x1b[>${f}u`),
+    );
+
+    const imeSamples: TerminalKeyEventLike[] = [
+      keyEvt({ key: "Process", code: "KeyT", keyCode: 229, isComposing: false }),
+      keyEvt({ key: "Process", code: "KeyY", isComposing: false }),
+      keyEvt({ key: "s", code: "KeyS", keyCode: 229, isComposing: false }),
+      keyEvt({ key: "t", code: "KeyT", which: 229, isComposing: false }),
+      keyEvt({ key: "Dead", code: "Quote", isComposing: false }),
+    ];
+
+    for (const evt of imeSamples) {
+      expect(isImeCompositionKeyEvent(evt)).toBe(true);
+      expect(isImeCompositionKeyEvent(evt, WIN_OPTS)).toBe(true);
+      for (const mode of kittyModes) {
+        expect(encodeTerminalKeyEvent(evt, mode, WIN_OPTS)).toBeNull();
+        expect(encodeTerminalKeyEvent(evt, mode, MAC_OPTS)).toBeNull();
+      }
+    }
+
+    // macOS Option+E (`key: "Dead", altKey: true`) STILL encodes as Meta when macOptionIsMeta=true,
+    // and is treated as dead-key composition when macOptionIsMeta=false!
+    const macOptDead = keyEvt({ key: "Dead", code: "KeyE", altKey: true });
+    expect(isImeCompositionKeyEvent(macOptDead, MAC_OPTS)).toBe(false);
+    expect(
+      isImeCompositionKeyEvent(macOptDead, { isMac: true, macOptionIsMeta: false }),
+    ).toBe(true);
+    expect(encodeTerminalKeyEvent(macOptDead, kittyModes[0]!, MAC_OPTS)).toBe(
+      "\x1b[101;3u",
+    );
   });
 });

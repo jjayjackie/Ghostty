@@ -8,6 +8,7 @@ import {
   type ResizeSessionOutput,
   type SessionStatusEvent,
   type SessionSummary,
+  type SessionWatchEvent,
   type StreamSubscribeMode,
   type WorkspaceSessionsEvent,
   type WriteInputOutput,
@@ -126,6 +127,11 @@ export interface SubscribeWorkspaceSessionsOptions {
   signal: AbortSignal;
 }
 
+export interface SubscribeSessionWatchOptions {
+  push: (event: SessionWatchEvent) => Promise<void>;
+  signal: AbortSignal;
+}
+
 export type RingReadResult =
   | {
       readonly ok: true;
@@ -191,6 +197,20 @@ interface WorkspaceSessionWatcher {
   resolveLifecycle: () => void;
 }
 
+interface SessionWatchSubscriber {
+  readonly workspaceId: string;
+  readonly sessionIds: ReadonlySet<string>;
+  readonly watchedSessions: Set<ManagedSession>;
+  readonly queue: SessionWatchEvent[];
+  draining: boolean;
+  closed: boolean;
+  settled: boolean;
+  push: (event: SessionWatchEvent) => Promise<void>;
+  signal: AbortSignal;
+  onAbort: () => void;
+  resolveLifecycle: () => void;
+}
+
 interface ClosingProcessEntry {
   readonly pty: PtyProcess;
   readonly timers: Set<ReturnType<typeof setTimeout>>;
@@ -205,7 +225,7 @@ interface ManagedSession {
   readonly workspaceId: string;
   readonly cwd: string;
   readonly shell: string;
-  readonly title: string | null;
+  title: string | null;
   ownerPanelId: string | null;
   readonly backend: PtyBackend;
   readonly createdAt: number;
@@ -215,6 +235,7 @@ interface ManagedSession {
   readonly replayBuffer: ReplayRingBuffer;
   readonly outputSubscribers: Set<OutputSubscriber>;
   readonly statusSubscribers: Set<StatusSubscriber>;
+  watchRefs: number;
   primarySubscriberId: number | null;
   initialAttachCompleted: boolean;
   readonly pendingInitialAcks: Map<number, number>;
@@ -414,6 +435,8 @@ export class SessionManager {
   private readonly now: () => number;
   private readonly sessions = new Map<string, ManagedSession>();
   private readonly workspaceWatchers = new Map<string, Set<WorkspaceSessionWatcher>>();
+  private readonly sessionWatchers = new Map<string, Set<SessionWatchSubscriber>>();
+  private readonly activeSessionWatches = new Set<SessionWatchSubscriber>();
   private readonly closingProcesses = new Set<ClosingProcessEntry>();
   private readonly disposeWaiters = new Set<() => void>();
   private createAdmissionTail: Promise<void> = Promise.resolve();
@@ -498,6 +521,10 @@ export class SessionManager {
   getWorkspaceWatcherCount(workspaceId: string): number {
     const normalized = workspaceId.trim();
     return this.workspaceWatchers.get(normalized)?.size ?? 0;
+  }
+
+  getSessionWatchRefCount(sessionId: string): number {
+    return this.sessions.get(sessionId)?.watchRefs ?? 0;
   }
 
   private isWorkspaceWatched(workspaceId: string): boolean {
@@ -772,6 +799,7 @@ export class SessionManager {
       replayBuffer: new ReplayRingBuffer(maxReplayBytes),
       outputSubscribers: new Set(),
       statusSubscribers: new Set(),
+      watchRefs: 0,
       primarySubscriberId: null,
       initialAttachCompleted: false,
       pendingInitialAcks: new Map(),
@@ -847,6 +875,7 @@ export class SessionManager {
       }
 
       this.broadcastStatus(session, { type: "exit", exitCode });
+      this.notifySessionWatchers(session, true);
       this.notifyWorkspaceWatchers(session.workspaceId);
       this.scheduleSessionGc(session);
     });
@@ -1004,6 +1033,22 @@ export class SessionManager {
     return this.sessions.get(sessionId)?.ownerPanelId ?? null;
   }
 
+  setSessionTitle(sessionId: string, title: string | null): boolean {
+    const session = this.sessions.get(sessionId);
+    if (!session) {
+      return false;
+    }
+    const normalized =
+      typeof title === "string" && title.trim().length > 0 ? title.trim() : null;
+    if (session.title === normalized) {
+      return true;
+    }
+    session.title = normalized;
+    this.notifySessionWatchers(session, true);
+    this.notifyWorkspaceWatchers(session.workspaceId);
+    return true;
+  }
+
   /**
    * Bug #230, R2-H3 & R3-H1: Closes unowned, unreserved detached (0 active output
    * subscribers) non-provisional sessions in `workspaceId` except any listed in
@@ -1047,7 +1092,7 @@ export class SessionManager {
       }
       if (excluded.has(session.sessionId)) continue;
       if (session.provisional) continue;
-      if (session.outputSubscribers.size > 0) continue;
+      if (session.outputSubscribers.size > 0 || session.watchRefs > 0) continue;
       if (currentNow < session.reservedUntil) continue;
       toClose.push(session.sessionId);
     }
@@ -1074,6 +1119,7 @@ export class SessionManager {
     }
 
     this.sessions.delete(sessionId);
+    this.notifySessionWatchers(session, false);
     this.notifyWorkspaceWatchers(session.workspaceId);
     this.clearSessionGcTimer(session);
     this.clearDetachTimer(session);
@@ -1493,6 +1539,103 @@ export class SessionManager {
   }
 
   /**
+   * R5-H1: Subscribes to live ownership & metadata updates for a workspace-scoped
+   * set of session IDs (`ghostty.session.watch`) with ZERO PTY output bandwidth.
+   *
+   * - Validates `session.workspaceId === workspaceId` so a watcher in workspace A
+   *   can never keep alive or probe sessions in workspace B.
+   * - Holds `session.watchRefs` while connected: cancels `detachTimer` and excludes
+   *   watched sessions from 30s admission eviction and orphan cleanup.
+   * - Emits an immediate initial snapshot for every requested `sessionId` (including
+   *   `exists: false` when missing or outside `workspaceId`) and live updates on
+   *   exit, title change, or deletion.
+   */
+  subscribeSessionWatch(
+    workspaceId: string,
+    sessionIds: readonly string[],
+    options: SubscribeSessionWatchOptions,
+  ): Promise<void> {
+    const normalizedWorkspaceId = workspaceId.trim();
+    if (!normalizedWorkspaceId) {
+      throw new Error("Workspace ID is required");
+    }
+    if (this.disposed || options.signal.aborted) {
+      return Promise.resolve();
+    }
+
+    const uniqueIds = new Set<string>();
+    for (const rawId of sessionIds) {
+      const trimmed = rawId.trim();
+      if (trimmed.length > 0) {
+        uniqueIds.add(trimmed);
+        if (uniqueIds.size >= 16) break;
+      }
+    }
+
+    let resolveLifecycle!: () => void;
+    const lifecyclePromise = new Promise<void>((resolve) => {
+      resolveLifecycle = resolve;
+    });
+
+    const watcher: SessionWatchSubscriber = {
+      workspaceId: normalizedWorkspaceId,
+      sessionIds: uniqueIds,
+      watchedSessions: new Set(),
+      queue: [],
+      draining: false,
+      closed: false,
+      settled: false,
+      push: options.push,
+      signal: options.signal,
+      onAbort: () => {
+        this.detachSessionWatchSubscriber(watcher);
+      },
+      resolveLifecycle,
+    };
+
+    this.activeSessionWatches.add(watcher);
+
+    for (const sid of uniqueIds) {
+      const session = this.sessions.get(sid);
+      if (session && session.workspaceId.trim() === normalizedWorkspaceId) {
+        session.watchRefs++;
+        watcher.watchedSessions.add(session);
+        if (session.alive) {
+          session.detachedAt = null;
+          this.clearDetachTimer(session);
+        }
+        let watcherSet = this.sessionWatchers.get(sid);
+        if (!watcherSet) {
+          watcherSet = new Set();
+          this.sessionWatchers.set(sid, watcherSet);
+        }
+        watcherSet.add(watcher);
+        watcher.queue.push({
+          sessionId: sid,
+          exists: true,
+          alive: session.alive,
+          exitCode: session.exitCode,
+          title: session.title,
+        });
+      } else {
+        watcher.queue.push({
+          sessionId: sid,
+          exists: false,
+          alive: false,
+          exitCode: null,
+          title: null,
+        });
+      }
+    }
+
+    options.signal.addEventListener("abort", watcher.onAbort, { once: true });
+    if (watcher.queue.length > 0) {
+      void this.drainSessionWatchSubscriber(watcher);
+    }
+    return lifecyclePromise;
+  }
+
+  /**
    * Synchronously marks the manager as disposed (blocking all late creates),
    * escalates all active and already-closing PTYs to SIGTERM (+ SIGKILL fallback),
    * and awaits confirmed exit up to `timeoutMs`. Any process that has not yet
@@ -1505,6 +1648,12 @@ export class SessionManager {
       wake();
     }
     this.disposeWaiters.clear();
+
+    for (const watcher of [...this.activeSessionWatches]) {
+      this.detachSessionWatchSubscriber(watcher);
+    }
+    this.activeSessionWatches.clear();
+    this.sessionWatchers.clear();
 
     for (const watcherSet of [...this.workspaceWatchers.values()]) {
       for (const watcher of [...watcherSet]) {
@@ -1591,6 +1740,7 @@ export class SessionManager {
   private terminateLateOrOrphanedSession(session: ManagedSession): void {
     if (this.sessions.get(session.sessionId) === session) {
       this.sessions.delete(session.sessionId);
+      this.notifySessionWatchers(session, false);
       this.notifyWorkspaceWatchers(session.workspaceId);
     }
     this.clearSessionGcTimer(session);
@@ -1706,6 +1856,7 @@ export class SessionManager {
         candidate.alive &&
         !candidate.provisional &&
         candidate.outputSubscribers.size === 0 &&
+        candidate.watchRefs === 0 &&
         !this.isWorkspaceWatched(candidate.workspaceId) &&
         candidate.detachedAt !== null &&
         now - candidate.detachedAt >= this.minDetachedEvictionAgeMs &&
@@ -1881,6 +2032,7 @@ export class SessionManager {
     if (
       !session.alive ||
       session.outputSubscribers.size > 0 ||
+      session.watchRefs > 0 ||
       this.isWorkspaceWatched(session.workspaceId)
     ) {
       return;
@@ -1894,6 +2046,7 @@ export class SessionManager {
         this.sessions.get(session.sessionId) === session &&
         session.alive &&
         session.outputSubscribers.size === 0 &&
+        session.watchRefs === 0 &&
         !this.isWorkspaceWatched(session.workspaceId)
       ) {
         this.close(session.sessionId);
@@ -1941,6 +2094,7 @@ export class SessionManager {
     session.disposeExitListener();
     session.replayBuffer.clear();
     if (existed) {
+      this.notifySessionWatchers(session, false);
       this.notifyWorkspaceWatchers(session.workspaceId);
     }
   }
@@ -2214,13 +2368,104 @@ export class SessionManager {
       session.alive &&
       session.outputSubscribers.size === 0
     ) {
-      if (this.isWorkspaceWatched(session.workspaceId)) {
+      if (session.watchRefs > 0 || this.isWorkspaceWatched(session.workspaceId)) {
         session.detachedAt = null;
         this.clearDetachTimer(session);
       } else {
         session.detachedAt = this.now();
         this.scheduleDetachTimer(session);
       }
+    }
+  }
+
+  private notifySessionWatchers(session: ManagedSession, exists: boolean): void {
+    if (this.disposed) return;
+    const watcherSet = this.sessionWatchers.get(session.sessionId);
+    if (!watcherSet || watcherSet.size === 0) return;
+
+    const sessionWorkspace = session.workspaceId.trim();
+    const event: SessionWatchEvent = {
+      sessionId: session.sessionId,
+      exists,
+      alive: exists ? session.alive : false,
+      exitCode: session.exitCode,
+      title: exists ? session.title : null,
+    };
+
+    for (const watcher of [...watcherSet]) {
+      if (watcher.closed || watcher.signal.aborted) continue;
+      if (watcher.workspaceId !== sessionWorkspace) continue;
+      if (watcher.queue.length >= 128) {
+        watcher.queue.shift();
+      }
+      watcher.queue.push(event);
+      if (!watcher.draining) {
+        void this.drainSessionWatchSubscriber(watcher);
+      }
+    }
+  }
+
+  private async drainSessionWatchSubscriber(watcher: SessionWatchSubscriber): Promise<void> {
+    if (watcher.draining) return;
+    watcher.draining = true;
+
+    try {
+      while (!watcher.closed && !watcher.signal.aborted && watcher.queue.length > 0) {
+        const next = watcher.queue.shift();
+        if (!next) break;
+        try {
+          await watcher.push(next);
+        } catch {
+          this.detachSessionWatchSubscriber(watcher);
+          return;
+        }
+      }
+    } finally {
+      watcher.draining = false;
+    }
+
+    if (!watcher.closed && !watcher.signal.aborted && watcher.queue.length > 0) {
+      void this.drainSessionWatchSubscriber(watcher);
+    }
+  }
+
+  private detachSessionWatchSubscriber(watcher: SessionWatchSubscriber): void {
+    if (watcher.closed) return;
+    watcher.closed = true;
+    watcher.queue.length = 0;
+    watcher.signal.removeEventListener("abort", watcher.onAbort);
+    this.activeSessionWatches.delete(watcher);
+
+    for (const sid of watcher.sessionIds) {
+      const watcherSet = this.sessionWatchers.get(sid);
+      if (watcherSet) {
+        watcherSet.delete(watcher);
+        if (watcherSet.size === 0) {
+          this.sessionWatchers.delete(sid);
+        }
+      }
+    }
+
+    const currentNow = this.now();
+    for (const session of watcher.watchedSessions) {
+      session.watchRefs = Math.max(0, session.watchRefs - 1);
+      if (
+        !this.disposed &&
+        this.sessions.get(session.sessionId) === session &&
+        session.alive &&
+        session.outputSubscribers.size === 0 &&
+        session.watchRefs === 0 &&
+        !this.isWorkspaceWatched(session.workspaceId)
+      ) {
+        session.detachedAt = currentNow;
+        this.scheduleDetachTimer(session);
+      }
+    }
+    watcher.watchedSessions.clear();
+
+    if (!watcher.settled) {
+      watcher.settled = true;
+      watcher.resolveLifecycle();
     }
   }
 
@@ -2290,7 +2535,8 @@ export class SessionManager {
         if (
           session.workspaceId.trim() === watcher.workspaceId &&
           session.alive &&
-          session.outputSubscribers.size === 0
+          session.outputSubscribers.size === 0 &&
+          session.watchRefs === 0
         ) {
           session.detachedAt = now;
           this.scheduleDetachTimer(session);

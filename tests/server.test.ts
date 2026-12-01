@@ -40,6 +40,7 @@ import {
   DEFAULT_GHOSTTY_SETTINGS,
   STREAM_ERROR_OFFSET_GAP_PREFIX,
   STREAM_ERROR_OVERFLOW_PREFIX,
+  abortAttachmentUploadRpc,
   ackInitialAttachRpc,
   ackLaunchRequestRpc,
   claimLaunchRequestRpc,
@@ -61,6 +62,7 @@ import {
   resizeSessionRpc,
   sessionOutputSub,
   sessionStatusSub,
+  sessionWatchSub,
   statFontTransferRpc,
   uploadAttachmentChunkRpc,
   verifyLocalFileRpc,
@@ -69,6 +71,7 @@ import {
   type GhosttyLaunchEvent,
   type GhosttySettings,
   type SessionStatusEvent,
+  type SessionWatchEvent,
   type TerminalProfileInfo,
   type TmuxSessionInfo,
   type WorkspaceSessionsEvent,
@@ -5078,6 +5081,7 @@ describe("index.server.ts contribute()", () => {
           readFontChunkRpc.name,
           statFontTransferRpc.name,
           uploadAttachmentChunkRpc.name,
+          abortAttachmentUploadRpc.name,
           verifyLocalFileRpc.name,
           listTmuxSessionsRpc.name,
           listTerminalProfilesRpc.name,
@@ -5091,6 +5095,7 @@ describe("index.server.ts contribute()", () => {
         [
           sessionOutputSub.name,
           sessionStatusSub.name,
+          sessionWatchSub.name,
           launchEventsSub.name,
           workspaceSessionsSub.name,
         ].sort(),
@@ -8306,4 +8311,461 @@ describe("index.server.ts contribute()", () => {
       await cleanup();
     }
   });
+
+  it("ref-counts background sessions via sessionWatchSub with workspace isolation, detach/eviction immunity, live updates, and wires abortAttachmentUploadRpc & verifyLocalFileRpc.fullSha256 (R5-H1, R5-M5, R5-M7)", async () => {
+    const harness = createMockPtyHarness({ autoExitOnKill: true });
+    let fakeNow = 1_000_000;
+    const sessionManager = new SessionManager({
+      spawner: harness.spawner,
+      maxSessions: 3,
+      detachedSessionTtlMs: 80,
+      unwatchedDetachedSessionTtlMs: 80,
+      sessionReservationMs: 0,
+      minDetachedEvictionAgeMs: 0,
+      now: () => fakeNow,
+    });
+    const mock = createMockServerHarness({
+      ...DEFAULT_GHOSTTY_SETTINGS,
+      defaultShell: "/bin/sh",
+    });
+    const cleanup = createServerPlugin(mock.server, {
+      sessionManager,
+      env: { PATH: "/usr/bin:/bin", HOME: os.tmpdir() },
+    });
+    const tmpVerifyDir = await fs.mkdtemp(path.join(os.tmpdir(), "ghostty-r5-rpc-"));
+    const paseo = createMockPaseo({
+      "ws-watch-a": { workspaceDirectory: tmpVerifyDir, projectRootPath: tmpVerifyDir },
+      "ws-watch-b": { workspaceDirectory: tmpVerifyDir, projectRootPath: tmpVerifyDir },
+    });
+
+    try {
+      const createHandler = mock.rpcHandlers.get(createSessionRpc.name)!;
+      const cleanupDetachedHandler = mock.rpcHandlers.get(cleanupDetachedSessionsRpc.name)!;
+      const watchHandler = mock.subHandlers.get(sessionWatchSub.name)!;
+      const uploadHandler = mock.rpcHandlers.get(uploadAttachmentChunkRpc.name)!;
+      const abortUploadHandler = mock.rpcHandlers.get(abortAttachmentUploadRpc.name)!;
+      const verifyLocalHandler = mock.rpcHandlers.get(verifyLocalFileRpc.name)!;
+
+      const s1 = (await createHandler(
+        { workspaceId: "ws-watch-a", cols: 80, rows: 24 },
+        { paseo },
+      )) as { sessionId: string };
+      const s2 = (await createHandler(
+        { workspaceId: "ws-watch-a", cols: 80, rows: 24 },
+        { paseo },
+      )) as { sessionId: string };
+      const sOther = (await createHandler(
+        { workspaceId: "ws-watch-b", cols: 80, rows: 24 },
+        { paseo },
+      )) as { sessionId: string };
+
+      const watchEvents: SessionWatchEvent[] = [];
+      const watchCtrl = new AbortController();
+      const watchPromise = watchHandler(
+        {
+          workspaceId: "ws-watch-a",
+          sessionIds: [s1.sessionId, s2.sessionId, sOther.sessionId, "missing-session"],
+        },
+        {
+          paseo,
+          push: async (ev) => {
+            watchEvents.push(ev as SessionWatchEvent);
+          },
+          signal: watchCtrl.signal,
+        },
+      );
+      await flushMicrotasks(16);
+
+      // Immediate snapshots: s1 & s2 exist in ws-watch-a; sOther (ws-watch-b) & missing-session report exists: false!
+      expect(watchEvents).toHaveLength(4);
+      expect(watchEvents[0]).toMatchObject({
+        sessionId: s1.sessionId,
+        exists: true,
+        alive: true,
+        exitCode: null,
+      });
+      expect(watchEvents[1]).toMatchObject({
+        sessionId: s2.sessionId,
+        exists: true,
+        alive: true,
+        exitCode: null,
+      });
+      expect(watchEvents[2]).toEqual({
+        sessionId: sOther.sessionId,
+        exists: false,
+        alive: false,
+        exitCode: null,
+        title: null,
+      });
+      expect(watchEvents[3]).toEqual({
+        sessionId: "missing-session",
+        exists: false,
+        alive: false,
+        exitCode: null,
+        title: null,
+      });
+
+      // Workspace isolation: watchRefs incremented ONLY on ws-watch-a sessions!
+      expect(sessionManager.getSessionWatchRefCount(s1.sessionId)).toBe(1);
+      expect(sessionManager.getSessionWatchRefCount(s2.sessionId)).toBe(1);
+      expect(sessionManager.getSessionWatchRefCount(sOther.sessionId)).toBe(0);
+
+      // Cleanup detached MUST NOT close watched sessions s1/s2!
+      const cleanupRes = (await cleanupDetachedHandler(
+        { workspaceId: "ws-watch-a", excludeSessionIds: [] },
+        { paseo },
+      )) as { ok: boolean; closedCount: number };
+      expect(cleanupRes).toEqual({ ok: true, closedCount: 0 });
+
+      // Wait past unwatchedDetachedSessionTtlMs (80ms) -> unwatched sOther is reaped, watched s1 & s2 survive!
+      await new Promise((resolve) => setTimeout(resolve, 180));
+      expect(sessionManager.getSession(s1.sessionId).exists).toBe(true);
+      expect(sessionManager.getSession(s1.sessionId).alive).toBe(true);
+      expect(sessionManager.getSession(s2.sessionId).exists).toBe(true);
+      expect(sessionManager.getSession(s2.sessionId).alive).toBe(true);
+      expect(sessionManager.getSession(sOther.sessionId).exists).toBe(false);
+
+      // Admission eviction immunity: with maxSessions=3, fill slot 3 with s3 (watched via a 2nd watcher)
+      // -> 4th create MUST reject instead of evicting any watched session!
+      const s3 = (await createHandler(
+        { workspaceId: "ws-watch-a", cols: 80, rows: 24 },
+        { paseo },
+      )) as { sessionId: string };
+      const watchCtrl3 = new AbortController();
+      const watchPromise3 = watchHandler(
+        { workspaceId: "ws-watch-a", sessionIds: [s3.sessionId] },
+        {
+          paseo,
+          push: async () => {},
+          signal: watchCtrl3.signal,
+        },
+      );
+      await flushMicrotasks(8);
+      fakeNow += 60_000;
+      await expect(
+        createHandler({ workspaceId: "ws-watch-a", cols: 80, rows: 24 }, { paseo }),
+      ).rejects.toThrow(/session limit reached/i);
+
+      // Live updates: title change, PTY exit, and session close push cleanly to watcher!
+      watchEvents.length = 0;
+      expect(sessionManager.setSessionTitle(s1.sessionId, "Background Build")).toBe(true);
+      await flushMicrotasks(8);
+      expect(watchEvents).toContainEqual({
+        sessionId: s1.sessionId,
+        exists: true,
+        alive: true,
+        exitCode: null,
+        title: "Background Build",
+      });
+
+      harness.spawned[0]!.emitExit(42);
+      await flushMicrotasks(8);
+      expect(watchEvents).toContainEqual({
+        sessionId: s1.sessionId,
+        exists: true,
+        alive: false,
+        exitCode: 42,
+        title: "Background Build",
+      });
+
+      expect(sessionManager.close(s2.sessionId)).toBe(true);
+      await flushMicrotasks(8);
+      expect(watchEvents).toContainEqual({
+        sessionId: s2.sessionId,
+        exists: false,
+        alive: false,
+        exitCode: null,
+        title: null,
+      });
+
+      // Aborting watch drops watchRefs to 0 and re-arms detachTimer -> s3 is reaped after 80ms!
+      watchCtrl.abort();
+      watchCtrl3.abort();
+      await Promise.all([watchPromise, watchPromise3]);
+      expect(sessionManager.getSessionWatchRefCount(s3.sessionId)).toBe(0);
+      await new Promise((resolve) => setTimeout(resolve, 180));
+      expect(sessionManager.getSession(s3.sessionId).exists).toBe(false);
+
+      // End-to-end RPC wiring for abortAttachmentUploadRpc (R5-M5)
+      const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+      const partFrame = encodeAttachmentChunkFrame(
+        {
+          uploadId: "rpc_abort_00001",
+          ownerToken: "tok-owner-1",
+          fileName: "abort-me.png",
+          mimeType: "image/png",
+          totalSize: 24,
+          offset: 0,
+          isFinal: false,
+        },
+        pngBytes,
+      );
+      expect(await uploadHandler(partFrame, { paseo })).toMatchObject({ ok: true, completed: false });
+      expect(
+        await abortUploadHandler(
+          { uploadId: "rpc_abort_00001", ownerToken: "tok-wrong" },
+          { paseo },
+        ),
+      ).toEqual({ ok: false });
+      expect(
+        await abortUploadHandler(
+          { uploadId: "rpc_abort_00001", ownerToken: "tok-owner-1" },
+          { paseo },
+        ),
+      ).toEqual({ ok: true });
+      expect(
+        await abortUploadHandler(
+          { uploadId: "rpc_abort_00001", ownerToken: "tok-owner-1" },
+          { paseo },
+        ),
+      ).toEqual({ ok: false });
+
+      // End-to-end RPC wiring for verifyLocalFileRpc.fullSha256 (R5-M7)
+      const bigFile = path.join(tmpVerifyDir, "full-hash-check.bin");
+      const bigBuf = new Uint8Array(72 * 1024).fill(0x33);
+      bigBuf[70_000] = 0x77;
+      await fs.writeFile(bigFile, bigBuf);
+      const exactSha = crypto.createHash("sha256").update(bigBuf).digest("hex");
+      const badSha = "0".repeat(64);
+      expect(
+        await verifyLocalHandler(
+          { filePath: bigFile, expectedSize: bigBuf.byteLength, fullSha256: exactSha },
+          { paseo },
+        ),
+      ).toEqual({ exists: true, normalizedPath: await fs.realpath(bigFile) });
+      expect(
+        await verifyLocalHandler(
+          { filePath: bigFile, expectedSize: bigBuf.byteLength, fullSha256: badSha },
+          { paseo },
+        ),
+      ).toEqual({ exists: false, normalizedPath: null });
+    } finally {
+      await cleanup();
+      await fs.rm(tmpVerifyDir, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "preserves explicit or intentionally unset PWD in PYTHON_PTY_BRIDGE when authoritativeEnv is provided (R5-L5)",
+    async () => {
+      const targetDir = await fs.mkdtemp(path.join(os.tmpdir(), "ghostty-r5-l5-cwd-"));
+      const realTargetDir = await fs.realpath(targetDir);
+      const pythonBin = resolveTrustedPythonBinary();
+      const probeScript =
+        "import json, os; print('PROBE:' + json.dumps({'cwd': os.getcwd(), 'pwd': os.environ.get('PWD'), 'flag': os.environ.get('__PASEO_GHOSTTY_PRESERVE_AUTHORITATIVE_ENV__')}))";
+
+      const runProbe = async (authoritativeEnv?: Readonly<Record<string, string>>) => {
+        const proc = spawnPythonPty({
+          shell: "/bin/sh",
+          command: pythonBin,
+          args: ["-I", "-S", "-c", probeScript],
+          cwd: targetDir,
+          cols: 80,
+          rows: 24,
+          authoritativeEnv,
+        });
+        let output = "";
+        proc.onData((chunk) => {
+          output += textDecoder.decode(chunk);
+        });
+        await proc.waitReady?.(3000);
+        const exitCode = await new Promise<number>((resolve) => {
+          proc.onExit(resolve);
+        });
+        expect(exitCode).toBe(0);
+        const match = /PROBE:(\{[^\r\n]+\})/.exec(output);
+        expect(match).not.toBeNull();
+        return JSON.parse(match![1]!) as { cwd: string; pwd: string | null; flag: string | null };
+      };
+
+      try {
+        // 1. Explicit PWD in authoritativeEnv is preserved verbatim (never overwritten by chdir)
+        const withCustomPwd = await runProbe({
+          PATH: "/usr/bin:/bin",
+          PWD: "/custom/authoritative/pwd",
+        });
+        expect(withCustomPwd).toEqual({
+          cwd: realTargetDir,
+          pwd: "/custom/authoritative/pwd",
+          flag: null,
+        });
+
+        // 2. Intentionally unset PWD in authoritativeEnv stays unset (null)
+        const withUnsetPwd = await runProbe({
+          PATH: "/usr/bin:/bin",
+        });
+        expect(withUnsetPwd).toEqual({
+          cwd: realTargetDir,
+          pwd: null,
+          flag: null,
+        });
+
+        // 3. Normal non-authoritative spawn still sets PWD to targetDir
+        const normalSpawn = await runProbe(undefined);
+        expect(normalSpawn).toEqual({
+          cwd: realTargetDir,
+          pwd: targetDir,
+          flag: null,
+        });
+      } finally {
+        await fs.rm(targetDir, { recursive: true, force: true });
+      }
+    },
+    15_000,
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "completes full terminal.create.before native wrapper lifecycle for interactive shell takeover and settles launch idempotently (R5-L3 & R5-M2)",
+    async () => {
+      const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "ghostty-r5-l3-"));
+      const harness = createMockPtyHarness({ autoExitOnKill: true });
+      const sessionManager = new SessionManager({ spawner: harness.spawner });
+      const launchCoord = new LaunchCoordinator();
+      const mock = createMockServerHarness({
+        ...DEFAULT_GHOSTTY_SETTINGS,
+        useGhosttyForPaseoTerminal: true,
+        defaultShell: "/bin/sh",
+      });
+      const cleanup = createServerPlugin(mock.server, {
+        sessionManager,
+        launchCoordinator: launchCoord,
+        env: { PATH: "/usr/bin:/bin", HOME: workDir },
+      });
+      const paseo = createMockPaseo({
+        "ws-r5-l3": { workspaceDirectory: workDir, projectRootPath: workDir },
+      });
+
+      const receivedLaunches: GhosttyLaunchEvent[] = [];
+      const subCtrl = new AbortController();
+      let launchSubPromise: Promise<unknown> | void;
+      try {
+        const launchSub = mock.subHandlers.get(launchEventsSub.name)!;
+        const claimHandler = mock.rpcHandlers.get(claimLaunchRequestRpc.name)!;
+        const ackHandler = mock.rpcHandlers.get(ackLaunchRequestRpc.name)!;
+        const beforeHook = mock.hookHandlers.get("terminal.create.before")!;
+
+        launchSubPromise = launchSub(
+          {
+            workspaceId: "ws-r5-l3",
+            clientPlatform: "web",
+            desktopRenderer: true,
+            gpuSupported: true,
+            canOpenPanel: true,
+          },
+          {
+            paseo,
+            push: async (ev) => {
+              receivedLaunches.push(ev as GhosttyLaunchEvent);
+            },
+            signal: subCtrl.signal,
+          },
+        );
+
+        const wrapped = (await beforeHook(
+          {
+            request: {
+              workspaceId: "ws-r5-l3",
+              cwd: workDir,
+              name: "Shell",
+              command: null,
+              args: [],
+              env: { CUSTOM_SHELL_TAG: "r5-l3" },
+              source: "client",
+            },
+          },
+          { paseo },
+        )) as { wrap?: string[]; env?: Record<string, string> } | undefined;
+
+        expect(wrapped?.wrap).toBeDefined();
+        expect(harness.spawned).toHaveLength(0);
+        expect(receivedLaunches).toHaveLength(0);
+
+        // Execute Paseo's native wrap helper command -> commits over private IPC, spawns Ghostty PTY, exits 0!
+        const [wrapExec, ...wrapArgs] = wrapped!.wrap!;
+        const childEnv: NodeJS.ProcessEnv = { ...process.env, ...(wrapped!.env ?? {}) };
+        delete childEnv.ELECTRON_RUN_AS_NODE;
+        const child = spawn(wrapExec, [...wrapArgs, "/bin/sh"], {
+          env: childEnv,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        const stderrChunks: Buffer[] = [];
+        child.stderr?.on("data", (buf: Buffer) => stderrChunks.push(buf));
+        const exitCode = await new Promise<number>((resolve, reject) => {
+          child.once("error", reject);
+          child.once("close", (code) => resolve(code ?? -1));
+        });
+        expect(exitCode).toBe(0);
+        expect(Buffer.concat(stderrChunks).toString("utf8")).toBe("");
+
+        expect(harness.spawned).toHaveLength(1);
+        expect(harness.spawned[0]!.options.authoritativeEnv?.CUSTOM_SHELL_TAG).toBe("r5-l3");
+        await flushMicrotasks();
+        expect(receivedLaunches).toHaveLength(1);
+        const launch = receivedLaunches[0]!;
+        expect(launch.workspaceId).toBe("ws-r5-l3");
+        expect(launch.source).toBe("paseo-terminal");
+
+        // Claim -> confirm -> attached -> idempotent attached retry -> post-settlement release rejected (R5-M2)
+        const claimed = (await claimHandler(
+          { workspaceId: "ws-r5-l3", requestId: launch.requestId },
+          { paseo },
+        )) as { launch: GhosttyLaunchEvent | null; claimId: string | null };
+        expect(claimed.launch?.requestId).toBe(launch.requestId);
+        expect(claimed.claimId).toBeTruthy();
+
+        expect(
+          await ackHandler(
+            {
+              workspaceId: "ws-r5-l3",
+              requestId: launch.requestId,
+              claimId: claimed.claimId!,
+              outcome: "confirm",
+            },
+            { paseo },
+          ),
+        ).toEqual({ ok: true });
+        expect(
+          await ackHandler(
+            {
+              workspaceId: "ws-r5-l3",
+              requestId: launch.requestId,
+              claimId: claimed.claimId!,
+              outcome: "attached",
+              ownerPanelId: "panel-l3",
+            },
+            { paseo },
+          ),
+        ).toEqual({ ok: true });
+        expect(
+          await ackHandler(
+            {
+              workspaceId: "ws-r5-l3",
+              requestId: launch.requestId,
+              claimId: claimed.claimId!,
+              outcome: "attached",
+              ownerPanelId: "panel-l3",
+            },
+            { paseo },
+          ),
+        ).toEqual({ ok: true });
+        expect(
+          await ackHandler(
+            {
+              workspaceId: "ws-r5-l3",
+              requestId: launch.requestId,
+              claimId: claimed.claimId!,
+              outcome: "release",
+            },
+            { paseo },
+          ),
+        ).toEqual({ ok: false });
+      } finally {
+        subCtrl.abort();
+        await launchSubPromise;
+        await cleanup();
+        await fs.rm(workDir, { recursive: true, force: true });
+      }
+    },
+    15_000,
+  );
 });

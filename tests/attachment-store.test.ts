@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   AttachmentStore,
   DEFAULT_ATTACHMENT_TTL_MS,
+  DEFAULT_BATCH_PIN_TTL_MS,
   DEFAULT_RECENT_PROTECTION_MS,
   MAX_ATTACHMENT_FILE_BYTES,
   MAX_ATTACHMENT_TOTAL_BYTES,
@@ -254,7 +255,8 @@ describe("AttachmentStore", () => {
       expect(incompleteFinal.error).toMatch(/incomplete/i);
       expect(store.activeUploadCount).toBe(0);
 
-      // totalSize mismatch across chunks aborts cleanly
+      // R5-M5: totalSize mismatch across chunks rejects WITHOUT aborting the active upload;
+      // explicit abortUpload cleans it up deterministically.
       await store.uploadChunk({
         uploadId: "size_mismatch_1",
         fileName: "a.png",
@@ -275,6 +277,8 @@ describe("AttachmentStore", () => {
       });
       expect(mismatch.ok).toBe(false);
       expect(mismatch.error).toMatch(/totalSize mismatch/i);
+      expect(store.activeUploadCount).toBe(1);
+      expect(await store.abortUpload("size_mismatch_1")).toBe(true);
       expect(store.activeUploadCount).toBe(0);
 
       // Reaching totalSize with isFinal=false rejects & aborts handle
@@ -557,9 +561,10 @@ describe("AttachmentStore", () => {
 
       // Original upload completes intact
       const winnerPayload = rA.ok ? payloadA : payloadB;
+      const winnerFileName = rA.ok ? "first.png" : "second.png";
       const done = await dupStore.uploadChunk({
         uploadId: "dup_upload_race_1",
-        fileName: "first.png",
+        fileName: winnerFileName,
         mimeType: "image/png",
         totalSize: 24,
         offset: 12,
@@ -751,6 +756,329 @@ describe("AttachmentStore", () => {
         expect(await store.verifyLocalFile(benignLink, content.byteLength)).toEqual({
           exists: false,
           normalizedPath: null,
+        });
+      }
+    } finally {
+      await store.dispose();
+    }
+  });
+
+  it("preserves active uploads on duplicate/mismatched frames and enforces ownerToken on abortUpload (R5-M5)", async () => {
+    const store = new AttachmentStore({
+      baseTmpDir: tmpBase,
+      maxFileBytes: 128,
+      maxTotalBytes: 256,
+      cleanupIntervalMs: 0,
+    });
+    try {
+      const fullPayload = new Uint8Array(24).fill(0x5a);
+      fullPayload.set(PNG_HEADER, 0);
+
+      const started = await store.uploadChunk({
+        uploadId: "owner_upload_001",
+        ownerToken: "owner-secret-A",
+        fileName: "owned.png",
+        mimeType: "image/png",
+        totalSize: 24,
+        offset: 0,
+        chunk: fullPayload.slice(0, 12),
+        isFinal: false,
+      });
+      expect(started.ok).toBe(true);
+      expect(store.activeUploadCount).toBe(1);
+      expect(store.totalReservedBytes).toBe(24);
+
+      // Mismatched ownerToken, fileName, mimeType, totalSize, out-of-order offset, and duplicate offset=0
+      // MUST ALL reject WITHOUT aborting or mutating the active upload!
+      const badOwner = await store.uploadChunk({
+        uploadId: "owner_upload_001",
+        ownerToken: "owner-secret-B",
+        fileName: "owned.png",
+        mimeType: "image/png",
+        totalSize: 24,
+        offset: 12,
+        chunk: fullPayload.slice(12),
+        isFinal: true,
+      });
+      expect(badOwner.ok).toBe(false);
+      expect(badOwner.error).toMatch(/ownertoken/i);
+
+      const badName = await store.uploadChunk({
+        uploadId: "owner_upload_001",
+        ownerToken: "owner-secret-A",
+        fileName: "spoofed.png",
+        mimeType: "image/png",
+        totalSize: 24,
+        offset: 12,
+        chunk: fullPayload.slice(12),
+        isFinal: true,
+      });
+      expect(badName.ok).toBe(false);
+      expect(badName.error).toMatch(/metadata mismatch/i);
+
+      const badMime = await store.uploadChunk({
+        uploadId: "owner_upload_001",
+        ownerToken: "owner-secret-A",
+        fileName: "owned.png",
+        mimeType: "image/jpeg",
+        totalSize: 24,
+        offset: 12,
+        chunk: fullPayload.slice(12),
+        isFinal: true,
+      });
+      expect(badMime.ok).toBe(false);
+      expect(badMime.error).toMatch(/metadata mismatch/i);
+
+      const badOffset = await store.uploadChunk({
+        uploadId: "owner_upload_001",
+        ownerToken: "owner-secret-A",
+        fileName: "owned.png",
+        mimeType: "image/png",
+        totalSize: 24,
+        offset: 16,
+        chunk: fullPayload.slice(16),
+        isFinal: true,
+      });
+      expect(badOffset.ok).toBe(false);
+      expect(badOffset.error).toMatch(/out-of-order/i);
+
+      // Wrong ownerToken on abortUpload MUST fail and preserve the upload
+      expect(await store.abortUpload("owner_upload_001", "owner-secret-B")).toBe(false);
+      expect(store.activeUploadCount).toBe(1);
+      expect(store.totalReservedBytes).toBe(24);
+
+      // Legitimate owner finishes cleanly
+      const finished = await store.uploadChunk({
+        uploadId: "owner_upload_001",
+        ownerToken: "owner-secret-A",
+        fileName: "owned.png",
+        mimeType: "image/png",
+        totalSize: 24,
+        offset: 12,
+        chunk: fullPayload.slice(12),
+        isFinal: true,
+      });
+      expect(finished.ok).toBe(true);
+      expect(finished.completed).toBe(true);
+      expect(Array.from(await fs.readFile(finished.path!))).toEqual(Array.from(fullPayload));
+
+      // Explicit abort with matching ownerToken removes staging .part and releases reservation
+      await store.uploadChunk({
+        uploadId: "owner_upload_002",
+        ownerToken: "owner-secret-C",
+        fileName: "cancelme.png",
+        mimeType: "image/png",
+        totalSize: 24,
+        offset: 0,
+        chunk: fullPayload.slice(0, 12),
+        isFinal: false,
+      });
+      expect(store.activeUploadCount).toBe(1);
+      expect(store.totalReservedBytes).toBe(24);
+      expect(await store.abortUpload("owner_upload_002", "owner-secret-C")).toBe(true);
+      expect(store.activeUploadCount).toBe(0);
+      expect(store.totalReservedBytes).toBe(0);
+      expect(await store.abortUpload("owner_upload_002", "owner-secret-C")).toBe(false);
+      const entries = await fs.readdir(store.tempDir!);
+      expect(entries.some((e) => e.endsWith(".part"))).toBe(false);
+    } finally {
+      await store.dispose();
+    }
+  });
+
+  it("keeps quota charged on failed unlink, releases on ENOENT, and protects batch siblings for 120s until released (R5-M6)", async () => {
+    expect(DEFAULT_BATCH_PIN_TTL_MS).toBe(120_000);
+    let fakeNow = 50_000;
+    let unlinkMode: "real" | "eacces" | "enoent" = "real";
+    const store = new AttachmentStore({
+      baseTmpDir: tmpBase,
+      maxFileBytes: 64,
+      maxTotalBytes: 100,
+      ttlMs: 10_000,
+      recentProtectionMs: 50,
+      cleanupIntervalMs: 0,
+      now: () => fakeNow,
+      unlinkFile: async (filePath) => {
+        if (unlinkMode === "eacces") {
+          const err = Object.assign(new Error("permission denied"), { code: "EACCES" });
+          throw err;
+        }
+        if (unlinkMode === "enoent") {
+          await fs.unlink(filePath).catch(() => {});
+          const err = Object.assign(new Error("no such file"), { code: "ENOENT" });
+          throw err;
+        }
+        await fs.unlink(filePath);
+      },
+    });
+
+    try {
+      const makePayload = (size: number, fill: number): Uint8Array => {
+        const buf = new Uint8Array(size).fill(fill);
+        buf.set(PNG_HEADER, 0);
+        return buf;
+      };
+
+      // 1. Failed unlink (EACCES) during eviction keeps old file & bytes charged and rejects new upload!
+      const f1 = await store.uploadChunk({
+        uploadId: "unlink_fail_0001",
+        fileName: "locked.png",
+        mimeType: "image/png",
+        totalSize: 60,
+        offset: 0,
+        chunk: makePayload(60, 0x10),
+        isFinal: true,
+      });
+      expect(f1.ok).toBe(true);
+      expect(store.totalStoredBytes).toBe(60);
+
+      fakeNow += 1_000; // past 50ms recentProtectionMs
+      unlinkMode = "eacces";
+      const blockedByUnlinkFailure = await store.uploadChunk({
+        uploadId: "unlink_fail_0002",
+        fileName: "blocked.png",
+        mimeType: "image/png",
+        totalSize: 60,
+        offset: 0,
+        chunk: makePayload(60, 0x20),
+        isFinal: true,
+      });
+      expect(blockedByUnlinkFailure.ok).toBe(false);
+      expect(blockedByUnlinkFailure.error).toMatch(/quota|eviction/i);
+      expect(store.storedFileCount).toBe(1);
+      expect(store.totalStoredBytes).toBe(60);
+      expect(store.totalReservedBytes).toBe(0);
+
+      // Expired prune with EACCES ALSO keeps bytes charged until unlink succeeds or ENOENT!
+      fakeNow += 20_000;
+      await store.pruneExpired();
+      expect(store.storedFileCount).toBe(1);
+      expect(store.totalStoredBytes).toBe(60);
+
+      // ENOENT confirms file is already gone -> releases quota cleanly
+      unlinkMode = "enoent";
+      await store.pruneExpired();
+      expect(store.storedFileCount).toBe(0);
+      expect(store.totalStoredBytes).toBe(0);
+
+      // 2. 120s batch pinning via batchId protects completed sibling past 30s recentProtectionMs
+      unlinkMode = "real";
+      const batch1 = await store.uploadChunk({
+        uploadId: "batch_pin_00001",
+        batchId: "drop-batch-42",
+        fileName: "first-in-batch.png",
+        mimeType: "image/png",
+        totalSize: 60,
+        offset: 0,
+        chunk: makePayload(60, 0x30),
+        isFinal: true,
+      });
+      expect(batch1.ok).toBe(true);
+
+      // Advance 60s (past 30s recentProtectionMs & 10s ttlMs, but inside 120s batch pin!)
+      fakeNow += 60_000;
+      const blockedWhilePinned = await store.uploadChunk({
+        uploadId: "other_upload_01",
+        fileName: "evictor.png",
+        mimeType: "image/png",
+        totalSize: 60,
+        offset: 0,
+        chunk: makePayload(60, 0x40),
+        isFinal: true,
+      });
+      expect(blockedWhilePinned.ok).toBe(false);
+      expect(blockedWhilePinned.error).toMatch(/quota/i);
+      expect(store.storedFileCount).toBe(1);
+      await expect(fs.stat(batch1.path!)).resolves.toBeDefined();
+
+      // Releasing pin allows immediate eviction
+      store.releaseStoredAttachments([batch1.path!]);
+      const afterRelease = await store.uploadChunk({
+        uploadId: "other_upload_02",
+        fileName: "after-release.png",
+        mimeType: "image/png",
+        totalSize: 60,
+        offset: 0,
+        chunk: makePayload(60, 0x50),
+        isFinal: true,
+      });
+      expect(afterRelease.ok).toBe(true);
+      expect(store.storedFileCount).toBe(1);
+      await expect(fs.stat(batch1.path!)).rejects.toThrow();
+
+      // Explicit pinStoredAttachment protects until TTL expires
+      store.pinStoredAttachment(afterRelease.path!, 120_000);
+      fakeNow += 120_001;
+      const afterPinExpiry = await store.uploadChunk({
+        uploadId: "other_upload_03",
+        fileName: "after-expiry.png",
+        mimeType: "image/png",
+        totalSize: 60,
+        offset: 0,
+        chunk: makePayload(60, 0x60),
+        isFinal: true,
+      });
+      expect(afterPinExpiry.ok).toBe(true);
+      await expect(fs.stat(afterRelease.path!)).rejects.toThrow();
+    } finally {
+      await store.dispose();
+    }
+  });
+
+  it("verifies fullSha256 past the 64 KiB sample prefix and permits literal backslashes on POSIX (R5-M7)", async () => {
+    const store = new AttachmentStore({ baseTmpDir: tmpBase, cleanupIntervalMs: 0 });
+    try {
+      const largeBuf = new Uint8Array(80 * 1024);
+      largeBuf.set(PNG_HEADER, 0);
+      for (let i = PNG_HEADER.byteLength; i < largeBuf.byteLength; i++) {
+        largeBuf[i] = (i * 17 + 5) & 0xff;
+      }
+      const largeFile = path.join(tmpBase, "large-check.png");
+      await fs.writeFile(largeFile, largeBuf);
+      const canonicalLarge = await fs.realpath(largeFile);
+
+      const sampleSha = crypto
+        .createHash("sha256")
+        .update(largeBuf.subarray(0, 65_536))
+        .digest("hex");
+      const exactFullSha = crypto.createHash("sha256").update(largeBuf).digest("hex");
+
+      // Mutate a byte PAST 64 KiB -> sampleSha256 still matches, fullSha256 catches the mismatch!
+      const alteredBuf = largeBuf.slice();
+      alteredBuf[70_000] ^= 0xff;
+      const wrongFullSha = crypto.createHash("sha256").update(alteredBuf).digest("hex");
+      expect(wrongFullSha).not.toBe(exactFullSha);
+
+      expect(
+        await store.verifyLocalFile(largeFile, largeBuf.byteLength, {
+          sampleSha256: sampleSha,
+          sampleBytes: 65_536,
+          fullSha256: exactFullSha.toUpperCase(),
+        }),
+      ).toEqual({
+        exists: true,
+        normalizedPath: canonicalLarge,
+      });
+
+      expect(
+        await store.verifyLocalFile(largeFile, largeBuf.byteLength, {
+          sampleSha256: sampleSha,
+          sampleBytes: 65_536,
+          fullSha256: wrongFullSha,
+        }),
+      ).toEqual({
+        exists: false,
+        normalizedPath: null,
+      });
+
+      // On POSIX, a filename containing a literal `\` is NOT a path separator
+      if (process.platform !== "win32") {
+        const backslashFile = path.join(tmpBase, "photo\\with\\backslash.png");
+        await fs.writeFile(backslashFile, PNG_HEADER);
+        const canonicalBackslash = await fs.realpath(backslashFile);
+        expect(await store.verifyLocalFile(backslashFile, PNG_HEADER.byteLength)).toEqual({
+          exists: true,
+          normalizedPath: canonicalBackslash,
         });
       }
     } finally {

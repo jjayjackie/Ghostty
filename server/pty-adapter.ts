@@ -141,6 +141,7 @@ const FORBIDDEN_PATH_CHAR_PATTERN = /[\0\r\n]/;
 
 const PYTHON_READY_MARKER = "__GHOSTTY_PTY_READY__";
 const PYTHON_ERROR_PREFIX = "__GHOSTTY_PTY_ERR__:";
+const PYTHON_PRESERVE_AUTHORITATIVE_ENV_FLAG = "__PASEO_GHOSTTY_PRESERVE_AUTHORITATIVE_ENV__";
 
 /**
  * Self-contained POSIX PTY bridge launched strictly with `python3 -I -S -u -c`
@@ -234,7 +235,9 @@ export const PYTHON_PTY_BRIDGE = [
   "    except OSError as exc:",
   "        report_child_err(f'Failed to chdir to {target_cwd}: {exc}', 126)",
   "    child_env = dict(os.environ)",
-  "    child_env['PWD'] = target_cwd",
+  "    preserve_auth_env = child_env.pop('__PASEO_GHOSTTY_PRESERVE_AUTHORITATIVE_ENV__', None) == '1'",
+  "    if not preserve_auth_env:",
+  "        child_env['PWD'] = target_cwd",
   "    try:",
   "        os.execvpe(shell, [shell] + extra_args, child_env)",
   "    except OSError as exc:",
@@ -1595,6 +1598,15 @@ export function spawnPythonPty(options: SpawnPtyOptions): PtyProcess {
     extraEnv: options.extraEnv,
     authoritativeEnv: options.authoritativeEnv,
   });
+  // R5-L5: When spawning with an authoritative post-hook environment, instruct
+  // PYTHON_PTY_BRIDGE (via an internal sentinel popped before execvpe) NOT to
+  // overwrite an explicitly supplied or intentionally unset `PWD`.
+  const bridgeEnv: Record<string, string> = { ...env };
+  if (options.authoritativeEnv !== undefined) {
+    bridgeEnv[PYTHON_PRESERVE_AUTHORITATIVE_ENV_FLAG] = "1";
+  } else {
+    delete bridgeEnv[PYTHON_PRESERVE_AUTHORITATIVE_ENV_FLAG];
+  }
   const args = options.args ? [...options.args] : [];
   const executable = options.command ?? options.shell;
   const pythonBinary = resolveTrustedPythonBinary({
@@ -1618,7 +1630,7 @@ export function spawnPythonPty(options: SpawnPtyOptions): PtyProcess {
     {
       // NEVER spawn Python inside an untrusted workspace directory
       cwd: "/",
-      env,
+      env: bridgeEnv,
       stdio: ["pipe", "pipe", "pipe", "pipe"],
     },
   );

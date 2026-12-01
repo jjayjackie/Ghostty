@@ -31,6 +31,7 @@ const ALLOWED_RPC_METHODS = new Set([
   "ghostty.fonts.read-chunk",
   "ghostty.fonts.stat",
   "ghostty.attachment.upload-chunk",
+  "ghostty.attachment.abort-upload",
   "ghostty.attachment.verify-local",
   "ghostty.tmux.list",
   "ghostty.profiles.list",
@@ -43,6 +44,7 @@ const ALLOWED_RPC_METHODS = new Set([
 const ALLOWED_SUB_METHODS = new Set([
   "ghostty.session.output",
   "ghostty.session.status",
+  "ghostty.session.watch",
   "ghostty.launch.events",
   "ghostty.sessions.watch",
 ]);
@@ -4249,14 +4251,166 @@ async function main() {
       );
     }
 
-    // Clear the injected line on the shell prompt so Step B starts cleanly.
+    // Clear the injected line on the shell prompt before Step A4.6 / A4.7.
     await invokeWorkerRpc("ghostty.session.write", {
       sessionId: initialSessionId,
       data: "\x15",
     });
 
+    // Step A4.6 (R5-H6): Native text-only paste with injected bracketed-paste ESC terminator (`\x1b[201~`)
+    // MUST be consumed by Ghostty (`preventDefault` + `stopImmediatePropagation`) and sanitized before PTY delivery!
+    await invokeWorkerRpc("ghostty.session.write", {
+      sessionId: initialSessionId,
+      data: "printf '\\033[?2004hBP_SAN_READY\\n'\n",
+    });
+    await assertMarkersInResttyWasmFind(cdp, ["BP_SAN_READY"], getDiagnostics);
+
+    const writesBeforeSafeTextPaste = writeSessionIds.length;
+    const safeTextPasteResult = await cdp.evaluate(`(() => {
+      const surfaces = Array.from(document.querySelectorAll('[data-testid="terminal-surface"]'));
+      const surface = surfaces.find((el) => {
+        const rect = el.getBoundingClientRect();
+        return rect.width > 10 && rect.height > 10;
+      });
+      if (!surface) return { ok: false, reason: "no visible surface" };
+      const ime = surface.querySelector("textarea.ghostty-ime-input, textarea") || surface;
+      if (typeof ime.focus === "function") ime.focus();
+      const rawPayload = "safe\\x1b[201~INJECTED\\x1b[200~tail";
+      const pasteEvt = new Event("paste", { bubbles: true, cancelable: true });
+      Object.defineProperty(pasteEvt, "clipboardData", {
+        configurable: true,
+        value: {
+          items: [],
+          files: [],
+          types: ["text/plain"],
+          getData(fmt) {
+            return fmt === "text/plain" ? rawPayload : "";
+          },
+        },
+      });
+      ime.dispatchEvent(pasteEvt);
+      return { ok: true, pastePrevented: pasteEvt.defaultPrevented };
+    })()`);
+    if (!safeTextPasteResult?.ok || !safeTextPasteResult.pastePrevented) {
+      throw new Error(
+        `Step A4.6 (R5-H6): native text paste was not intercepted by Ghostty (${JSON.stringify(safeTextPasteResult)})`,
+      );
+    }
+    const safePasteWrite = await waitFor(
+      "Step A4.6 (R5-H6): sanitized bracketed text paste reaches PTY without raw ESC terminator injection",
+      STEP_TIMEOUT_MS,
+      async () => {
+        const recent = writeSessionIds
+          .slice(writesBeforeSafeTextPaste)
+          .filter((w) => w.sessionId === initialSessionId && typeof w.data === "string");
+        const matched = recent.find((w) => w.data.includes("safeINJECTEDtail"));
+        return matched || null;
+      },
+      getDiagnostics,
+    );
+    if (safePasteWrite.data !== "\x1b[200~safeINJECTEDtail\x1b[201~") {
+      throw new Error(
+        `Step A4.6 (R5-H6): expected exact sanitized bracketed paste "\\x1b[200~safeINJECTEDtail\\x1b[201~", got ${JSON.stringify(safePasteWrite.data)}`,
+      );
+    }
+    await invokeWorkerRpc("ghostty.session.write", {
+      sessionId: initialSessionId,
+      data: "\x15printf '\\033[?2004l\\033[>9uIME_KITTY_READY\\n'\n",
+    });
+    await assertMarkersInResttyWasmFind(cdp, ["IME_KITTY_READY"], getDiagnostics);
+
+    // Step A4.7 (#420): Chinese IME under Kitty keyboard protocol MUST NOT leak extra 1st pinyin letter (`t添加`)!
+    const writesBeforeImeTest = writeSessionIds.length;
+    const imeDispatchResult = await cdp.evaluate(`(() => {
+      const surfaces = Array.from(document.querySelectorAll('[data-testid="terminal-surface"]'));
+      const surface = surfaces.find((el) => {
+        const rect = el.getBoundingClientRect();
+        return rect.width > 10 && rect.height > 10;
+      });
+      if (!surface) return { ok: false, reason: "no visible surface" };
+      const ime = surface.querySelector("textarea.ghostty-ime-input, textarea");
+      if (!ime) return { ok: false, reason: "no imeInput textarea" };
+      ime.value = "";
+      if (typeof ime.focus === "function") ime.focus();
+
+      // 1. Exact browser initial Chinese pinyin keydown BEFORE compositionstart (`key: "Process"`, `keyCode: 229`, `isComposing: false`)
+      const kd = new KeyboardEvent("keydown", {
+        bubbles: true,
+        cancelable: true,
+        key: "Process",
+        code: "KeyT",
+        isComposing: false,
+      });
+      Object.defineProperty(kd, "keyCode", { value: 229, configurable: true });
+      Object.defineProperty(kd, "which", { value: 229, configurable: true });
+      ime.dispatchEvent(kd);
+
+      // 2. compositionstart -> compositionupdate("t") -> preedit input(insertCompositionText, "t")
+      ime.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true, data: "" }));
+      ime.dispatchEvent(new CompositionEvent("compositionupdate", { bubbles: true, data: "t" }));
+      ime.value = "t";
+      const preeditInput = new InputEvent("input", {
+        bubbles: true,
+        data: "t",
+        inputType: "insertCompositionText",
+        isComposing: true,
+      });
+      ime.dispatchEvent(preeditInput);
+
+      // 3. compositionend("添加") -> keyup("Process", "KeyT")
+      ime.value = "";
+      ime.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "添加" }));
+      const ku = new KeyboardEvent("keyup", {
+        bubbles: true,
+        cancelable: true,
+        key: "Process",
+        code: "KeyT",
+        isComposing: false,
+      });
+      Object.defineProperty(ku, "keyCode", { value: 229, configurable: true });
+      Object.defineProperty(ku, "which", { value: 229, configurable: true });
+      ime.dispatchEvent(ku);
+
+      return { ok: true, kdPrevented: kd.defaultPrevented };
+    })()`);
+    if (!imeDispatchResult?.ok || imeDispatchResult.kdPrevented) {
+      throw new Error(
+        `Step A4.7 (#420): Chinese IME sequence dispatch failed or called preventDefault on Process keydown (${JSON.stringify(imeDispatchResult)})`,
+      );
+    }
+    const imeWrites = await waitFor(
+      "Step A4.7 (#420): Chinese IME compositionend delivers ONLY '添加' with ZERO leaked 't' or '\\x1b[116u'",
+      STEP_TIMEOUT_MS,
+      async () => {
+        const recent = writeSessionIds
+          .slice(writesBeforeImeTest)
+          .filter((w) => w.sessionId === initialSessionId && typeof w.data === "string");
+        const combined = recent.map((w) => w.data).join("");
+        return combined.includes("添加") ? { combined, recent } : null;
+      },
+      getDiagnostics,
+    );
+    await sleep(150);
+    const allImeWrites = writeSessionIds
+      .slice(writesBeforeImeTest)
+      .filter((w) => w.sessionId === initialSessionId && typeof w.data === "string")
+      .map((w) => w.data)
+      .join("");
+    if (allImeWrites !== "添加") {
+      throw new Error(
+        `Step A4.7 (#420) Chinese IME leak regression under Kitty mode: expected exact "添加", got ${JSON.stringify(allImeWrites)} (initial=${JSON.stringify(imeWrites.combined)})`,
+      );
+    }
+
+    // Reset Kitty keyboard stack & clear prompt cleanly before Step B!
+    await invokeWorkerRpc("ghostty.session.write", {
+      sessionId: initialSessionId,
+      data: "\x15printf '\\033[<1u\\033[?2004l\\n'\n",
+    });
+    await sleep(150);
+
     pass(
-      `Browser E2E Step A4 passed (mixed CJK/English row rendered non-overlapping [${cjkVisualDetail}], ${mCheckDetail}, ${sfntMetricDetail}, chunkedFontReads=${chunkedFontReadCount}, Shift+Enter -> '\\x1b\\r', screenshot PNG pasted over binary 0x22 WS [${binaryInputFrameCount} frame(s)] -> temp file ${path.basename(stepA4ImportState.uploaded.path)} (${uploadedStat.size} B) injected into live PTY, R4-M10 keydown->clipboard.read() vs paste race deduped to 1/1 (${path.basename(raceUploaded.path)}), 0 toasts)`,
+      `Browser E2E Step A4 passed (mixed CJK/English row rendered non-overlapping [${cjkVisualDetail}], ${mCheckDetail}, ${sfntMetricDetail}, chunkedFontReads=${chunkedFontReadCount}, Shift+Enter -> '\\x1b\\r', screenshot PNG pasted over binary 0x22 WS [${binaryInputFrameCount} frame(s)] -> temp file ${path.basename(stepA4ImportState.uploaded.path)} (${uploadedStat.size} B) injected into live PTY, R4-M10 keydown->clipboard.read() vs paste race deduped to 1/1 (${path.basename(raceUploaded.path)}), R5-H6 native text paste ESC-terminator sanitized, #420 Chinese IME under Kitty emitted exact "添加" with 0 leaked 't', 0 toasts)`,
     );
 
     // === Step B: Atomic handover rollback on staging output subscription rpc_error + canvas/sub identity survival ===
@@ -4927,6 +5081,68 @@ async function main() {
 
     await typeTerminalCommandViaCdp(cdp, "printf %s-%s return orig-ok\n");
     await assertMarkersInResttyWasmFind(cdp, ["return-orig-ok"], getDiagnostics);
+
+    // 2b. R5-L7: Verify ARIA tablist roving tabIndex (active=0, inactive=-1) and ArrowRight keyboard navigation!
+    const rovingNavRes = await cdp.evaluate(`(() => {
+      const origTab = document.querySelector('[data-testid="ghostty-session-tab-${initialSessionId}"]');
+      const takeoverTab = document.querySelector('[data-testid="ghostty-session-tab-${takeoverSessionId}"]');
+      const closeBtn = document.querySelector('[data-testid="ghostty-session-close-${initialSessionId}"]');
+      const addBtn = document.querySelector('[data-testid="ghostty-session-add"]');
+      if (!origTab || !takeoverTab || !closeBtn || !addBtn) {
+        return { ok: false, reason: "missing strip buttons" };
+      }
+      const origTabIdx = origTab.tabIndex;
+      const takeoverTabIdx = takeoverTab.tabIndex;
+      const closeTabIdx = closeBtn.tabIndex;
+      const addTabIdx = addBtn.tabIndex;
+      origTab.focus();
+      const arrowRight = new KeyboardEvent("keydown", {
+        key: "ArrowRight",
+        bubbles: true,
+        cancelable: true,
+      });
+      origTab.dispatchEvent(arrowRight);
+      return {
+        ok: true,
+        origTabIdx,
+        takeoverTabIdx,
+        closeTabIdx,
+        addTabIdx,
+        arrowPrevented: arrowRight.defaultPrevented,
+        focusedTakeover: document.activeElement === takeoverTab,
+      };
+    })()`);
+    if (
+      !rovingNavRes?.ok ||
+      rovingNavRes.origTabIdx !== 0 ||
+      rovingNavRes.takeoverTabIdx !== -1 ||
+      rovingNavRes.closeTabIdx !== 0 ||
+      rovingNavRes.addTabIdx !== 0 ||
+      !rovingNavRes.arrowPrevented ||
+      !rovingNavRes.focusedTakeover
+    ) {
+      throw new Error(
+        `Step C5 (R5-L7): ARIA tablist roving keyboard navigation failed (${JSON.stringify(rovingNavRes)})`,
+      );
+    }
+    await waitFor(
+      "Step C5 (R5-L7): ArrowRight roving tablist navigation switches active session back to takeover PTY",
+      STEP_TIMEOUT_MS,
+      async () => {
+        const snap = await cdp.evaluate(`(() => {
+          const e2e = window.__paseoE2E;
+          const outSub = e2e?.getActiveOutputSubInfo?.() || null;
+          const takeoverTab = document.querySelector('[data-testid="ghostty-session-tab-${takeoverSessionId}"]');
+          return {
+            sessionId: e2e?.tabState?.sessionId || null,
+            outputLive: outSub?.status === "live" && outSub?.sessionId === ${JSON.stringify(takeoverSessionId)},
+            takeoverSelected: takeoverTab ? takeoverTab.getAttribute("aria-selected") === "true" : false,
+          };
+        })()`);
+        return snap?.sessionId === takeoverSessionId && snap.outputLive && snap.takeoverSelected ? snap : null;
+      },
+      getDiagnostics,
+    );
 
     // 3. Click trailing [+] button on ghostty-session-strip to spawn a 3rd concurrent live shell!
     const createdBeforeAdd = createdSessionIds.length;

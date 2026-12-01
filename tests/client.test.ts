@@ -66,6 +66,7 @@ import contribute, { sanitizeButtonMenuId } from "../index.client";
 import { ghosttyMessages } from "../client/i18n";
 import { GHOSTTY_PLUGIN_ICON, GHOSTTY_SVG } from "../client/icon";
 import {
+  clearEvictedPanelSession,
   clearPanelSlotReservationForPanel,
   getEvictedPanelSession,
   getLaunchTargetPanel,
@@ -74,7 +75,9 @@ import {
   isMountedPanelVisibleInWorkspace,
   isPanelSlotReserved,
   isPrimaryPanelOccupiedInWorkspace,
+  listEvictedPanelSessionsForWorkspace,
   notifyPanelBusyStateChanged,
+  pruneDeadEvictedPanelSessionIds,
   recordEvictedPanelSession,
   registerMountedPanel,
   resetPanelRegistryForTests,
@@ -111,12 +114,15 @@ import {
 import {
   AUTO_GPU_RECOVERY_WINDOW_MS,
   CHUNKED_FONT_THRESHOLD_BYTES,
+  clearClientFontCacheForTests,
   computeSuppressReplies,
   createAutoRecoveryBudget,
   createResyncTracker,
   createStagedHandoverBuffer,
   decideGapRecovery,
   FONT_CHUNK_BYTES,
+  getGlobalFontMemoryUsage,
+  isLocalDaemonHost,
   loadFontBytesChunked,
   mapWithConcurrencyLimit,
   MAX_ATTACHMENT_BYTES,
@@ -153,6 +159,7 @@ import {
   extractFilePathsFromUriList,
   extractImportedFilesFromDataTransfer,
   filterValidLocalFonts,
+  generateRandomUploadId,
   getAvailableBuiltinGhosttyThemes,
   ghosttyColorToHex,
   hasPrimaryLocalFont,
@@ -169,6 +176,7 @@ import {
   isSingleLineImageFilenameOrUrl,
   isTerminalAutoReply,
   isTerminalKeyTarget,
+  isUnfocusedDocumentFallbackTarget,
   isWebHost,
   isWindowsTerminalPath,
   mapMacOptionKeyToMetaSequence,
@@ -179,6 +187,8 @@ import {
   MAX_PENDING_OUTPUT_BYTES,
   MIN_RENDERABLE_CONTAINER_PX,
   normalizeLocalFontName,
+  parseBmpDimensions,
+  parseTiffDimensions,
   patchPrimaryFontMetricsSfnt,
   probeWebGl2Support,
   probeWebGpuAdapterAsync,
@@ -3411,7 +3421,7 @@ describe("index.client.tsx registration contract", () => {
     }
   });
 
-  it("clearLegacyOverflowPanels wipes all legacy v1/v2 overflow keys across namespaces without touching unrelated keys", () => {
+  it("R5-M16: clearLegacyOverflowPanels strictly scopes removal to namespace's own key without sweeping other daemons or unrelated keys", () => {
     mockPlatform.OS = "web";
     const storageMap = new Map<string, string>([
       ["paseo.ghostty.overflowPanels.v1", "[]"],
@@ -3439,8 +3449,20 @@ describe("index.client.tsx registration contract", () => {
     });
 
     try {
+      // Clearing daemon-alpha removes ONLY daemon-alpha's own key (never daemon-beta!)
       clearLegacyOverflowPanels("daemon-alpha");
-      expect([...storageMap.keys()]).toEqual(["other.plugin.state"]);
+      expect([...storageMap.keys()].sort()).toEqual([
+        "other.plugin.state",
+        "paseo.ghostty.overflowPanels.v1",
+        "paseo.ghostty.overflowPanels.v2:daemon-beta",
+        "paseo.ghostty.overflowPanels.v2:default",
+      ]);
+      // Clearing without namespace removes ONLY unscoped v1 + v2:default (still never daemon-beta!)
+      clearLegacyOverflowPanels();
+      expect([...storageMap.keys()].sort()).toEqual([
+        "other.plugin.state",
+        "paseo.ghostty.overflowPanels.v2:daemon-beta",
+      ]);
       expect(storageMap.get("other.plugin.state")).toBe("preserved");
     } finally {
       if (prevDoc === undefined) {
@@ -3743,23 +3765,28 @@ function buildSyntheticTrueTypeSfnt(options: {
   readonly descender: number;
   readonly advances: readonly number[];
   readonly unitsPerEm?: number;
+  readonly omitMaxp?: boolean;
 }): Uint8Array {
-  // 3 tables: head (54 bytes -> padded 56), hhea (36 bytes), hmtx (advances.length * 4)
+  // 4 tables (or 3 if omitMaxp): head (54 -> padded 56), hhea (36), hmtx (advances.length * 4), maxp (6 -> padded 8)
+  const includeMaxp = options.omitMaxp !== true;
+  const numTables = includeMaxp ? 4 : 3;
   const headLen = 54;
   const hheaLen = 36;
   const hmtxLen = options.advances.length * 4;
-  const dirSize = 12 + 3 * 16;
-  const headOff = dirSize; // 60 (4-byte aligned)
-  const hheaOff = headOff + 56; // 116
-  const hmtxOff = hheaOff + 36; // 152
-  const totalLen = hmtxOff + hmtxLen;
+  const maxpLen = 6;
+  const dirSize = 12 + numTables * 16; // 76 with maxp (60 without)
+  const headOff = dirSize;
+  const hheaOff = headOff + 56;
+  const hmtxOff = hheaOff + 36;
+  const maxpOff = hmtxOff + hmtxLen;
+  const totalLen = includeMaxp ? maxpOff + 8 : hmtxOff + hmtxLen;
 
   const bytes = new Uint8Array(totalLen);
   const view = new DataView(bytes.buffer);
 
   // SFNT offset table
   view.setUint32(0, 0x00010000, false); // TrueType
-  view.setUint16(4, 3, false); // numTables
+  view.setUint16(4, numTables, false); // numTables
 
   const writeTag = (pos: number, tag: string) => {
     for (let i = 0; i < 4; i += 1) {
@@ -3776,6 +3803,9 @@ function buildSyntheticTrueTypeSfnt(options: {
   writeEntry(0, "head", headOff, headLen);
   writeEntry(1, "hhea", hheaOff, hheaLen);
   writeEntry(2, "hmtx", hmtxOff, hmtxLen);
+  if (includeMaxp) {
+    writeEntry(3, "maxp", maxpOff, maxpLen);
+  }
 
   // head: magicNumber @ +12, unitsPerEm @ +18
   view.setUint32(headOff + 12, 0x5f0f3cf5, false);
@@ -3792,6 +3822,12 @@ function buildSyntheticTrueTypeSfnt(options: {
   for (let i = 0; i < options.advances.length; i += 1) {
     view.setUint16(hmtxOff + i * 4, options.advances[i], false);
     view.setInt16(hmtxOff + i * 4 + 2, 10, false);
+  }
+
+  if (includeMaxp) {
+    // maxp v1.0: version 0x00010000, numGlyphs @ +4
+    view.setUint32(maxpOff, 0x00010000, false);
+    view.setUint16(maxpOff + 4, Math.max(1, options.advances.length), false);
   }
 
   return bytes;
@@ -3847,22 +3883,22 @@ describe("CJK/English font calibration, SFNT metric patching, and chunked 2 MiB 
     expect(orig).toEqual(origCopy);
 
     const view = new DataView(patched.buffer, patched.byteOffset, patched.byteLength);
-    // head @ 60, hhea @ 116, hmtx @ 152
+    // head @ 76, hhea @ 132, hmtx @ 168, maxp @ 184
     // H0 = 1020 - (-300) = 1320; delta = round(1320 * 0.25) = 330; top = 165, bottom = 165
-    expect(view.getInt16(116 + 4, false)).toBe(1185);
-    expect(view.getInt16(116 + 6, false)).toBe(-465);
-    expect(view.getInt16(116 + 4, false) - view.getInt16(116 + 6, false)).toBe(1650);
+    expect(view.getInt16(132 + 4, false)).toBe(1185);
+    expect(view.getInt16(132 + 6, false)).toBe(-465);
+    expect(view.getInt16(132 + 4, false) - view.getInt16(132 + 6, false)).toBe(1650);
 
     // hmtx advances scaled by 1.15; 0-width combining mark stays 0; advanceWidthMax updated!
-    expect(view.getUint16(152 + 0, false)).toBe(690);
-    expect(view.getUint16(152 + 4, false)).toBe(0);
-    expect(view.getUint16(152 + 8, false)).toBe(690);
-    expect(view.getUint16(152 + 12, false)).toBe(1380);
-    expect(view.getUint16(116 + 10, false)).toBe(1380);
+    expect(view.getUint16(168 + 0, false)).toBe(690);
+    expect(view.getUint16(168 + 4, false)).toBe(0);
+    expect(view.getUint16(168 + 8, false)).toBe(690);
+    expect(view.getUint16(168 + 12, false)).toBe(1380);
+    expect(view.getUint16(132 + 10, false)).toBe(1380);
 
     // Directory table checksums valid
-    expect(view.getUint32(12 + 16 + 4, false)).toBe(sumSfntWords(patched, 116, 36));
-    expect(view.getUint32(12 + 32 + 4, false)).toBe(sumSfntWords(patched, 152, 16));
+    expect(view.getUint32(12 + 16 + 4, false)).toBe(sumSfntWords(patched, 132, 36));
+    expect(view.getUint32(12 + 32 + 4, false)).toBe(sumSfntWords(patched, 168, 16));
 
     // Full-file OpenType checksum === 0xB1B0AFBA
     expect(sumSfntWords(patched, 0, patched.byteLength)).toBe(0xb1b0afba);
@@ -4712,11 +4748,11 @@ describe("Terminal mode state, complete keyboard shortcut matrix, and screenshot
     const snapped1x = patchPrimaryFontMetricsSfnt(menlo, 1.0, 1.0, { fontSizePx: 14 });
     expect(snapped1x).not.toBe(menlo);
     const view1x = new DataView(snapped1x.buffer, snapped1x.byteOffset, snapped1x.byteLength);
-    const adv1x = view1x.getUint16(152, false);
+    const adv1x = view1x.getUint16(168, false);
     const advPx1x = (adv1x * 14) / 2048;
     expect(Math.round(advPx1x)).toBe(9);
     expect(advPx1x).toBeLessThanOrEqual(Math.round(advPx1x));
-    expect(view1x.getUint16(152 + 4, false)).toBe(0); // combining mark stays 0
+    expect(view1x.getUint16(168 + 4, false)).toBe(0); // combining mark stays 0
     expect(sumSfntWords(snapped1x, 0, snapped1x.byteLength)).toBe(0xb1b0afba);
 
     // At 14px @ 1.25x (17.5), 1.5x (21), 2.0x (28), Menlo advancePx <= Math.round(advancePx) already -> untouched!
@@ -4769,9 +4805,10 @@ describe("Terminal mode state, complete keyboard shortcut matrix, and screenshot
     expect(isMonoGlyphMaskRgba(emojiRgba, 2, 1, 8, 0)).toBe(false);
     expect(applyGlyphContrastLutToRgbaMask(emojiRgba, darkLut, 2, 1, 8, 0)).toBeNull();
 
-    // 5 (R4-M17). WebGL2 instrumentation: transforms 256x256 PoT glyph atlas gl.RGBA mono masks & gl.RED,
-    // skips color emoji AND skips small/non-atlas Kitty graphics (e.g. 64x64 or 300x200)!
-    expect(isGlyphAtlasTextureDimensions(256, 256)).toBe(true);
+    // 5 (R4-M17 / R5-M14). WebGL2 instrumentation: transforms >= 512x512 PoT glyph atlas gl.RGBA mono masks & gl.RED,
+    // permanently excludes color emoji textures AND skips regular 256x256 white-translucent & small Kitty graphics!
+    expect(isGlyphAtlasTextureDimensions(256, 256)).toBe(false);
+    expect(isGlyphAtlasTextureDimensions(512, 512)).toBe(true);
     expect(isGlyphAtlasTextureDimensions(512, 1024)).toBe(true);
     expect(isGlyphAtlasTextureDimensions(64, 64)).toBe(false);
     expect(isGlyphAtlasTextureDimensions(300, 200)).toBe(false);
@@ -4805,28 +4842,34 @@ describe("Terminal mode state, complete keyboard shortcut matrix, and screenshot
     };
     expect(instrumentWebGl2GlyphContrast(mockGl, () => true)).toBe(true);
 
-    const glAtlasMono = makeMonoRgbaAtlas(256, 256, 128);
+    const glAtlasMono = makeMonoRgbaAtlas(512, 512, 128);
     const glAtlasColor = glAtlasMono.slice();
-    glAtlasColor[1] = 200; // color emoji pixel -> untouched!
-    const glSmallKitty = makeMonoRgbaAtlas(64, 64, 128); // small non-atlas Kitty graphic -> untouched!
-    const glAtlasR8 = new Uint8Array(256 * 256).fill(128);
+    glAtlasColor[1] = 200; // color emoji pixel -> untouched & permanently excluded!
+    const glKitty256White = makeMonoRgbaAtlas(256, 256, 128); // 256x256 white-translucent Kitty graphic -> untouched!
+    const glAtlasR8 = new Uint8Array(512 * 512).fill(128);
 
     const texAtlas = { id: "atlas" };
-    const texKitty = { id: "kitty" };
+    const texEmoji = { id: "emoji" };
+    const texKitty256 = { id: "kitty256" };
     mockGl.bindTexture(mockGl.TEXTURE_2D, texAtlas);
-    mockGl.texImage2D(0x0de1, 0, mockGl.RGBA, 256, 256, 0, mockGl.RGBA, mockGl.UNSIGNED_BYTE, glAtlasMono);
-    mockGl.texImage2D(0x0de1, 0, mockGl.RGBA, 256, 256, 0, mockGl.RGBA, mockGl.UNSIGNED_BYTE, glAtlasColor);
-    mockGl.bindTexture(mockGl.TEXTURE_2D, texKitty);
-    mockGl.texImage2D(0x0de1, 0, mockGl.RGBA, 64, 64, 0, mockGl.RGBA, mockGl.UNSIGNED_BYTE, glSmallKitty);
+    mockGl.texImage2D(0x0de1, 0, mockGl.RGBA, 512, 512, 0, mockGl.RGBA, mockGl.UNSIGNED_BYTE, glAtlasMono);
+    mockGl.bindTexture(mockGl.TEXTURE_2D, texEmoji);
+    mockGl.texImage2D(0x0de1, 0, mockGl.RGBA, 512, 512, 0, mockGl.RGBA, mockGl.UNSIGNED_BYTE, glAtlasColor);
+    mockGl.bindTexture(mockGl.TEXTURE_2D, texKitty256);
+    mockGl.texImage2D(0x0de1, 0, mockGl.RGBA, 256, 256, 0, mockGl.RGBA, mockGl.UNSIGNED_BYTE, glKitty256White);
     mockGl.bindTexture(mockGl.TEXTURE_2D, texAtlas);
-    mockGl.texImage2D(0x0de1, 0, mockGl.RED, 256, 256, 0, mockGl.RED, mockGl.UNSIGNED_BYTE, glAtlasR8);
+    mockGl.texImage2D(0x0de1, 0, mockGl.RED, 512, 512, 0, mockGl.RED, mockGl.UNSIGNED_BYTE, glAtlasR8);
+    // Subsequent mono upload to texEmoji stays permanently untouched after color pixels!
+    mockGl.bindTexture(mockGl.TEXTURE_2D, texEmoji);
+    mockGl.texImage2D(0x0de1, 0, mockGl.RGBA, 512, 512, 0, mockGl.RGBA, mockGl.UNSIGNED_BYTE, glAtlasMono);
 
     expect(glUploads[0]!.pixels[3]).toBeGreaterThan(128);
     expect(glUploads[1]!.pixels).toBe(glAtlasColor); // color emoji untouched!
-    expect(glUploads[2]!.pixels).toBe(glSmallKitty); // small 64x64 Kitty graphic untouched!
+    expect(glUploads[2]!.pixels).toBe(glKitty256White); // 256x256 white translucent Kitty graphic untouched!
     expect(glUploads[3]!.pixels[0]).toBeGreaterThan(128);
+    expect(glUploads[4]!.pixels).toBe(glAtlasMono); // permanently excluded non-atlas texture stays untouched!
 
-    // 6 (R4-M17). WebGPU instrumentation: tags PoT >= 256x256 atlases only, skips small/non-PoT Kitty graphics,
+    // 6 (R4-M17 / R5-M14). WebGPU instrumentation: tags PoT >= 512x512 atlases only, skips 256x256 Kitty graphics,
     // AND binds each texture's LUT policy at createTexture time so Pane B (light) NEVER clobbers Pane A's (dark) texture!
     const gpuWrites: Uint8Array[] = [];
     const mockDevice = {
@@ -4845,39 +4888,39 @@ describe("Terminal mode state, complete keyboard shortcut matrix, and screenshot
         },
       },
     };
-    // Pane A (dark theme) creates darkAtlasTex & smallKittyTex
+    // Pane A (dark theme) creates darkAtlasTex, darkR8AtlasTex, & kitty256Tex
     expect(instrumentWebGpuDeviceGlyphContrast(mockDevice, () => true)).toBe(true);
     const darkAtlasTex = mockDevice.createTexture({
       format: "rgba8unorm",
-      size: { width: 256, height: 256 },
+      size: { width: 512, height: 512 },
     });
     const darkR8AtlasTex = mockDevice.createTexture({
       format: "r8unorm",
-      size: [256, 256],
+      size: [512, 512],
     });
-    const smallKittyTex = mockDevice.createTexture({
+    const kitty256Tex = mockDevice.createTexture({
       format: "rgba8unorm",
-      size: { width: 64, height: 64 },
+      size: { width: 256, height: 256 },
     });
 
     // Pane B (light theme) later attaches to the SAME WebGPU device & creates lightAtlasTex
     expect(instrumentWebGpuDeviceGlyphContrast(mockDevice, () => false)).toBe(true);
     const lightAtlasTex = mockDevice.createTexture({
       format: "rgba8unorm",
-      size: { width: 256, height: 256 },
+      size: { width: 512, height: 512 },
     });
 
-    mockDevice.queue.writeTexture({ texture: darkAtlasTex }, glAtlasMono, { bytesPerRow: 256 * 4 }, { width: 256, height: 256 });
-    mockDevice.queue.writeTexture({ texture: lightAtlasTex }, glAtlasMono, { bytesPerRow: 256 * 4 }, { width: 256, height: 256 });
-    mockDevice.queue.writeTexture({ texture: darkAtlasTex }, glAtlasColor, { bytesPerRow: 256 * 4 }, { width: 256, height: 256 });
-    mockDevice.queue.writeTexture({ texture: smallKittyTex }, glSmallKitty, { bytesPerRow: 64 * 4 }, { width: 64, height: 64 });
-    mockDevice.queue.writeTexture({ texture: darkR8AtlasTex }, glAtlasR8, { bytesPerRow: 256 }, { width: 256, height: 256 });
+    mockDevice.queue.writeTexture({ texture: darkAtlasTex }, glAtlasMono, { bytesPerRow: 512 * 4 }, { width: 512, height: 512 });
+    mockDevice.queue.writeTexture({ texture: lightAtlasTex }, glAtlasMono, { bytesPerRow: 512 * 4 }, { width: 512, height: 512 });
+    mockDevice.queue.writeTexture({ texture: darkAtlasTex }, glAtlasColor, { bytesPerRow: 512 * 4 }, { width: 512, height: 512 });
+    mockDevice.queue.writeTexture({ texture: kitty256Tex }, glKitty256White, { bytesPerRow: 256 * 4 }, { width: 256, height: 256 });
+    mockDevice.queue.writeTexture({ texture: darkR8AtlasTex }, glAtlasR8, { bytesPerRow: 512 }, { width: 512, height: 512 });
 
     // darkAtlasTex retained Pane A's dark gamma (0.84 -> higher midtone boost) while lightAtlasTex used Pane B's light gamma (0.95)!
     expect(gpuWrites[0]![3]).toBeGreaterThan(gpuWrites[1]![3]!);
     expect(gpuWrites[1]![3]).toBeGreaterThan(128);
     expect(gpuWrites[2]).toBe(glAtlasColor); // color emoji untouched!
-    expect(gpuWrites[3]).toBe(glSmallKitty); // 64x64 Kitty graphic untouched!
+    expect(gpuWrites[3]).toBe(glKitty256White); // 256x256 white-translucent Kitty graphic untouched!
     expect(gpuWrites[4]![0]).toBeGreaterThan(128);
   });
 
@@ -5535,5 +5578,332 @@ describe("Terminal mode state, complete keyboard shortcut matrix, and screenshot
         Reflect.set(globalThis, "document", prevDoc);
       }
     }
+  });
+
+  it("R5-H2: multi-tab eviction keys by tabInstanceId, sibling mount never wipes evicted tabs, and pruneDeadEvictedSessionsForWorkspace checks EVERY sessionId", async () => {
+    resetPanelRegistryForTests();
+    const prevDoc = Reflect.get(globalThis, "document");
+    Reflect.set(globalThis, "document", { createElement: () => ({}) });
+    mockPlatform.OS = "web";
+
+    try {
+      // 1. Two evicted "terminal" tabs in the SAME workspace do NOT overwrite each other!
+      recordEvictedPanelSession("ws-ev2", "terminal", "sess-t1-dead", {
+        sessionIds: ["sess-t1-dead", "sess-t1-alive"],
+        tabInstanceId: "panel-tab-1",
+      });
+      recordEvictedPanelSession("ws-ev2", "terminal", "sess-t2-alive", {
+        sessionIds: ["sess-t2-alive"],
+        tabInstanceId: "panel-tab-2",
+      });
+      expect(listEvictedPanelSessionsForWorkspace("ws-ev2")).toHaveLength(2);
+      expect(getProtectedSessionIdsForWorkspace("ws-ev2").sort()).toEqual([
+        "sess-t1-alive",
+        "sess-t1-dead",
+        "sess-t2-alive",
+      ]);
+
+      // 2. Mounting a sibling "terminal" tab (panel-tab-3) MUST NOT wipe tab-1 or tab-2's eviction records!
+      const unregSibling = registerMountedPanel({
+        instanceId: "panel-tab-3",
+        workspaceId: "ws-ev2",
+        panelId: "terminal",
+        isBusy: () => true,
+        getActiveSessionId: () => "sess-t3-active",
+        getOwnedSessionIds: () => ["sess-t3-active"],
+        wakeForLaunch: vi.fn(),
+      });
+      expect(listEvictedPanelSessionsForWorkspace("ws-ev2")).toHaveLength(2);
+      clearEvictedPanelSession("ws-ev2", "terminal", {
+        tabInstanceId: "panel-tab-3",
+        sessionId: "sess-t3-active",
+      });
+      expect(listEvictedPanelSessionsForWorkspace("ws-ev2")).toHaveLength(2);
+      unregSibling();
+
+      // 3. Pruning dead sess-t1-dead keeps sess-t1-alive AND sess-t2-alive protected!
+      pruneDeadEvictedPanelSessionIds("ws-ev2", "terminal", "panel-tab-1", [
+        "sess-t1-dead",
+      ]);
+      expect(getEvictedPanelSession("ws-ev2", "terminal", "panel-tab-1")).toMatchObject({
+        sessionId: "sess-t1-alive",
+        sessionIds: ["sess-t1-alive"],
+      });
+      expect(getProtectedSessionIdsForWorkspace("ws-ev2").sort()).toEqual([
+        "sess-t1-alive",
+        "sess-t2-alive",
+      ]);
+
+      // 4. End-to-end via contribute(): profile launch probes EVERY sessionId of evicted entries;
+      // dead representative sess-dead1 is pruned while live background sess-bg-live keeps slot protected!
+      resetPanelRegistryForTests();
+      recordEvictedPanelSession("ws-ev-probe", "terminal", "sess-dead1", {
+        sessionIds: ["sess-dead1", "sess-bg-live"],
+        tabInstanceId: "panel-ev-1",
+      });
+      const probedIds: string[] = [];
+      const commandItems = new Map<string, { onSelect: (ctx: { workspace?: { id: string } }) => Promise<void> | void }>();
+      const mockClient = {
+        host: { id: "local" },
+        addWorkspacePanel: vi.fn(() => vi.fn()),
+        addCommandCenterItem: vi.fn((def: { id: string; onSelect: (ctx: { workspace?: { id: string } }) => Promise<void> | void }) => {
+          commandItems.set(def.id, def);
+          return vi.fn();
+        }),
+        addSettingsScreen: vi.fn(() => vi.fn()),
+        addHeaderButton: vi.fn(() => ({ update: vi.fn(), remove: vi.fn() })),
+        openPanel: vi.fn(),
+        openSettings: vi.fn(),
+        subscribe: vi.fn(() => vi.fn()),
+        rpc: vi.fn(async (contract: { name?: string }, input?: Record<string, unknown>) => {
+          if (contract?.name === "ghostty.profiles.list") {
+            return {
+              profiles: [{ id: "codex", name: "Codex", command: "codex", args: [], icon: null }],
+              useGhosttyForPaseoTerminal: false,
+              showHeaderLauncher: true,
+              minimalMode: true,
+            };
+          }
+          if (contract?.name === "ghostty.session.get") {
+            const sid = String(input?.sessionId ?? "");
+            probedIds.push(sid);
+            return {
+              exists: sid === "sess-bg-live",
+              alive: sid === "sess-bg-live",
+            };
+          }
+          return { ok: true };
+        }),
+      } as unknown as PluginClientContext;
+
+      const cleanup = contribute(mockClient);
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      const cmd = commandItems.get("launch-profile-codex");
+      expect(cmd).toBeDefined();
+      await cmd!.onSelect({ workspace: { id: "ws-ev-probe" } });
+      expect(probedIds).toEqual(["sess-dead1", "sess-bg-live"]);
+      expect(getEvictedPanelSession("ws-ev-probe", "terminal", "panel-ev-1")?.sessionIds).toEqual([
+        "sess-bg-live",
+      ]);
+      void cleanup();
+    } finally {
+      resetPanelRegistryForTests();
+      if (prevDoc === undefined) {
+        Reflect.deleteProperty(globalThis, "document");
+      } else {
+        Reflect.set(globalThis, "document", prevDoc);
+      }
+    }
+  });
+
+  it("R5-M16: contribute preserves legacy overflow routes and storage keys on listSessionsRpc failure", async () => {
+    const prevDoc = Reflect.get(globalThis, "document");
+    const prevStorage = Reflect.get(globalThis, "localStorage");
+    const storageMap = new Map<string, string>([
+      ["paseo.ghostty.overflowPanels.v2:daemon-err", JSON.stringify(["terminal-2"])],
+      ["paseo.ghostty.overflowPanels.v2:daemon-other", JSON.stringify(["terminal-9"])],
+    ]);
+    Reflect.set(globalThis, "document", { createElement: () => ({}) });
+    Reflect.set(globalThis, "localStorage", {
+      get length() {
+        return storageMap.size;
+      },
+      key: (idx: number) => [...storageMap.keys()][idx] ?? null,
+      getItem: (k: string) => storageMap.get(k) ?? null,
+      setItem: (k: string, v: string) => storageMap.set(k, v),
+      removeItem: (k: string) => storageMap.delete(k),
+    });
+    mockPlatform.OS = "web";
+
+    try {
+      const registeredPanels = new Set<string>();
+      const mockClient = {
+        host: { id: "daemon-err" },
+        addWorkspacePanel: vi.fn((def: { id: string }) => {
+          registeredPanels.add(def.id);
+          return vi.fn(() => registeredPanels.delete(def.id));
+        }),
+        addCommandCenterItem: vi.fn(() => vi.fn()),
+        addSettingsScreen: vi.fn(() => vi.fn()),
+        addHeaderButton: vi.fn(() => ({ update: vi.fn(), remove: vi.fn() })),
+        openPanel: vi.fn(),
+        openSettings: vi.fn(),
+        subscribe: vi.fn(() => vi.fn()),
+        rpc: vi.fn(async (contract: { name?: string }) => {
+          if (contract?.name === "ghostty.session.list") {
+            throw new Error("daemon restarting");
+          }
+          if (contract?.name === "ghostty.profiles.list") {
+            return { profiles: [], useGhosttyForPaseoTerminal: false, showHeaderLauncher: true, minimalMode: true };
+          }
+          return { ok: true };
+        }),
+      } as unknown as PluginClientContext;
+
+      const cleanup = contribute(mockClient);
+      for (let i = 0; i < 8; i += 1) await Promise.resolve();
+
+      // Both legacy compat route AND storage keys (for both daemons!) MUST be preserved on RPC failure!
+      expect([...registeredPanels].sort()).toEqual(["terminal", "terminal-2"]);
+      expect(readLegacyOverflowPanelIds("daemon-err")).toEqual(["terminal-2"]);
+      expect(readLegacyOverflowPanelIds("daemon-other")).toEqual(["terminal-9"]);
+      void cleanup();
+    } finally {
+      if (prevDoc === undefined) {
+        Reflect.deleteProperty(globalThis, "document");
+      } else {
+        Reflect.set(globalThis, "document", prevDoc);
+      }
+      if (prevStorage === undefined) {
+        Reflect.deleteProperty(globalThis, "localStorage");
+      } else {
+        Reflect.set(globalThis, "localStorage", prevStorage);
+      }
+    }
+  });
+
+  it("R5-M5, R5-M7, R5-M15, R5-M17, R5-L1, R5-M10: random uploadId, strict local host ID, BMP/TIFF pre-decode cap + clipboard loop cap, strict focus guard, maxp requirement, and font memory budget", async () => {
+    // 1. R5-M5: Unpredictable 128-bit random uploadId tokens
+    const idA = generateRandomUploadId("up");
+    const idB = generateRandomUploadId("up");
+    expect(idA).toMatch(/^up-[0-9a-f]{32}$/);
+    expect(idB).toMatch(/^up-[0-9a-f]{32}$/);
+    expect(idA).not.toBe(idB);
+
+    // 2. R5-M7: isLocalDaemonHost requires trusted host.id === "local" ONLY (rejects spoofed label: "local"!)
+    expect(isLocalDaemonHost({ id: "local", label: "My Machine" })).toBe(true);
+    expect(isLocalDaemonHost({ id: "LOCAL", label: "Remote" })).toBe(true);
+    expect(isLocalDaemonHost({ id: "ssh-prod-1", label: "local" })).toBe(false);
+    expect(isLocalDaemonHost({ id: "ssh-prod-1", label: "Local Daemon" })).toBe(false);
+    expect(isLocalDaemonHost({ id: "default", label: "localhost" })).toBe(false);
+
+    // 3. R5-M15: BMP & TIFF header parsers + pre-decode rejection BEFORE createImageBitmap + loop cap
+    const makeBmpHeader = (w: number, h: number): Uint8Array => {
+      const buf = new Uint8Array(54);
+      buf[0] = 0x42; // 'B'
+      buf[1] = 0x4d; // 'M'
+      const v = new DataView(buf.buffer);
+      v.setUint32(14, 40, true); // BITMAPINFOHEADER
+      v.setInt32(18, w, true);
+      v.setInt32(22, h, true);
+      return buf;
+    };
+    expect(parseBmpDimensions(makeBmpHeader(1920, -1080))).toEqual({ width: 1920, height: 1080 });
+    expect(parseBmpDimensions(makeBmpHeader(16000, 16000))).toEqual({ width: 16000, height: 16000 });
+
+    const makeTiffHeader = (w: number, h: number, littleEndian: boolean): Uint8Array => {
+      const buf = new Uint8Array(64);
+      buf[0] = littleEndian ? 0x49 : 0x4d;
+      buf[1] = littleEndian ? 0x49 : 0x4d;
+      const v = new DataView(buf.buffer);
+      v.setUint16(2, 42, littleEndian);
+      v.setUint32(4, 8, littleEndian); // IFD0 @ offset 8
+      v.setUint16(8, 2, littleEndian); // 2 entries
+      // Entry 0: ImageWidth (256), LONG (4)
+      v.setUint16(10, 256, littleEndian);
+      v.setUint16(12, 4, littleEndian);
+      v.setUint32(14, 1, littleEndian);
+      v.setUint32(18, w, littleEndian);
+      // Entry 1: ImageLength (257), LONG (4)
+      v.setUint16(22, 257, littleEndian);
+      v.setUint16(24, 4, littleEndian);
+      v.setUint32(26, 1, littleEndian);
+      v.setUint32(30, h, littleEndian);
+      return buf;
+    };
+    expect(parseTiffDimensions(makeTiffHeader(4096, 2048, true))).toEqual({ width: 4096, height: 2048 });
+    expect(parseTiffDimensions(makeTiffHeader(12000, 12000, false))).toEqual({ width: 12000, height: 12000 });
+
+    const prevCreateBitmap = Reflect.get(globalThis, "createImageBitmap");
+    const prevDoc = Reflect.get(globalThis, "document");
+    const createBitmapSpy = vi.fn(async () => ({ width: 16000, height: 16000, close: vi.fn() }));
+    Reflect.set(globalThis, "createImageBitmap", createBitmapSpy);
+    Reflect.set(globalThis, "document", { createElement: () => ({}) });
+    try {
+      const bombBmpBytes = makeBmpHeader(16000, 16000);
+      const bombBmpBlob: WebBlobLike = {
+        size: bombBmpBytes.byteLength,
+        type: "image/bmp",
+        arrayBuffer: async () => bombBmpBytes.slice().buffer,
+        slice: (s = 0, e = bombBmpBytes.byteLength) => ({
+          arrayBuffer: async () => bombBmpBytes.slice(s, e).buffer,
+        }),
+      };
+      const bmpRes = await convertImageBlobToPngIfNeeded(bombBmpBlob, "image/bmp");
+      expect(bmpRes.mimeType).toBe("image/bmp");
+      expect(createBitmapSpy).not.toHaveBeenCalled();
+
+      const bombTiffBytes = makeTiffHeader(12000, 12000, false);
+      const bombTiffBlob: WebBlobLike = {
+        size: bombTiffBytes.byteLength,
+        type: "image/tiff",
+        arrayBuffer: async () => bombTiffBytes.slice().buffer,
+        slice: (s = 0, e = bombTiffBytes.byteLength) => ({
+          arrayBuffer: async () => bombTiffBytes.slice(s, e).buffer,
+        }),
+      };
+      const tiffRes = await convertImageBlobToPngIfNeeded(bombTiffBlob, "image/tiff");
+      expect(tiffRes.mimeType).toBe("image/tiff");
+      expect(createBitmapSpy).not.toHaveBeenCalled();
+
+      // In-loop MAX_IMPORT_BATCH_FILES (8) stops BEFORE reading items 9..12!
+      const getTypeCalls: number[] = [];
+      const manyClipboard: WebClipboardLike = {
+        read: async () =>
+          Array.from({ length: 12 }, (_, idx) => ({
+            types: ["image/png"],
+            getType: async () => {
+              getTypeCalls.push(idx);
+              return {
+                size: 1024,
+                type: "image/png",
+                arrayBuffer: async () => new Uint8Array(1024).buffer,
+              };
+            },
+          })),
+      };
+      const capped = await readClipboardImagesFromNavigator(manyClipboard);
+      expect(capped).toHaveLength(MAX_IMPORT_BATCH_FILES);
+      expect(getTypeCalls).toHaveLength(MAX_IMPORT_BATCH_FILES);
+    } finally {
+      if (prevCreateBitmap === undefined) Reflect.deleteProperty(globalThis, "createImageBitmap");
+      else Reflect.set(globalThis, "createImageBitmap", prevCreateBitmap);
+      if (prevDoc === undefined) Reflect.deleteProperty(globalThis, "document");
+      else Reflect.set(globalThis, "document", prevDoc);
+    }
+
+    // 4. R5-M17: Strict neutral focus guard rejects Paseo buttons/controls
+    const bodyEl: WebElementLike = { tagName: "BODY" };
+    const htmlEl: WebEventTargetLike = { tagName: "HTML" };
+    const btnEl: WebElementLike = { tagName: "BUTTON" };
+    const mockDoc = { body: bodyEl, documentElement: htmlEl };
+    expect(isUnfocusedDocumentFallbackTarget(bodyEl, bodyEl, mockDoc)).toBe(true);
+    expect(isUnfocusedDocumentFallbackTarget(htmlEl, null, mockDoc)).toBe(true);
+    expect(isUnfocusedDocumentFallbackTarget(bodyEl, btnEl, mockDoc)).toBe(false);
+    expect(isUnfocusedDocumentFallbackTarget(btnEl, bodyEl, mockDoc)).toBe(false);
+
+    // 5. R5-L1: patchPrimaryFontMetricsSfnt requires `maxp` AND rejects header-overlapping offsets
+    const noMaxp = buildSyntheticTrueTypeSfnt({
+      ascender: 1000,
+      descender: -250,
+      advances: [600, 600],
+      omitMaxp: true,
+    });
+    expect(patchPrimaryFontMetricsSfnt(noMaxp, 1.2, 1.1)).toBe(noMaxp);
+    const badHeaderOff = buildSyntheticTrueTypeSfnt({
+      ascender: 1000,
+      descender: -250,
+      advances: [600, 600],
+    });
+    new DataView(badHeaderOff.buffer).setUint32(12 + 8, 8, false); // points inside SFNT header!
+    expect(patchPrimaryFontMetricsSfnt(badHeaderOff, 1.2, 1.1)).toBe(badHeaderOff);
+
+    // 6. R5-M10: Global font memory budget API
+    clearClientFontCacheForTests();
+    expect(getGlobalFontMemoryUsage()).toEqual({
+      cachedBytes: 0,
+      inFlightBytes: 0,
+      totalBudgetBytes: MAX_FONT_CACHE_BYTES,
+    });
   });
 });

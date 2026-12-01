@@ -31,9 +31,11 @@ All notable changes to **Ghostty for Paseo** (`ghostty-terminal`) are documented
 
 ### Fixed
 
+- Fixed Chinese/CJK IME leaking the first pinyin letter (`t添加`, `y一个`) under Kitty Keyboard Protocol in `codex`/`agy`/`claude` by intercepting `Process`/`keyCode === 229` `keydown`/`keyup` and preedit `input` events in capture phase without blocking native IME composition.
+- Fixed native text-only paste falling through to unsanitized terminal input by routing all paste paths through Ghostty's single bracketed-paste sanitizer with synchronous session-epoch binding and bidirectional `Ctrl+V`/native paste deduplication.
+- Fixed background sessions inside the multi-session switcher strip being exposed to detach-TTL or admission eviction by adding workspace-isolated `ghostty.session.watch` daemon ownership leases, per-tab eviction keys, and confirmed `closeSessionRpc` removal.
 - Fixed uppercase `M` displaying a filled inverted white triangle in its top V counter caused by `text-shaper@0.1.28`'s TrueType bytecode hinting VM.
 - Fixed clicking the workspace header **Ghostty** quick-launch button while a Ghostty terminal is already visible so it spawns a new concurrent shell session inside the multi-session strip (while clicking it when hidden focuses Ghostty cleanly).
-
 - Fixed clipboard image paste failing when clipboard managers also populate single-line `text/plain` filenames/URLs, when clipboard popups briefly return focus to `document.body`, or when Windows `Ctrl+V` was intercepted before the native `paste` event fired.
 - Fixed startup panel occupancy reporting during initial font loading and prevented transient WebGL2 probe failures from permanently caching `gpuSupported = false`.
 - Fixed right-click context menu interception so capture-phase handling always runs ahead of internal renderer listeners and excludes only actual search/menu controls.
@@ -43,4 +45,4 @@ All notable changes to **Ghostty for Paseo** (`ghostty-terminal`) are documented
 - **Ghostty WASM GPU terminal**: Deterministic WebGPU/WebGL2 initialization, full-bleed HiDPI scaling, `<RetainedPanel display: none>` pause/restore without grid collapse, automatic context-loss and stalled-frame recovery, Minimal Mode, Paseo theme sync + built-in/custom themes, and bilingual `en` / `zh-CN` UI.
 - **Framed binary PTY streaming & hardened backend**: 24-byte offset-indexed `Uint8Array` streaming frames with reconnect deduplication, isolated per-viewer overflow recovery, atomic off-screen restart/switch handover, dynamic `node-pty` + isolated `python3` PTY fallback, and session-local `tmux` integration.
 - **Offline bundled fonts & opt-in 2-phase Paseo Terminal takeover**: Server-bundled `Symbols Nerd Font`, `Noto Color Emoji`, and `Noto Sans Symbols 2` (`THIRD_PARTY_LICENSES.md`), descriptor-relative `dirfd` host font discovery, and 2-phase local Unix IPC `terminal.create.before` takeover.
-- **Cross-platform CI/CD verification**: Automated Ubuntu and macOS GitHub Actions verifying strict typecheck, PNG/SVG assets, real Paseo plugin compilation, Vitest unit/lifecycle tests, clean production-only fixtures, real `plugin-process.js` worker IPC smoke, and headless Chromium E2E.
+- **CI/CD verification**: Automated `Verify (ubuntu-latest)` on every `push` / `pull_request` (strict no-DOM typecheck, PNG/SVG assets, real Paseo plugin compilation, Vitest unit/lifecycle tests, clean `--omit=dev` production fixture + 9-module sandbox + real `plugin-process.js` worker IPC smoke, and full headless Chromium E2E), plus manual `Verify (macos-latest)` via `workflow_dispatch` with `run_macos=true` (typecheck, assets, Paseo compiler, Vitest, and clean prod fixture + worker IPC smoke without Chromium E2E).
