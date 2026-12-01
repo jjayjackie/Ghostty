@@ -7614,6 +7614,12 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       }
     };
 
+    const isCompositionInputType = (inputType: string | undefined): boolean =>
+      inputType === "insertFromComposition" ||
+      inputType === "insertCompositionText" ||
+      inputType === "deleteCompositionText" ||
+      inputType === "deleteByComposition";
+
     const handleBeforeInputCapture = (rawEvent: unknown) => {
       const event = rawEvent as WebInputEventLike | null | undefined;
       if (!event || disposed) {
@@ -7621,7 +7627,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       }
       const isPasteBeforeInput = event.inputType === "insertFromPaste";
       const isCompositionBeforeInput =
-        event.inputType === "insertFromComposition";
+        isCompositionInputType(event.inputType) || event.isComposing === true;
       if (!isPasteBeforeInput && !isCompositionBeforeInput) {
         return;
       }
@@ -7638,8 +7644,10 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       }
       if (isCompositionBeforeInput) {
         if (isCrossEpochCompositionCancelled()) {
-          // R7-H3: Suppress stale insertFromComposition WITHOUT clearing the
-          // cross-epoch guard before compositionend arrives so BOTH event
+          // R7-H3: Suppress stale composition beforeinput (Safari
+          // `insertFromComposition`/`deleteByComposition` AND Chromium
+          // `insertCompositionText`/`deleteCompositionText`) WITHOUT clearing
+          // the cross-epoch guard before compositionend arrives so BOTH event
           // orders cleanly drop stale text AND reset restty's imeState.composing!
           cancelledCompositionOriginEpoch =
             compositionStartEpoch ??
@@ -7679,20 +7687,22 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       if (!inTerminal) {
         return;
       }
-      // R6-H5 / R7-H3: Suppress insertFromComposition arriving across a session
-      // switch WITHOUT clearing the guard before compositionend!
-      if (event.inputType === "insertFromComposition") {
-        if (isCrossEpochCompositionCancelled()) {
-          cancelledCompositionOriginEpoch =
-            compositionStartEpoch ??
-            cancelledCompositionOriginEpoch ??
-            "__switched__";
-          cancelledCompositionExpiresAt = Date.now() + CANCELLED_IME_WINDOW_MS;
-          clearImeTargetValue(event.target);
-          event.stopImmediatePropagation?.();
-          event.stopPropagation?.();
-          return;
-        }
+      const isCompositionInput =
+        isCompositionInputType(event.inputType) || event.isComposing === true;
+      // R6-H5 / R7-H3: Suppress stale composition input arriving across a
+      // session switch (both Safari `insertFromComposition`/`deleteByComposition`
+      // and Chromium `insertCompositionText`/`deleteCompositionText`) WITHOUT
+      // clearing the guard before compositionend!
+      if (isCompositionInput && isCrossEpochCompositionCancelled()) {
+        cancelledCompositionOriginEpoch =
+          compositionStartEpoch ??
+          cancelledCompositionOriginEpoch ??
+          "__switched__";
+        cancelledCompositionExpiresAt = Date.now() + CANCELLED_IME_WINDOW_MS;
+        clearImeTargetValue(event.target);
+        event.stopImmediatePropagation?.();
+        event.stopPropagation?.();
+        return;
       }
       const isPreeditInput =
         event.isComposing === true ||

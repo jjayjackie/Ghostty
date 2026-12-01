@@ -6194,12 +6194,21 @@ async function main() {
         data: "跨会话顺序一",
       }));
       const afterEndVal = ime.value;
-      ime.dispatchEvent(new InputEvent("input", {
+      const followUpInput = new InputEvent("input", {
         bubbles: true,
         data: "跨会话顺序一",
         inputType: "insertFromComposition",
         isComposing: false,
-      }));
+      });
+      // Blink strips Safari's Level-2 `insertFromComposition` to `""` in InputEvent's
+      // constructor; preserve it via an own property so we genuinely exercise that path!
+      if (followUpInput.inputType !== "insertFromComposition") {
+        Object.defineProperty(followUpInput, "inputType", {
+          value: "insertFromComposition",
+          configurable: true,
+        });
+      }
+      ime.dispatchEvent(followUpInput);
       const finalVal = ime.value;
       await new Promise((r) => setTimeout(r, 20));
       // Verify real restty@0.3.0 did NOT stay wedged with imeState.composing=true!
@@ -6303,13 +6312,37 @@ async function main() {
       const ime = surface?.querySelector("textarea.ghostty-ime-input, textarea");
       if (!ime) return { ok: false, reason: "missing ime textarea after Order 2 switch" };
       ime.value = "跨会话顺序二";
-      ime.dispatchEvent(new InputEvent("beforeinput", {
+      // Verify Safari/WebKit-style beforeinput(insertFromComposition) before compositionend:
+      // Blink normalizes unknown `insertFromComposition` to `""` in InputEvent's constructor,
+      // so restore the exact `inputType` string when running on Chromium!
+      const safariBiEvt = new InputEvent("beforeinput", {
         bubbles: true,
         cancelable: true,
         inputType: "insertFromComposition",
         data: "跨会话顺序二",
-      }));
+      });
+      if (safariBiEvt.inputType !== "insertFromComposition") {
+        Object.defineProperty(safariBiEvt, "inputType", {
+          value: "insertFromComposition",
+          configurable: true,
+        });
+      }
+      ime.dispatchEvent(safariBiEvt);
       const afterBiVal = ime.value;
+      const safariBiPrevented = safariBiEvt.defaultPrevented;
+      // Also verify Chromium/Electron-native beforeinput(insertCompositionText) before compositionend!
+      ime.value = "跨会话顺序二";
+      const chromeBiEvt = new InputEvent("beforeinput", {
+        bubbles: true,
+        cancelable: true,
+        inputType: "insertCompositionText",
+        data: "跨会话顺序二",
+        isComposing: true,
+      });
+      ime.dispatchEvent(chromeBiEvt);
+      const afterChromeBiVal = ime.value;
+      const chromeBiCancelable = chromeBiEvt.cancelable;
+      const chromeBiPrevented = chromeBiEvt.defaultPrevented;
       ime.dispatchEvent(new CompositionEvent("compositionend", {
         bubbles: true,
         cancelable: true,
@@ -6334,11 +6367,22 @@ async function main() {
           isComposing: false,
         }));
       }
-      return { ok: true, afterBiVal, finalVal };
+      return {
+        ok: true,
+        afterBiVal,
+        safariBiPrevented,
+        afterChromeBiVal,
+        chromeBiCancelable,
+        chromeBiPrevented,
+        finalVal,
+      };
     })()`);
     if (
       !crossSwitchImeEnd2?.ok ||
       crossSwitchImeEnd2.afterBiVal !== "" ||
+      !crossSwitchImeEnd2.safariBiPrevented ||
+      crossSwitchImeEnd2.afterChromeBiVal !== "" ||
+      (crossSwitchImeEnd2.chromeBiCancelable && !crossSwitchImeEnd2.chromeBiPrevented) ||
       crossSwitchImeEnd2.finalVal !== ""
     ) {
       throw new Error(
