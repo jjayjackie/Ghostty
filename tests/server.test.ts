@@ -8318,8 +8318,8 @@ describe("index.server.ts contribute()", () => {
     const sessionManager = new SessionManager({
       spawner: harness.spawner,
       maxSessions: 3,
-      detachedSessionTtlMs: 80,
-      unwatchedDetachedSessionTtlMs: 80,
+      detachedSessionTtlMs: 400,
+      unwatchedDetachedSessionTtlMs: 400,
       sessionReservationMs: 0,
       minDetachedEvictionAgeMs: 0,
       now: () => fakeNow,
@@ -8417,8 +8417,8 @@ describe("index.server.ts contribute()", () => {
       )) as { ok: boolean; closedCount: number };
       expect(cleanupRes).toEqual({ ok: true, closedCount: 0 });
 
-      // Wait past unwatchedDetachedSessionTtlMs (80ms) -> unwatched sOther is reaped, watched s1 & s2 survive!
-      await new Promise((resolve) => setTimeout(resolve, 180));
+      // Wait past unwatchedDetachedSessionTtlMs (400ms) -> unwatched sOther is reaped, watched s1 & s2 survive!
+      await new Promise((resolve) => setTimeout(resolve, 550));
       expect(sessionManager.getSession(s1.sessionId).exists).toBe(true);
       expect(sessionManager.getSession(s1.sessionId).alive).toBe(true);
       expect(sessionManager.getSession(s2.sessionId).exists).toBe(true);
@@ -8478,12 +8478,12 @@ describe("index.server.ts contribute()", () => {
         title: null,
       });
 
-      // Aborting watch drops watchRefs to 0 and re-arms detachTimer -> s3 is reaped after 80ms!
+      // Aborting watch drops watchRefs to 0 and re-arms detachTimer -> s3 is reaped after 400ms!
       watchCtrl.abort();
       watchCtrl3.abort();
       await Promise.all([watchPromise, watchPromise3]);
       expect(sessionManager.getSessionWatchRefCount(s3.sessionId)).toBe(0);
-      await new Promise((resolve) => setTimeout(resolve, 180));
+      await new Promise((resolve) => setTimeout(resolve, 550));
       expect(sessionManager.getSession(s3.sessionId).exists).toBe(false);
 
       // End-to-end RPC wiring for abortAttachmentUploadRpc (R5-M5)

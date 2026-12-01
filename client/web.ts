@@ -582,6 +582,8 @@ export interface PasteFallbackToken {
 
 export interface PasteGestureRecord {
   committed: boolean;
+  committedKind?: "files" | "text" | null;
+  committedText?: string | null;
   timerId: ReturnType<typeof setTimeout> | null;
   expiresAt: number;
   readonly originSessionEpoch: string;
@@ -5704,6 +5706,8 @@ export const GhosttyWebTerminalCanvas = forwardRef<
 
     const tryClaimPasteGesture = (
       gestureRecord?: PasteGestureRecord,
+      committedKind?: "files" | "text",
+      committedText?: string,
     ): boolean => {
       if (!gestureRecord) {
         return true;
@@ -5712,6 +5716,8 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         return false;
       }
       gestureRecord.committed = true;
+      gestureRecord.committedKind = committedKind ?? null;
+      gestureRecord.committedText = committedText ?? null;
       if (gestureRecord.timerId !== null) {
         clearTimeout(gestureRecord.timerId);
         gestureRecord.timerId = null;
@@ -5749,7 +5755,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
           return false;
         }
         if (imageFiles.length > 0 && onImportFilesRef.current) {
-          if (!tryClaimPasteGesture(gestureRecord)) {
+          if (!tryClaimPasteGesture(gestureRecord, "files")) {
             return false;
           }
           onImportFilesRef.current({
@@ -5769,7 +5775,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         fallbackPlainText.length > 0 &&
         ptyConnectedRef.current
       ) {
-        if (!tryClaimPasteGesture(gestureRecord)) {
+        if (!tryClaimPasteGesture(gestureRecord, "text", fallbackPlainText)) {
           return false;
         }
         const encoded = encodePasteTextForTerminal(
@@ -5785,7 +5791,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
             return false;
           }
           if (text && text.length > 0 && ptyConnectedRef.current) {
-            if (!tryClaimPasteGesture(gestureRecord)) {
+            if (!tryClaimPasteGesture(gestureRecord, "text", text)) {
               return false;
             }
             const encoded = encodePasteTextForTerminal(
@@ -6689,9 +6695,16 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         return;
       }
 
+      const extracted = onImportFilesRef.current
+        ? extractClipboardFilesFromDataTransfer(event.clipboardData)
+        : { files: [], uriPaths: [] };
+      const plainText = event.clipboardData?.getData?.("text/plain") ?? "";
+
       // R5-M4: Bidirectional dedup! If our 60ms fallback ALREADY committed this
-      // paste gesture within the dedup window, consume and drop the delayed
-      // native `paste` event so it NEVER double-pastes (and never reaches restty!).
+      // same paste gesture within the dedup window, consume and drop the delayed
+      // native `paste` event so it NEVER double-pastes (and never reaches restty!),
+      // while allowing a genuinely distinct follow-up paste (e.g., Win+V image
+      // paste arriving immediately after a Ctrl+V plain-text fallback).
       if (activePasteGesture !== null) {
         const currentGesture = activePasteGesture;
         if (currentGesture.timerId !== null) {
@@ -6699,24 +6712,36 @@ export const GhosttyWebTerminalCanvas = forwardRef<
           currentGesture.timerId = null;
         }
         if (currentGesture.committed && Date.now() <= currentGesture.expiresAt) {
+          const isDuplicateOfCommittedFallback =
+            currentGesture.committedKind === "files"
+              ? extracted.files.length > 0 ||
+                extracted.uriPaths.length > 0 ||
+                plainText.length === 0 ||
+                isSingleLineImageFilenameOrUrl(plainText)
+              : currentGesture.committedKind === "text"
+                ? extracted.files.length === 0 &&
+                  extracted.uriPaths.length === 0 &&
+                  (currentGesture.committedText == null ||
+                    plainText === currentGesture.committedText)
+                : true;
           activePasteGesture = null;
-          handledPasteEvents.add(event);
-          event.preventDefault();
-          event.stopImmediatePropagation?.();
-          event.stopPropagation();
-          return;
+          if (isDuplicateOfCommittedFallback) {
+            handledPasteEvents.add(event);
+            event.preventDefault();
+            event.stopImmediatePropagation?.();
+            event.stopPropagation();
+            return;
+          }
+        } else {
+          currentGesture.committed = true;
+          activePasteGesture = null;
         }
-        currentGesture.committed = true;
-        activePasteGesture = null;
       }
       handledPasteEvents.add(event);
 
       // R5-H5: Capture destination session epoch synchronously AT gesture start!
       const originEpoch = getCurrentSessionEpoch();
 
-      const extracted = onImportFilesRef.current
-        ? extractClipboardFilesFromDataTransfer(event.clipboardData)
-        : { files: [], uriPaths: [] };
       if (extracted.files.length > 0 && onImportFilesRef.current) {
         event.preventDefault();
         event.stopImmediatePropagation?.();
@@ -6760,7 +6785,6 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       // a single-line image filename/URL in `text/plain`) while the async
       // Clipboard API still holds the copied image; try image read FIRST and
       // fall back to pasting `plainText` if no image is present!
-      const plainText = event.clipboardData?.getData?.("text/plain") ?? "";
       const clipboard = globals.navigator?.clipboard;
       if (
         (plainText.length === 0 || isSingleLineImageFilenameOrUrl(plainText)) &&

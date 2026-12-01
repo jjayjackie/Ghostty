@@ -3134,8 +3134,8 @@ describe("index.client.tsx registration contract", () => {
         await Promise.resolve();
       }
 
-      // 1. Legacy overflow keys wiped; unrelated keys preserved; ONLY "terminal" registered!
-      expect(storageMap.has("paseo.ghostty.overflowPanels.v1")).toBe(false);
+      // 1. R5-M16: Only daemon-clean's own legacy overflow key is wiped (unscoped v1 & unrelated keys preserved); ONLY "terminal" registered!
+      expect(storageMap.has("paseo.ghostty.overflowPanels.v1")).toBe(true);
       expect(
         storageMap.has("paseo.ghostty.overflowPanels.v2:daemon-clean"),
       ).toBe(false);

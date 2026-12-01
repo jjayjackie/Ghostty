@@ -1602,7 +1602,7 @@ export function GhosttyTerminalPanel({
   const { locale, t } = useGhosttyTranslation();
   const workspace = useWorkspace(workspaceId);
   const settingsState = useSettings(ghosttySettings);
-  const [tabState, setTabState] = useTabState<GhosttyTabState>(
+  const [tabState, setTabStateRaw] = useTabState<GhosttyTabState>(
     tab,
     GhosttyTabStateSchema,
     DEFAULT_GHOSTTY_TAB_STATE,
@@ -1674,7 +1674,18 @@ export function GhosttyTerminalPanel({
   const activeOutputSubStatusRef = useRef<string>("connecting");
   const activeStatusRetryCountRef = useRef<number>(0);
   const tabStateRef = useRef<GhosttyTabState>(tabState);
-  tabStateRef.current = tabState;
+  const prevRenderedTabStateRef = useRef<GhosttyTabState>(tabState);
+  if (prevRenderedTabStateRef.current !== tabState) {
+    prevRenderedTabStateRef.current = tabState;
+    tabStateRef.current = tabState;
+  }
+  const setTabState = useCallback(
+    (next: GhosttyTabState) => {
+      tabStateRef.current = next;
+      setTabStateRaw(next);
+    },
+    [setTabStateRaw],
+  );
 
   const effectiveSettingsRef = useRef<GhosttySettings>(effectiveSettings);
   effectiveSettingsRef.current = effectiveSettings;
@@ -3555,16 +3566,17 @@ export function GhosttyTerminalPanel({
   // so metric adjustments reuse resident cached font bytes with zero re-downloads!
   const fontReloadKey = `${host.id}\0${effectiveSettings.fontFamily.trim()}\0${effectiveSettings.customFontPath.trim()}\0${effectiveSettings.cjkFontFamily.trim()}`;
 
-  // R5-M10: Advance fontLoadGenerationRef IMMEDIATELY when font selection changes
-  // so any in-flight chunked font transfer aborts right away instead of waiting
-  // for reconciler completion!
+  // R5-M10: Advance fontLoadGenerationRef synchronously during render when
+  // font selection changes so any in-flight chunked font transfer aborts right
+  // away AND so child GhosttyWebTerminal's useEffect([fontReloadKey]) captures
+  // the new generation instead of being self-aborted by a parent useEffect!
   const prevFontReloadKeyRef = useRef<string>(fontReloadKey);
-  useEffect(() => {
-    if (prevFontReloadKeyRef.current !== fontReloadKey) {
-      prevFontReloadKeyRef.current = fontReloadKey;
-      fontLoadGenerationRef.current += 1;
-    }
-  }, [fontReloadKey]);
+  const latestFontReloadKeyRef = useRef<string>(fontReloadKey);
+  latestFontReloadKeyRef.current = fontReloadKey;
+  if (prevFontReloadKeyRef.current !== fontReloadKey) {
+    prevFontReloadKeyRef.current = fontReloadKey;
+    fontLoadGenerationRef.current += 1;
+  }
 
   /**
    * R5-M11: Publishes `"loaded"` / `"fallback"` / `"error"` to Font Diagnostics
@@ -3613,7 +3625,9 @@ export function GhosttyTerminalPanel({
     const generation = ++fontLoadGenerationRef.current;
     const capturedReloadKey = fontReloadKey;
     const isSuperseded = () =>
-      unmountedRef.current || fontLoadGenerationRef.current !== generation;
+      unmountedRef.current ||
+      fontLoadGenerationRef.current !== generation ||
+      latestFontReloadKeyRef.current !== capturedReloadKey;
 
     const preferredFamily = effectiveSettings.fontFamily.trim();
     const preferredCjkFamily = effectiveSettings.cjkFontFamily.trim();

@@ -7979,30 +7979,33 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
   });
 
   it("applies live lineHeight and cellWidth SFNT hhea/hmtx calibration via restty.setFonts without remounting the GPU renderer", async () => {
-    // Build a minimal valid TrueType SFNT with head, hhea (asc=1020, desc=-300), hmtx ([600, 0, 600])
+    // Build a minimal valid TrueType SFNT with head, hhea (asc=1020, desc=-300), maxp (numGlyphs=3), hmtx ([600, 0, 600])
     const buildSfnt = (): Uint8Array => {
-      const bytes = new Uint8Array(152 + 12);
+      const bytes = new Uint8Array(176 + 12);
       const view = new DataView(bytes.buffer);
       view.setUint32(0, 0x00010000, false);
-      view.setUint16(4, 3, false);
+      view.setUint16(4, 4, false);
       const writeEntry = (idx: number, tag: string, off: number, len: number) => {
         const p = 12 + idx * 16;
         for (let i = 0; i < 4; i += 1) bytes[p + i] = tag.charCodeAt(i);
         view.setUint32(p + 8, off, false);
         view.setUint32(p + 12, len, false);
       };
-      writeEntry(0, "head", 60, 54);
-      writeEntry(1, "hhea", 116, 36);
-      writeEntry(2, "hmtx", 152, 12);
-      view.setUint32(60 + 12, 0x5f0f3cf5, false);
-      view.setUint16(60 + 18, 1000, false);
-      view.setInt16(116 + 4, 1020, false);
-      view.setInt16(116 + 6, -300, false);
-      view.setUint16(116 + 10, 600, false);
-      view.setUint16(116 + 34, 3, false);
-      view.setUint16(152 + 0, 600, false);
-      view.setUint16(152 + 4, 0, false);
-      view.setUint16(152 + 8, 600, false);
+      writeEntry(0, "head", 76, 54);
+      writeEntry(1, "hhea", 132, 36);
+      writeEntry(2, "maxp", 168, 6);
+      writeEntry(3, "hmtx", 176, 12);
+      view.setUint32(76 + 12, 0x5f0f3cf5, false);
+      view.setUint16(76 + 18, 1000, false);
+      view.setInt16(132 + 4, 1020, false);
+      view.setInt16(132 + 6, -300, false);
+      view.setUint16(132 + 10, 600, false);
+      view.setUint16(132 + 34, 3, false);
+      view.setUint32(168 + 0, 0x00005000, false);
+      view.setUint16(168 + 4, 3, false);
+      view.setUint16(176 + 0, 600, false);
+      view.setUint16(176 + 4, 0, false);
+      view.setUint16(176 + 8, 600, false);
       return bytes;
     };
     const sfntBytes = buildSfnt();
@@ -8049,12 +8052,12 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       patched!.byteOffset,
       patched!.byteLength,
     );
-    expect(view.getInt16(116 + 4, false)).toBe(1185);
-    expect(view.getInt16(116 + 6, false)).toBe(-465);
-    expect(view.getUint16(152 + 0, false)).toBe(690);
-    expect(view.getUint16(152 + 4, false)).toBe(0);
-    expect(view.getUint16(152 + 8, false)).toBe(690);
-    expect(view.getUint16(116 + 10, false)).toBe(690);
+    expect(view.getInt16(132 + 4, false)).toBe(1185);
+    expect(view.getInt16(132 + 6, false)).toBe(-465);
+    expect(view.getUint16(176 + 0, false)).toBe(690);
+    expect(view.getUint16(176 + 4, false)).toBe(0);
+    expect(view.getUint16(176 + 8, false)).toBe(690);
+    expect(view.getUint16(132 + 10, false)).toBe(690);
 
     await panel.unmount();
   });
