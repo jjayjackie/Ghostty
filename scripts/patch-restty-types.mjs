@@ -21,23 +21,50 @@ const RELATIVE_TS_SPECIFIER_RE =
 const RELATIVE_TS_SPECIFIER_CHECK_RE =
   /\b(?:from\s+|import\s+|import\s*\(\s*|require\s*\(\s*)["']\.\.?\/[^"']+?(?<!\.d)\.(?:ts|tsx)["']/;
 
+// Patch `buildAtlas` in text-shaper@0.1.28 (and restty@0.3.0's inlined
+// `dist/chunk-*.js` and `dist/restty.esm.js` copies):
+// 1. Change `padding: 0` -> `padding: 1` on `rasterizeGlyph(...)` inside `buildAtlas`.
+//    In text-shaper@0.1.28, `getPathBounds` uses fixed-point `mulFix` while
+//    `decomposePath` uses float `Math.round`, causing CFF/OTF glyphs such as
+//    macOS `SF-Mono-Regular.otf` uppercase `M` (`upem=2048, xMin=120`) at
+//    `fontSize=17` to land at `px = -1` and silently drop the entire left vertical
+//    stem into `g_nullIndex` — inverting every scanline into a solid white triangle!
+//    `padding: 1` shifts `offsetX = -bMinX + 1` (and adjusts `bearingX/bearingY`
+//    by `-1/+1` automatically for 0.00px on-screen shift), eliminating all `px=-1`
+//    and `px=width` boundary clipping losslessly across OTF and TTF!
+// 2. Strip any legacy `hinting: Boolean(...), ` forwarding left behind if upgrading
+//    over an older pre-patched `node_modules` so TrueType bytecode hinting never
+//    activates while text-shaper@0.1.28 is pinned.
+const BUILD_ATLAS_RASTERIZE_RE =
+  /(function\s+[A-Za-z0-9_$]+\s*\(\s*[A-Za-z0-9_$]+\s*,\s*[A-Za-z0-9_$]+\s*,\s*([A-Za-z0-9_$]+)\s*\)\s*\{\s*(?:let|const|var)\s*\{\s*fontSize\s*:[^}]*\bhintTarget\s*:\s*([A-Za-z0-9_$]+)\s*=\s*["']auto["']\s*\}\s*=\s*\2[\s\S]{0,360}?\{\s*padding\s*:\s*)(?:0|1)(\s*,\s*pixelMode\s*:\s*[A-Za-z0-9_$]+\s*,\s*)(?:hinting\s*:\s*[^,}]+\s*,\s*)?(hintTarget\s*:\s*\3\s*,\s*sizeMode\s*:\s*[A-Za-z0-9_$]+\s*\})/g;
+
+const BUILD_ATLAS_VERIFIED_RE =
+  /function\s+[A-Za-z0-9_$]+\s*\(\s*[A-Za-z0-9_$]+\s*,\s*[A-Za-z0-9_$]+\s*,\s*([A-Za-z0-9_$]+)\s*\)\s*\{\s*(?:let|const|var)\s*\{\s*fontSize\s*:[^}]*\bhintTarget\s*:\s*([A-Za-z0-9_$]+)\s*=\s*["']auto["']\s*\}\s*=\s*\1[\s\S]{0,360}?\{\s*padding\s*:\s*1\s*,\s*pixelMode\s*:\s*[A-Za-z0-9_$]+\s*,\s*hintTarget\s*:\s*\2\s*,\s*sizeMode\s*:\s*[A-Za-z0-9_$]+\s*\}/;
+
+const BUILD_ATLAS_FORBIDDEN_RE =
+  /function\s+[A-Za-z0-9_$]+\s*\(\s*[A-Za-z0-9_$]+\s*,\s*[A-Za-z0-9_$]+\s*,\s*([A-Za-z0-9_$]+)\s*\)\s*\{\s*(?:let|const|var)\s*\{\s*fontSize\s*:[^}]*\bhintTarget\s*:\s*([A-Za-z0-9_$]+)\s*=\s*["']auto["']\s*\}\s*=\s*\1[\s\S]{0,360}?\{[^}]*(?:\bpadding\s*:\s*0\b|\bhinting\s*:)[^}]*\bhintTarget\s*:\s*\2[^}]*\}/;
+
 function fail(message) {
   console.error(`patch-restty-types ERROR: ${message}`);
   process.exit(1);
 }
 
-function collectDtsFiles(dir) {
+function collectFilesBySuffix(dir, suffix) {
   if (!fs.existsSync(dir)) return [];
   const results = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      results.push(...collectDtsFiles(full));
-    } else if (entry.isFile() && entry.name.endsWith(".d.ts")) {
+      results.push(...collectFilesBySuffix(full, suffix));
+    } else if (entry.isFile() && entry.name.endsWith(suffix)) {
       results.push(full);
     }
   }
   return results.sort();
+}
+
+function collectDtsFiles(dir) {
+  return collectFilesBySuffix(dir, ".d.ts");
 }
 
 function patchFile(filePath, transform) {
@@ -84,15 +111,6 @@ function main() {
   // 2. Strip relative .ts/.tsx extensions from declaration files in restty and text-shaper
   //    so TypeScript's ts.resolveModuleName (used by Paseo's compileDirectoryPlugin) resolves
   //    them cleanly without allowImportingTsExtensions.
-  //
-  //    NOTE: Intentionally do NOT patch `buildAtlas` in restty/text-shaper runtime JS to
-  //    forward `options.hinting` into `rasterizeGlyph`. text-shaper@0.1.28's JS TrueType
-  //    bytecode hinting VM misprojects diagonal-stem SDPVTL/SPVTL/MIRP instructions on
-  //    uppercase `M` (filling its inner V counter with an inverted white triangle). Leaving
-  //    runtime JS untouched guarantees bytecode hinting never activates even for users who
-  //    previously persisted `fontHinting: true`, while our 4-stage crispness pipeline
-  //    (integer-advance NEAREST snapping, 1:1 physical-pixel snapping, mono-glyph stem
-  //    contrast LUT, and WebGPU linear alpha blending) keeps all glyphs sharp cleanly.
   const textShaperCandidates = [
     path.join(ROOT, "node_modules", "text-shaper", "dist"),
     path.join(ROOT, "node_modules", "restty", "node_modules", "text-shaper", "dist"),
@@ -130,8 +148,111 @@ function main() {
     fail("Expected at least one .d.ts file in text-shaper/dist during --strict verification");
   }
 
+  // 3. Patch text-shaper@0.1.28 `buildAtlas` (and restty@0.3.0's inlined dist JS)
+  //    to pass `padding: 1` (preventing `px = -1` left-stem clipping on CFF/OTF
+  //    glyphs like macOS SF-Mono uppercase `M` at `fontSize = 17`) and strip any
+  //    legacy `hinting: ...` forwarding from older pre-patched `node_modules`.
+  //    Under `--strict`, EVERY targeted runtime file (`restty/dist/chunk-*.js`,
+  //    `restty/dist/restty.esm.js`, `text-shaper/dist/index.js`) MUST be patched
+  //    OR verified as already passing `padding: 1` without `hinting`.
+  let atlasPatchedJs = 0;
+  let atlasVerifiedJs = 0;
+  const atlasHandledFiles = new Set();
+
+  for (const dir of dtsDirs) {
+    for (const filePath of collectFilesBySuffix(dir, ".js")) {
+      const result = patchFile(filePath, (content) =>
+        content.replace(
+          BUILD_ATLAS_RASTERIZE_RE,
+          (_match, prefix, _optsVar, _hintTargetVar, middle, suffix) =>
+            `${prefix}1${middle}${suffix}`,
+        ),
+      );
+      if (BUILD_ATLAS_FORBIDDEN_RE.test(result.content)) {
+        fail(
+          `${path.relative(ROOT, filePath)} still contains unpatched buildAtlas padding: 0 or legacy hinting forwarding`,
+        );
+      }
+      if (result.changed) {
+        atlasPatchedJs += 1;
+        patchedCount += 1;
+        atlasHandledFiles.add(filePath);
+        console.log(
+          `Patched buildAtlas padding: 1 in ${path.relative(ROOT, filePath)}`,
+        );
+      } else if (BUILD_ATLAS_VERIFIED_RE.test(result.content)) {
+        atlasVerifiedJs += 1;
+        atlasHandledFiles.add(filePath);
+      }
+    }
+  }
+
+  if (STRICT) {
+    const resttyDistDir = path.join(resttyDir, "dist");
+    const resttyEsmFile = path.join(resttyDistDir, "restty.esm.js");
+    const resttyChunkFiles = collectFilesBySuffix(resttyDistDir, ".js").filter(
+      (filePath) =>
+        path.dirname(filePath) === resttyDistDir &&
+        /^chunk-.*\.js$/.test(path.basename(filePath)),
+    );
+    const textShaperIndexFiles = existingTextShaperDirs.map((dir) =>
+      path.join(dir, "index.js"),
+    );
+
+    if (resttyChunkFiles.length === 0) {
+      fail(
+        "Expected at least one restty/dist/chunk-*.js runtime file during --strict buildAtlas padding verification",
+      );
+    }
+
+    const handledChunkFiles = resttyChunkFiles.filter((filePath) =>
+      atlasHandledFiles.has(filePath),
+    );
+    if (handledChunkFiles.length === 0) {
+      fail(
+        "0 restty/dist/chunk-*.js runtime files matched buildAtlas padding: 1 under --strict",
+      );
+    }
+
+    // Any chunk file mentioning `hintTarget` and `rasterizeGlyph` must be patched/verified too.
+    for (const chunkFile of resttyChunkFiles) {
+      if (atlasHandledFiles.has(chunkFile)) {
+        continue;
+      }
+      const chunkContent = fs.readFileSync(chunkFile, "utf8");
+      if (/\bhintTarget\b/.test(chunkContent) && /\brasterizeGlyph\b/.test(chunkContent)) {
+        fail(
+          `${path.relative(ROOT, chunkFile)} contains buildAtlas/hintTarget but matched 0 padding: 1 sites under --strict`,
+        );
+      }
+    }
+
+    const requiredTargets = [
+      resttyEsmFile,
+      ...textShaperIndexFiles,
+    ];
+    for (const targetFile of requiredTargets) {
+      if (!fs.existsSync(targetFile)) {
+        fail(
+          `Missing expected runtime file for --strict buildAtlas padding verification: ${path.relative(ROOT, targetFile)}`,
+        );
+      }
+      if (!atlasHandledFiles.has(targetFile)) {
+        fail(
+          `${path.relative(ROOT, targetFile)} matched 0 buildAtlas padding: 1 sites (neither patched nor already verified) under --strict`,
+        );
+      }
+    }
+
+    if (atlasPatchedJs + atlasVerifiedJs === 0) {
+      fail(
+        "0 buildAtlas padding: 1 sites matched across restty/text-shaper runtime files under --strict",
+      );
+    }
+  }
+
   console.log(
-    `patch-restty-types: completed (${patchedCount} file(s) updated, ${verifiedCount} declaration file(s) verified, strict=${STRICT}).`,
+    `patch-restty-types: completed (${patchedCount} file(s) updated, ${verifiedCount} declaration file(s) verified, ${atlasPatchedJs} buildAtlas padding: 1 patch(es), ${atlasVerifiedJs} already verified, strict=${STRICT}).`,
   );
 }
 

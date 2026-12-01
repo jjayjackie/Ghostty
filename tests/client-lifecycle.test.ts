@@ -10327,4 +10327,187 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
 
     await panel.unmount();
   });
+
+  it("#439: reserves extracted TTC face bytes (12.61 MiB) instead of full archive fileSizeBytes (74.30 MiB) so two PingFang SC faces + primary + symbol + emoji load concurrently with zero budget errors", async () => {
+    const { clearClientFontCacheForTests, getGlobalFontMemoryUsage } =
+      await import("../client/terminal-panel");
+    clearClientFontCacheForTests();
+
+    const TTC_ARCHIVE_BYTES = 77_909_196; // 74.30 MiB PingFang.ttc on disk
+    const EXTRACTED_FACE_BYTES = 13_222_543; // 12.61 MiB extracted single face
+    const tinyTtf = new Uint8Array(32);
+    tinyTtf[1] = 0x01; // SFNT 0x00010000
+    const tinySha256 = createHash("sha256").update(tinyTtf).digest("hex");
+
+    const pingFangStatGates: Array<() => void> = [];
+    let peakInFlightBytes = 0;
+
+    harness.customRpcHandlers.set("ghostty.fonts.list", () => ({
+      fonts: [
+        {
+          id: "sf-mono-primary",
+          name: "SFMono-Regular.otf",
+          kind: "primary",
+          bytes: 32,
+          fileSizeBytes: 32,
+          revision: "rev-sf-1",
+          faceIndex: 0,
+          faceName: "SFMono-Regular",
+          weight: 400,
+          sourceFormat: "sfnt",
+          chunkedRecommended: false,
+        },
+        {
+          id: "symbols-nerd",
+          name: "Symbols Nerd Font",
+          kind: "symbol",
+          bytes: 32,
+          fileSizeBytes: 2_440_316,
+          revision: "rev-sym-1",
+          faceIndex: 0,
+          faceName: null,
+          weight: 400,
+          sourceFormat: "sfnt",
+          chunkedRecommended: false,
+        },
+        {
+          id: "noto-emoji",
+          name: "Noto Color Emoji",
+          kind: "emoji",
+          bytes: 32,
+          fileSizeBytes: 1_982_596,
+          revision: "rev-emo-1",
+          faceIndex: 0,
+          faceName: null,
+          weight: 400,
+          sourceFormat: "sfnt",
+          chunkedRecommended: false,
+        },
+        {
+          id: "pingfang-sc-regular",
+          name: "PingFang SC",
+          kind: "cjk",
+          bytes: EXTRACTED_FACE_BYTES,
+          fileSizeBytes: TTC_ARCHIVE_BYTES,
+          revision: "rev-pf-reg-1",
+          faceIndex: 2,
+          faceName: "PingFangSC-Regular",
+          weight: 400,
+          sourceFormat: "ttc-extracted",
+          chunkedRecommended: true,
+        },
+        {
+          id: "pingfang-sc-bold",
+          name: "PingFang SC Bold",
+          kind: "cjk",
+          bytes: EXTRACTED_FACE_BYTES,
+          fileSizeBytes: TTC_ARCHIVE_BYTES,
+          revision: "rev-pf-bold-1",
+          faceIndex: 5,
+          faceName: "PingFangSC-Semibold",
+          weight: 600,
+          sourceFormat: "ttc-extracted",
+          chunkedRecommended: true,
+        },
+      ],
+      diagnostics: [
+        {
+          slot: "primary",
+          familyName: "SFMono-Regular.otf",
+          faceName: "SFMono-Regular",
+          filePath: "/System/Library/Fonts/SFNSMono.ttf",
+          faceIndex: 0,
+          fileSizeBytes: 32,
+          deliveredSizeBytes: 32,
+          sourceFormat: "sfnt",
+          status: "discovered",
+          reason: null,
+        },
+        {
+          slot: "cjk",
+          familyName: "PingFang SC",
+          faceName: "PingFangSC-Regular",
+          filePath: "/System/Library/Fonts/PingFang.ttc",
+          faceIndex: 2,
+          fileSizeBytes: TTC_ARCHIVE_BYTES,
+          deliveredSizeBytes: EXTRACTED_FACE_BYTES,
+          sourceFormat: "ttc-extracted",
+          status: "discovered",
+          reason: null,
+        },
+        {
+          slot: "cjk",
+          familyName: "PingFang SC Bold",
+          faceName: "PingFangSC-Semibold",
+          filePath: "/System/Library/Fonts/PingFang.ttc",
+          faceIndex: 5,
+          fileSizeBytes: TTC_ARCHIVE_BYTES,
+          deliveredSizeBytes: EXTRACTED_FACE_BYTES,
+          sourceFormat: "ttc-extracted",
+          status: "discovered",
+          reason: null,
+        },
+      ],
+    }));
+
+    harness.customRpcHandlers.set("ghostty.fonts.stat", async (input) => {
+      const id = String(input.id ?? "");
+      peakInFlightBytes = Math.max(
+        peakInFlightBytes,
+        getGlobalFontMemoryUsage().inFlightBytes,
+      );
+      if (id === "pingfang-sc-regular" || id === "pingfang-sc-bold") {
+        await new Promise<void>((resolve) => {
+          pingFangStatGates.push(resolve);
+          if (pingFangStatGates.length >= 2) {
+            peakInFlightBytes = Math.max(
+              peakInFlightBytes,
+              getGlobalFontMemoryUsage().inFlightBytes,
+            );
+            for (const release of pingFangStatGates.splice(0)) {
+              release();
+            }
+          }
+        });
+      }
+      return {
+        id,
+        revision: String(input.revision ?? "rev"),
+        sizeBytes: tinyTtf.byteLength,
+        sha256: tinySha256,
+        sourceFormat: "ttc-extracted",
+      };
+    });
+    harness.customRpcHandlers.set("ghostty.fonts.read", () => tinyTtf.slice());
+    harness.customRpcHandlers.set("ghostty.fonts.read-chunk", (input) => {
+      const offset = Number(input.offset ?? 0);
+      const length = Number(input.length ?? tinyTtf.byteLength);
+      return tinyTtf.slice(offset, offset + length);
+    });
+
+    const panel = createPanelHarness(null, { minimalMode: true });
+    await panel.mount();
+    await waitForCondition(() => {
+      const snap = getFontDiagnosticsSnapshot(panel.hostId);
+      const pfReg = snap.find((e) => e.familyName === "PingFang SC");
+      const pfBold = snap.find((e) => e.familyName === "PingFang SC Bold");
+      return pfReg?.status === "loaded" && pfBold?.status === "loaded";
+    }, 2500);
+
+    // Must have reserved extracted face bytes (~25.2 MiB for 2 concurrent faces),
+    // NEVER 2 x 74.30 MiB TTC archive bytes (~148.6 MiB)!
+    expect(peakInFlightBytes).toBeGreaterThanOrEqual(EXTRACTED_FACE_BYTES);
+    expect(peakInFlightBytes).toBeLessThan(35 * 1024 * 1024);
+
+    const snap = getFontDiagnosticsSnapshot(panel.hostId);
+    expect(
+      snap.some((e) => (e.reason ?? "").includes("Global font memory budget exceeded")),
+    ).toBe(false);
+    expect(snap.find((e) => e.familyName === "PingFang SC")?.status).toBe("loaded");
+    expect(snap.find((e) => e.familyName === "PingFang SC Bold")?.status).toBe("loaded");
+    expect(getGlobalFontMemoryUsage().inFlightBytes).toBe(0);
+    expect(getGlobalFontMemoryUsage().totalBudgetBytes).toBe(320 * 1024 * 1024);
+
+    await panel.unmount();
+  });
 });

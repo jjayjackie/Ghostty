@@ -129,6 +129,7 @@ import {
   MAX_AUTO_GPU_RECOVERIES,
   MAX_CONCURRENT_FONT_FETCHES,
   MAX_FONT_CACHE_BYTES,
+  MAX_GLOBAL_FONT_MEMORY_BYTES,
   MAX_STAGED_HANDOVER_BYTES,
   resolveRecoverySubscribeMode,
 } from "../client/terminal-panel";
@@ -3951,8 +3952,9 @@ describe("CJK/English font calibration, SFNT metric patching, and chunked 2 MiB 
     expect(computeEffectiveFontSize(30, 20)).toBe(36);
   });
 
-  it("loadFontBytesChunked streams 2 MiB chunks when bytes > 4 MiB or chunkedRecommended, verifies SHA-256, rejects mismatches/truncation, and exposes 160 MiB cache / 24 MiB attachment limits", async () => {
-    expect(MAX_FONT_CACHE_BYTES).toBe(160 * 1024 * 1024);
+  it("loadFontBytesChunked streams 2 MiB chunks when bytes > 4 MiB or chunkedRecommended, verifies SHA-256, rejects mismatches/truncation, and exposes 256 MiB cache / 320 MiB global / 24 MiB attachment limits", async () => {
+    expect(MAX_FONT_CACHE_BYTES).toBe(256 * 1024 * 1024);
+    expect(MAX_GLOBAL_FONT_MEMORY_BYTES).toBe(320 * 1024 * 1024);
     expect(FONT_CHUNK_BYTES).toBe(2 * 1024 * 1024);
     expect(CHUNKED_FONT_THRESHOLD_BYTES).toBe(4 * 1024 * 1024);
     expect(MAX_ATTACHMENT_BYTES).toBe(24 * 1024 * 1024);
@@ -5403,7 +5405,7 @@ describe("Terminal mode state, complete keyboard shortcut matrix, and screenshot
     expect(patchedOob).not.toBe(oobCmap);
   });
 
-  it("patch-restty-types.mjs --strict patches .d.ts imports strictly while leaving buildAtlas runtime JS untouched (preventing TrueType bytecode uppercase M corruption)", () => {
+  it("patch-restty-types.mjs --strict patches .d.ts imports, upgrades buildAtlas padding: 0 -> padding: 1 (preventing CFF/OTF px=-1 uppercase M inversion), and strips legacy hinting forwarding", () => {
     expect(DEFAULT_GHOSTTY_SETTINGS.fontHinting).toBe(false);
 
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ghostty-patch-strict-"));
@@ -5424,15 +5426,19 @@ describe("Terminal mode state, complete keyboard shortcut matrix, and screenshot
       );
       const unpatchedJs =
         'function buildAtlas(font, glyphs, opts) { let { fontSize: s, hintTarget: h = "auto" } = opts; return rasterizeGlyph(font, 1, s, { padding: 0, pixelMode: pm, hintTarget: h, sizeMode: sm }); }\n';
+      const legacyHintingPatchedJs =
+        'function buildAtlas(font, glyphs, opts) { let { fontSize: s, hintTarget: h = "auto" } = opts; return rasterizeGlyph(font, 1, s, { padding: 0, pixelMode: pm, hinting: Boolean(opts?.hinting), hintTarget: h, sizeMode: sm }); }\n';
+      const expectedPatchedJs =
+        'function buildAtlas(font, glyphs, opts) { let { fontSize: s, hintTarget: h = "auto" } = opts; return rasterizeGlyph(font, 1, s, { padding: 1, pixelMode: pm, hintTarget: h, sizeMode: sm }); }\n';
       const chunkPath = path.join(resttyDist, "chunk-abc123.js");
       const esmPath = path.join(resttyDist, "restty.esm.js");
       const shaperPath = path.join(textShaperDist, "index.js");
       fs.writeFileSync(chunkPath, unpatchedJs);
-      fs.writeFileSync(esmPath, unpatchedJs);
+      fs.writeFileSync(esmPath, legacyHintingPatchedJs);
       fs.writeFileSync(shaperPath, unpatchedJs);
 
       const scriptPath = path.join(ROOT, "scripts", "patch-restty-types.mjs");
-      // 1st run patches .d.ts imports and exits 0 while leaving runtime JS untouched
+      // 1st run patches .d.ts imports, upgrades padding: 0 -> padding: 1, strips legacy hinting forwarding, and exits 0
       const run1 = spawnSync(process.execPath, [scriptPath, "--strict"], {
         cwd: tmpDir,
         encoding: "utf8",
@@ -5444,19 +5450,30 @@ describe("Terminal mode state, complete keyboard shortcut matrix, and screenshot
       expect(fs.readFileSync(path.join(textShaperDist, "index.d.ts"), "utf8")).toBe(
         'export * from "./types";\n',
       );
-      expect(fs.readFileSync(chunkPath, "utf8")).toBe(unpatchedJs);
-      expect(fs.readFileSync(esmPath, "utf8")).toBe(unpatchedJs);
-      expect(fs.readFileSync(shaperPath, "utf8")).toBe(unpatchedJs);
+      expect(fs.readFileSync(chunkPath, "utf8")).toBe(expectedPatchedJs);
+      expect(fs.readFileSync(esmPath, "utf8")).toBe(expectedPatchedJs);
+      expect(fs.readFileSync(shaperPath, "utf8")).toBe(expectedPatchedJs);
 
-      // 2nd run is idempotent and exits 0
+      // 2nd run is idempotent and exits 0 (3 buildAtlas files already verified)
       const run2 = spawnSync(process.execPath, [scriptPath, "--strict"], {
         cwd: tmpDir,
         encoding: "utf8",
       });
       expect(run2.status, run2.stderr).toBe(0);
       expect(run2.stdout).toContain("0 file(s) updated");
+      expect(run2.stdout).toContain("3 already verified");
 
-      // Missing text-shaper .d.ts files under --strict must still fail non-zero
+      // Unmatched buildAtlas runtime file under --strict must fail non-zero!
+      fs.writeFileSync(shaperPath, "export function buildAtlas() { return null; }\n");
+      const runUnmatched = spawnSync(process.execPath, [scriptPath, "--strict"], {
+        cwd: tmpDir,
+        encoding: "utf8",
+      });
+      expect(runUnmatched.status).not.toBe(0);
+      expect(runUnmatched.stderr).toMatch(/matched 0 buildAtlas padding: 1 sites/i);
+
+      // Restore shaperPath and verify missing text-shaper .d.ts files under --strict fails non-zero
+      fs.writeFileSync(shaperPath, expectedPatchedJs);
       fs.rmSync(path.join(textShaperDist, "index.d.ts"));
       const runFail = spawnSync(process.execPath, [scriptPath, "--strict"], {
         cwd: tmpDir,
@@ -5903,7 +5920,7 @@ describe("Terminal mode state, complete keyboard shortcut matrix, and screenshot
     expect(getGlobalFontMemoryUsage()).toEqual({
       cachedBytes: 0,
       inFlightBytes: 0,
-      totalBudgetBytes: MAX_FONT_CACHE_BYTES,
+      totalBudgetBytes: MAX_GLOBAL_FONT_MEMORY_BYTES,
     });
   });
 });

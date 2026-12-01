@@ -2996,7 +2996,7 @@ async function main() {
         launchSubCount: launchSubEmitters.size,
         e2ePendingTakeover,
         uploadedAttachments,
-        recentWrites: writeSessionIds.slice(-10),
+        recentWrites: writeSessionIds.slice(-32),
         createdSessionIds,
         closedSessionIds,
         resizeRpcCalls,
@@ -3840,7 +3840,265 @@ async function main() {
     const mMetricsHintingOn = await captureMRowAndVerify("Step A4.1b (fontHinting=true)");
     await cdp.evaluate("window.__paseoE2E.setSettingsPatch({ fontHinting: false })");
     await sleep(100);
-    const mCheckDetail = `M-counter hollow (off=${mMetricsDefault[0].topCenterFill}, on=${mMetricsHintingOn[0].topCenterFill})`;
+
+    // Step A4.1b (#439): Direct text-shaper@0.1.28 buildAtlas/rasterizeGlyph check
+    // on an SF-Mono-Regular-geometry uppercase 'M' (upem=2048, xMin=120, bbox=(120,0)-(1146,1443))
+    // at fontSize=17 so the exact px=-1 left-stem clipping white-triangle inversion can NEVER regress!
+    const buildSfMonoUpperMSfnt = () => {
+      const writeTag = (buf, off, tag) => {
+        for (let i = 0; i < 4; i += 1) buf[off + i] = tag.charCodeAt(i);
+      };
+      const checksum = (bytes) => {
+        let sum = 0;
+        const padded = Math.ceil(bytes.byteLength / 4) * 4;
+        const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        for (let i = 0; i < padded; i += 4) {
+          const b0 = i < bytes.byteLength ? dv.getUint8(i) : 0;
+          const b1 = i + 1 < bytes.byteLength ? dv.getUint8(i + 1) : 0;
+          const b2 = i + 2 < bytes.byteLength ? dv.getUint8(i + 2) : 0;
+          const b3 = i + 3 < bytes.byteLength ? dv.getUint8(i + 3) : 0;
+          sum = (sum + (((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) >>> 0)) >>> 0;
+        }
+        return sum;
+      };
+
+      const os2 = new Uint8Array(78);
+      const os2v = new DataView(os2.buffer);
+      os2v.setInt16(68, 1600, false);
+      os2v.setInt16(70, -448, false);
+      os2v.setUint16(74, 1600, false);
+      os2v.setUint16(76, 448, false);
+
+      const cmap = new Uint8Array(44);
+      const cmapv = new DataView(cmap.buffer);
+      cmapv.setUint16(2, 1, false); // numTables = 1
+      cmapv.setUint16(4, 3, false); // platformID = 3
+      cmapv.setUint16(6, 1, false); // encodingID = 1
+      cmapv.setUint32(8, 12, false); // offset = 12
+      cmapv.setUint16(12, 4, false); // format = 4
+      cmapv.setUint16(14, 32, false); // length = 32
+      cmapv.setUint16(18, 4, false); // segCountX2 = 4 (2 segments)
+      cmapv.setUint16(20, 4, false); // searchRange
+      cmapv.setUint16(22, 1, false); // entrySelector
+      cmapv.setUint16(26, 0x004d, false); // endCode[0] = 'M'
+      cmapv.setUint16(28, 0xffff, false); // endCode[1]
+      cmapv.setUint16(32, 0x004d, false); // startCode[0] = 'M'
+      cmapv.setUint16(34, 0xffff, false); // startCode[1]
+      cmapv.setUint16(36, (1 - 0x004d) & 0xffff, false); // idDelta[0]
+      cmapv.setUint16(38, 1, false); // idDelta[1]
+
+      const glyf = new Uint8Array(80);
+      const glyfv = new DataView(glyf.buffer);
+      glyfv.setInt16(0, 1, false); // numberOfContours = 1
+      glyfv.setInt16(2, 120, false); // xMin = 120
+      glyfv.setInt16(4, 0, false); // yMin = 0
+      glyfv.setInt16(6, 1146, false); // xMax = 1146
+      glyfv.setInt16(8, 1443, false); // yMax = 1443
+      glyfv.setUint16(10, 12, false); // endPtsOfContours[0] = 12 (13 pts)
+      glyfv.setUint16(12, 0, false); // instructionLength = 0
+      for (let i = 0; i < 13; i += 1) glyf[14 + i] = 0x01; // ON_CURVE, 16-bit deltas
+      const dx = [120, 0, 190, 323, 323, 190, 0, -170, 0, -283, -120, -283, 0];
+      const dy = [0, 1443, 0, -923, 923, 0, -1443, 0, 1080, -800, 0, 800, -1080];
+      for (let i = 0; i < 13; i += 1) {
+        glyfv.setInt16(27 + i * 2, dx[i], false);
+        glyfv.setInt16(53 + i * 2, dy[i], false);
+      }
+
+      const head = new Uint8Array(54);
+      const headv = new DataView(head.buffer);
+      headv.setUint16(0, 1, false);
+      headv.setUint32(4, 0x00010000, false);
+      headv.setUint32(12, 0x5f0f3cf5, false);
+      headv.setUint16(18, 2048, false); // upem = 2048
+      headv.setInt16(36, 120, false);
+      headv.setInt16(38, 0, false);
+      headv.setInt16(40, 1146, false);
+      headv.setInt16(42, 1443, false);
+      headv.setInt16(50, 1, false); // indexToLocFormat = 1 (32-bit loca)
+
+      const hhea = new Uint8Array(36);
+      const hheav = new DataView(hhea.buffer);
+      hheav.setUint16(0, 1, false);
+      hheav.setInt16(4, 1600, false);
+      hheav.setInt16(6, -448, false);
+      hheav.setUint16(10, 1266, false);
+      hheav.setUint16(34, 2, false); // numberOfHMetrics = 2
+
+      const hmtx = new Uint8Array(8);
+      const hmtxv = new DataView(hmtx.buffer);
+      hmtxv.setUint16(0, 1266, false);
+      hmtxv.setInt16(2, 0, false);
+      hmtxv.setUint16(4, 1266, false);
+      hmtxv.setInt16(6, 120, false);
+
+      const loca = new Uint8Array(12);
+      const locav = new DataView(loca.buffer);
+      locav.setUint32(0, 0, false);
+      locav.setUint32(4, 0, false);
+      locav.setUint32(8, 80, false);
+
+      const maxp = new Uint8Array(32);
+      const maxpv = new DataView(maxp.buffer);
+      maxpv.setUint32(0, 0x00010000, false);
+      maxpv.setUint16(4, 2, false); // numGlyphs = 2
+      maxpv.setUint16(6, 13, false); // maxPoints = 13
+      maxpv.setUint16(8, 1, false); // maxContours = 1
+
+      const nameTbl = new Uint8Array(6);
+      const namev = new DataView(nameTbl.buffer);
+      namev.setUint16(4, 6, false);
+
+      const post = new Uint8Array(32);
+      const postv = new DataView(post.buffer);
+      postv.setUint32(0, 0x00030000, false);
+      postv.setUint32(12, 1, false);
+
+      const tables = [
+        { tag: "OS/2", data: os2 },
+        { tag: "cmap", data: cmap },
+        { tag: "glyf", data: glyf },
+        { tag: "head", data: head },
+        { tag: "hhea", data: hhea },
+        { tag: "hmtx", data: hmtx },
+        { tag: "loca", data: loca },
+        { tag: "maxp", data: maxp },
+        { tag: "name", data: nameTbl },
+        { tag: "post", data: post },
+      ];
+      let offset = 12 + tables.length * 16;
+      const placements = tables.map((tbl) => {
+        const start = offset;
+        const paddedLen = Math.ceil(tbl.data.byteLength / 4) * 4;
+        offset += paddedLen;
+        return { ...tbl, start };
+      });
+      const out = new Uint8Array(offset);
+      const dv = new DataView(out.buffer);
+      dv.setUint32(0, 0x00010000, false);
+      dv.setUint16(4, tables.length, false);
+      dv.setUint16(6, 128, false);
+      dv.setUint16(8, 3, false);
+      dv.setUint16(10, tables.length * 16 - 128, false);
+      placements.forEach((p, idx) => {
+        const rec = 12 + idx * 16;
+        writeTag(out, rec, p.tag);
+        dv.setUint32(rec + 4, checksum(p.data), false);
+        dv.setUint32(rec + 8, p.start, false);
+        dv.setUint32(rec + 12, p.data.byteLength, false);
+        out.set(p.data, p.start);
+      });
+      return out;
+    };
+
+    const analyzeGlyphBitmapBox = (pixels, pitch, bx, by, bw, bh) => {
+      let minX = bw;
+      let maxX = -1;
+      let minY = bh;
+      let maxY = -1;
+      for (let y = 0; y < bh; y += 1) {
+        for (let x = 0; x < bw; x += 1) {
+          const val = pixels[(by + y) * pitch + (bx + x)] ?? 0;
+          if (val >= 24) {
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+          }
+        }
+      }
+      if (maxX < minX || maxY < minY) {
+        return { topCenterFill: 1, leftStemFill: 0, inkW: 0, inkH: 0 };
+      }
+      const inkW = maxX - minX + 1;
+      const inkH = maxY - minY + 1;
+      const sampleMean = (fx0, fx1, fy0, fy1) => {
+        const sx0 = minX + Math.floor(inkW * fx0);
+        const sx1 = Math.max(sx0, minX + Math.floor(inkW * fx1));
+        const sy0 = minY + Math.floor(inkH * fy0);
+        const sy1 = Math.max(sy0, minY + Math.floor(inkH * fy1));
+        let sum = 0;
+        let count = 0;
+        for (let y = sy0; y <= sy1 && y <= maxY; y += 1) {
+          for (let x = sx0; x <= sx1 && x <= maxX; x += 1) {
+            sum += (pixels[(by + y) * pitch + (bx + x)] ?? 0) / 255;
+            count += 1;
+          }
+        }
+        return count > 0 ? Number((sum / count).toFixed(2)) : 0;
+      };
+      return {
+        topCenterFill: sampleMean(0.38, 0.62, 0.08, 0.28),
+        leftStemFill: sampleMean(0.0, 0.22, 0.2, 0.8),
+        inkW,
+        inkH,
+      };
+    };
+
+    const e2eReq = createRequire(import.meta.url);
+    let textShaperEntryPath;
+    try {
+      textShaperEntryPath = e2eReq.resolve("text-shaper");
+    } catch {
+      const resttyReq = createRequire(e2eReq.resolve("restty"));
+      textShaperEntryPath = resttyReq.resolve("text-shaper");
+    }
+    const textShaperMod = await import(pathToFileURL(textShaperEntryPath).href);
+    const sfMonoMSfnt = buildSfMonoUpperMSfnt();
+    const sfMonoFont = textShaperMod.Font.load(
+      sfMonoMSfnt.buffer.slice(sfMonoMSfnt.byteOffset, sfMonoMSfnt.byteOffset + sfMonoMSfnt.byteLength),
+    );
+    const tsPixelModeGray =
+      textShaperMod.PixelMode?.Gray ?? textShaperMod.PixelMode?.Grayscale ?? 0;
+    const patchedAtlas = textShaperMod.buildAtlas(sfMonoFont, [1], {
+      fontSize: 17,
+      pixelMode: tsPixelModeGray,
+      sizeMode: "em",
+    });
+    const atlasBmp = patchedAtlas?.bitmap ?? patchedAtlas;
+    const atlasPixels = atlasBmp?.buffer ?? atlasBmp?.data;
+    const atlasPitch = atlasBmp?.pitch ?? atlasBmp?.width ?? 0;
+    const atlasGlyph =
+      patchedAtlas?.glyphs instanceof Map
+        ? patchedAtlas.glyphs.get(1)
+        : patchedAtlas?.glyphs?.[1];
+    if (!atlasPixels || !atlasGlyph || atlasPitch <= 0) {
+      throw new Error(
+        `Step A4.1b (#439): text-shaper buildAtlas returned invalid atlas for upem=2048 xMin=120 M at fontSize=17`,
+      );
+    }
+    const patchedAtlasM = analyzeGlyphBitmapBox(
+      atlasPixels,
+      atlasPitch,
+      atlasGlyph.atlasX ?? atlasGlyph.x ?? 0,
+      atlasGlyph.atlasY ?? atlasGlyph.y ?? 0,
+      atlasGlyph.width ?? 0,
+      atlasGlyph.height ?? 0,
+    );
+    const rawPad0Glyph = textShaperMod.rasterizeGlyph(sfMonoFont, 1, 17, {
+      padding: 0,
+      pixelMode: tsPixelModeGray,
+      sizeMode: "em",
+    });
+    const pad0Bmp = rawPad0Glyph?.bitmap ?? rawPad0Glyph;
+    const pad0Pixels = pad0Bmp?.buffer ?? pad0Bmp?.data;
+    const pad0Stats =
+      pad0Pixels && (pad0Bmp?.width ?? 0) > 0 && (pad0Bmp?.height ?? 0) > 0
+        ? analyzeGlyphBitmapBox(
+            pad0Pixels,
+            pad0Bmp.pitch ?? pad0Bmp.width,
+            0,
+            0,
+            pad0Bmp.width,
+            pad0Bmp.height,
+          )
+        : null;
+    if (patchedAtlasM.topCenterFill >= 0.25 || patchedAtlasM.leftStemFill <= 0.35) {
+      throw new Error(
+        `Step A4.1b (#439): patched buildAtlas inverted or clipped upem=2048 xMin=120 uppercase 'M' at fontSize=17 (buildAtlas=${JSON.stringify(patchedAtlasM)}, rawPad0=${JSON.stringify(pad0Stats)})`,
+      );
+    }
+
+    const mCheckDetail = `M-counter hollow (off=${mMetricsDefault[0].topCenterFill}, on=${mMetricsHintingOn[0].topCenterFill}, sfMono17BuildAtlas=${patchedAtlasM.topCenterFill}/left=${patchedAtlasM.leftStemFill}, rawPad0=${pad0Stats?.topCenterFill ?? "n/a"})`;
 
     // Step A4.2: Live SFNT hhea/hmtx lineHeight + cellWidth calibration without remounting <canvas>!
     const primarySfntLoaded = loadedFonts.find(
@@ -4362,6 +4620,7 @@ async function main() {
       // 3. compositionend("添加") -> keyup("Process", "KeyT")
       ime.value = "添加";
       ime.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "添加" }));
+      const imeValueAfterEnd = ime.value;
       const ku = new KeyboardEvent("keyup", {
         bubbles: true,
         cancelable: true,
@@ -4372,8 +4631,9 @@ async function main() {
       Object.defineProperty(ku, "keyCode", { value: 229, configurable: true });
       Object.defineProperty(ku, "which", { value: 229, configurable: true });
       ime.dispatchEvent(ku);
+      ime.value = "";
 
-      return { ok: true, kdPrevented: kd.defaultPrevented };
+      return { ok: true, kdPrevented: kd.defaultPrevented, imeValueAfterEnd };
     })()`);
     if (!imeDispatchResult?.ok || imeDispatchResult.kdPrevented) {
       throw new Error(
@@ -4404,12 +4664,17 @@ async function main() {
       );
     }
 
-    // Reset Kitty keyboard stack & clear prompt cleanly before Step B!
+    // Reset Kitty keyboard stack & clear prompt deterministically before Step B!
     await invokeWorkerRpc("ghostty.session.write", {
       sessionId: initialSessionId,
-      data: "\x15printf '\\033[<1u\\033[?2004l\\n'\n",
+      data: "\x03",
     });
-    await sleep(150);
+    await sleep(100);
+    await invokeWorkerRpc("ghostty.session.write", {
+      sessionId: initialSessionId,
+      data: "printf '\\033[<1u\\033[?2004l%s_%s\\n' IME_RESET DONE\n",
+    });
+    await assertMarkersInResttyWasmFind(cdp, ["IME_RESET_DONE"], getDiagnostics);
 
     pass(
       `Browser E2E Step A4 passed (mixed CJK/English row rendered non-overlapping [${cjkVisualDetail}], ${mCheckDetail}, ${sfntMetricDetail}, chunkedFontReads=${chunkedFontReadCount}, Shift+Enter -> '\\x1b\\r', screenshot PNG pasted over binary 0x22 WS [${binaryInputFrameCount} frame(s)] -> temp file ${path.basename(stepA4ImportState.uploaded.path)} (${uploadedStat.size} B) injected into live PTY, R4-M10 keydown->clipboard.read() vs paste race deduped to 1/1 (${path.basename(raceUploaded.path)}), R5-H6 native text paste ESC-terminator sanitized, #420 Chinese IME under Kitty emitted exact "添加" with 0 leaked 't', 0 toasts)`,

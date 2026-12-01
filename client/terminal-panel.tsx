@@ -354,7 +354,8 @@ export const LAUNCH_RETRY_BACKOFF_MS: readonly number[] = [250, 500, 1000];
 export const MAX_LAUNCH_ATTACH_ATTEMPTS = LAUNCH_RETRY_BACKOFF_MS.length;
 const LEASED_WAIT_BACKOFF_MS: readonly number[] = [100, 200, 300];
 
-export const MAX_FONT_CACHE_BYTES = 160 * 1024 * 1024;
+export const MAX_FONT_CACHE_BYTES = 256 * 1024 * 1024;
+export const MAX_GLOBAL_FONT_MEMORY_BYTES = 320 * 1024 * 1024;
 export const FONT_CHUNK_BYTES = 2 * 1024 * 1024;
 export const CHUNKED_FONT_THRESHOLD_BYTES = 4 * 1024 * 1024;
 export const MAX_ATTACHMENT_BYTES = 24 * 1024 * 1024;
@@ -961,12 +962,14 @@ class BoundedFontCache {
 
   private inFlightBytes = 0;
 
-  private evictToFit(additionalBytes: number): void {
+  private evictToFit(
+    additionalBytes: number,
+    budgetBytes: number = MAX_GLOBAL_FONT_MEMORY_BYTES,
+  ): void {
     const now = Date.now();
     this.pruneExpired(now);
     while (
-      this.totalBytes + this.inFlightBytes + additionalBytes >
-        MAX_FONT_CACHE_BYTES &&
+      this.totalBytes + this.inFlightBytes + additionalBytes > budgetBytes &&
       this.entries.size > 0
     ) {
       const oldestKey = this.entries.keys().next().value;
@@ -979,7 +982,8 @@ class BoundedFontCache {
 
   /**
    * R5-M10: Enforces a global module-level memory budget across all panes
-   * covering BOTH retained cached fonts AND concurrent in-flight font transfers!
+   * covering BOTH retained cached fonts (up to 256 MiB) AND concurrent
+   * in-flight font transfers (combined 320 MiB cap).
    */
   reserveInFlightBytes(requestedBytes: number): number {
     const safeBytes =
@@ -989,8 +993,11 @@ class BoundedFontCache {
     if (safeBytes === 0) {
       return 0;
     }
-    this.evictToFit(safeBytes);
-    if (this.totalBytes + this.inFlightBytes + safeBytes > MAX_FONT_CACHE_BYTES) {
+    this.evictToFit(safeBytes, MAX_GLOBAL_FONT_MEMORY_BYTES);
+    if (
+      this.totalBytes + this.inFlightBytes + safeBytes >
+      MAX_GLOBAL_FONT_MEMORY_BYTES
+    ) {
       return -1;
     }
     this.inFlightBytes += safeBytes;
@@ -1011,7 +1018,7 @@ class BoundedFontCache {
     return {
       cachedBytes: this.totalBytes,
       inFlightBytes: this.inFlightBytes,
-      totalBudgetBytes: MAX_FONT_CACHE_BYTES,
+      totalBudgetBytes: MAX_GLOBAL_FONT_MEMORY_BYTES,
     };
   }
 
@@ -1051,11 +1058,25 @@ class BoundedFontCache {
     const now = Date.now();
     this.pruneExpired(now);
     this.evictKey(key);
-    this.evictToFit(data.byteLength);
+    // Evict oldest retained entries until BOTH the 256 MiB retained cache cap
+    // and the 320 MiB combined retained + in-flight cap are satisfied.
+    while (
+      (this.totalBytes + data.byteLength > MAX_FONT_CACHE_BYTES ||
+        this.totalBytes + this.inFlightBytes + data.byteLength >
+          MAX_GLOBAL_FONT_MEMORY_BYTES) &&
+      this.entries.size > 0
+    ) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey === undefined) {
+        break;
+      }
+      this.evictKey(oldestKey);
+    }
 
     if (
+      this.totalBytes + data.byteLength > MAX_FONT_CACHE_BYTES ||
       this.totalBytes + this.inFlightBytes + data.byteLength >
-      MAX_FONT_CACHE_BYTES
+        MAX_GLOBAL_FONT_MEMORY_BYTES
     ) {
       return;
     }
@@ -3696,9 +3717,16 @@ export function GhosttyTerminalPanel({
           };
         }
 
+        // Reserve actual delivered face bytes (NEVER the whole multi-face TTC
+        // archive `fileSizeBytes` like 74.30 MiB PingFang.ttc when extracted
+        // single-face `descriptor.bytes` like 12.61 MiB is known!).
         const estimatedBytes = Math.max(
           0,
-          Math.floor(descriptor.fileSizeBytes ?? descriptor.bytes),
+          Math.floor(
+            descriptor.bytes > 0
+              ? descriptor.bytes
+              : (descriptor.fileSizeBytes ?? 0),
+          ),
         );
         const reservedBytes = boundedFontCache.reserveInFlightBytes(
           estimatedBytes,
@@ -3721,6 +3749,13 @@ export function GhosttyTerminalPanel({
         }
 
         let cryptoWarningReason: string | null = null;
+        let inFlightReleased = false;
+        const releaseReservation = () => {
+          if (!inFlightReleased) {
+            inFlightReleased = true;
+            boundedFontCache.releaseInFlightBytes(reservedBytes);
+          }
+        };
         try {
           const bytes = await loadFontBytesChunked(
             descriptor,
@@ -3738,6 +3773,9 @@ export function GhosttyTerminalPanel({
           if (isSuperseded() || bytes.byteLength === 0) {
             return null;
           }
+          // Release in-flight reservation BEFORE caching so a large 256 MiB font
+          // is never double-counted against the 320 MiB combined budget!
+          releaseReservation();
           boundedFontCache.set(cacheKey, bytes, descriptor.name, {
             verified: cryptoWarningReason === null,
             fallbackReason: cryptoWarningReason,
@@ -3780,7 +3818,7 @@ export function GhosttyTerminalPanel({
           fetchedStatuses.push(errRec);
           return null;
         } finally {
-          boundedFontCache.releaseInFlightBytes(reservedBytes);
+          releaseReservation();
         }
       },
     );
