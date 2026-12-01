@@ -1284,6 +1284,12 @@ async function main() {
       "--disable-setuid-sandbox",
       "--disable-dev-shm-usage",
       "--disable-gpu-sandbox",
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-extensions",
+      "--disable-crash-reporter",
+      "--disable-breakpad",
+      "--mute-audio",
       "--use-gl=angle",
       "--use-angle=swiftshader",
       "--enable-unsafe-swiftshader",
@@ -1292,29 +1298,58 @@ async function main() {
       "--disable-background-timer-throttling",
       "--disable-renderer-backgrounding",
       "--window-size=1280,720",
-      "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+      "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost",
+      "--remote-allow-origins=*",
+      "--remote-debugging-address=127.0.0.1",
       "--remote-debugging-port=0",
       `--user-data-dir=${chromeProfileDir}`,
       "about:blank",
     ];
+    console.log(`Launching headless browser: ${chromePath}`);
     chromeProc = spawn(chromePath, chromeArgs, {
       stdio: ["ignore", "pipe", "pipe"],
     });
 
+    let chromeStdout = "";
     let chromeStderr = "";
-    const devtoolsPort = await withTimeout(
-      new Promise((resolve, reject) => {
-        chromeProc.stderr?.on("data", (chunk) => {
-          chromeStderr += chunk.toString("utf8");
-          const match = /DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//.exec(chromeStderr);
-          if (match) resolve(Number(match[1]));
-        });
-        chromeProc.once("exit", (code, signal) => {
-          reject(new Error(`Chrome exited before DevTools ready (code=${code}, signal=${signal}, stderr=${chromeStderr.slice(-1000)})`));
-        });
-      }),
-      15_000,
+    let chromeExited = null;
+    chromeProc.stdout?.on("data", (chunk) => {
+      chromeStdout = (chromeStdout + chunk.toString("utf8")).slice(-2048);
+    });
+    chromeProc.stderr?.on("data", (chunk) => {
+      chromeStderr = (chromeStderr + chunk.toString("utf8")).slice(-4096);
+    });
+    chromeProc.once("exit", (code, signal) => {
+      chromeExited = { code, signal };
+    });
+
+    const devToolsPortFile = path.join(chromeProfileDir, "DevToolsActivePort");
+    const devtoolsPort = await waitFor(
       "Chrome DevTools listening port",
+      15_000,
+      async () => {
+        if (chromeExited) {
+          throw new Error(
+            `Chrome exited before DevTools ready (code=${chromeExited.code}, signal=${chromeExited.signal}, stderr=${chromeStderr.trim()})`,
+          );
+        }
+        const stderrMatch = /DevTools listening on ws:\/\/[^/\s]+:(\d+)\//.exec(chromeStderr);
+        if (stderrMatch) return Number(stderrMatch[1]);
+        if (fs.existsSync(devToolsPortFile)) {
+          const lines = fs.readFileSync(devToolsPortFile, "utf8").trim().split(/\r?\n/);
+          const parsed = Number(lines[0]);
+          if (Number.isInteger(parsed) && parsed > 0) return parsed;
+        }
+        return null;
+      },
+      async () =>
+        JSON.stringify({
+          chromePath,
+          chromeExited,
+          portFileExists: fs.existsSync(devToolsPortFile),
+          chromeStderr: chromeStderr.slice(-1500),
+          chromeStdout: chromeStdout.slice(-500),
+        }),
     );
 
     const targetsRes = await fetch(`http://127.0.0.1:${devtoolsPort}/json/list`);
