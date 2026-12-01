@@ -4301,20 +4301,23 @@ async function main() {
     });
     const pad0Bmp = rawPad0Glyph?.bitmap ?? rawPad0Glyph;
     const pad0Pixels = pad0Bmp?.buffer ?? pad0Bmp?.data;
+    const pad0W = pad0Bmp?.width ?? 0;
+    const pad0H = pad0Bmp?.rows ?? pad0Bmp?.height ?? 0;
+    const pad0Pitch = Math.abs(pad0Bmp?.pitch ?? pad0W);
     const pad0Stats =
-      pad0Pixels && (pad0Bmp?.width ?? 0) > 0 && (pad0Bmp?.height ?? 0) > 0
+      pad0Pixels && pad0W > 0 && pad0H > 0
         ? analyzeGlyphBitmapBox(
             pad0Pixels,
-            pad0Bmp.pitch ?? pad0Bmp.width,
+            pad0Pitch,
             0,
             0,
-            pad0Bmp.width,
-            pad0Bmp.height,
+            pad0W,
+            pad0H,
           )
         : null;
     if (!pad0Stats || pad0Stats.topCenterFill <= 0.5) {
       throw new Error(
-        `Step A4.1b (R6-L4): unpatched padding:0 control on OTTO CFF uppercase 'M' (upem=2048, xMin=120, fontSize=17) did NOT reproduce inverted filled top-center counter > 0.5 (rawPad0=${JSON.stringify(pad0Stats)})`,
+        `Step A4.1b (R6-L4): unpatched padding:0 control on OTTO CFF uppercase 'M' (upem=2048, xMin=120, fontSize=17) did NOT reproduce inverted filled top-center counter > 0.5 (rawPad0=${JSON.stringify(pad0Stats)}, bmp=${JSON.stringify({ width: pad0W, rows: pad0H, pitch: pad0Pitch, pixelMode: pad0Bmp?.pixelMode })})`,
       );
     }
 
@@ -4326,14 +4329,16 @@ async function main() {
     });
     const atlasBmp = patchedAtlas?.bitmap ?? patchedAtlas;
     const atlasPixels = atlasBmp?.buffer ?? atlasBmp?.data;
-    const atlasPitch = atlasBmp?.pitch ?? atlasBmp?.width ?? 0;
+    const atlasPitch = Math.abs(atlasBmp?.pitch ?? atlasBmp?.width ?? 0);
     const atlasGlyph =
       patchedAtlas?.glyphs instanceof Map
         ? patchedAtlas.glyphs.get(mGlyphId)
         : patchedAtlas?.glyphs?.[mGlyphId];
-    if (!atlasPixels || !atlasGlyph || atlasPitch <= 0) {
+    const atlasGlyphW = atlasGlyph?.width ?? 0;
+    const atlasGlyphH = atlasGlyph?.height ?? atlasGlyph?.rows ?? 0;
+    if (!atlasPixels || !atlasGlyph || atlasPitch <= 0 || atlasGlyphW <= 0 || atlasGlyphH <= 0) {
       throw new Error(
-        `Step A4.1b (R6-L4): patched text-shaper buildAtlas returned invalid atlas for OTTO CFF upem=2048 xMin=120 M at fontSize=17`,
+        `Step A4.1b (R6-L4): patched text-shaper buildAtlas returned invalid atlas for OTTO CFF upem=2048 xMin=120 M at fontSize=17 (atlasPitch=${atlasPitch}, glyph=${JSON.stringify(atlasGlyph)})`,
       );
     }
     const patchedAtlasM = analyzeGlyphBitmapBox(
@@ -4341,8 +4346,8 @@ async function main() {
       atlasPitch,
       atlasGlyph.atlasX ?? atlasGlyph.x ?? 0,
       atlasGlyph.atlasY ?? atlasGlyph.y ?? 0,
-      atlasGlyph.width ?? 0,
-      atlasGlyph.height ?? 0,
+      atlasGlyphW,
+      atlasGlyphH,
     );
     if (patchedAtlasM.topCenterFill >= 0.25 || patchedAtlasM.leftStemFill <= 0.5) {
       throw new Error(
