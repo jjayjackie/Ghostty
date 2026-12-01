@@ -4263,7 +4263,7 @@ async function main() {
     // MUST be consumed by Ghostty (`preventDefault` + `stopImmediatePropagation`) and sanitized before PTY delivery!
     await invokeWorkerRpc("ghostty.session.write", {
       sessionId: initialSessionId,
-      data: "printf '\\033[?2004hBP_SAN_READY\\n'\n",
+      data: "printf '\\033[?2004h%s_%s\\n' BP_SAN READY\n",
     });
     await assertMarkersInResttyWasmFind(cdp, ["BP_SAN_READY"], getDiagnostics);
 
@@ -4317,7 +4317,7 @@ async function main() {
     }
     await invokeWorkerRpc("ghostty.session.write", {
       sessionId: initialSessionId,
-      data: "\x15printf '\\033[?2004l\\033[>9uIME_KITTY_READY\\n'\n",
+      data: "\x15printf '\\033[?2004l\\033[>9u%s_%s\\n' IME_KITTY READY\n",
     });
     await assertMarkersInResttyWasmFind(cdp, ["IME_KITTY_READY"], getDiagnostics);
 
