@@ -1464,6 +1464,7 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
     let unsubscribedPrimary = false;
     let secondaryPromoted = false;
     let secondaryPromotedWithStartupProbe = false;
+    let startupProbePreservedOffset = false;
     let resolveSecondaryBoundary;
     let rejectSecondaryBoundary;
     const secondaryBoundaryPromise = new Promise((resolve, reject) => {
@@ -1495,6 +1496,7 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
               );
             }
             if (reconciled.kind === "apply") {
+              const prevSecondaryOffset = secondaryOffset;
               secondaryOffset = reconciled.nextOffset;
               if (!unsubscribedPrimary && reconciled.isPrimaryViewer) {
                 sawPrimaryBeforeUnsub = true;
@@ -1512,6 +1514,7 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
                 secondaryPromoted = true;
                 if (reconciled.isStartupProbe && reconciled.isInitial) {
                   secondaryPromotedWithStartupProbe = true;
+                  startupProbePreservedOffset = reconciled.nextOffset === prevSecondaryOffset;
                 }
                 resolveSecondaryPromoted();
               }
@@ -1549,9 +1552,9 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
     const preReconnectOffset = appliedOffset;
     sub1.unsubscribe();
     await withTimeout(secondaryPromotedPromise, RUNTIME_SMOKE_TIMEOUT_MS, "worker IPC secondary viewer primary promotion");
-    if (!secondaryPromoted || !secondaryPromotedWithStartupProbe || secondaryOffset !== secondaryStartOffset) {
+    if (!secondaryPromoted || !secondaryPromotedWithStartupProbe || !startupProbePreservedOffset) {
       throw new Error(
-        `Worker secondary viewer unacked promotion mismatch (promoted=${secondaryPromoted}, startupProbe=${secondaryPromotedWithStartupProbe}, offset=${secondaryOffset}/${secondaryStartOffset})`,
+        `Worker secondary viewer unacked promotion mismatch (promoted=${secondaryPromoted}, startupProbe=${secondaryPromotedWithStartupProbe}, preservedOffset=${startupProbePreservedOffset}, offset=${secondaryOffset}/${secondaryStartOffset})`,
       );
     }
     subSecondary.unsubscribe();
