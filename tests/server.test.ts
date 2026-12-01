@@ -684,13 +684,18 @@ describe("SessionManager", () => {
     expect(liveA.offset).toBe(10);
     expect(textDecoder.decode(liveA.payload)).toBe("ABCDEF");
 
-    // Primary Viewer A detaches -> Viewer B is immediately promoted via a 0-byte STREAM_FLAG_PRIMARY_VIEWER frame!
+    // Primary Viewer A detaches (before any initial attach ack) -> Viewer B is immediately promoted
+    // via a STREAM_FLAG_PRIMARY_VIEWER | STREAM_FLAG_STARTUP_PROBE frame carrying the unconfirmed
+    // startup bytes without advancing offset (R8-M1)!
     ctrlA.abort();
     await expect(doneA).resolves.toBeUndefined();
     await flushMicrotasks();
 
     const promotionFrame = framesB[framesB.length - 1];
-    expect(promotionFrame.payload.byteLength).toBe(0);
+    expect(promotionFrame.isStartupProbe).toBe(true);
+    expect(promotionFrame.isInitial).toBe(true);
+    expect(promotionFrame.isSessionAlive).toBe(true);
+    expect(textDecoder.decode(promotionFrame.payload)).toBe("0123456789ABCDEF");
     expect(promotionFrame.offset).toBe(16);
     expect(promotionFrame.isPrimaryViewer).toBe(true);
     expect(promotionFrame.isReplayEnd).toBe(false);
@@ -699,6 +704,7 @@ describe("SessionManager", () => {
       kind: "apply",
       nextOffset: 16,
       isPrimaryViewer: true,
+      isStartupProbe: true,
     });
 
     // Subsequent live bytes go to Viewer B with isPrimaryViewer=true and Viewer C with isPrimaryViewer=false
@@ -860,7 +866,7 @@ describe("SessionManager", () => {
           fastState.appliedOffset = reconciled.nextOffset;
         }
         fastFrames.push(frame);
-        if (frame.payload.byteLength > 0) {
+        if (frame.payload.byteLength > 0 && !frame.isStartupProbe) {
           fastPayloads.push(textDecoder.decode(frame.payload));
         }
       },
@@ -881,9 +887,10 @@ describe("SessionManager", () => {
     }
 
     // Fast viewer receives ALL 5 live payloads completely unbroken AND was promoted to primary
-    // when primary slow viewer overflowed!
+    // (with STREAM_FLAG_STARTUP_PROBE because initial attach was unacked) when primary slow viewer overflowed!
     expect(fastPayloads).toEqual(["c0", "c1", "c2", "c3", "c4"]);
-    expect(fastFrames.some((f) => f.payload.byteLength === 0 && f.isPrimaryViewer && !f.isReplayEnd)).toBe(true);
+    expect(fastState.appliedOffset).toBe(10);
+    expect(fastFrames.some((f) => f.isStartupProbe && f.isPrimaryViewer && !f.isReplayEnd)).toBe(true);
     expect(fastFrames[fastFrames.length - 1].isPrimaryViewer).toBe(true);
 
     // Slow viewer rejected with its exact lastDeliveredOffset (0, since c0 push is still stalled)

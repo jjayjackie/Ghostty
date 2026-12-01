@@ -2185,7 +2185,7 @@ async function runLiveBinaryPtySmoke(serverEntryFn, protocolBinary) {
             if (reconciled.isPrimaryViewer) {
               fastPromotedToPrimary = true;
             }
-            if (reconciled.bytes.byteLength > 0) {
+            if (!reconciled.isStartupProbe && reconciled.bytes.byteLength > 0) {
               fastBytesReceived += reconciled.bytes.byteLength;
               fastTail = (fastTail + fastDecoder.decode(reconciled.bytes, { stream: true })).slice(-256);
               if (fastTail.includes("fast-viewer-alive")) {
