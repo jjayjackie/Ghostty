@@ -8637,7 +8637,7 @@ describe("index.server.ts contribute()", () => {
 
       const receivedLaunches: GhosttyLaunchEvent[] = [];
       const subCtrl = new AbortController();
-      let launchSubPromise: Promise<unknown> | void;
+      let launchSubPromise: Promise<unknown> | void = undefined;
       try {
         const launchSub = mock.subHandlers.get(launchEventsSub.name)!;
         const claimHandler = mock.rpcHandlers.get(claimLaunchRequestRpc.name)!;
