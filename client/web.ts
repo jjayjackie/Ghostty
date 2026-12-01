@@ -7638,9 +7638,22 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         onFontsAppliedRef.current?.({
           fontReloadKey: initialFontKey,
           fonts: validFonts,
+          accepted: [],
+          rejected: [
+            ...initialRejectedFonts,
+            ...toAppliedFontRefs(validFonts).map((ref) => ({
+              ...ref,
+              reason: message,
+            })),
+          ],
           ok: false,
           error: message,
         });
+        if (lastValidFontsRef.current.length > 0) {
+          const failedFonts = lastValidFontsRef.current;
+          lastValidFontsRef.current = [];
+          onFontsDisposedRef.current?.(failedFonts);
+        }
         return;
       }
 

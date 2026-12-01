@@ -9159,7 +9159,7 @@ describe("index.server.ts contribute()", () => {
             paseo,
             push: async (frameBytes) => {
               const decoded = decodeStreamFrame(frameBytes as Uint8Array);
-              if (decoded.payload.byteLength > 0) {
+              if (decoded && decoded.payload.byteLength > 0) {
                 liveOutput += textDecoder.decode(decoded.payload);
               }
             },
