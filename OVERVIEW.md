@@ -40,4 +40,4 @@ Ghostty communicates strictly between your Paseo client and daemon host with zer
 - **POSIX daemon hosts**: Targets macOS and Linux daemons; native Windows ConPTY is not currently supported.
 - **Host shortcuts**: Global Paseo shortcuts (`Cmd+K`, `Cmd+W`, `Cmd+T`, `Cmd+Shift+F`, `Cmd+1` to `Cmd+9`) remain owned by Paseo.
 
-For full documentation, keyboard shortcuts, changelog, and architecture details, visit the [GitHub repository](https://github.com/jjayjackie/paseo-ghostty-terminal#readme).
+For full documentation, keyboard shortcuts, changelog, and architecture details, visit the [GitHub repository](https://github.com/jjayjackie/Ghostty#readme).

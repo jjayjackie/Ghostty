@@ -7,7 +7,7 @@
 <p>面向 <a href="https://paseo.sh">Paseo</a> 工作区的 GPU 加速 <strong>Ghostty WebAssembly</strong> 终端 —— 锐利字体渲染、离线中英与图标字体、通用终端快捷键引擎、开箱即用的截图粘贴。</p>
 
 <p>
-  <a href="https://github.com/jjayjackie/paseo-ghostty-terminal/actions/workflows/ci.yml"><img src="https://github.com/jjayjackie/paseo-ghostty-terminal/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/jjayjackie/Ghostty/actions/workflows/ci.yml"><img src="https://github.com/jjayjackie/Ghostty/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <img src="https://img.shields.io/badge/Paseo-%3E%3D%200.18.0-6366f1" alt="Paseo >= 0.18.0" />
   <img src="https://img.shields.io/badge/Renderer-WebGPU%20%2F%20WebGL2-0ea5e9" alt="WebGPU / WebGL2" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-22c55e" alt="MIT License" /></a>
@@ -48,7 +48,7 @@
 ## 快速开始
 
 ```bash
-paseo plugin install https://github.com/jjayjackie/paseo-ghostty-terminal
+paseo plugin install https://github.com/jjayjackie/Ghostty
 ```
 
 1. 在 **Paseo**（`>= 0.18.0`，macOS 或 Linux 守护进程）中打开任意工作区。

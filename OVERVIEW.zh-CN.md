@@ -40,4 +40,4 @@ Ghostty 为 Paseo 工作区带来基于 WebAssembly 与 GPU 加速的终端面�
 - **POSIX 守护进程主机**：支持 macOS 与 Linux 守护进程，当前版本暂不支持 Windows 原生 ConPTY。
 - **宿主保留快捷键**：Paseo 全局快捷键（如 `Cmd+K`、`Cmd+W`、`Cmd+T`、`Cmd+Shift+F`、`Cmd+1` 至 `Cmd+9`）仍由宿主应用接管。
 
-完整文档、快捷键速查、更新日志与架构说明请参阅 [GitHub 仓库主页](https://github.com/jjayjackie/paseo-ghostty-terminal#readme)。
+完整文档、快捷键速查、更新日志与架构说明请参阅 [GitHub 仓库主页](https://github.com/jjayjackie/Ghostty#readme)。

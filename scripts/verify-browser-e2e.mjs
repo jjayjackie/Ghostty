@@ -11,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import zlib from "node:zlib";
 
 const PASEO_VERSION = "0.18.2";
-const EXPECTED_PLUGIN_ID = "ghostty-terminal";
+const EXPECTED_PLUGIN_ID = "ghostty-paseo";
 const STEP_TIMEOUT_MS = 25_000;
 const WORKER_TIMEOUT_MS = 15_000;
 const MAX_WS_INBOUND_BYTES = 3 * 1024 * 1024;

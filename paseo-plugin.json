@@ -1,5 +1,5 @@
 {
-  "id": "ghostty-terminal",
+  "id": "ghostty-paseo",
   "name": "Ghostty",
   "description": "GPU-accelerated Ghostty WASM terminal pane for Paseo workspaces.",
   "translations": {

@@ -120,7 +120,7 @@ describe("paseo-plugin.json and package.json", () => {
 
   it("validates Paseo manifest schema, strict requirements, and build argv", () => {
     expect(manifest.id).toMatch(/^[a-z][a-z0-9-]*$/);
-    expect(manifest.id).toBe("ghostty-terminal");
+    expect(manifest.id).toBe("ghostty-paseo");
     expect(manifest.name?.trim().length).toBeGreaterThan(0);
     expect(manifest.description?.trim().length).toBeGreaterThan(0);
 

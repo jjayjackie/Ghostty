@@ -1,6 +1,6 @@
 # Architecture
 
-A concise technical overview of **Ghostty for Paseo** (`ghostty-terminal`): runtime boundaries, rendering, binary PTY streaming, offline font delivery, attachment handling, and security.
+A concise technical overview of **Ghostty for Paseo** (`ghostty-paseo`): runtime boundaries, rendering, binary PTY streaming, offline font delivery, attachment handling, and security.
 
 ```mermaid
 flowchart LR

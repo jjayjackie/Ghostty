@@ -7,7 +7,7 @@
 <p>GPU-accelerated <strong>Ghostty WebAssembly</strong> terminal for <a href="https://paseo.sh">Paseo</a> workspaces — razor-sharp typography, offline CJK &amp; Nerd Fonts, universal CLI shortcuts, and effortless screenshot paste.</p>
 
 <p>
-  <a href="https://github.com/jjayjackie/paseo-ghostty-terminal/actions/workflows/ci.yml"><img src="https://github.com/jjayjackie/paseo-ghostty-terminal/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/jjayjackie/Ghostty/actions/workflows/ci.yml"><img src="https://github.com/jjayjackie/Ghostty/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <img src="https://img.shields.io/badge/Paseo-%3E%3D%200.18.0-6366f1" alt="Paseo >= 0.18.0" />
   <img src="https://img.shields.io/badge/Renderer-WebGPU%20%2F%20WebGL2-0ea5e9" alt="WebGPU / WebGL2" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-22c55e" alt="MIT License" /></a>
@@ -48,7 +48,7 @@
 ## Quick Start
 
 ```bash
-paseo plugin install https://github.com/jjayjackie/paseo-ghostty-terminal
+paseo plugin install https://github.com/jjayjackie/Ghostty
 ```
 
 1. Open any workspace in **Paseo** (`>= 0.18.0`, macOS or Linux daemon).

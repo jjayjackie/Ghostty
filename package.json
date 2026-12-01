@@ -1,16 +1,16 @@
 {
-  "name": "paseo-ghostty-terminal",
+  "name": "ghostty-paseo",
   "version": "0.1.0",
   "private": true,
   "license": "MIT",
   "description": "GPU-accelerated Ghostty WASM terminal pane for Paseo workspaces.",
   "repository": {
     "type": "git",
-    "url": "https://github.com/jjayjackie/paseo-ghostty-terminal.git"
+    "url": "https://github.com/jjayjackie/Ghostty.git"
   },
-  "homepage": "https://github.com/jjayjackie/paseo-ghostty-terminal#readme",
+  "homepage": "https://github.com/jjayjackie/Ghostty#readme",
   "bugs": {
-    "url": "https://github.com/jjayjackie/paseo-ghostty-terminal/issues"
+    "url": "https://github.com/jjayjackie/Ghostty/issues"
   },
   "keywords": [
     "paseo",

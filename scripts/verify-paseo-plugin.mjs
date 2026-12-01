@@ -9,7 +9,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 
 const PASEO_VERSION = "0.18.2";
-const EXPECTED_PLUGIN_ID = "ghostty-terminal";
+const EXPECTED_PLUGIN_ID = "ghostty-paseo";
 const RELAY_CAP_BYTES = 32 * 1024 * 1024;
 const CLIENT_BUNDLE_BUDGET_BYTES = 24 * 1024 * 1024;
 const RUNTIME_SMOKE_TIMEOUT_MS = 15_000;

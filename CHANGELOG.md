@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to **Ghostty for Paseo** (`ghostty-terminal`) are documented here.
+All notable changes to **Ghostty for Paseo** (`ghostty-paseo`) are documented here.
 
 ## [Unreleased]
 
@@ -24,7 +24,8 @@ All notable changes to **Ghostty for Paseo** (`ghostty-terminal`) are documented
 
 ### Changed
 
-- **Renamed display name to `Ghostty`**: Updated manifest and bilingual UI display titles to **Ghostty** (keeping plugin ID `ghostty-terminal` unchanged).
+- **Renamed GitHub repository to `Ghostty` and plugin ID to `ghostty-paseo`**: Moved the repository to `https://github.com/jjayjackie/Ghostty` and updated `paseo-plugin.json#id` (`ghostty-paseo`), `package.json`, documentation, and verification scripts.
+- **Renamed display name to `Ghostty`**: Updated manifest and bilingual UI display titles to **Ghostty**.
 - **Default `fontHinting` set to `false` with `buildAtlas` `padding: 1` patching**: Kept the 4-stage crispness pipeline always enabled while enforcing runtime `fontHinting: false` and patching `text-shaper@0.1.28`'s `buildAtlas` `padding: 0` -> `padding: 1` (eliminating `px = -1` left-stem clipping on CFF `.otf` fonts like `SF Mono` with zero placement shift).
 - **Clean single-menu-entry architecture & auto-appearing multi-session switcher strip**: Removed dynamic `terminal-2`..`terminal-9` overflow panel registrations so Paseo's `+` menu shows strictly one **Ghostty** entry (cleaning up any legacy overflow storage keys on startup), with zero host-overlay toasts. Single-session tabs stay completely edge-to-edge (`0px` hidden); opening 2–8 concurrent sessions (via `Terminal` / `Terminal profiles` takeover, Command Center profiles, `[+]`, or clicking the workspace header **Ghostty** button while already visible) reveals a compact 28px pill bar (`[title ×]` + `[+]`) that auto-hides back to `0px` upon returning to 1 session.
 - **Reliable Paseo Terminal takeover**: Kept all active workspaces eligible for `Launch Paseo Terminals in Ghostty` even when a Ghostty tab is already open, settling claims via idempotent 2-phase `"confirm"` -> `"attached"` lease ACKs and preserving existing live PTYs in the multi-session switcher strip.
