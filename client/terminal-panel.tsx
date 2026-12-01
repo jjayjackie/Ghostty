@@ -1979,9 +1979,9 @@ export function GhosttyTerminalPanel({
     Map<number, (handle: GhosttyWebTerminalHandle | null) => void>
   >(new Map());
   const unmountedRef = useRef<boolean>(false);
-  const pendingRetryTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(
-    new Set(),
-  );
+  const pendingRetryTimersRef = useRef<
+    Map<ReturnType<typeof setTimeout>, () => void>
+  >(new Map());
 
   const activeSessionIdRef = useRef<string | null>(null);
   const nextSessionGenRef = useRef<number>(0);
@@ -2425,7 +2425,7 @@ export function GhosttyTerminalPanel({
           pendingRetryTimersRef.current.delete(timer);
           resolve(!unmountedRef.current && isStillValid());
         }, ms);
-        pendingRetryTimersRef.current.add(timer);
+        pendingRetryTimersRef.current.set(timer, () => resolve(false));
       });
     },
     [],
@@ -4246,8 +4246,9 @@ export function GhosttyTerminalPanel({
         clearTimeout(inlineNoticeTimerRef.current);
         inlineNoticeTimerRef.current = null;
       }
-      for (const timer of pendingRetryTimersRef.current) {
+      for (const [timer, cancel] of pendingRetryTimersRef.current) {
         clearTimeout(timer);
+        cancel();
       }
       pendingRetryTimersRef.current.clear();
       const pending = provisionalTargetRef.current;
@@ -6850,7 +6851,9 @@ export function GhosttyTerminalPanel({
             }
             reject(new Error("Timed out confirming replacement session handover"));
           }, HANDOVER_CONFIRM_TIMEOUT_MS);
-          pendingRetryTimersRef.current.add(confirmTimer);
+          pendingRetryTimersRef.current.set(confirmTimer, () => {
+            reject(new Error("Panel unmounted before handover confirmation"));
+          });
         });
 
         try {
