@@ -49,17 +49,72 @@ const BUILD_ATLAS_FORBIDDEN_RE =
 // `Symbol.for("ghostty.monoGlyphAtlasBytes")` ONLY when `!colorGlyphs`, so
 // `client/web.ts` applies stem-contrast LUT exclusively to renderer-tagged
 // monochrome glyph atlases (0% false positives on 512x512 white translucent Kitty graphics!).
-const RESTTY_WEBGL2_ATLAS_TAG_RE =
-  /(let\s*\{\s*atlas\s*:\s*([A-Za-z0-9_$]+)\s*,\s*colorGlyphs\s*:\s*([A-Za-z0-9_$]+)\s*,\s*rgba\s*:\s*([A-Za-z0-9_$]+)\s*,\s*preferNearest\s*:\s*[A-Za-z0-9_$]+\s*\}\s*=\s*[A-Za-z0-9_$]+\s*;[\s\S]{0,220}?\.texImage2D\(\s*([A-Za-z0-9_$]+)\.TEXTURE_2D\s*,\s*0\s*,\s*\5\.RGBA\s*,\s*\2\.bitmap\.width\s*,\s*\2\.bitmap\.rows\s*,\s*0\s*,\s*\5\.RGBA\s*,\s*\5\.UNSIGNED_BYTE\s*,\s*)(new Uint8Array\(\s*\4\s*\))(\s*\))/g;
+// Matches BOTH minified `restty.esm.js` (`let{atlas:bx,colorGlyphs:ux,...}=m0;...`)
+// AND pretty-printed `chunk-*.js` (`const atlas = built.atlas; const colorGlyphs = built.colorGlyphs; ...`
+// or `const { atlas, colorGlyphs, ... } = built;`, `{ texture }` shorthand, etc.).
+const WEBGL2_ATLAS_UPLOAD_RE =
+  /(([A-Za-z0-9_$]+)\.texImage2D\(\s*\2\.TEXTURE_2D\s*,\s*0\s*,\s*\2\.RGBA\s*,\s*([A-Za-z0-9_$]+)\.bitmap\.width\s*,\s*\3\.bitmap\.rows\s*,\s*0\s*,\s*\2\.RGBA\s*,\s*\2\.UNSIGNED_BYTE\s*,\s*)(new\s+Uint8Array\(\s*[A-Za-z0-9_$]+\s*\)|[A-Za-z0-9_$]+)(\s*\))/g;
 
-const RESTTY_WEBGL2_ATLAS_VERIFIED_RE =
-  /let\s*\{\s*atlas\s*:\s*([A-Za-z0-9_$]+)\s*,\s*colorGlyphs\s*:\s*([A-Za-z0-9_$]+)\s*,\s*rgba\s*:\s*([A-Za-z0-9_$]+)\s*,\s*preferNearest\s*:\s*[A-Za-z0-9_$]+\s*\}\s*=\s*[A-Za-z0-9_$]+\s*;[\s\S]{0,220}?\.texImage2D\(\s*([A-Za-z0-9_$]+)\.TEXTURE_2D\s*,\s*0\s*,\s*\4\.RGBA\s*,\s*\1\.bitmap\.width\s*,\s*\1\.bitmap\.rows\s*,\s*0\s*,\s*\4\.RGBA\s*,\s*\4\.UNSIGNED_BYTE\s*,\s*\(\2\?\(new Uint8Array\(\s*\3\s*\)\):Object\.assign\(new Uint8Array\(\s*\3\s*\),\{\[Symbol\.for\("ghostty\.monoGlyphAtlasBytes"\)\]:!0\}\)\)\s*\)/;
+const WEBGL2_ATLAS_VERIFIED_RE =
+  /([A-Za-z0-9_$]+)\.texImage2D\(\s*\1\.TEXTURE_2D\s*,\s*0\s*,\s*\1\.RGBA\s*,\s*([A-Za-z0-9_$]+)\.bitmap\.width\s*,\s*\2\.bitmap\.rows\s*,\s*0\s*,\s*\1\.RGBA\s*,\s*\1\.UNSIGNED_BYTE\s*,\s*\([A-Za-z0-9_$.]+\?\((?:new\s+Uint8Array\(\s*[A-Za-z0-9_$]+\s*\)|[A-Za-z0-9_$]+)\):Object\.assign\((?:new\s+Uint8Array\(\s*[A-Za-z0-9_$]+\s*\)|[A-Za-z0-9_$]+),\{\[Symbol\.for\("ghostty\.monoGlyphAtlasBytes"\)\]:!0\}\)\)\s*\)/;
 
-const RESTTY_WEBGPU_ATLAS_TAG_RE =
-  /(let\s*\{\s*atlas\s*:\s*([A-Za-z0-9_$]+)\s*,\s*colorGlyphs\s*:\s*([A-Za-z0-9_$]+)\s*,\s*preferNearest\s*:\s*[A-Za-z0-9_$]+\s*,\s*rgba\s*:\s*[A-Za-z0-9_$]+\s*\}\s*=\s*[A-Za-z0-9_$]+\s*,\s*([A-Za-z0-9_$]+)\s*=\s*([A-Za-z0-9_$]+)\.createTexture\(\s*\{\s*size\s*:\s*\[\s*\2\.bitmap\.width\s*,\s*\2\.bitmap\.rows\s*,\s*1\s*\]\s*,\s*format\s*:\s*"rgba8unorm"[\s\S]{0,420}?\5\.queue\.writeTexture\(\s*\{\s*texture\s*:\s*\4\s*\}\s*,\s*)([A-Za-z0-9_$]+)(\s*,\s*\{\s*bytesPerRow\s*:)/g;
+const WEBGPU_ATLAS_UPLOAD_RE =
+  /(([A-Za-z0-9_$]+)\s*=\s*([A-Za-z0-9_$]+)\.createTexture\(\s*\{\s*size\s*:\s*\[\s*([A-Za-z0-9_$]+)\.bitmap\.width\s*,\s*\4\.bitmap\.rows\s*,\s*1\s*\]\s*,\s*format\s*:\s*["']rgba8unorm["'][\s\S]{0,2000}?\3\.queue\.writeTexture\(\s*\{\s*(texture\s*:\s*\2|texture)\s*\}\s*,\s*)([A-Za-z0-9_$]+)(\s*,\s*\{\s*bytesPerRow\b)/g;
 
-const RESTTY_WEBGPU_ATLAS_VERIFIED_RE =
-  /let\s*\{\s*atlas\s*:\s*([A-Za-z0-9_$]+)\s*,\s*colorGlyphs\s*:\s*([A-Za-z0-9_$]+)\s*,\s*preferNearest\s*:\s*[A-Za-z0-9_$]+\s*,\s*rgba\s*:\s*[A-Za-z0-9_$]+\s*\}\s*=\s*[A-Za-z0-9_$]+\s*,\s*([A-Za-z0-9_$]+)\s*=\s*([A-Za-z0-9_$]+)\.createTexture\(\s*\{\s*size\s*:\s*\[\s*\1\.bitmap\.width\s*,\s*\1\.bitmap\.rows\s*,\s*1\s*\]\s*,\s*format\s*:\s*"rgba8unorm"[\s\S]{0,420}?\4\.queue\.writeTexture\(\s*\{\s*texture\s*:\s*\3\s*\}\s*,\s*\(\2\?([A-Za-z0-9_$]+):Object\.assign\(\5,\{\[Symbol\.for\("ghostty\.monoGlyphAtlasBytes"\)\]:!0\}\)\)\s*,\s*\{\s*bytesPerRow\s*:/;
+const WEBGPU_ATLAS_VERIFIED_RE =
+  /([A-Za-z0-9_$]+)\s*=\s*([A-Za-z0-9_$]+)\.createTexture\(\s*\{\s*size\s*:\s*\[\s*([A-Za-z0-9_$]+)\.bitmap\.width\s*,\s*\3\.bitmap\.rows\s*,\s*1\s*\]\s*,\s*format\s*:\s*["']rgba8unorm["'][\s\S]{0,2000}?\2\.queue\.writeTexture\(\s*\{\s*(?:texture\s*:\s*\1|texture)\s*\}\s*,\s*\([A-Za-z0-9_$.]+\?([A-Za-z0-9_$]+):Object\.assign\(\4,\{\[Symbol\.for\("ghostty\.monoGlyphAtlasBytes"\)\]:!0\}\)\)\s*,\s*\{\s*bytesPerRow\b/;
+
+function resolveColorGlyphsExpr(content, matchIndex, atlasVar) {
+  const lookback = content.slice(Math.max(0, matchIndex - 900), matchIndex);
+  let bestIndex = -1;
+  let bestExpr = null;
+
+  const consider = (re, extractExpr) => {
+    re.lastIndex = 0;
+    let m;
+    while ((m = re.exec(lookback)) !== null) {
+      if (m.index >= bestIndex) {
+        bestIndex = m.index;
+        bestExpr = extractExpr(m);
+      }
+    }
+  };
+
+  // 1. Separate local binding (`const colorGlyphs = built.colorGlyphs;`)
+  consider(
+    /(?:const|let|var)\s+([A-Za-z0-9_$]+)\s*=\s*[A-Za-z0-9_$]+\.colorGlyphs\b/g,
+    (m) => m[1],
+  );
+  // 2. Aliased destructuring (`let{atlas:bx,colorGlyphs:ux,...}=m0`)
+  consider(
+    /(?:const|let|var|,)\s*\{[^}]*\bcolorGlyphs\s*:\s*([A-Za-z0-9_$]+)\b[^}]*\}\s*=/g,
+    (m) => m[1],
+  );
+  // 3. Shorthand destructuring (`const { atlas, colorGlyphs, ... } = built`)
+  consider(
+    /(?:const|let|var|,)\s*\{[^}]*\b(colorGlyphs)\b(?!\s*:)[^}]*\}\s*=/g,
+    () => "colorGlyphs",
+  );
+
+  if (bestExpr) {
+    return bestExpr;
+  }
+
+  // 4. Fallback when `const atlas = built.atlas;` is bound without a local `colorGlyphs`
+  const atlasPropRe = new RegExp(
+    `(?:const|let|var)\\s+${atlasVar.replace(/\$/g, "\\$")}\\s*=\\s*([A-Za-z0-9_$]+)\\.atlas\\b`,
+    "g",
+  );
+  let atlasObj = null;
+  let am;
+  while ((am = atlasPropRe.exec(lookback)) !== null) {
+    atlasObj = am[1];
+  }
+  if (atlasObj && /\b(?:preferNearest|colorGlyphs)\b/.test(lookback)) {
+    return `${atlasObj}.colorGlyphs`;
+  }
+  return null;
+}
 
 function fail(message) {
   console.error(`patch-restty-types ERROR: ${message}`);
@@ -218,26 +273,55 @@ function main() {
     let gpuChanged = false;
     const result = patchFile(filePath, (content) => {
       let next = content.replace(
-        RESTTY_WEBGL2_ATLAS_TAG_RE,
-        (_m, prefix, _atlasVar, colorVar, _rgbaVar, _glVar, bytesExpr, closeParen) => {
+        WEBGL2_ATLAS_UPLOAD_RE,
+        (match, prefix, _glVar, atlasVar, bytesExpr, closeParen, offset, fullStr) => {
+          const colorExpr = resolveColorGlyphsExpr(fullStr, offset, atlasVar);
+          if (!colorExpr) {
+            return match;
+          }
           glChanged = true;
-          return `${prefix}(${colorVar}?(${bytesExpr}):Object.assign(${bytesExpr},{[Symbol.for("ghostty.monoGlyphAtlasBytes")]:!0}))${closeParen}`;
+          return `${prefix}(${colorExpr}?(${bytesExpr}):Object.assign(${bytesExpr},{[Symbol.for("ghostty.monoGlyphAtlasBytes")]:!0}))${closeParen}`;
         },
       );
       next = next.replace(
-        RESTTY_WEBGPU_ATLAS_TAG_RE,
-        (_m, prefix, _atlasVar, colorVar, _texVar, _devVar, dataVar, suffix) => {
+        WEBGPU_ATLAS_UPLOAD_RE,
+        (
+          match,
+          prefix,
+          texVar,
+          _devVar,
+          atlasVar,
+          texBinding,
+          dataVar,
+          suffix,
+          offset,
+          fullStr,
+        ) => {
+          if (texBinding === "texture" && texVar !== "texture") {
+            return match;
+          }
+          const firstCreateIdx = match.indexOf(".createTexture(");
+          if (
+            firstCreateIdx >= 0 &&
+            match.slice(firstCreateIdx + 15).includes(".createTexture(")
+          ) {
+            return match;
+          }
+          const colorExpr = resolveColorGlyphsExpr(fullStr, offset, atlasVar);
+          if (!colorExpr) {
+            return match;
+          }
           gpuChanged = true;
-          return `${prefix}(${colorVar}?${dataVar}:Object.assign(${dataVar},{[Symbol.for("ghostty.monoGlyphAtlasBytes")]:!0}))${suffix}`;
+          return `${prefix}(${colorExpr}?${dataVar}:Object.assign(${dataVar},{[Symbol.for("ghostty.monoGlyphAtlasBytes")]:!0}))${suffix}`;
         },
       );
       return next;
     });
 
-    if (glChanged || RESTTY_WEBGL2_ATLAS_VERIFIED_RE.test(result.content)) {
+    if (glChanged || WEBGL2_ATLAS_VERIFIED_RE.test(result.content)) {
       webglAtlasHandledFiles.add(filePath);
     }
-    if (gpuChanged || RESTTY_WEBGPU_ATLAS_VERIFIED_RE.test(result.content)) {
+    if (gpuChanged || WEBGPU_ATLAS_VERIFIED_RE.test(result.content)) {
       webgpuAtlasHandledFiles.add(filePath);
     }
     if (result.changed) {

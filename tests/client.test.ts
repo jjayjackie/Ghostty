@@ -5491,10 +5491,66 @@ describe("Terminal mode state, complete keyboard shortcut matrix, and screenshot
         'let{atlas:bx,colorGlyphs:ux,rgba:J0,preferNearest:ix}=m0;if(G0)U.deleteTexture(G0.texture);let Jx=U.createTexture();if(!Jx)continue;U.bindTexture(U.TEXTURE_2D,Jx),U.texImage2D(U.TEXTURE_2D,0,U.RGBA,bx.bitmap.width,bx.bitmap.rows,0,U.RGBA,U.UNSIGNED_BYTE,(ux?(new Uint8Array(J0)):Object.assign(new Uint8Array(J0),{[Symbol.for("ghostty.monoGlyphAtlasBytes")]:!0}))),U.texParameteri(U.TEXTURE_2D,U.TEXTURE_MIN_FILTER,ix?U.NEAREST:U.LINEAR);\n';
       const expectedWebGpuUpload =
         'let{atlas:k,colorGlyphs:C,preferNearest:_,rgba:S}=v,F=p.createTexture({size:[k.bitmap.width,k.bitmap.rows,1],format:"rgba8unorm",usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_DST}),P=k.bitmap.width,R=k.bitmap.rows,M=P*4,D=Math.ceil(M/256)*256,K=S;p.queue.writeTexture({texture:F},(C?K:Object.assign(K,{[Symbol.for("ghostty.monoGlyphAtlasBytes")]:!0})),{bytesPerRow:D,rowsPerImage:R},{width:P,height:R,depthOrArrayLayers:1});\n';
+      // Pretty-printed `chunk-*.js` WebGL2 + WebGPU upload blocks (matching restty@0.3.0/dist/chunk-c0rcpsc5.js!)
+      const unpatchedPrettyChunkWebGl2 =
+        '    const atlas = built.atlas;\n' +
+        '    const colorGlyphs = built.colorGlyphs;\n' +
+        '    const rgba = built.rgba;\n' +
+        '    const preferNearest = built.preferNearest;\n' +
+        '    if (atlasState) {\n' +
+        '      gl.deleteTexture(atlasState.texture);\n' +
+        '    }\n' +
+        '    const texture = gl.createTexture();\n' +
+        '    if (!texture)\n' +
+        '      continue;\n' +
+        '    gl.bindTexture(gl.TEXTURE_2D, texture);\n' +
+        '    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, atlas.bitmap.width, atlas.bitmap.rows, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(rgba));\n';
+      const expectedPrettyChunkWebGl2 =
+        '    const atlas = built.atlas;\n' +
+        '    const colorGlyphs = built.colorGlyphs;\n' +
+        '    const rgba = built.rgba;\n' +
+        '    const preferNearest = built.preferNearest;\n' +
+        '    if (atlasState) {\n' +
+        '      gl.deleteTexture(atlasState.texture);\n' +
+        '    }\n' +
+        '    const texture = gl.createTexture();\n' +
+        '    if (!texture)\n' +
+        '      continue;\n' +
+        '    gl.bindTexture(gl.TEXTURE_2D, texture);\n' +
+        '    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, atlas.bitmap.width, atlas.bitmap.rows, 0, gl.RGBA, gl.UNSIGNED_BYTE, (colorGlyphs?(new Uint8Array(rgba)):Object.assign(new Uint8Array(rgba),{[Symbol.for("ghostty.monoGlyphAtlasBytes")]:!0})));\n';
+      const unpatchedPrettyChunkWebGpu =
+        '    const { atlas, colorGlyphs, preferNearest, rgba } = built;\n' +
+        '    const texture = device.createTexture({\n' +
+        '      size: [atlas.bitmap.width, atlas.bitmap.rows, 1],\n' +
+        '      format: "rgba8unorm",\n' +
+        '      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST\n' +
+        '    });\n' +
+        '    const width = atlas.bitmap.width;\n' +
+        '    const height = atlas.bitmap.rows;\n' +
+        '    const bytesPerRow = width * 4;\n' +
+        '    const alignedBytesPerRow = Math.ceil(bytesPerRow / 256) * 256;\n' +
+        '    let upload = rgba;\n' +
+        '    device.queue.writeTexture({ texture }, upload, { bytesPerRow: alignedBytesPerRow, rowsPerImage: height }, { width, height, depthOrArrayLayers: 1 });\n';
+      const expectedPrettyChunkWebGpu =
+        '    const { atlas, colorGlyphs, preferNearest, rgba } = built;\n' +
+        '    const texture = device.createTexture({\n' +
+        '      size: [atlas.bitmap.width, atlas.bitmap.rows, 1],\n' +
+        '      format: "rgba8unorm",\n' +
+        '      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST\n' +
+        '    });\n' +
+        '    const width = atlas.bitmap.width;\n' +
+        '    const height = atlas.bitmap.rows;\n' +
+        '    const bytesPerRow = width * 4;\n' +
+        '    const alignedBytesPerRow = Math.ceil(bytesPerRow / 256) * 256;\n' +
+        '    let upload = rgba;\n' +
+        '    device.queue.writeTexture({ texture }, (colorGlyphs?upload:Object.assign(upload,{[Symbol.for("ghostty.monoGlyphAtlasBytes")]:!0})), { bytesPerRow: alignedBytesPerRow, rowsPerImage: height }, { width, height, depthOrArrayLayers: 1 });\n';
       const chunkPath = path.join(resttyDist, "chunk-abc123.js");
       const esmPath = path.join(resttyDist, "restty.esm.js");
       const shaperPath = path.join(textShaperDist, "index.js");
-      fs.writeFileSync(chunkPath, unpatchedJs);
+      fs.writeFileSync(
+        chunkPath,
+        unpatchedJs + unpatchedPrettyChunkWebGl2 + unpatchedPrettyChunkWebGpu,
+      );
       fs.writeFileSync(
         esmPath,
         legacyHintingPatchedJs + unpatchedWebGl2Upload + unpatchedWebGpuUpload,
@@ -5503,7 +5559,7 @@ describe("Terminal mode state, complete keyboard shortcut matrix, and screenshot
 
       const scriptPath = path.join(ROOT, "scripts", "patch-restty-types.mjs");
       // 1st run patches .d.ts imports, upgrades padding: 0 -> padding: 1, strips legacy hinting forwarding,
-      // and injects WebGL2 + WebGPU monoGlyphAtlasBytes taggers cleanly!
+      // and injects WebGL2 + WebGPU monoGlyphAtlasBytes taggers in BOTH pretty-printed chunk-*.js AND minified restty.esm.js!
       const run1 = spawnSync(process.execPath, [scriptPath, "--strict"], {
         cwd: tmpDir,
         encoding: "utf8",
@@ -5515,13 +5571,15 @@ describe("Terminal mode state, complete keyboard shortcut matrix, and screenshot
       expect(fs.readFileSync(path.join(textShaperDist, "index.d.ts"), "utf8")).toBe(
         'export * from "./types";\n',
       );
-      expect(fs.readFileSync(chunkPath, "utf8")).toBe(expectedPatchedJs);
+      expect(fs.readFileSync(chunkPath, "utf8")).toBe(
+        expectedPatchedJs + expectedPrettyChunkWebGl2 + expectedPrettyChunkWebGpu,
+      );
       expect(fs.readFileSync(esmPath, "utf8")).toBe(
         expectedPatchedJs + expectedWebGl2Upload + expectedWebGpuUpload,
       );
       expect(fs.readFileSync(shaperPath, "utf8")).toBe(expectedPatchedJs);
 
-      // 2nd run is idempotent and exits 0 (3 buildAtlas + 1 mono-atlas tagger already verified)
+      // 2nd run is idempotent and exits 0 (3 buildAtlas + 2 mono-atlas tagger files already verified)
       const run2 = spawnSync(process.execPath, [scriptPath, "--strict"], {
         cwd: tmpDir,
         encoding: "utf8",
@@ -5529,7 +5587,7 @@ describe("Terminal mode state, complete keyboard shortcut matrix, and screenshot
       expect(run2.status, run2.stderr).toBe(0);
       expect(run2.stdout).toContain("0 file(s) updated");
       expect(run2.stdout).toContain("3 already verified");
-      expect(run2.stdout).toContain("1 already verified");
+      expect(run2.stdout).toContain("2 already verified");
 
       // Unmatched WebGL2/WebGPU mono-atlas tagger in restty.esm.js under --strict must fail non-zero!
       fs.writeFileSync(esmPath, expectedPatchedJs);
