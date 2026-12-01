@@ -24,10 +24,13 @@ import {
   listTerminalProfilesRpc,
   listTmuxSessionsRpc,
   patchLauncherSettingsRpc,
+  readFontChunkRpc,
   readFontFileRpc,
   resizeSessionRpc,
   sessionOutputSub,
   sessionStatusSub,
+  uploadAttachmentChunkRpc,
+  verifyLocalFileRpc,
   workspaceSessionsSub,
   writeInputRpc,
   type CreateSessionOutput,
@@ -35,6 +38,8 @@ import {
   type GhosttySettings,
   type TerminalProfileInfo,
 } from "./shared/contracts";
+import { decodeAttachmentChunkFrame } from "./shared/attachment-frame";
+import { AttachmentStore } from "./server/attachment-store";
 import { FontDiscoveryService } from "./server/font-discovery";
 import {
   buildAutoTmuxLaunchArgs,
@@ -1462,6 +1467,7 @@ export interface ServerPluginDeps {
   readonly sessionManager?: SessionManager;
   readonly fontDiscovery?: FontDiscoveryService;
   readonly launchCoordinator?: LaunchCoordinator;
+  readonly attachmentStore?: AttachmentStore;
   readonly takeoverTokenTtlMs?: number;
   readonly takeoverCommitDeadlineMs?: number;
   readonly now?: () => number;
@@ -1522,6 +1528,7 @@ export function createServerPlugin(
   const sessionManager = deps?.sessionManager ?? new SessionManager();
   const fontDiscovery = deps?.fontDiscovery ?? new FontDiscoveryService();
   const launchCoordinator = deps?.launchCoordinator ?? new LaunchCoordinator();
+  const attachmentStore = deps?.attachmentStore ?? new AttachmentStore();
   const baseEnv = deps?.env;
   const resolveTmuxBinaryFn = deps?.resolveTmuxBinary ?? resolveTmuxBinary;
   const resolveCommandExecutableFn =
@@ -1958,15 +1965,43 @@ export function createServerPlugin(
       throw new Error("Font discovery service is disposed");
     }
     const settings = await readCurrentSettings();
-    const fonts = await fontDiscovery.listFonts({
+    const { fonts, diagnostics } = await fontDiscovery.listFontsWithDiagnostics({
       preferredFamily: input.preferredFamily ?? settings.fontFamily,
+      preferredCjkFamily: input.preferredCjkFamily ?? settings.cjkFontFamily,
       customFontPath: settings.customFontPath,
     });
-    return { fonts };
+    return { fonts, diagnostics };
   });
 
   server.handle(readFontFileRpc, async (input) => {
     return fontDiscovery.readFontById(input.id, input.revision);
+  });
+
+  server.handle(readFontChunkRpc, async (input) => {
+    return fontDiscovery.readFontChunk(input.id, input.revision, input.offset, input.length);
+  });
+
+  server.handle(uploadAttachmentChunkRpc, async (frame) => {
+    assertNotDisposed();
+    const decoded = decodeAttachmentChunkFrame(frame);
+    if (!decoded) {
+      return {
+        ok: false,
+        completed: false,
+        path: null,
+        sizeBytes: 0,
+        error: "Invalid attachment chunk frame",
+      };
+    }
+    return attachmentStore.uploadChunk({
+      ...decoded.meta,
+      chunk: decoded.chunk,
+    });
+  });
+
+  server.handle(verifyLocalFileRpc, async (input) => {
+    assertNotDisposed();
+    return attachmentStore.verifyLocalFile(input.filePath, input.expectedSize);
   });
 
   server.handle(listTmuxSessionsRpc, async (input, { paseo }) => {
@@ -2240,10 +2275,16 @@ export function createServerPlugin(
     const takeoverDispose = takeoverCommitServer.dispose();
     const sessionDispose = sessionManager.disposeAll();
     const fontDispose = fontDiscovery.dispose();
+    const attachmentDispose = attachmentStore.dispose();
     try {
       await unsubscribeSettings();
     } finally {
-      await Promise.allSettled([takeoverDispose, sessionDispose, fontDispose]);
+      await Promise.allSettled([
+        takeoverDispose,
+        sessionDispose,
+        fontDispose,
+        attachmentDispose,
+      ]);
     }
   };
 }

@@ -16,12 +16,13 @@ import {
   findAvailablePanelForWorkspace,
   getLaunchTargetPanel,
   isPanelIdMountedInWorkspace,
-  isPanelIdOccupiedInWorkspace,
+  isPrimaryPanelOccupiedInWorkspace,
   listEvictedPanelSessionsForWorkspace,
   markRevealOpen,
   releasePanelSlotReservation,
   reservePanelSlot,
   setLaunchTargetPanel,
+  subscribePanelOccupancyChange,
   wakeMountedPanelForLaunch,
   wakeMountedPanelForNewShell,
   type AvailablePanelResult,
@@ -34,19 +35,18 @@ import {
   publishGhosttyLauncherSettings,
   publishPendingClientLaunch,
   publishPendingLaunchError,
+  publishPendingPanelNotice,
   requestToggleMinimalMode,
   requestTogglePaseoTakeover,
   subscribeGhosttyLauncherSettings,
 } from "./client/settings-screen";
 import { GhosttyTerminalPanel } from "./client/terminal-panel";
 import {
+  clearLegacyOverflowPanels,
   isWebHost,
-  loadPersistedOverflowPanels,
   probeWebGpuAdapterAsync,
   probeWebGpuOrWebGl2Support,
-  savePersistedOverflowPanels,
   subscribeGpuSupportChange,
-  subscribeOverflowPanelsStorage,
 } from "./client/web";
 import {
   GhosttySettingsSchema,
@@ -67,32 +67,10 @@ export { registerMountedPanel } from "./client/panel-registry";
 const PANEL_ID = "terminal";
 const SETTINGS_ID = "settings";
 const HEADER_BUTTON_ID = "ghostty-terminal-launcher";
-const MAX_OVERFLOW_PANELS = 8;
-const MAX_TOTAL_TABS_PER_WORKSPACE = 1 + MAX_OVERFLOW_PANELS;
 const MAX_LAUNCH_SUB_WORKSPACES = 128;
-const OVERFLOW_PANEL_IDS: readonly string[] = Array.from(
-  { length: MAX_OVERFLOW_PANELS },
-  (_, index) => `terminal-${index + 2}`,
-);
-
-interface RegisteredOverflowPanel {
-  readonly id: string;
-  readonly slotNumber: number;
-  readonly title: string;
-  readonly workspaceId: string;
-  readonly remove: PluginCleanup;
-}
 
 interface ResolvedTargetSlot extends AvailablePanelResult {
   readonly reservationId: string;
-}
-
-function parseOverflowSlotNumber(slotId: string): number | null {
-  if (!/^terminal-[2-9]\d*$/.test(slotId)) {
-    return null;
-  }
-  const num = Number.parseInt(slotId.slice("terminal-".length), 10);
-  return Number.isSafeInteger(num) && num >= 2 ? num : null;
 }
 
 function resolveClientPersistenceNamespace(
@@ -171,116 +149,22 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
   let settingsHydrated = typeof client.rpc !== "function";
 
   const persistenceNamespace = resolveClientPersistenceNamespace(client);
+  // Clean Single-Menu-Entry Architecture: remove any legacy overflow panel keys
+  // left in localStorage by older versions so Paseo's '+' menu shows ONLY ONE
+  // Ghostty Terminal entry.
+  clearLegacyOverflowPanels(persistenceNamespace);
+
   const headerButtons = new Map<string, PluginButtonRegistration<PluginText>>();
-  const overflowPanels = new Map<string, RegisteredOverflowPanel>();
-  const boundPanelComponents = new Map<
-    string,
-    (props: PluginWorkspacePanelProps) => ReturnType<typeof GhosttyTerminalPanel>
-  >();
   let profileCommandCleanups: PluginCleanup[] = [];
 
-  let launchInGhosttyRef: (
-    workspaceId: string,
-    profileId?: string,
-    options?: { readonly propagateError?: boolean },
-  ) => Promise<void> = async () => undefined;
-
-  const getBoundPanelComponent = (panelId: string) => {
-    let Component = boundPanelComponents.get(panelId);
-    if (!Component) {
-      const BoundGhosttyTerminalPanel = (props: PluginWorkspacePanelProps) => (
-        <GhosttyTerminalPanel
-          {...props}
-          panelId={panelId}
-          onOpenNewTab={(wsId, profileId) =>
-            launchInGhosttyRef(wsId, profileId, { propagateError: true })
-          }
-        />
-      );
-      BoundGhosttyTerminalPanel.displayName = `GhosttyTerminalPanel(${panelId})`;
-      Component = BoundGhosttyTerminalPanel;
-      boundPanelComponents.set(panelId, Component);
-    }
-    return Component;
-  };
-
-  const persistCurrentOverflowPanels = () => {
-    savePersistedOverflowPanels(
-      [...overflowPanels.values()].map((entry) => ({
-        id: entry.id,
-        title: entry.title,
-        workspaceId: entry.workspaceId,
-      })),
-      persistenceNamespace,
-    );
-  };
-
-  const unregisterOverflowPanel = (slotId: string) => {
-    const existing = overflowPanels.get(slotId);
-    if (!existing) {
-      return;
-    }
-    overflowPanels.delete(slotId);
-    try {
-      void existing.remove();
-    } catch {
-      // Ignore cleanup errors on already-removed overflow panels.
-    }
-  };
-
-  /**
-   * R3-L1: Registers an overflow slot (`terminal-2`..`terminal-9`) with a
-   * deterministic localized label (`Ghostty Terminal 2`..`9` / `Ghostty 终端 2`..`9`)
-   * so reusable slots never freeze a transient profile name onto Paseo's `+` menu
-   * or tab bar.
-   */
-  const registerOverflowPanel = (
-    slotId: string,
-    workspaceId: string,
-    persist: boolean = true,
-  ): boolean => {
-    if (disposed || typeof client.addWorkspacePanel !== "function") {
-      return false;
-    }
-    if (overflowPanels.has(slotId)) {
-      return true;
-    }
-    const slotNumber = parseOverflowSlotNumber(slotId);
-    if (slotNumber === null) {
-      return false;
-    }
-    const persistedTitle = `Ghostty Terminal ${slotNumber}`;
-    const panelTitle: PluginText = ghosttyMessages.message("panel.slotTitle", {
-      slot: slotNumber,
-    });
-
-    try {
-      const remove = client.addWorkspacePanel({
-        id: slotId,
-        title: panelTitle,
-        icon: GHOSTTY_PLUGIN_ICON,
-        locations: ["workspace"],
-        Component: getBoundPanelComponent(slotId),
-      });
-      overflowPanels.set(slotId, {
-        id: slotId,
-        slotNumber,
-        title: persistedTitle,
-        workspaceId,
-        remove,
-      });
-      if (persist) {
-        persistCurrentOverflowPanels();
-      }
-      return true;
-    } catch {
-      return false;
-    }
-  };
+  const BoundGhosttyTerminalPanel = (props: PluginWorkspacePanelProps) => (
+    <GhosttyTerminalPanel {...props} panelId={PANEL_ID} />
+  );
+  BoundGhosttyTerminalPanel.displayName = `GhosttyTerminalPanel(${PANEL_ID})`;
 
   /**
    * R3-H2: Verifies evicted-alive sessions for `workspaceId` via `getSessionRpc`
-   * and clears any whose PTY already exited so their slot can be reused cleanly.
+   * and clears any whose PTY already exited so `"terminal"` can be reused cleanly.
    */
   const pruneDeadEvictedSessionsForWorkspace = async (
     workspaceId: string,
@@ -310,42 +194,19 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
   };
 
   /**
-   * R3-H2 & R3-M1: Synchronously resolves AND reserves the target Paseo
-   * top-level panel slot for a new Ghostty terminal tab or launch:
-   * 1. Reuses an idle unreserved mounted panel OR free non-evicted `"terminal"`.
-   * 2. Otherwise selects the first overflow slot (`terminal-2`..`terminal-9`)
-   *    that is neither busy, reserved, nor evicted-alive in `workspaceId`,
-   *    registering it if not already registered.
-   * 3. Returns `null` when all 9 slots are occupied/evicted-alive/reserved in
-   *    `workspaceId` (preventing orphan PTYs or clobbering live evicted tabs).
+   * Clean Single-Menu-Entry Architecture: Synchronously resolves AND reserves
+   * `"terminal"` when free/idle in `workspaceId`; returns `null` when
+   * `"terminal"` is already busy, reserved, or evicted-alive in `workspaceId`.
    */
-  const resolveTargetPanelForNewLaunch = (
+  const resolvePrimaryTargetForLaunch = (
     workspaceId: string,
   ): ResolvedTargetSlot | null => {
     const available = findAvailablePanelForWorkspace(workspaceId);
-    if (available) {
-      const reservationId = reservePanelSlot(workspaceId, available.panelId);
-      return { ...available, reservationId };
+    if (!available) {
+      return null;
     }
-
-    for (const slotId of OVERFLOW_PANEL_IDS) {
-      if (isPanelIdOccupiedInWorkspace(workspaceId, slotId)) {
-        continue;
-      }
-      if (!overflowPanels.has(slotId)) {
-        if (!registerOverflowPanel(slotId, workspaceId, true)) {
-          return null;
-        }
-      }
-      const reservationId = reservePanelSlot(workspaceId, slotId);
-      return {
-        panelId: slotId,
-        alreadyMountedIdle: false,
-        reservationId,
-      };
-    }
-
-    return null;
+    const reservationId = reservePanelSlot(workspaceId, available.panelId);
+    return { ...available, reservationId };
   };
 
   const clearProfileCommands = () => {
@@ -411,6 +272,18 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
     }
   };
 
+  const focusWorkspaceGhosttyPanel = (workspaceId: string): boolean => {
+    if (disposed || !workspaceId || typeof client.openPanel !== "function") {
+      return false;
+    }
+    try {
+      client.openPanel(PANEL_ID, { workspaceId });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
   const openWorkspaceGhosttyPanel = (
     workspaceId: string,
     panelId: string = PANEL_ID,
@@ -450,55 +323,57 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
     }
   };
 
-  const openNewGhosttyTab = (workspaceId: string) => {
+  /**
+   * Clean Single-Menu-Entry Architecture: Opens or focuses `"terminal"` in
+   * `workspaceId`; if an already-mounted `"terminal"` tab is ended/exited
+   * (`!isBusy()`), wakes it to spawn a fresh shell immediately.
+   */
+  const openOrFocusGhosttyPanel = (workspaceId: string) => {
     if (disposed || !workspaceId) {
       return;
     }
-    const resolved = resolveTargetPanelForNewLaunch(workspaceId);
+    const resolved = resolvePrimaryTargetForLaunch(workspaceId);
     if (resolved) {
       openResolvedSlotForNewShell(workspaceId, resolved);
       return;
     }
-    // All 9 slots occupied or evicted-alive: asynchronously prune any dead
-    // evicted sessions via getSessionRpc and retry once.
+    // Primary "terminal" is already active/busy or evicted-alive -> focus it
+    // cleanly without triggering orphan cleanup or registering overflow slots.
+    focusWorkspaceGhosttyPanel(workspaceId);
     if (
       listEvictedPanelSessionsForWorkspace(workspaceId).length > 0 &&
       typeof client.rpc === "function"
     ) {
-      void pruneDeadEvictedSessionsForWorkspace(workspaceId).then(() => {
-        if (disposed) {
-          return;
-        }
-        const retryResolved = resolveTargetPanelForNewLaunch(workspaceId);
-        if (retryResolved) {
-          openResolvedSlotForNewShell(workspaceId, retryResolved);
-        }
-      });
+      void pruneDeadEvictedSessionsForWorkspace(workspaceId);
     }
   };
 
   const launchInGhostty = async (
     workspaceId: string,
     profileId?: string,
-    options?: { readonly propagateError?: boolean },
   ) => {
     if (disposed || !workspaceId) {
       return;
     }
-    let resolved = resolveTargetPanelForNewLaunch(workspaceId);
+    let resolved = resolvePrimaryTargetForLaunch(workspaceId);
     if (!resolved) {
       await pruneDeadEvictedSessionsForWorkspace(workspaceId);
       if (disposed) {
         return;
       }
-      resolved = resolveTargetPanelForNewLaunch(workspaceId);
+      resolved = resolvePrimaryTargetForLaunch(workspaceId);
     }
     if (!resolved) {
-      if (options?.propagateError) {
-        throw new Error(
-          `Maximum Ghostty tabs (${MAX_TOTAL_TABS_PER_WORKSPACE}) are open in this workspace.`,
-        );
-      }
+      // Primary "terminal" is already active in this workspace: focus it and
+      // display a non-blocking inline hint without clobbering the running PTY
+      // or spawning an unattached orphan session.
+      publishPendingPanelNotice({
+        workspaceId,
+        targetPanelId: PANEL_ID,
+        messageKey: "panel.busyProfileHint",
+        variant: "info",
+      });
+      focusWorkspaceGhosttyPanel(workspaceId);
       return;
     }
 
@@ -552,9 +427,6 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
         };
       } catch (err) {
         releasePanelSlotReservation(resolved.reservationId);
-        if (options?.propagateError) {
-          throw err;
-        }
         // R3-M7: Never silently fall back to opening a default shell when a
         // Command Center profile launch fails; surface the exact error inline
         // inside the target panel with a Retry Profile action.
@@ -616,9 +488,6 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
           .rpc(closeSessionRpc, { sessionId: createdLaunch.sessionId })
           .catch(() => undefined);
       }
-      if (options?.propagateError) {
-        throw new Error("Failed to open Ghostty panel");
-      }
       return;
     }
     if (resolved.alreadyMountedIdle) {
@@ -629,7 +498,6 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
       }
     }
   };
-  launchInGhosttyRef = launchInGhostty;
 
   const updateAllHeaderButtons = () => {
     if (disposed) {
@@ -816,7 +684,7 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
     behavior: {
       kind: "action",
       onPress: () => {
-        openNewGhosttyTab(workspaceId);
+        openOrFocusGhosttyPanel(workspaceId);
       },
     },
   });
@@ -868,35 +736,8 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
     title: ghosttyMessages.message("panel.title"),
     icon: GHOSTTY_PLUGIN_ICON,
     locations: ["workspace"],
-    Component: getBoundPanelComponent(PANEL_ID),
+    Component: BoundGhosttyTerminalPanel,
   });
-
-  // Synchronously restore persisted overflow panel registrations so Cmd+R /
-  // restart never renders "Plugin unavailable" for open overflow Ghostty tabs.
-  for (const persisted of loadPersistedOverflowPanels(persistenceNamespace)) {
-    if (overflowPanels.size >= MAX_OVERFLOW_PANELS) {
-      break;
-    }
-    registerOverflowPanel(persisted.id, persisted.workspaceId, false);
-  }
-
-  // R3-M5: Synchronize overflow slots registered by sibling same-origin windows.
-  const unsubscribeOverflowStorage = subscribeOverflowPanelsStorage(
-    persistenceNamespace,
-    (entries) => {
-      if (disposed) {
-        return;
-      }
-      for (const entry of entries) {
-        if (overflowPanels.size >= MAX_OVERFLOW_PANELS) {
-          break;
-        }
-        if (!overflowPanels.has(entry.id)) {
-          registerOverflowPanel(entry.id, entry.workspaceId, false);
-        }
-      }
-    },
-  );
 
   const removeOpenCommand = client.addCommandCenterItem({
     id: "open-ghostty-terminal",
@@ -907,7 +748,7 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
     onSelect(ctx) {
       const wsId = ctx?.workspace?.id;
       if (wsId && typeof client.openPanel === "function") {
-        openNewGhosttyTab(wsId);
+        openOrFocusGhosttyPanel(wsId);
         return;
       }
       ctx.openPanel(PANEL_ID);
@@ -984,10 +825,13 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
   };
 
   /**
-   * R3-M10 & R3-M4: Chunked (<= 128 workspaces per subscription) make-before-break
-   * `launchEventsSub` reconciliation. Subscribes all replacement chunks BEFORE
-   * releasing old handles so workspace updates never leave a zero-subscriber
-   * gap, and reacts immediately to WebGPU adapter confirmation / runtime revocation.
+   * R3-M10 & R3-M4 & Single-Menu-Entry Architecture:
+   * Chunked (<= 128 workspaces per subscription) make-before-break
+   * `launchEventsSub` reconciliation. Only advertises workspaces whose primary
+   * `"terminal"` slot is free/idle (`!isPrimaryPanelOccupiedInWorkspace(wsId)`)
+   * so a 2nd Paseo Terminal launch never spawns an unattached zombie PTY or
+   * clobbers an active Ghostty tab, and re-enables immediately once the active
+   * Ghostty tab ends or closes.
    */
   const syncLaunchSubscription = () => {
     if (disposed || typeof client.subscribe !== "function") {
@@ -996,7 +840,9 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
     const desktopWeb = isWebHost();
     const gpuSupported = desktopWeb ? probeWebGpuOrWebGl2Support() : false;
     const canOpenPanel = typeof client.openPanel === "function";
-    const workspaceIds = [...knownWorkspaceIds].sort();
+    const workspaceIds = [...knownWorkspaceIds]
+      .filter((wsId) => !isPrimaryPanelOccupiedInWorkspace(wsId))
+      .sort();
     const nextKey = `${desktopWeb ? "web" : "native"}|${gpuSupported ? "1" : "0"}|${canOpenPanel ? "1" : "0"}|${workspaceIds.join(",")}`;
     if (launchSubHandles.length > 0 && nextKey === launchSubKey) {
       return;
@@ -1047,8 +893,7 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
             }
             // R3-H3 + R3-M10: Reconnecting make-before-break subscriptions
             // replay unexpired unleased launches; if this requestId is already
-            // routed to a target slot, wake it if mounted instead of allocating
-            // a duplicate Ghostty tab.
+            // routed to a target slot, wake it if mounted instead of double-routing.
             const existingTargetPanel = getLaunchTargetPanel(event.requestId);
             if (existingTargetPanel) {
               if (
@@ -1093,7 +938,7 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
               }
             };
 
-            const resolved = resolveTargetPanelForNewLaunch(event.workspaceId);
+            const resolved = resolvePrimaryTargetForLaunch(event.workspaceId);
             if (resolved) {
               routeEventToResolvedSlot(resolved);
               return;
@@ -1108,7 +953,7 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
                   if (disposed) {
                     return;
                   }
-                  const retryResolved = resolveTargetPanelForNewLaunch(
+                  const retryResolved = resolvePrimaryTargetForLaunch(
                     event.workspaceId,
                   );
                   if (retryResolved) {
@@ -1133,6 +978,12 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
   };
 
   syncLaunchSubscription();
+
+  const unsubscribePanelOccupancy = subscribePanelOccupancyChange(() => {
+    if (!disposed) {
+      syncLaunchSubscription();
+    }
+  });
 
   const unsubscribeGpuSupport = subscribeGpuSupportChange(() => {
     if (!disposed) {
@@ -1218,8 +1069,8 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
   return () => {
     disposed = true;
     unsubscribeLauncherSettings();
+    unsubscribePanelOccupancy();
     unsubscribeGpuSupport();
-    unsubscribeOverflowStorage();
     if (unsubscribeWorkspaces) {
       try {
         unsubscribeWorkspaces();
@@ -1235,9 +1086,6 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
     }
     for (const workspaceId of [...headerButtons.keys()]) {
       removeHeaderButton(workspaceId);
-    }
-    for (const slotId of [...overflowPanels.keys()]) {
-      unregisterOverflowPanel(slotId);
     }
     clearProfileCommands();
     void removeSettings();

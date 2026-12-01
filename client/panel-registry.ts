@@ -52,6 +52,30 @@ const evictedAlivePanels = new Map<string, EvictedPanelSessionEntry>();
 const slotReservations = new Map<string, SlotReservationEntry>();
 const revealOpenMarkers = new Map<string, RevealOpenEntry>();
 const launchTargetPanels = new Map<string, TargetedLaunchEntry>();
+const occupancyChangeListeners = new Set<() => void>();
+
+function notifyPanelOccupancyChange(): void {
+  for (const listener of [...occupancyChangeListeners]) {
+    try {
+      listener();
+    } catch {
+      // Isolate listener errors.
+    }
+  }
+}
+
+export function subscribePanelOccupancyChange(
+  listener: () => void,
+): () => void {
+  occupancyChangeListeners.add(listener);
+  return () => {
+    occupancyChangeListeners.delete(listener);
+  };
+}
+
+export function notifyPanelBusyStateChanged(): void {
+  notifyPanelOccupancyChange();
+}
 
 function slotKey(workspaceId: string, panelId: string): string {
   return `${workspaceId}\0${panelId}`;
@@ -86,9 +110,11 @@ export function registerMountedPanel(
 ): () => void {
   mountedPanels.set(entry.instanceId, entry);
   evictedAlivePanels.delete(slotKey(entry.workspaceId, entry.panelId));
+  notifyPanelOccupancyChange();
   return () => {
     if (mountedPanels.get(entry.instanceId) === entry) {
       mountedPanels.delete(entry.instanceId);
+      notifyPanelOccupancyChange();
     }
   };
 }
@@ -116,6 +142,7 @@ export function recordEvictedPanelSession(
     sessionId: sid,
     evictedAt: now,
   });
+  notifyPanelOccupancyChange();
 }
 
 export function clearEvictedPanelSession(
@@ -135,6 +162,7 @@ export function clearEvictedPanelSession(
     return;
   }
   evictedAlivePanels.delete(key);
+  notifyPanelOccupancyChange();
 }
 
 export function getEvictedPanelSession(
@@ -162,14 +190,17 @@ export function listEvictedPanelSessionsForWorkspace(
  * unregistering shared overflow slot definitions used by other workspaces.
  */
 export function clearWorkspacePanelState(workspaceId: string): void {
+  let changed = false;
   for (const [key, entry] of evictedAlivePanels) {
     if (entry.workspaceId === workspaceId) {
       evictedAlivePanels.delete(key);
+      changed = true;
     }
   }
   for (const [id, entry] of slotReservations) {
     if (entry.workspaceId === workspaceId) {
       slotReservations.delete(id);
+      changed = true;
     }
   }
   const prefix = `${workspaceId}\0`;
@@ -182,6 +213,9 @@ export function clearWorkspacePanelState(workspaceId: string): void {
     if (entry.workspaceId === workspaceId) {
       launchTargetPanels.delete(reqId);
     }
+  }
+  if (changed) {
+    notifyPanelOccupancyChange();
   }
 }
 
@@ -204,6 +238,7 @@ export function reservePanelSlot(
     panelId,
     expiresAt: now + Math.max(100, ttlMs),
   });
+  notifyPanelOccupancyChange();
   return reservationId;
 }
 
@@ -211,17 +246,24 @@ export function releasePanelSlotReservation(reservationId: string): void {
   if (!reservationId) {
     return;
   }
-  slotReservations.delete(reservationId);
+  if (slotReservations.delete(reservationId)) {
+    notifyPanelOccupancyChange();
+  }
 }
 
 export function clearPanelSlotReservationForPanel(
   workspaceId: string,
   panelId: string,
 ): void {
+  let changed = false;
   for (const [id, entry] of slotReservations) {
     if (entry.workspaceId === workspaceId && entry.panelId === panelId) {
       slotReservations.delete(id);
+      changed = true;
     }
+  }
+  if (changed) {
+    notifyPanelOccupancyChange();
   }
 }
 
@@ -384,6 +426,13 @@ export function isPanelIdOccupiedInWorkspace(
   return false;
 }
 
+export function isPrimaryPanelOccupiedInWorkspace(
+  workspaceId: string,
+  now: number = Date.now(),
+): boolean {
+  return isPanelIdOccupiedInWorkspace(workspaceId, PRIMARY_PANEL_ID, now);
+}
+
 export function isPanelIdMountedAnywhere(panelId: string): boolean {
   for (const entry of mountedPanels.values()) {
     if (entry.panelId === panelId) {
@@ -534,5 +583,6 @@ export function resetPanelRegistryForTests(): void {
   slotReservations.clear();
   revealOpenMarkers.clear();
   launchTargetPanels.clear();
+  occupancyChangeListeners.clear();
   nextReservationSeq = 1;
 }

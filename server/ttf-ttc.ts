@@ -1,0 +1,1215 @@
+import fs, { type FileHandle } from "node:fs/promises";
+import type { FontMetrics } from "../shared/contracts";
+
+export const MAX_TTC_FACES = 64;
+export const MAX_SFNT_TABLES = 256;
+export const MAX_NAME_TABLE_BYTES = 256 * 1024;
+export const DEFAULT_MAX_EXTRACTED_FACE_BYTES = 128 * 1024 * 1024;
+
+const SFNT_TRUE_TYPE_MAGIC = 0x00010000;
+const SFNT_OTTO_MAGIC = 0x4f54544f; // "OTTO"
+const SFNT_TRUE_MAGIC = 0x74727565; // "true"
+const SFNT_TYP1_MAGIC = 0x74797031; // "typ1"
+const TTC_MAGIC = 0x74746366; // "ttcf"
+const WOFF2_MAGIC = 0x774f4632; // "wOF2"
+
+const HEAD_CHECKSUM_MAGIC = 0xb1b0afba;
+
+export type InspectedFontFormat = "sfnt" | "ttc" | "woff2" | "unknown";
+
+export interface FontFaceMetadata {
+  readonly faceIndex: number;
+  readonly familyName: string;
+  readonly subfamilyName: string;
+  readonly fullName: string;
+  readonly postScriptName: string;
+  readonly weightClass: number | null;
+  readonly isItalic: boolean;
+  readonly isCff: boolean;
+  readonly metrics: FontMetrics | null;
+  readonly estimatedFaceBytes: number;
+}
+
+export interface FontFileInspection {
+  readonly format: InspectedFontFormat;
+  readonly fileSizeBytes: number;
+  readonly faceCount: number;
+  readonly faces: readonly FontFaceMetadata[];
+}
+
+export type AsyncByteRangeReader = (offset: number, length: number) => Promise<Uint8Array>;
+export type AsyncByteRangeBatchReader = (
+  ranges: ReadonlyArray<readonly [offset: number, length: number]>,
+) => Promise<Uint8Array[]>;
+
+interface RawTableRecord {
+  readonly tag: string;
+  readonly tagInt: number;
+  readonly checkSum: number;
+  readonly offset: number;
+  readonly length: number;
+}
+
+interface ParsedSfntDirectory {
+  readonly sfntVersion: number;
+  readonly isCff: boolean;
+  readonly tables: readonly RawTableRecord[];
+  readonly estimatedFaceBytes: number;
+}
+
+function align4(value: number): number {
+  return (value + 3) & ~3;
+}
+
+function isSupportedSfntMagic(magic: number): boolean {
+  return (
+    magic === SFNT_TRUE_TYPE_MAGIC ||
+    magic === SFNT_OTTO_MAGIC ||
+    magic === SFNT_TRUE_MAGIC ||
+    magic === SFNT_TYP1_MAGIC
+  );
+}
+
+function readUint16BE(buf: Uint8Array, offset: number): number {
+  return ((buf[offset] << 8) | buf[offset + 1]) >>> 0;
+}
+
+function readInt16BE(buf: Uint8Array, offset: number): number {
+  const val = (buf[offset] << 8) | buf[offset + 1];
+  return val & 0x8000 ? val - 0x10000 : val;
+}
+
+function readUint32BE(buf: Uint8Array, offset: number): number {
+  return (
+    ((buf[offset] << 24) |
+      (buf[offset + 1] << 16) |
+      (buf[offset + 2] << 8) |
+      buf[offset + 3]) >>>
+    0
+  );
+}
+
+function writeUint16BE(buf: Uint8Array, offset: number, value: number): void {
+  buf[offset] = (value >>> 8) & 0xff;
+  buf[offset + 1] = value & 0xff;
+}
+
+function writeUint32BE(buf: Uint8Array, offset: number, value: number): void {
+  buf[offset] = (value >>> 24) & 0xff;
+  buf[offset + 1] = (value >>> 16) & 0xff;
+  buf[offset + 2] = (value >>> 8) & 0xff;
+  buf[offset + 3] = value & 0xff;
+}
+
+function tagToString(tagInt: number): string {
+  return String.fromCharCode(
+    (tagInt >>> 24) & 0xff,
+    (tagInt >>> 16) & 0xff,
+    (tagInt >>> 8) & 0xff,
+    tagInt & 0xff,
+  );
+}
+
+function decodeUtf16BE(bytes: Uint8Array): string {
+  const codeUnits: number[] = [];
+  const limit = bytes.byteLength - (bytes.byteLength % 2);
+  for (let i = 0; i < limit; i += 2) {
+    const unit = (bytes[i] << 8) | bytes[i + 1];
+    if (unit !== 0) {
+      codeUnits.push(unit);
+    }
+  }
+  let result = "";
+  for (let i = 0; i < codeUnits.length; i += 4096) {
+    result += String.fromCharCode(...codeUnits.slice(i, i + 4096));
+  }
+  return result.trim();
+}
+
+function decodeLatin1(bytes: Uint8Array): string {
+  let result = "";
+  for (let i = 0; i < bytes.byteLength; i++) {
+    const ch = bytes[i];
+    if (ch !== 0) {
+      result += String.fromCharCode(ch);
+    }
+  }
+  return result.trim();
+}
+
+/**
+ * Computes the standard OpenType uint32 BE table checksum across `[offset, offset + paddedLen)`.
+ * Expects `offset` and `paddedLen` to be 4-byte aligned within `buf`.
+ */
+export function computeSfntChecksum(
+  buf: Uint8Array,
+  offset = 0,
+  paddedLength: number = buf.byteLength - offset,
+): number {
+  let sum = 0;
+  const end = Math.min(buf.byteLength, offset + paddedLength);
+  let pos = offset;
+  while (pos + 4 <= end) {
+    sum = (sum + readUint32BE(buf, pos)) >>> 0;
+    pos += 4;
+  }
+  if (pos < end) {
+    let tail = 0;
+    let shift = 24;
+    while (pos < end) {
+      tail |= buf[pos] << shift;
+      shift -= 8;
+      pos++;
+    }
+    sum = (sum + (tail >>> 0)) >>> 0;
+  }
+  return sum >>> 0;
+}
+
+async function readExactFromHandle(
+  handle: FileHandle,
+  offset: number,
+  length: number,
+): Promise<Uint8Array> {
+  if (length <= 0) {
+    return new Uint8Array(0);
+  }
+  const out = new Uint8Array(length);
+  let totalRead = 0;
+  while (totalRead < length) {
+    const { bytesRead } = await handle.read(
+      out,
+      totalRead,
+      length - totalRead,
+      offset + totalRead,
+    );
+    if (bytesRead <= 0) {
+      return out.subarray(0, totalRead);
+    }
+    totalRead += bytesRead;
+  }
+  return out;
+}
+
+function parseSfntHeaderFromBytes(
+  header: Uint8Array,
+): { readonly sfntVersion: number; readonly numTables: number } | null {
+  if (header.byteLength < 12) {
+    return null;
+  }
+  const sfntVersion = readUint32BE(header, 0);
+  if (!isSupportedSfntMagic(sfntVersion)) {
+    return null;
+  }
+  const numTables = readUint16BE(header, 4);
+  if (numTables === 0 || numTables > MAX_SFNT_TABLES) {
+    return null;
+  }
+  return { sfntVersion, numTables };
+}
+
+function parseSfntTablesFromDirBytes(
+  sfntVersion: number,
+  numTables: number,
+  dirBuf: Uint8Array,
+  fileSize: number,
+): ParsedSfntDirectory | null {
+  const dirBytes = numTables * 16;
+  if (dirBuf.byteLength < dirBytes) {
+    return null;
+  }
+
+  const tables: RawTableRecord[] = [];
+  const seenTags = new Set<number>();
+  let bodyBytes = 0;
+
+  for (let i = 0; i < numTables; i++) {
+    const recOff = i * 16;
+    const tagInt = readUint32BE(dirBuf, recOff);
+    const checkSum = readUint32BE(dirBuf, recOff + 4);
+    const offset = readUint32BE(dirBuf, recOff + 8);
+    const length = readUint32BE(dirBuf, recOff + 12);
+
+    if (offset > fileSize || length > fileSize || offset + length > fileSize) {
+      return null;
+    }
+    if (seenTags.has(tagInt)) {
+      continue;
+    }
+    seenTags.add(tagInt);
+    tables.push({
+      tag: tagToString(tagInt),
+      tagInt,
+      checkSum,
+      offset,
+      length,
+    });
+    bodyBytes += align4(length);
+  }
+
+  if (tables.length === 0) {
+    return null;
+  }
+
+  const estimatedFaceBytes = 12 + tables.length * 16 + bodyBytes;
+  return {
+    sfntVersion,
+    isCff: sfntVersion === SFNT_OTTO_MAGIC,
+    tables,
+    estimatedFaceBytes,
+  };
+}
+
+async function parseSfntDirectoryFromReader(
+  readAt: AsyncByteRangeReader,
+  fileSize: number,
+  faceOffset: number,
+): Promise<ParsedSfntDirectory | null> {
+  if (faceOffset < 0 || faceOffset + 12 > fileSize) {
+    return null;
+  }
+
+  const header = await readAt(faceOffset, 12);
+  const parsedHeader = parseSfntHeaderFromBytes(header);
+  if (!parsedHeader) {
+    return null;
+  }
+
+  const dirBytes = parsedHeader.numTables * 16;
+  if (faceOffset + 12 + dirBytes > fileSize) {
+    return null;
+  }
+
+  const dirBuf = await readAt(faceOffset + 12, dirBytes);
+  return parseSfntTablesFromDirBytes(
+    parsedHeader.sfntVersion,
+    parsedHeader.numTables,
+    dirBuf,
+    fileSize,
+  );
+}
+
+function parseNameTable(nameBytes: Uint8Array): {
+  readonly familyName: string;
+  readonly subfamilyName: string;
+  readonly fullName: string;
+  readonly postScriptName: string;
+} {
+  if (nameBytes.byteLength < 6) {
+    return { familyName: "", subfamilyName: "", fullName: "", postScriptName: "" };
+  }
+
+  const count = readUint16BE(nameBytes, 2);
+  const stringOffset = readUint16BE(nameBytes, 4);
+  if (stringOffset > nameBytes.byteLength) {
+    return { familyName: "", subfamilyName: "", fullName: "", postScriptName: "" };
+  }
+
+  const bestById = new Map<number, { priority: number; value: string }>();
+  const maxRecords = Math.min(count, Math.floor((nameBytes.byteLength - 6) / 12));
+
+  for (let i = 0; i < maxRecords; i++) {
+    const recOff = 6 + i * 12;
+    const platformId = readUint16BE(nameBytes, recOff);
+    const encodingId = readUint16BE(nameBytes, recOff + 2);
+    const languageId = readUint16BE(nameBytes, recOff + 4);
+    const nameId = readUint16BE(nameBytes, recOff + 6);
+    const length = readUint16BE(nameBytes, recOff + 8);
+    const offset = readUint16BE(nameBytes, recOff + 10);
+
+    if (
+      nameId !== 1 &&
+      nameId !== 2 &&
+      nameId !== 4 &&
+      nameId !== 6 &&
+      nameId !== 16 &&
+      nameId !== 17
+    ) {
+      continue;
+    }
+
+    const strStart = stringOffset + offset;
+    const strEnd = strStart + length;
+    if (length === 0 || strEnd > nameBytes.byteLength) {
+      continue;
+    }
+
+    let priority = 0;
+    let decoded = "";
+
+    if (platformId === 3 && (encodingId === 1 || encodingId === 10 || encodingId === 0)) {
+      priority = languageId === 0x0409 ? 100 : 40;
+      decoded = decodeUtf16BE(nameBytes.subarray(strStart, strEnd));
+    } else if (platformId === 0) {
+      priority = 80;
+      decoded = decodeUtf16BE(nameBytes.subarray(strStart, strEnd));
+    } else if (platformId === 1 && encodingId === 0) {
+      priority = languageId === 0 ? 70 : 20;
+      decoded = decodeLatin1(nameBytes.subarray(strStart, strEnd));
+    } else {
+      continue;
+    }
+
+    if (decoded.length === 0) {
+      continue;
+    }
+
+    const existing = bestById.get(nameId);
+    if (!existing || priority > existing.priority) {
+      bestById.set(nameId, { priority, value: decoded });
+    }
+  }
+
+  const familyName = bestById.get(16)?.value ?? bestById.get(1)?.value ?? "";
+  const subfamilyName = bestById.get(17)?.value ?? bestById.get(2)?.value ?? "";
+  const fullName = bestById.get(4)?.value ?? (familyName && subfamilyName ? `${familyName} ${subfamilyName}` : familyName);
+  const postScriptName = bestById.get(6)?.value ?? "";
+
+  return { familyName, subfamilyName, fullName, postScriptName };
+}
+
+function buildFaceMetadataFromTables(
+  directory: ParsedSfntDirectory,
+  faceIndex: number,
+  headBytes: Uint8Array | null,
+  hheaBytes: Uint8Array | null,
+  os2Bytes: Uint8Array | null,
+  nameBytes: Uint8Array | null,
+): FontFaceMetadata {
+  let unitsPerEm: number | null = null;
+  let headItalic = false;
+  let headBold = false;
+  if (headBytes && headBytes.byteLength >= 54) {
+    const upm = readUint16BE(headBytes, 18);
+    if (upm > 0) {
+      unitsPerEm = upm;
+    }
+    const macStyle = readUint16BE(headBytes, 44);
+    headBold = (macStyle & 0x0001) !== 0;
+    headItalic = (macStyle & 0x0002) !== 0;
+  }
+
+  let ascent: number | null = null;
+  let descent: number | null = null;
+  let lineGap = 0;
+  if (hheaBytes && hheaBytes.byteLength >= 10) {
+    ascent = readInt16BE(hheaBytes, 4);
+    descent = readInt16BE(hheaBytes, 6);
+    lineGap = readInt16BE(hheaBytes, 8);
+  }
+
+  let weightClass: number | null = null;
+  let os2Italic = false;
+  let capHeight: number | null = null;
+  let xHeight: number | null = null;
+
+  if (os2Bytes && os2Bytes.byteLength >= 68) {
+    const version = readUint16BE(os2Bytes, 0);
+    const rawWeight = readUint16BE(os2Bytes, 4);
+    if (rawWeight >= 100 && rawWeight <= 1000) {
+      weightClass = rawWeight;
+    } else if (rawWeight > 0 && rawWeight < 10) {
+      // Legacy 1..9 weight encoding -> 100..900
+      weightClass = rawWeight * 100;
+    }
+    const fsSelection = readUint16BE(os2Bytes, 62);
+    os2Italic = (fsSelection & 0x0001) !== 0 || (fsSelection & 0x0200) !== 0;
+
+    if (ascent === null && os2Bytes.byteLength >= 74) {
+      ascent = readInt16BE(os2Bytes, 68);
+      descent = readInt16BE(os2Bytes, 70);
+      lineGap = readInt16BE(os2Bytes, 72);
+    }
+    if (version >= 2 && os2Bytes.byteLength >= 90) {
+      const rawXHeight = readInt16BE(os2Bytes, 86);
+      const rawCapHeight = readInt16BE(os2Bytes, 88);
+      if (rawXHeight > 0) {
+        xHeight = rawXHeight;
+      }
+      if (rawCapHeight > 0) {
+        capHeight = rawCapHeight;
+      }
+    }
+  }
+
+  const parsedNames = nameBytes
+    ? parseNameTable(nameBytes)
+    : { familyName: "", subfamilyName: "", fullName: "", postScriptName: "" };
+
+  const combinedNameLower = `${parsedNames.subfamilyName} ${parsedNames.fullName} ${parsedNames.postScriptName}`.toLowerCase();
+  const isItalic =
+    os2Italic ||
+    headItalic ||
+    /\b(?:italic|oblique)\b/i.test(parsedNames.subfamilyName) ||
+    /(?:italic|oblique)/i.test(parsedNames.postScriptName);
+
+  if (weightClass === null) {
+    if (/(?:ultralight|extralight|hairline)/i.test(combinedNameLower)) {
+      weightClass = 200;
+    } else if (/\bthin\b/i.test(combinedNameLower)) {
+      weightClass = 100;
+    } else if (/\blight\b|w3\b/i.test(combinedNameLower)) {
+      weightClass = 300;
+    } else if (/\b(?:black|heavy|ultrabold)\b/i.test(combinedNameLower)) {
+      weightClass = 900;
+    } else if (/\b(?:semibold|demibold)\b|w6\b/i.test(combinedNameLower)) {
+      weightClass = 600;
+    } else if (headBold || /\bbold\b/i.test(combinedNameLower)) {
+      weightClass = 700;
+    } else if (/\bmedium\b/i.test(combinedNameLower)) {
+      weightClass = 500;
+    } else {
+      weightClass = 400;
+    }
+  }
+
+  const metrics: FontMetrics | null =
+    unitsPerEm !== null && ascent !== null && descent !== null
+      ? {
+          unitsPerEm,
+          ascent,
+          descent,
+          lineGap,
+          capHeight,
+          xHeight,
+        }
+      : null;
+
+  return {
+    faceIndex,
+    familyName: parsedNames.familyName,
+    subfamilyName: parsedNames.subfamilyName,
+    fullName: parsedNames.fullName,
+    postScriptName: parsedNames.postScriptName,
+    weightClass,
+    isItalic,
+    isCff: directory.isCff,
+    metrics,
+    estimatedFaceBytes: directory.estimatedFaceBytes,
+  };
+}
+
+/**
+ * Batched range-reader font inspector. Inspects ALL faces of a 75–128 MiB TTC
+ * in at most 5 batched range reads (~20–80 KiB total), making it fast even over
+ * subprocess-backed dirfd readers on macOS.
+ */
+export async function inspectFontBatched(
+  readBatch: AsyncByteRangeBatchReader,
+  fileSizeBytes: number,
+): Promise<FontFileInspection> {
+  if (!Number.isFinite(fileSizeBytes) || fileSizeBytes < 12) {
+    return {
+      format: "unknown",
+      fileSizeBytes: Math.max(0, Math.floor(fileSizeBytes || 0)),
+      faceCount: 0,
+      faces: [],
+    };
+  }
+
+  const [magicBuf] = await readBatch([[0, 12]]);
+  if (!magicBuf || magicBuf.byteLength < 12) {
+    return { format: "unknown", fileSizeBytes, faceCount: 0, faces: [] };
+  }
+
+  const magic = readUint32BE(magicBuf, 0);
+
+  if (magic === WOFF2_MAGIC) {
+    return {
+      format: "woff2",
+      fileSizeBytes,
+      faceCount: 1,
+      faces: [],
+    };
+  }
+
+  let format: InspectedFontFormat;
+  let faceCount = 0;
+  let faceOffsets: number[] = [];
+
+  if (isSupportedSfntMagic(magic)) {
+    format = "sfnt";
+    faceCount = 1;
+    faceOffsets = [0];
+  } else if (magic === TTC_MAGIC) {
+    const majorVersion = readUint16BE(magicBuf, 4);
+    const numFontsRaw = readUint32BE(magicBuf, 8);
+    if ((majorVersion !== 1 && majorVersion !== 2) || numFontsRaw === 0) {
+      return { format: "unknown", fileSizeBytes, faceCount: 0, faces: [] };
+    }
+    const cappedFaces = Math.min(numFontsRaw, MAX_TTC_FACES);
+    const offsetTableLen = cappedFaces * 4;
+    if (12 + offsetTableLen > fileSizeBytes) {
+      return { format: "unknown", fileSizeBytes, faceCount: 0, faces: [] };
+    }
+    const [offsetBuf] = await readBatch([[12, offsetTableLen]]);
+    if (!offsetBuf || offsetBuf.byteLength < offsetTableLen) {
+      return { format: "unknown", fileSizeBytes, faceCount: 0, faces: [] };
+    }
+    format = "ttc";
+    faceCount = numFontsRaw;
+    for (let i = 0; i < cappedFaces; i++) {
+      faceOffsets.push(readUint32BE(offsetBuf, i * 4));
+    }
+  } else {
+    return { format: "unknown", fileSizeBytes, faceCount: 0, faces: [] };
+  }
+
+  // Batch 1: read all face 12-byte SFNT headers
+  const validFaceEntries: Array<{ faceIndex: number; faceOffset: number }> = [];
+  const headerRanges: Array<readonly [number, number]> = [];
+  for (let i = 0; i < faceOffsets.length; i++) {
+    const faceOffset = faceOffsets[i];
+    if (faceOffset >= 0 && faceOffset + 12 <= fileSizeBytes) {
+      validFaceEntries.push({ faceIndex: i, faceOffset });
+      headerRanges.push([faceOffset, 12]);
+    }
+  }
+  if (headerRanges.length === 0) {
+    return { format, fileSizeBytes, faceCount, faces: [] };
+  }
+
+  const headerBufs = await readBatch(headerRanges);
+
+  // Batch 2: read all face table directories
+  const dirRequests: Array<{
+    faceIndex: number;
+    sfntVersion: number;
+    numTables: number;
+  }> = [];
+  const dirRanges: Array<readonly [number, number]> = [];
+  for (let i = 0; i < validFaceEntries.length; i++) {
+    const parsedHeader = parseSfntHeaderFromBytes(headerBufs[i] ?? new Uint8Array(0));
+    if (!parsedHeader) continue;
+    const dirBytes = parsedHeader.numTables * 16;
+    const dirStart = validFaceEntries[i].faceOffset + 12;
+    if (dirStart + dirBytes > fileSizeBytes) continue;
+    dirRequests.push({
+      faceIndex: validFaceEntries[i].faceIndex,
+      sfntVersion: parsedHeader.sfntVersion,
+      numTables: parsedHeader.numTables,
+    });
+    dirRanges.push([dirStart, dirBytes]);
+  }
+  if (dirRanges.length === 0) {
+    return { format, fileSizeBytes, faceCount, faces: [] };
+  }
+
+  const dirBufs = await readBatch(dirRanges);
+
+  // Batch 3: collect all unique (offset, length) metadata table slices across all faces!
+  const directories: Array<{ faceIndex: number; dir: ParsedSfntDirectory }> = [];
+  const uniqueRanges = new Map<string, number>();
+  const metaRanges: Array<readonly [number, number]> = [];
+  const faceTableRefs: Array<{
+    headIdx: number;
+    hheaIdx: number;
+    os2Idx: number;
+    nameIdx: number;
+  }> = [];
+
+  const registerTableSlice = (
+    byTag: Map<string, RawTableRecord>,
+    tag: string,
+    maxLen: number,
+  ): number => {
+    const rec = byTag.get(tag);
+    if (!rec || rec.length === 0 || rec.length > maxLen) {
+      return -1;
+    }
+    const key = `${rec.offset}:${rec.length}`;
+    const existing = uniqueRanges.get(key);
+    if (existing !== undefined) {
+      return existing;
+    }
+    const idx = metaRanges.length;
+    uniqueRanges.set(key, idx);
+    metaRanges.push([rec.offset, rec.length]);
+    return idx;
+  };
+
+  for (let i = 0; i < dirRequests.length; i++) {
+    const req = dirRequests[i];
+    const dir = parseSfntTablesFromDirBytes(
+      req.sfntVersion,
+      req.numTables,
+      dirBufs[i] ?? new Uint8Array(0),
+      fileSizeBytes,
+    );
+    if (!dir) continue;
+    const byTag = new Map<string, RawTableRecord>();
+    for (const t of dir.tables) {
+      byTag.set(t.tag, t);
+    }
+    directories.push({ faceIndex: req.faceIndex, dir });
+    faceTableRefs.push({
+      headIdx: registerTableSlice(byTag, "head", 256),
+      hheaIdx: registerTableSlice(byTag, "hhea", 256),
+      os2Idx: registerTableSlice(byTag, "OS/2", 256),
+      nameIdx: registerTableSlice(byTag, "name", MAX_NAME_TABLE_BYTES),
+    });
+  }
+
+  const metaBufs = metaRanges.length > 0 ? await readBatch(metaRanges) : [];
+  const getMeta = (idx: number): Uint8Array | null => {
+    if (idx < 0 || idx >= metaBufs.length) return null;
+    const expectedLen = metaRanges[idx][1];
+    const buf = metaBufs[idx];
+    return buf && buf.byteLength === expectedLen ? buf : null;
+  };
+
+  const faces: FontFaceMetadata[] = [];
+  for (let i = 0; i < directories.length; i++) {
+    const refs = faceTableRefs[i];
+    faces.push(
+      buildFaceMetadataFromTables(
+        directories[i].dir,
+        directories[i].faceIndex,
+        getMeta(refs.headIdx),
+        getMeta(refs.hheaIdx),
+        getMeta(refs.os2Idx),
+        getMeta(refs.nameIdx),
+      ),
+    );
+  }
+
+  return {
+    format,
+    fileSizeBytes,
+    faceCount,
+    faces,
+  };
+}
+
+/**
+ * Streaming range-reader font inspector. Reads ONLY headers, table directories,
+ * and `head`/`hhea`/`OS/2`/`name` tables (~20–60 KiB even for a 75–128 MiB TTC).
+ */
+export async function inspectFontReader(
+  readAt: AsyncByteRangeReader,
+  fileSizeBytes: number,
+): Promise<FontFileInspection> {
+  return inspectFontBatched(
+    (ranges) => Promise.all(ranges.map(([offset, length]) => readAt(offset, length))),
+    fileSizeBytes,
+  );
+}
+
+export async function inspectFontHandle(
+  handle: FileHandle,
+  fileSizeBytes?: number,
+): Promise<FontFileInspection> {
+  const size =
+    fileSizeBytes !== undefined ? fileSizeBytes : Number((await handle.stat({ bigint: true })).size);
+  return inspectFontReader((offset, length) => readExactFromHandle(handle, offset, length), size);
+}
+
+/**
+ * Inspects a font file on disk reading ONLY header + metadata tables via `FileHandle`.
+ */
+export async function inspectFontFile(filePath: string): Promise<FontFileInspection> {
+  const handle = await fs.open(filePath, "r");
+  try {
+    return await inspectFontHandle(handle);
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+
+/**
+ * Inspects an in-memory SFNT/TTC/WOFF2 buffer (ideal for deterministic unit tests).
+ */
+export async function inspectFontBuffer(buffer: Uint8Array): Promise<FontFileInspection> {
+  return inspectFontReader(async (offset, length) => {
+    if (offset >= buffer.byteLength || length <= 0) {
+      return new Uint8Array(0);
+    }
+    const end = Math.min(buffer.byteLength, offset + length);
+    return buffer.subarray(offset, end);
+  }, buffer.byteLength);
+}
+
+function normalizeMatchToken(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+
+function isPrivateSystemFace(face: FontFaceMetadata): boolean {
+  return (
+    face.familyName.startsWith(".") ||
+    face.fullName.startsWith(".") ||
+    face.postScriptName.startsWith(".")
+  );
+}
+
+function getFaceSearchText(face: FontFaceMetadata): string {
+  return `${face.familyName} ${face.subfamilyName} ${face.fullName} ${face.postScriptName}`;
+}
+
+function isExplicitSimplifiedChineseFace(face: FontFaceMetadata): boolean {
+  const text = getFaceSearchText(face);
+  const norm = normalizeMatchToken(text);
+  return (
+    /\bsc\b/i.test(text) ||
+    norm.includes("pingfangsc") ||
+    norm.includes("stheitisc") ||
+    norm.includes("stsongtisc") ||
+    norm.includes("notosanscjksc") ||
+    norm.includes("notosansmonocjksc") ||
+    norm.includes("notosanssc") ||
+    norm.includes("sourcehansanssc") ||
+    norm.includes("sourcehansanscn") ||
+    norm.includes("hiraginosansgb") ||
+    norm.includes("sarasagothicsc") ||
+    norm.includes("sarasamonosc") ||
+    norm.includes("yahei") ||
+    norm.includes("simhei") ||
+    norm.includes("simsun") ||
+    norm.includes("wenquanyi") ||
+    norm.includes("lxgwwenkai")
+  );
+}
+
+function isNonSimplifiedCjkVariantFace(face: FontFaceMetadata): boolean {
+  const text = getFaceSearchText(face);
+  const norm = normalizeMatchToken(text);
+  return (
+    /\b(?:hk|tc|jp|kr|tw|mo)\b/i.test(text) ||
+    norm.includes("pingfanghk") ||
+    norm.includes("pingfangtc") ||
+    norm.includes("pingfangmo") ||
+    norm.includes("stheititc") ||
+    norm.includes("stsongtitc") ||
+    norm.includes("notosanscjktc") ||
+    norm.includes("notosanscjkjp") ||
+    norm.includes("notosanscjkkr") ||
+    norm.includes("notosanscjkhk") ||
+    norm.includes("sourcehansanstc") ||
+    norm.includes("sourcehansansjp") ||
+    norm.includes("sourcehansanskr") ||
+    norm.includes("sourcehansanshk")
+  );
+}
+
+/**
+ * Deterministically selects the best Regular monospace face from a font collection
+ * (e.g. `Menlo.ttc` Face `[0]` `Menlo-Regular`, `wt=400`, non-italic).
+ */
+export function selectBestMonospaceFace(
+  faces: readonly FontFaceMetadata[],
+  preferredFamily?: string,
+): FontFaceMetadata | null {
+  if (faces.length === 0) {
+    return null;
+  }
+
+  const preferredNorm = preferredFamily ? normalizeMatchToken(preferredFamily) : "";
+  let best: FontFaceMetadata | null = null;
+  let bestScore = Number.NEGATIVE_INFINITY;
+
+  for (const face of faces) {
+    let score = 0;
+    const text = getFaceSearchText(face);
+    const norm = normalizeMatchToken(text);
+    const familyNorm = normalizeMatchToken(face.familyName);
+
+    if (preferredNorm.length > 0) {
+      if (familyNorm === preferredNorm) {
+        score += 10_000;
+      } else if (norm.includes(preferredNorm)) {
+        score += 5_000;
+      }
+    }
+
+    if (isPrivateSystemFace(face)) {
+      score -= 400;
+    }
+
+    score += face.isItalic ? -2_000 : 2_000;
+
+    const wt = face.weightClass ?? 400;
+    score += 1_000 - Math.abs(wt - 400) * 2;
+    if (wt === 400) {
+      score += 300;
+    }
+    if (/\b(?:regular|normal|book)\b/i.test(face.subfamilyName) || /regular$/i.test(face.postScriptName)) {
+      score += 300;
+    }
+    if (/\b(?:condensed|narrow|compressed)\b/i.test(text)) {
+      score -= 500;
+    }
+
+    if (score > bestScore || (score === bestScore && best && face.faceIndex < best.faceIndex)) {
+      bestScore = score;
+      best = face;
+    }
+  }
+
+  return best;
+}
+
+/**
+ * Deterministically selects the best Simplified Chinese Regular CJK face:
+ * strongly prefers SC region + weight ~400 + public (non-dot) Regular face
+ * (verified on `PingFang.ttc` -> Face `[2]` `PingFangSC-Regular`, `STHeiti Medium.ttc`
+ * -> Face `[1]` `STHeitiSC-Medium`, `Songti.ttc` -> Face `[6]` `STSongti-SC-Regular`,
+ * `Hiragino Sans GB.ttc` -> Face `[0]` `HiraginoSansGB-W3`).
+ */
+export function selectBestCjkRegularFace(
+  faces: readonly FontFaceMetadata[],
+  preferredFamily?: string,
+): FontFaceMetadata | null {
+  if (faces.length === 0) {
+    return null;
+  }
+
+  const preferredNorm = preferredFamily ? normalizeMatchToken(preferredFamily) : "";
+  let best: FontFaceMetadata | null = null;
+  let bestScore = Number.NEGATIVE_INFINITY;
+
+  for (const face of faces) {
+    let score = 0;
+    const text = getFaceSearchText(face);
+    const norm = normalizeMatchToken(text);
+    const familyNorm = normalizeMatchToken(face.familyName);
+
+    if (preferredNorm.length > 0) {
+      if (familyNorm === preferredNorm) {
+        score += 10_000;
+      } else if (norm.includes(preferredNorm)) {
+        score += 5_000;
+      }
+    }
+
+    if (isExplicitSimplifiedChineseFace(face)) {
+      score += 4_000;
+    } else if (isNonSimplifiedCjkVariantFace(face)) {
+      score -= 3_000;
+    }
+
+    if (isPrivateSystemFace(face)) {
+      score -= 800;
+    }
+
+    score += face.isItalic ? -2_500 : 2_500;
+
+    const wt = face.weightClass ?? 400;
+    if (wt === 400) {
+      score += 2_000;
+    } else if (wt > 400 && wt <= 550) {
+      score += 1_400;
+    } else if (wt >= 280 && wt < 400) {
+      score += 900;
+    } else if (wt > 550) {
+      score -= 1_500 + (wt - 550) * 2;
+    } else {
+      score -= 2_000 + (280 - wt) * 3;
+    }
+
+    if (/\b(?:regular|normal|book)\b/i.test(face.subfamilyName) || /regular$/i.test(face.postScriptName)) {
+      score += 400;
+    }
+    if (/(?:ultralight|extralight|hairline|\bthin\b)/i.test(text)) {
+      score -= 1_200;
+    }
+    if (/(?:\bblack\b|\bheavy\b|ultrabold|extrabold)/i.test(text)) {
+      score -= 1_500;
+    }
+    if (/(?:\bbold\b|semibold|demibold)/i.test(text)) {
+      score -= 900;
+    }
+    if (/(?:italic|oblique)/i.test(text)) {
+      score -= 1_500;
+    }
+
+    if (score > bestScore || (score === bestScore && best && face.faceIndex < best.faceIndex)) {
+      bestScore = score;
+      best = face;
+    }
+  }
+
+  return best;
+}
+
+/**
+ * Deterministically selects a matching Bold/Semibold CJK face (`weightClass` in `[550, 750]`,
+ * non-italic, distinct from `regularFace`) such as `PingFang.ttc` Face `[8]` (`PingFangSC-Semibold`),
+ * `Hiragino Sans GB.ttc` Face `[2]` (`HiraginoSansGB-W6`), or `NotoSansCJKsc-Bold` (`wt=700`).
+ */
+export function selectBestCjkBoldFace(
+  faces: readonly FontFaceMetadata[],
+  regularFace: FontFaceMetadata,
+): FontFaceMetadata | null {
+  const regularIsSc = isExplicitSimplifiedChineseFace(regularFace);
+  const regularIsPrivate = isPrivateSystemFace(regularFace);
+  const regularWeight = regularFace.weightClass ?? 400;
+
+  let best: FontFaceMetadata | null = null;
+  let bestScore = Number.NEGATIVE_INFINITY;
+
+  for (const face of faces) {
+    if (face.faceIndex === regularFace.faceIndex) continue;
+    if (face.isItalic) continue;
+
+    const text = getFaceSearchText(face);
+    if (/(?:\bblack\b|\bheavy\b|ultrabold|extrabold)/i.test(text)) {
+      continue;
+    }
+
+    const wt = face.weightClass ?? 400;
+    const isBoldNamed = /(?:\bbold\b|semibold|demibold|\bw6\b)/i.test(text);
+    const inBoldWeightRange = wt >= 600 && wt <= 750;
+    if (!inBoldWeightRange && !(isBoldNamed && wt >= 550 && wt <= 750)) {
+      continue;
+    }
+    if (wt <= regularWeight) {
+      continue;
+    }
+
+    let score = 0;
+    if (regularIsSc) {
+      if (isExplicitSimplifiedChineseFace(face)) {
+        score += 4_000;
+      } else if (isNonSimplifiedCjkVariantFace(face)) {
+        // Never cross-pair an SC Regular face with an HK/TC/JP/KR Bold face
+        continue;
+      }
+    }
+
+    if (!regularIsPrivate && isPrivateSystemFace(face)) {
+      score -= 1_000;
+    }
+
+    // Prefer 600 (Semibold) and 700 (Bold) equally near 650
+    score += 1_500 - Math.abs(wt - 650) * 3;
+    if (isBoldNamed) {
+      score += 400;
+    }
+    if (
+      face.familyName.length > 0 &&
+      regularFace.familyName.length > 0 &&
+      normalizeMatchToken(face.familyName) === normalizeMatchToken(regularFace.familyName)
+    ) {
+      score += 1_000;
+    }
+
+    if (score > bestScore || (score === bestScore && best && face.faceIndex < best.faceIndex)) {
+      bestScore = score;
+      best = face;
+    }
+  }
+
+  return best;
+}
+
+/**
+ * Batched single-face TTC extractor. Extracts ONLY `faceIndex`'s table directory
+ * and referenced tables (at most 3 batched range reads, NEVER reading unrelated
+ * faces) into a strictly valid standalone SFNT (`0x00010000` or `OTTO`).
+ */
+export async function extractSingleFaceFromTtcBatched(
+  readBatch: AsyncByteRangeBatchReader,
+  fileSize: number,
+  faceIndex: number,
+  maxOutputBytes: number = DEFAULT_MAX_EXTRACTED_FACE_BYTES,
+): Promise<Uint8Array> {
+  if (!Number.isInteger(faceIndex) || faceIndex < 0 || faceIndex >= MAX_TTC_FACES) {
+    throw new Error(`Invalid TTC faceIndex: ${faceIndex}`);
+  }
+  if (!Number.isFinite(fileSize) || fileSize < 16) {
+    throw new Error("TTC file is too small");
+  }
+
+  const offsetEntryPos = 12 + faceIndex * 4;
+  if (offsetEntryPos + 4 > fileSize) {
+    throw new Error("TTC offset table truncated");
+  }
+
+  const [headerAndOffset] = await readBatch([[0, offsetEntryPos + 4]]);
+  if (!headerAndOffset || headerAndOffset.byteLength < offsetEntryPos + 4) {
+    throw new Error("Failed to read TTC header");
+  }
+
+  const magic = readUint32BE(headerAndOffset, 0);
+  if (magic !== TTC_MAGIC) {
+    throw new Error("Source font is not a TrueType Collection (ttcf)");
+  }
+
+  const majorVersion = readUint16BE(headerAndOffset, 4);
+  const numFonts = readUint32BE(headerAndOffset, 8);
+  if ((majorVersion !== 1 && majorVersion !== 2) || numFonts === 0) {
+    throw new Error("Invalid TTC header version or face count");
+  }
+  if (faceIndex >= numFonts) {
+    throw new Error(`TTC faceIndex ${faceIndex} out of range (numFonts=${numFonts})`);
+  }
+
+  const faceOffset = readUint32BE(headerAndOffset, offsetEntryPos);
+  const singleRead: AsyncByteRangeReader = async (offset, length) => {
+    const [buf] = await readBatch([[offset, length]]);
+    return buf ?? new Uint8Array(0);
+  };
+  const directory = await parseSfntDirectoryFromReader(singleRead, fileSize, faceOffset);
+  if (!directory) {
+    throw new Error(`Invalid SFNT table directory for TTC faceIndex=${faceIndex}`);
+  }
+
+  // Sort tables strictly ascending by 4-byte unsigned tag per OpenType spec
+  const sortedTables = [...directory.tables].sort((a, b) => a.tagInt - b.tagInt);
+  const numTables = sortedTables.length;
+  const sfntHeaderSize = 12 + numTables * 16;
+
+  let totalOutputBytes = sfntHeaderSize;
+  for (const table of sortedTables) {
+    const padded = align4(table.length);
+    if (padded < table.length || totalOutputBytes + padded > maxOutputBytes) {
+      throw new Error(
+        `Extracted TTC face ${faceIndex} exceeds maximum allowed size (${maxOutputBytes} bytes)`,
+      );
+    }
+    totalOutputBytes += padded;
+  }
+
+  const nonEmptyIndices: number[] = [];
+  const tableRanges: Array<readonly [number, number]> = [];
+  for (let i = 0; i < sortedTables.length; i++) {
+    if (sortedTables[i].length > 0) {
+      nonEmptyIndices.push(i);
+      tableRanges.push([sortedTables[i].offset, sortedTables[i].length]);
+    }
+  }
+  const fetchedTables = tableRanges.length > 0 ? await readBatch(tableRanges) : [];
+  const tableBytesByIndex = new Map<number, Uint8Array>();
+  for (let k = 0; k < nonEmptyIndices.length; k++) {
+    tableBytesByIndex.set(nonEmptyIndices[k], fetchedTables[k] ?? new Uint8Array(0));
+  }
+
+  const output = new Uint8Array(totalOutputBytes);
+
+  // Write SFNT offset table
+  const entrySelector = Math.floor(Math.log2(numTables));
+  const searchRange = (1 << entrySelector) * 16;
+  const rangeShift = numTables * 16 - searchRange;
+
+  writeUint32BE(output, 0, directory.sfntVersion);
+  writeUint16BE(output, 4, numTables);
+  writeUint16BE(output, 6, searchRange);
+  writeUint16BE(output, 8, entrySelector);
+  writeUint16BE(output, 10, rangeShift);
+
+  let destOffset = sfntHeaderSize;
+  let headDestOffset: number | null = null;
+  let headTableLength = 0;
+
+  for (let i = 0; i < numTables; i++) {
+    const table = sortedTables[i];
+    const tableBytes = table.length > 0 ? (tableBytesByIndex.get(i) ?? new Uint8Array(0)) : new Uint8Array(0);
+    if (tableBytes.byteLength !== table.length) {
+      throw new Error(`TTC table "${table.tag}" truncated during extraction`);
+    }
+
+    output.set(tableBytes, destOffset);
+
+    if (table.tag === "head" && table.length >= 12) {
+      headDestOffset = destOffset;
+      headTableLength = table.length;
+      // Zero head.checkSumAdjustment before computing table & whole-file checksums
+      writeUint32BE(output, destOffset + 8, 0);
+    }
+
+    const paddedLen = align4(table.length);
+    const tableCheckSum = computeSfntChecksum(output, destOffset, paddedLen);
+
+    const recordOff = 12 + i * 16;
+    writeUint32BE(output, recordOff, table.tagInt);
+    writeUint32BE(output, recordOff + 4, tableCheckSum);
+    writeUint32BE(output, recordOff + 8, destOffset);
+    writeUint32BE(output, recordOff + 12, table.length);
+
+    destOffset += paddedLen;
+  }
+
+  if (headDestOffset !== null && headTableLength >= 12) {
+    const wholeFileSum = computeSfntChecksum(output, 0, totalOutputBytes);
+    const adjustment = (HEAD_CHECKSUM_MAGIC - wholeFileSum) >>> 0;
+    writeUint32BE(output, headDestOffset + 8, adjustment);
+  }
+
+  return output;
+}
+
+/**
+ * Extracts a single face `faceIndex` from a TrueType Collection (`ttcf`) via an
+ * arbitrary range reader into a strictly valid standalone SFNT (`0x00010000` or `OTTO`).
+ */
+export async function extractSingleFaceFromTtcReader(
+  readAt: AsyncByteRangeReader,
+  fileSize: number,
+  faceIndex: number,
+  maxOutputBytes: number = DEFAULT_MAX_EXTRACTED_FACE_BYTES,
+): Promise<Uint8Array> {
+  return extractSingleFaceFromTtcBatched(
+    (ranges) => Promise.all(ranges.map(([offset, length]) => readAt(offset, length))),
+    fileSize,
+    faceIndex,
+    maxOutputBytes,
+  );
+}
+
+export async function extractSingleFaceFromTtcHandle(
+  handle: FileHandle,
+  fileSize: number,
+  faceIndex: number,
+  maxOutputBytes: number = DEFAULT_MAX_EXTRACTED_FACE_BYTES,
+): Promise<Uint8Array> {
+  return extractSingleFaceFromTtcReader(
+    (offset, length) => readExactFromHandle(handle, offset, length),
+    fileSize,
+    faceIndex,
+    maxOutputBytes,
+  );
+}
+
+/**
+ * Extracts a single face `faceIndex` from a TTC file on disk into a standalone SFNT buffer
+ * without loading unrelated faces into RAM.
+ */
+export async function extractSingleFaceFromTtc(
+  filePath: string,
+  faceIndex: number,
+  maxOutputBytes: number = DEFAULT_MAX_EXTRACTED_FACE_BYTES,
+): Promise<Uint8Array> {
+  const handle = await fs.open(filePath, "r");
+  try {
+    const stat = await handle.stat({ bigint: true });
+    return await extractSingleFaceFromTtcHandle(
+      handle,
+      Number(stat.size),
+      faceIndex,
+      maxOutputBytes,
+    );
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+
+/**
+ * Extracts a single face `faceIndex` from an in-memory TTC buffer into a standalone SFNT buffer.
+ */
+export async function extractSingleFaceFromTtcBuffer(
+  buffer: Uint8Array,
+  faceIndex: number,
+  maxOutputBytes: number = DEFAULT_MAX_EXTRACTED_FACE_BYTES,
+): Promise<Uint8Array> {
+  return extractSingleFaceFromTtcReader(
+    async (offset, length) => {
+      if (offset >= buffer.byteLength || length <= 0) {
+        return new Uint8Array(0);
+      }
+      const end = Math.min(buffer.byteLength, offset + length);
+      return buffer.subarray(offset, end);
+    },
+    buffer.byteLength,
+    faceIndex,
+    maxOutputBytes,
+  );
+}

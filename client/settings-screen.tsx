@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import {
+  useRpc,
   useSettings,
   type PluginSurfaceProps,
 } from "@getpaseo/plugin/client";
@@ -20,6 +21,8 @@ import {
   DEFAULT_GHOSTTY_SETTINGS,
   GhosttySettingsSchema,
   ghosttySettings,
+  listFontsRpc,
+  type FontDiagnosticEntry,
   type GhosttyRenderer,
   type GhosttySettings,
   type GhosttyThemeMode,
@@ -413,6 +416,165 @@ export function clearPendingLaunchErrorsForTests(): void {
   pendingLaunchErrorListeners.clear();
 }
 
+export interface GhosttyPendingPanelNotice {
+  readonly workspaceId: string;
+  readonly targetPanelId: string;
+  readonly messageKey: string;
+  readonly variant: "info" | "warning" | "error";
+  readonly createdAt: number;
+}
+
+const PENDING_PANEL_NOTICE_TTL_MS = 30_000;
+const pendingPanelNotices = new Map<string, GhosttyPendingPanelNotice>();
+const pendingPanelNoticeListeners = new Map<
+  string,
+  Set<(notice: GhosttyPendingPanelNotice) => void>
+>();
+
+export function publishPendingPanelNotice(
+  notice: Omit<GhosttyPendingPanelNotice, "createdAt">,
+): GhosttyPendingPanelNotice {
+  const now = Date.now();
+  for (const [key, existing] of pendingPanelNotices) {
+    if (now - existing.createdAt >= PENDING_PANEL_NOTICE_TTL_MS) {
+      pendingPanelNotices.delete(key);
+    }
+  }
+  const entry: GhosttyPendingPanelNotice = {
+    ...notice,
+    createdAt: now,
+  };
+  pendingPanelNotices.set(
+    launchErrorKey(entry.workspaceId, entry.targetPanelId),
+    entry,
+  );
+  const listeners = pendingPanelNoticeListeners.get(entry.workspaceId);
+  if (listeners) {
+    for (const listener of [...listeners]) {
+      try {
+        listener(entry);
+      } catch {
+        // Isolate subscriber errors.
+      }
+    }
+  }
+  return entry;
+}
+
+export function consumePendingPanelNotice(
+  workspaceId: string,
+  targetPanelId: string,
+): GhosttyPendingPanelNotice | null {
+  const now = Date.now();
+  const key = launchErrorKey(workspaceId, targetPanelId);
+  const entry = pendingPanelNotices.get(key);
+  if (!entry) {
+    return null;
+  }
+  pendingPanelNotices.delete(key);
+  if (now - entry.createdAt >= PENDING_PANEL_NOTICE_TTL_MS) {
+    return null;
+  }
+  return entry;
+}
+
+export function subscribePendingPanelNotice(
+  workspaceId: string,
+  listener: (notice: GhosttyPendingPanelNotice) => void,
+): () => void {
+  let set = pendingPanelNoticeListeners.get(workspaceId);
+  if (!set) {
+    set = new Set<(notice: GhosttyPendingPanelNotice) => void>();
+    pendingPanelNoticeListeners.set(workspaceId, set);
+  }
+  set.add(listener);
+  return () => {
+    const current = pendingPanelNoticeListeners.get(workspaceId);
+    if (!current) {
+      return;
+    }
+    current.delete(listener);
+    if (current.size === 0) {
+      pendingPanelNoticeListeners.delete(workspaceId);
+    }
+  };
+}
+
+export function clearPendingPanelNoticesForTests(): void {
+  pendingPanelNotices.clear();
+  pendingPanelNoticeListeners.clear();
+}
+
+export interface FontDiagnosticDisplayEntry {
+  readonly slot: string;
+  readonly familyName: string;
+  readonly faceName: string | null;
+  readonly filePath: string;
+  readonly faceIndex: number;
+  readonly fileSizeBytes: number;
+  readonly deliveredSizeBytes: number;
+  readonly sourceFormat:
+    | "sfnt"
+    | "ttc-extracted"
+    | "ttc-raw"
+    | "woff2"
+    | "bundled"
+    | "none";
+  readonly status: "loaded" | "bundled" | "skipped" | "fallback" | "error";
+  readonly reason: string | null;
+}
+
+const fontDiagnosticsByHost = new Map<
+  string,
+  readonly FontDiagnosticDisplayEntry[]
+>();
+const fontDiagnosticsListeners = new Set<
+  (entries: readonly FontDiagnosticDisplayEntry[], hostId: string) => void
+>();
+let latestFontDiagnosticsHostId = "";
+
+export function publishFontDiagnostics(
+  hostId: string,
+  entries: readonly FontDiagnosticDisplayEntry[],
+): void {
+  const normalizedHostId = hostId.trim() || "default";
+  const snapshot = entries.map((item) => ({ ...item }));
+  fontDiagnosticsByHost.set(normalizedHostId, snapshot);
+  latestFontDiagnosticsHostId = normalizedHostId;
+  for (const listener of [...fontDiagnosticsListeners]) {
+    try {
+      listener(snapshot, normalizedHostId);
+    } catch {
+      // Isolate diagnostics subscriber errors.
+    }
+  }
+}
+
+export function getFontDiagnosticsSnapshot(
+  hostId?: string,
+): readonly FontDiagnosticDisplayEntry[] {
+  const key = (hostId ?? latestFontDiagnosticsHostId).trim() || "default";
+  return fontDiagnosticsByHost.get(key) ?? [];
+}
+
+export function subscribeFontDiagnostics(
+  listener: (
+    entries: readonly FontDiagnosticDisplayEntry[],
+    hostId: string,
+  ) => void,
+): () => void {
+  fontDiagnosticsListeners.add(listener);
+  return () => {
+    fontDiagnosticsListeners.delete(listener);
+  };
+}
+
+export function clearFontDiagnosticsForTests(): void {
+  fontDiagnosticsByHost.clear();
+  fontDiagnosticsListeners.clear();
+  latestFontDiagnosticsHostId = "";
+}
+
 export function subscribePendingClientLaunch(
   workspaceId: string,
   listener: (launch: LeasedPendingClientLaunch) => void,
@@ -441,6 +603,7 @@ export type DraftFieldKey =
   | "fontFamily"
   | "fontSize"
   | "customFontPath"
+  | "cjkFontFamily"
   | "defaultShell"
   | "tmuxSessionPrefix";
 
@@ -453,6 +616,7 @@ const DRAFT_FIELD_KEYS: readonly DraftFieldKey[] = [
   "fontFamily",
   "fontSize",
   "customFontPath",
+  "cjkFontFamily",
   "defaultShell",
   "tmuxSessionPrefix",
 ];
@@ -463,6 +627,7 @@ export interface SettingsTextDraft {
   readonly fontFamily: string;
   readonly fontSize: string;
   readonly customFontPath: string;
+  readonly cjkFontFamily: string;
   readonly defaultShell: string;
   readonly tmuxSessionPrefix: string;
 }
@@ -558,6 +723,7 @@ export function createTextDraft(values: GhosttySettings): SettingsTextDraft {
     fontFamily: values.fontFamily,
     fontSize: String(values.fontSize),
     customFontPath: values.customFontPath,
+    cjkFontFamily: values.cjkFontFamily,
     defaultShell: values.defaultShell,
     tmuxSessionPrefix: values.tmuxSessionPrefix,
   };
@@ -608,9 +774,24 @@ function parseBoundedInt(
   return parsed;
 }
 
-export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
+function formatCompactByteSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return "0 B";
+  }
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+  }
+  if (bytes >= 1024) {
+    return `${(bytes / 1024).toFixed(1)} KiB`;
+  }
+  return `${Math.round(bytes)} B`;
+}
+
+export function GhosttySettingsScreen({ host, theme }: PluginSurfaceProps) {
   const { locale, t } = useGhosttyTranslation();
   const settings = useSettings(ghosttySettings);
+  const listFonts = useRpc(listFontsRpc);
+  const hostId = host?.id ?? "default";
 
   const latestSettingsRef = useRef<SettingsSnapshotLike>(settings);
   latestSettingsRef.current = settings;
@@ -636,6 +817,11 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [reloading, setReloading] = useState<boolean>(false);
   const [reloadCompletedGen, setReloadCompletedGen] = useState<number>(0);
+  const [fontDiagnostics, setFontDiagnostics] = useState<
+    readonly FontDiagnosticDisplayEntry[]
+  >(() => getFontDiagnosticsSnapshot(hostId));
+  const [refreshingDiagnostics, setRefreshingDiagnostics] =
+    useState<boolean>(false);
 
   const reloadCoordinatorRef = useRef<ReloadCoordinator>(
     createReloadCoordinator(),
@@ -646,11 +832,21 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
   const fontFamilyInputRef = useRef<SettingsInputHandle | null>(null);
   const fontSizeInputRef = useRef<SettingsInputHandle | null>(null);
   const customFontPathInputRef = useRef<SettingsInputHandle | null>(null);
+  const cjkFontFamilyInputRef = useRef<SettingsInputHandle | null>(null);
   const defaultShellInputRef = useRef<SettingsInputHandle | null>(null);
   const tmuxPrefixInputRef = useRef<SettingsInputHandle | null>(null);
 
   const baseRevisionRef = useRef<string | null>(null);
   const lastSaveErrorRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    setFontDiagnostics(getFontDiagnosticsSnapshot(hostId));
+    return subscribeFontDiagnostics((entries, updatedHostId) => {
+      if (updatedHostId === hostId || hostId === "default") {
+        setFontDiagnostics(entries);
+      }
+    });
+  }, [hostId]);
 
   const getInputHandle = useCallback(
     (field: DraftFieldKey): SettingsInputHandle | null => {
@@ -665,6 +861,8 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
           return fontSizeInputRef.current;
         case "customFontPath":
           return customFontPathInputRef.current;
+        case "cjkFontFamily":
+          return cjkFontFamilyInputRef.current;
         case "defaultShell":
           return defaultShellInputRef.current;
         case "tmuxSessionPrefix":
@@ -1051,6 +1249,9 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
       ...(activeDirtyBases.customFontPath !== undefined
         ? { customFontPath: draft.customFontPath }
         : {}),
+      ...(activeDirtyBases.cjkFontFamily !== undefined
+        ? { cjkFontFamily: draft.cjkFontFamily }
+        : {}),
       ...(activeDirtyBases.defaultShell !== undefined
         ? { defaultShell: draft.defaultShell }
         : {}),
@@ -1117,6 +1318,67 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
       setReloading(false);
     }
   }, [reloading, settings, t]);
+
+  const handleRefreshDiagnostics = useCallback(async () => {
+    if (refreshingDiagnostics) {
+      return;
+    }
+    setRefreshingDiagnostics(true);
+    setErrorMessage(null);
+    try {
+      const current = readyValues ?? DEFAULT_GHOSTTY_SETTINGS;
+      const result = await listFonts({
+        preferredFamily: current.fontFamily.trim() || undefined,
+        preferredCjkFamily: current.cjkFontFamily.trim() || undefined,
+      });
+      const entries: readonly FontDiagnosticEntry[] = Array.isArray(
+        result?.diagnostics,
+      )
+        ? result.diagnostics
+        : [];
+      publishFontDiagnostics(hostId, entries);
+      setFontDiagnostics(entries);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setErrorMessage(message);
+    } finally {
+      setRefreshingDiagnostics(false);
+    }
+  }, [hostId, listFonts, readyValues, refreshingDiagnostics]);
+
+  const cjkFontScaleOptions = useMemo(
+    () => [
+      { value: "0.90", label: "0.90" },
+      { value: "0.95", label: "0.95" },
+      { value: "1.00", label: t("settings.cjkFontScaleAuto") },
+      { value: "1.05", label: "1.05" },
+      { value: "1.10", label: "1.10" },
+      { value: "1.15", label: "1.15" },
+    ],
+    [t],
+  );
+
+  const lineHeightOptions = useMemo(
+    () => [
+      { value: "1.00", label: "1.00" },
+      { value: "1.05", label: "1.05" },
+      { value: "1.10", label: "1.10" },
+      { value: "1.15", label: "1.15" },
+      { value: "1.20", label: "1.20" },
+      { value: "1.30", label: "1.30" },
+    ],
+    [],
+  );
+
+  const cellWidthOptions = useMemo(
+    () => [
+      { value: "0.95", label: "0.95" },
+      { value: "1.00", label: "1.00" },
+      { value: "1.05", label: "1.05" },
+      { value: "1.10", label: "1.10" },
+    ],
+    [],
+  );
 
   const isChineseLocale = locale.toLowerCase().startsWith("zh");
   const saveActionLabel = conflictAcknowledged
@@ -1425,6 +1687,152 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
             disabled={settings.saving || reloading}
             onChangeText={(text) => handleDraftChange("customFontPath", text)}
           />
+          <SettingsInput
+            ref={cjkFontFamilyInputRef}
+            label={t("settings.cjkFontFamily")}
+            hint={t("settings.cjkFontFamilyHint")}
+            error={getFieldError("cjkFontFamily")}
+            initialValue={draft.cjkFontFamily}
+            placeholder={t("settings.cjkFontFamilyPlaceholder")}
+            disabled={settings.saving || reloading}
+            onChangeText={(text) => handleDraftChange("cjkFontFamily", text)}
+          />
+          <SettingsSelect<string>
+            label={t("settings.cjkFontScale")}
+            hint={appliesNextSessionHint}
+            value={values.cjkFontScale.toFixed(2)}
+            options={cjkFontScaleOptions}
+            disabled={settings.saving || reloading}
+            onValueChange={(next) => {
+              const parsed = Number.parseFloat(next);
+              if (Number.isFinite(parsed)) {
+                handlePatchImmediate({ cjkFontScale: parsed });
+              }
+            }}
+          />
+          <SettingsSelect<string>
+            label={t("settings.lineHeight")}
+            value={values.lineHeight.toFixed(2)}
+            options={lineHeightOptions}
+            disabled={settings.saving || reloading}
+            onValueChange={(next) => {
+              const parsed = Number.parseFloat(next);
+              if (Number.isFinite(parsed)) {
+                handlePatchImmediate({ lineHeight: parsed });
+              }
+            }}
+          />
+          <SettingsSelect<string>
+            label={t("settings.cellWidth")}
+            value={values.cellWidth.toFixed(2)}
+            options={cellWidthOptions}
+            disabled={settings.saving || reloading}
+            onValueChange={(next) => {
+              const parsed = Number.parseFloat(next);
+              if (Number.isFinite(parsed)) {
+                handlePatchImmediate({ cellWidth: parsed });
+              }
+            }}
+          />
+        </SettingsCard>
+      </SettingsSection>
+
+      <SettingsSection title={t("settings.fontDiagnosticsTitle")}>
+        <SettingsCard>
+          <SettingsAction
+            label={t("settings.fontDiagnosticsTitle")}
+            hint={t("settings.fontDiagnosticsDescription")}
+            actionLabel={t("settings.fontDiagnosticsRefresh")}
+            disabled={refreshingDiagnostics}
+            onPress={() => {
+              void handleRefreshDiagnostics();
+            }}
+          />
+          {fontDiagnostics.length === 0 ? (
+            <View style={styles.diagEmptyRow}>
+              <Text
+                style={[
+                  styles.diagMetaText,
+                  { color: theme.colors.foregroundMuted },
+                ]}
+              >
+                {t("settings.fontDiagnosticsEmpty")}
+              </Text>
+            </View>
+          ) : (
+            <View style={styles.diagList}>
+              {fontDiagnostics.map((entry, idx) => {
+                const statusColor =
+                  entry.status === "loaded" || entry.status === "bundled"
+                    ? theme.colors.statusSuccess
+                    : entry.status === "error"
+                      ? theme.colors.statusDanger
+                      : theme.colors.statusWarning;
+                const faceLabel = entry.faceName
+                  ? `${entry.familyName} (${entry.faceName} #${entry.faceIndex})`
+                  : `${entry.familyName} (#${entry.faceIndex})`;
+                const sizeLabel =
+                  entry.fileSizeBytes > 0 &&
+                  entry.deliveredSizeBytes > 0 &&
+                  entry.fileSizeBytes !== entry.deliveredSizeBytes
+                    ? `${formatCompactByteSize(entry.fileSizeBytes)} -> ${formatCompactByteSize(entry.deliveredSizeBytes)}`
+                    : formatCompactByteSize(
+                        entry.deliveredSizeBytes || entry.fileSizeBytes,
+                      );
+                return (
+                  <View
+                    key={`${entry.slot}-${entry.familyName}-${entry.faceIndex}-${idx}`}
+                    style={[
+                      styles.diagItem,
+                      { borderTopColor: theme.colors.border },
+                    ]}
+                  >
+                    <View style={styles.diagHeaderRow}>
+                      <Text
+                        numberOfLines={1}
+                        style={[
+                          styles.diagTitleText,
+                          { color: theme.colors.foreground },
+                        ]}
+                      >
+                        {`${entry.slot}: ${faceLabel}`}
+                      </Text>
+                      <Text
+                        style={[styles.diagStatusBadge, { color: statusColor }]}
+                      >
+                        {`${entry.status} · ${entry.sourceFormat}`}
+                      </Text>
+                    </View>
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        styles.diagMetaText,
+                        { color: theme.colors.foregroundMuted },
+                      ]}
+                    >
+                      {`${t("settings.fontDiagnosticsSize")}: ${sizeLabel}${entry.filePath ? ` · ${entry.filePath}` : ""}`}
+                    </Text>
+                    {entry.reason ? (
+                      <Text
+                        numberOfLines={2}
+                        style={[
+                          styles.diagMetaText,
+                          {
+                            color:
+                              entry.status === "error"
+                                ? theme.colors.statusDanger
+                                : theme.colors.foregroundMuted,
+                          },
+                        ]}
+                      >
+                        {entry.reason}
+                      </Text>
+                    ) : null}
+                  </View>
+                );
+              })}
+            </View>
+          )}
         </SettingsCard>
       </SettingsSection>
 
@@ -1626,5 +2034,39 @@ const styles = StyleSheet.create({
   saveBarButtonText: {
     fontSize: 12,
     fontWeight: "600",
+  },
+  diagEmptyRow: {
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+  },
+  diagList: {
+    paddingBottom: 6,
+  },
+  diagItem: {
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderTopWidth: 1,
+    gap: 3,
+  },
+  diagHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  diagTitleText: {
+    fontSize: 12,
+    fontWeight: "600",
+    fontFamily: "monospace",
+    flex: 1,
+  },
+  diagStatusBadge: {
+    fontSize: 11,
+    fontWeight: "600",
+    fontFamily: "monospace",
+  },
+  diagMetaText: {
+    fontSize: 11,
+    fontFamily: "monospace",
   },
 });

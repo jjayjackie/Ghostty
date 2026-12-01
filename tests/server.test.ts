@@ -53,10 +53,13 @@ import {
   listTmuxSessionsRpc,
   parseStreamRecoveryError,
   patchLauncherSettingsRpc,
+  readFontChunkRpc,
   readFontFileRpc,
   resizeSessionRpc,
   sessionOutputSub,
   sessionStatusSub,
+  uploadAttachmentChunkRpc,
+  verifyLocalFileRpc,
   workspaceSessionsSub,
   writeInputRpc,
   type GhosttyLaunchEvent,
@@ -66,6 +69,7 @@ import {
   type TmuxSessionInfo,
   type WorkspaceSessionsEvent,
 } from "../shared/contracts";
+import { encodeAttachmentChunkFrame } from "../shared/attachment-frame";
 import {
   decodeStreamFrame,
   extractStartupQueryReplies,
@@ -91,8 +95,10 @@ import {
   ALLOWED_FONT_EXTENSIONS,
   FontDiscoveryService,
   MAX_CONCURRENT_FONT_HELPERS,
+  MAX_EXTRACTED_CACHE_BYTES,
   MAX_FONT_FILE_BYTES,
   MAX_INFLIGHT_FONT_BYTES,
+  MAX_SINGLE_SHOT_FONT_BYTES,
   getDefaultFontDirectories,
   hasValidFontMagicHeader,
   isDedicatedNerdSymbolsFont,
@@ -2955,7 +2961,9 @@ describe("FontDiscoveryService", () => {
     expect(ALLOWED_FONT_EXTENSIONS.has(".otf")).toBe(true);
     expect(ALLOWED_FONT_EXTENSIONS.has(".ttc")).toBe(true);
     expect(ALLOWED_FONT_EXTENSIONS.has(".woff2")).toBe(false);
-    expect(MAX_FONT_FILE_BYTES).toBe(24 * 1024 * 1024);
+    expect(MAX_FONT_FILE_BYTES).toBe(128 * 1024 * 1024);
+    expect(MAX_SINGLE_SHOT_FONT_BYTES).toBe(24 * 1024 * 1024);
+    expect(MAX_EXTRACTED_CACHE_BYTES).toBe(64 * 1024 * 1024);
     expect(normalizeFontToken("JetBrains Mono")).toBe("jetbrainsmono");
     expect(getDefaultFontDirectories("darwin", "/Users/dev")).toContain("/Users/dev/Library/Fonts");
     expect(getDefaultFontDirectories("linux", "/home/dev")).toContain("/home/dev/.local/share/fonts");
@@ -3231,7 +3239,7 @@ describe("FontDiscoveryService", () => {
 
       // 2. R5-M5: Coalescing concurrent reads for identical (id, revision) performs 1 underlying read
       //    and returns independent .slice() buffers to every caller.
-      expect(MAX_INFLIGHT_FONT_BYTES).toBe(48 * 1024 * 1024);
+      expect(MAX_INFLIGHT_FONT_BYTES).toBe(160 * 1024 * 1024);
       let releaseCoalesceGate!: () => void;
       const coalesceGate = new Promise<void>((resolve) => {
         releaseCoalesceGate = resolve;
@@ -5031,7 +5039,7 @@ describe("index.server.ts contribute()", () => {
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
-  it("registers all 20 handlers, reads customFontPath strictly from host settings (M3), and validates tmuxAttachTarget (M8)", async () => {
+  it("registers all 23 handlers, reads customFontPath strictly from host settings (M3), validates tmuxAttachTarget (M8), and wires chunked font + attachment RPCs", async () => {
     const customFont = path.join(tmpDir, "HostOnlyMono.ttf");
     const fontBytes = makeFakeFontBytes("ttf", "host-only-font-data");
     await fs.writeFile(customFont, fontBytes);
@@ -5043,6 +5051,7 @@ describe("index.server.ts contribute()", () => {
     });
 
     const cleanup = contribute(mock.server);
+    let uploadedAttachmentPath: string | null = null;
     try {
       expect(mock.registeredSettingsDefs).toEqual([ghosttySettings]);
 
@@ -5059,6 +5068,9 @@ describe("index.server.ts contribute()", () => {
           confirmHandoverRpc.name,
           listFontsRpc.name,
           readFontFileRpc.name,
+          readFontChunkRpc.name,
+          uploadAttachmentChunkRpc.name,
+          verifyLocalFileRpc.name,
           listTmuxSessionsRpc.name,
           listTerminalProfilesRpc.name,
           patchLauncherSettingsRpc.name,
@@ -5099,14 +5111,22 @@ describe("index.server.ts contribute()", () => {
       ).toEqual({ ok: false, confirmed: false, reason: "Session not found" });
       const listFontsHandler = mock.rpcHandlers.get(listFontsRpc.name)!;
       const readFontHandler = mock.rpcHandlers.get(readFontFileRpc.name)!;
+      const readFontChunkHandler = mock.rpcHandlers.get(readFontChunkRpc.name)!;
+      const uploadAttachmentHandler = mock.rpcHandlers.get(uploadAttachmentChunkRpc.name)!;
+      const verifyLocalHandler = mock.rpcHandlers.get(verifyLocalFileRpc.name)!;
 
       const listed = (await listFontsHandler({}, { paseo })) as {
         fonts: Array<{ id: string; name: string; kind: string; bytes: number; revision: string }>;
+        diagnostics: Array<{ slot: string; familyName: string; status: string }>;
       };
 
       const primary = listed.fonts.find((f) => f.kind === "primary");
       expect(primary?.name).toBe("HostOnlyMono");
       expect(primary?.revision).toMatch(/^[a-f0-9]{16}$/);
+      expect(Array.isArray(listed.diagnostics)).toBe(true);
+      expect(listed.diagnostics.some((d) => d.slot === "primary" && d.status === "loaded")).toBe(
+        true,
+      );
 
       const readBytes = (await readFontHandler(
         { id: primary!.id, revision: primary!.revision },
@@ -5115,9 +5135,94 @@ describe("index.server.ts contribute()", () => {
       expect(readBytes).toBeInstanceOf(Uint8Array);
       expect(Array.from(readBytes)).toEqual(Array.from(fontBytes));
 
+      // Chunked font read via RPC returns exact byte slices
+      const firstChunk = (await readFontChunkHandler(
+        { id: primary!.id, revision: primary!.revision, offset: 0, length: 8 },
+        { paseo },
+      )) as Uint8Array;
+      const secondChunk = (await readFontChunkHandler(
+        { id: primary!.id, revision: primary!.revision, offset: 8, length: fontBytes.byteLength },
+        { paseo },
+      )) as Uint8Array;
+      expect(Array.from(new Uint8Array([...firstChunk, ...secondChunk]))).toEqual(
+        Array.from(fontBytes),
+      );
+
       await expect(
         readFontHandler({ id: primary!.id, revision: "0000000000000000" }, { paseo }),
       ).rejects.toThrow(/revision mismatch/i);
+
+      // Attachment upload (top-level Uint8Array GAF\x01 binary frame) + local file verification via RPC
+      const badUploadFrame = (await uploadAttachmentHandler(
+        new Uint8Array([0x00, 0x01, 0x02]),
+        { paseo },
+      )) as { ok: boolean; completed: boolean; path: string | null; sizeBytes: number; error: string | null };
+      expect(badUploadFrame.ok).toBe(false);
+      expect(badUploadFrame.error).toMatch(/invalid attachment chunk frame/i);
+
+      const pngPayload = new Uint8Array([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01, 0x02, 0x03,
+      ]);
+      const uploadPart1 = (await uploadAttachmentHandler(
+        encodeAttachmentChunkFrame(
+          {
+            uploadId: "rpc_upload_001",
+            fileName: "paste-image",
+            mimeType: "image/png",
+            totalSize: pngPayload.byteLength,
+            offset: 0,
+            isFinal: false,
+          },
+          pngPayload.slice(0, 6),
+        ),
+        { paseo },
+      )) as { ok: boolean; completed: boolean; path: string | null; sizeBytes: number; error: string | null };
+      expect(uploadPart1).toEqual({
+        ok: true,
+        completed: false,
+        path: null,
+        sizeBytes: 6,
+        error: null,
+      });
+
+      const uploadPart2 = (await uploadAttachmentHandler(
+        encodeAttachmentChunkFrame(
+          {
+            uploadId: "rpc_upload_001",
+            fileName: "paste-image",
+            mimeType: "image/png",
+            totalSize: pngPayload.byteLength,
+            offset: 6,
+            isFinal: true,
+          },
+          pngPayload.slice(6),
+        ),
+        { paseo },
+      )) as { ok: boolean; completed: boolean; path: string | null; sizeBytes: number; error: string | null };
+      expect(uploadPart2.ok).toBe(true);
+      expect(uploadPart2.completed).toBe(true);
+      expect(uploadPart2.sizeBytes).toBe(pngPayload.byteLength);
+      expect(uploadPart2.path).toMatch(/\.png$/);
+      uploadedAttachmentPath = uploadPart2.path;
+
+      const verifiedExisting = (await verifyLocalHandler(
+        { filePath: uploadPart2.path!, expectedSize: pngPayload.byteLength },
+        { paseo },
+      )) as { exists: boolean; normalizedPath: string | null };
+      expect(verifiedExisting.exists).toBe(true);
+      expect(verifiedExisting.normalizedPath).toBeTruthy();
+
+      const verifiedWrongSize = (await verifyLocalHandler(
+        { filePath: uploadPart2.path!, expectedSize: pngPayload.byteLength + 1 },
+        { paseo },
+      )) as { exists: boolean; normalizedPath: string | null };
+      expect(verifiedWrongSize).toEqual({ exists: false, normalizedPath: null });
+
+      const verifiedMissing = (await verifyLocalHandler(
+        { filePath: path.join(tmpDir, "missing.png") },
+        { paseo },
+      )) as { exists: boolean; normalizedPath: string | null };
+      expect(verifiedMissing).toEqual({ exists: false, normalizedPath: null });
 
       const createHandler = mock.rpcHandlers.get(createSessionRpc.name)!;
       await expect(
@@ -5152,6 +5257,9 @@ describe("index.server.ts contribute()", () => {
     } finally {
       await cleanup();
       expect(mock.unsubscribeSpy).toHaveBeenCalledTimes(1);
+      if (uploadedAttachmentPath) {
+        await expect(fs.stat(uploadedAttachmentPath)).rejects.toThrow();
+      }
     }
   });
 

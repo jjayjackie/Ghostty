@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 
+import { createHash } from "node:crypto";
 import {
   act,
   createElement,
@@ -102,7 +103,10 @@ interface TestGlobalScope {
     removeEventListener(type: string, listener: () => void): void;
   };
   dispatchEvent?: (event: unknown) => boolean;
-  Event?: new (type: string, init?: { cancelable?: boolean }) => DomEventLike;
+  Event?: new (
+    type: string,
+    init?: { bubbles?: boolean; cancelable?: boolean },
+  ) => DomEventLike;
 }
 
 type SubscriptionStatusState =
@@ -315,9 +319,57 @@ const { harness } = vi.hoisted(() => {
                     revision: "font-rev-1",
                   },
                 ],
+                diagnostics: [],
               };
             case "ghostty.fonts.read":
               return validTtfBytes.slice();
+            case "ghostty.fonts.read-chunk": {
+              const offset = Number(input.offset ?? 0);
+              const length = Number(input.length ?? validTtfBytes.byteLength);
+              return validTtfBytes.slice(offset, offset + length);
+            }
+            case "ghostty.attachment.upload-chunk": {
+              const raw = input as unknown;
+              if (
+                !(raw instanceof Uint8Array) ||
+                raw.byteLength < 8 ||
+                raw[0] !== 0x47 ||
+                raw[1] !== 0x41 ||
+                raw[2] !== 0x46 ||
+                raw[3] !== 0x01
+              ) {
+                return {
+                  ok: false,
+                  completed: false,
+                  path: null,
+                  sizeBytes: 0,
+                  error: "Invalid attachment chunk frame",
+                };
+              }
+              const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+              const metaLen = view.getUint32(4, false);
+              const meta = JSON.parse(
+                new TextDecoder().decode(raw.subarray(8, 8 + metaLen)),
+              ) as {
+                readonly fileName?: string;
+                readonly isFinal?: boolean;
+                readonly totalSize?: number;
+              };
+              const fileName =
+                typeof meta.fileName === "string"
+                  ? meta.fileName
+                  : "attachment.bin";
+              const isFinal = Boolean(meta.isFinal);
+              return {
+                ok: true,
+                completed: isFinal,
+                path: isFinal ? `/tmp/ghostty-attachments/${fileName}` : null,
+                sizeBytes: Number(meta.totalSize ?? 0),
+                error: null,
+              };
+            }
+            case "ghostty.attachment.verify-local":
+              return { exists: false, normalizedPath: null };
             case "ghostty.session.create": {
               const sessionId = state.nextSessionId();
               const profileId =
@@ -1095,28 +1147,33 @@ vi.mock("restty", async (importOriginal) => {
 });
 
 import contribute from "../index.client";
-import { ghosttyMessages } from "../client/i18n";
 import {
   getEvictedPanelSession,
+  isPrimaryPanelOccupiedInWorkspace,
   markRevealOpen,
   resetPanelRegistryForTests,
   setLaunchTargetPanel,
+  subscribePanelOccupancyChange,
   wakeMountedPanelForNewShell,
 } from "../client/panel-registry";
 import {
   ackPendingClientLaunch,
   claimPendingClientLaunch,
+  clearFontDiagnosticsForTests,
   clearPendingLaunchErrorsForTests,
+  clearPendingPanelNoticesForTests,
+  getFontDiagnosticsSnapshot,
   GhosttySettingsScreen,
   publishPendingClientLaunch,
   publishPendingLaunchError,
 } from "../client/settings-screen";
 import {
+  FONT_CHUNK_BYTES,
   GhosttyTerminalPanel,
   type GhosttyTerminalPanelProps,
 } from "../client/terminal-panel";
 import {
-  clearPersistedOverflowPanels,
+  clearLegacyOverflowPanels,
   invalidateManagedWebGpuSession,
   resetGpuSupportProbeCache,
 } from "../client/web";
@@ -1230,7 +1287,7 @@ function getActiveLaunchSubs(workspaceId: string): ActiveSubscriptionEntry[] {
   );
 }
 
-function createSettingsHarness() {
+function createSettingsHarness(customHostId?: string) {
   const globals = getTestGlobals();
   globals.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -1244,7 +1301,10 @@ function createSettingsHarness() {
 
   const props: PluginSurfaceProps = {
     theme: DARK_THEME,
-    host: { id: `host-settings-${hostCounter++}`, label: "Local Daemon" },
+    host: {
+      id: customHostId ?? `host-settings-${hostCounter++}`,
+      label: "Local Daemon",
+    },
     layout: { compact: false, platform: "web" },
   };
 
@@ -1480,6 +1540,7 @@ function createPanelHarness(
 
   return {
     container,
+    hostId,
     tab,
     getTabState: () => persistedTabState,
     mount,
@@ -1496,7 +1557,9 @@ beforeEach(() => {
   resetGpuSupportProbeCache();
   resetPanelRegistryForTests();
   clearPendingLaunchErrorsForTests();
-  clearPersistedOverflowPanels();
+  clearPendingPanelNoticesForTests();
+  clearFontDiagnosticsForTests();
+  clearLegacyOverflowPanels();
   harness.reset(DEFAULT_GHOSTTY_SETTINGS);
 });
 
@@ -7126,7 +7189,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     expect(panelB.getTabState().sessionId).toBe(sidB);
   });
 
-  it("#286 & #287: Busy Tab 1 ('terminal') + 2nd Paseo takeover launch registers titled 'terminal-2' and opens a fresh Tab 2 without overwriting S1, while idle Tab 1 reuses 'terminal'", async () => {
+  it("Clean Single-Menu-Entry Architecture: registers ONLY 'terminal', excludes busy workspace from launchEventsSub so Paseo opens native tabs cleanly, and re-enables reuse on End", async () => {
     const registeredPanels = new Map<
       string,
       { readonly id: string; readonly title: unknown }
@@ -7136,6 +7199,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       readonly panelId: string;
       readonly opts?: unknown;
     }> = [];
+    const launchSubInputs: Array<{ workspaceIds?: string[] }> = [];
     let appLaunchCallback: ((event: GhosttyLaunchEvent) => void) | undefined;
 
     const mockClient = {
@@ -7156,20 +7220,37 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       subscribe: vi.fn(
         (
           contract: { name?: string },
-          _input: Record<string, unknown>,
+          input: { workspaceIds?: string[] },
           cb: (event: GhosttyLaunchEvent) => void,
         ) => {
           if (contract?.name === "ghostty.launch.events") {
+            launchSubInputs.push(input);
             appLaunchCallback = cb;
           }
           return vi.fn();
         },
       ),
+      paseo: {
+        workspaces: {
+          list: async () => ({
+            entries: [
+              { id: "ws-1", archivedAt: null },
+              { id: "ws-2", archivedAt: null },
+            ],
+          }),
+          subscribe: () => vi.fn(),
+        },
+      },
     } as unknown as PluginClientContext;
 
     const cleanup = contribute(mockClient);
+    await flushAsync(8);
     try {
       expect(appLaunchCallback).toBeDefined();
+      expect([...registeredPanels.keys()]).toEqual(["terminal"]);
+      expect(
+        launchSubInputs[launchSubInputs.length - 1]?.workspaceIds,
+      ).toEqual(["ws-1", "ws-2"]);
 
       // Mount busy Tab 1 ("terminal") running S1 ("sess-1")
       const tab1 = createPanelHarness(null, {
@@ -7180,7 +7261,14 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       await tab1.mount();
       expect(tab1.getTabState().sessionId).toBe("sess-1");
 
-      // 2nd Paseo takeover launch ("Antigravity Limited", S2) arrives while Tab 1 is busy!
+      // Busy Tab 1 immediately excludes ws-1 from launchEventsSub so additional profiles open native Paseo tabs cleanly!
+      expect(isPrimaryPanelOccupiedInWorkspace("ws-1")).toBe(true);
+      expect(
+        launchSubInputs[launchSubInputs.length - 1]?.workspaceIds,
+      ).toEqual(["ws-2"]);
+      expect([...registeredPanels.keys()]).toEqual(["terminal"]);
+
+      // Even if a stale launch arrives while Tab 1 is busy, Tab 1 MUST NOT steal it or register terminal-2!
       const launch2: GhosttyLaunchEvent = {
         requestId: "req-antigravity-2",
         workspaceId: "ws-1",
@@ -7207,28 +7295,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
         }
         return { launch: null, claimId: null };
       });
-      harness.customRpcHandlers.set("ghostty.session.get", (input) => ({
-        exists: true,
-        alive: true,
-        exitCode: null,
-        cwd: "/workspace/demo",
-        shell:
-          input.sessionId === "sess-antigravity-2"
-            ? "/usr/local/bin/antigravity"
-            : "/bin/zsh",
-        cols: 120,
-        rows: 36,
-        backend: "node-pty",
-        title:
-          input.sessionId === "sess-antigravity-2"
-            ? "Antigravity Limited"
-            : "Idle Reuse Launch",
-        streamOffset: 0,
-        replayStartOffset: 0,
-        initialAttachCompleted: false,
-      }));
 
-      // Deliver launch2 to BOTH app-lifetime launchEventsSub (index.client.tsx) and Tab 1's subscriber
       await act(async () => {
         appLaunchCallback!(launch2);
         for (const sub of getActiveLaunchSubs("ws-1")) {
@@ -7237,35 +7304,21 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       });
       await flushAsync(16);
 
-      // Busy Tab 1 MUST NOT steal launch2 or overwrite sess-1!
       expect(tab1.getTabState().sessionId).toBe("sess-1");
       expect(claimedLaunch2).toBe(false);
-      // index.client.tsx dynamically registered "terminal-2" with stable localized slot label (R3-L1) and called openPanel!
-      expect(registeredPanels.get("terminal-2")?.title).toEqual(
-        ghosttyMessages.message("panel.slotTitle", { slot: 2 }),
-      );
-      expect(openedPanels).toEqual([
-        { panelId: "terminal-2", opts: { workspaceId: "ws-1" } },
-      ]);
+      expect([...registeredPanels.keys()]).toEqual(["terminal"]);
+      expect(openedPanels).toEqual([]);
 
-      // Mount fresh Tab 2 ("terminal-2") -> claims S2 cleanly!
-      const tab2 = createPanelHarness(null, {
-        initialized: false,
-        panelId: "terminal-2",
-      });
-      await tab2.mount();
-
-      expect(claimedLaunch2).toBe(true);
-      expect(tab2.getTabState().sessionId).toBe("sess-antigravity-2");
-      expect(tab2.getTabState().title).toBe("Antigravity Limited");
-      expect(tab1.getTabState().sessionId).toBe("sess-1");
-
-      // Now End Tab 1 so Tab 1 ("terminal") becomes idle -> 3rd launch MUST reuse "terminal" without creating "terminal-3"!
+      // Now End Tab 1 -> ws-1 immediately re-enters launchEventsSub and idle Tab 1 reuses "terminal"!
       await act(async () => {
         findButton(tab1.container, "End").click();
       });
       await flushAsync(8);
       expect(tab1.getTabState().sessionId).toBeNull();
+      expect(isPrimaryPanelOccupiedInWorkspace("ws-1")).toBe(false);
+      expect(
+        launchSubInputs[launchSubInputs.length - 1]?.workspaceIds,
+      ).toEqual(["ws-1", "ws-2"]);
 
       const launch3: GhosttyLaunchEvent = {
         requestId: "req-idle-reuse-3",
@@ -7292,6 +7345,20 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
         }
         return { launch: null, claimId: null };
       });
+      harness.customRpcHandlers.set("ghostty.session.get", () => ({
+        exists: true,
+        alive: true,
+        exitCode: null,
+        cwd: "/workspace/demo",
+        shell: "/bin/zsh",
+        cols: 120,
+        rows: 36,
+        backend: "node-pty",
+        title: "Idle Reuse Launch",
+        streamOffset: 0,
+        replayStartOffset: 0,
+        initialAttachCompleted: false,
+      }));
 
       openedPanels.length = 0;
       await act(async () => {
@@ -7299,22 +7366,18 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       });
       await flushAsync(20);
 
-      expect(registeredPanels.has("terminal-3")).toBe(false);
+      expect([...registeredPanels.keys()]).toEqual(["terminal"]);
       expect(openedPanels).toEqual([
         { panelId: "terminal", opts: { workspaceId: "ws-1" } },
       ]);
       expect(tab1.getTabState().sessionId).toBe("sess-idle-reuse-3");
-      expect(tab2.getTabState().sessionId).toBe("sess-antigravity-2");
 
-      await tab2.unmount();
       await tab1.unmount();
     } finally {
       void cleanup();
     }
 
-    // Cleanup removes "terminal-2" cleanly!
-    expect(removedPanelIds).toContain("terminal");
-    expect(removedPanelIds).toContain("terminal-2");
+    expect(removedPanelIds).toEqual(["terminal"]);
   });
 
   it("R3-M3: WorkspaceLaunchSubscriber subscribes with canOpenPanel: false so panel instances never claim global panel-opening capability", async () => {
@@ -7584,5 +7647,500 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     ]);
     expect(panel.getTabState().sessionId).toBe("sess-1");
     await panel.unmount();
+  });
+
+  it("#308 startup occupancy fix: marks primary panel occupied during loading_fonts/connecting before sessionId exists and notifies occupancy listeners on End", async () => {
+    let releaseFontList!: () => void;
+    const fontListGate = new Promise<void>((resolve) => {
+      releaseFontList = resolve;
+    });
+    harness.customRpcHandlers.set("ghostty.fonts.list", async () => {
+      await fontListGate;
+      return {
+        fonts: [
+          {
+            id: "font-primary",
+            name: "MockMono.ttf",
+            kind: "primary",
+            bytes: 32,
+            revision: "font-rev-1",
+          },
+        ],
+        diagnostics: [],
+      };
+    });
+
+    let occupancyNotifications = 0;
+    const unsubOcc = subscribePanelOccupancyChange(() => {
+      occupancyNotifications += 1;
+    });
+
+    try {
+      const panel = createPanelHarness(null, {
+        initialized: false,
+        minimalMode: false,
+        panelId: "terminal",
+      });
+
+      await panel.mount();
+
+      // Even BEFORE ghostty.fonts.list resolves or sessionId is allocated, Tab 1 is ALREADY busy/occupied!
+      expect(panel.getTabState().sessionId).toBeNull();
+      expect(isPrimaryPanelOccupiedInWorkspace("ws-1")).toBe(true);
+      expect(occupancyNotifications).toBeGreaterThan(0);
+
+      releaseFontList();
+      await waitForCondition(() => panel.getTabState().sessionId === "sess-1");
+      expect(panel.getTabState().sessionId).toBe("sess-1");
+      expect(isPrimaryPanelOccupiedInWorkspace("ws-1")).toBe(true);
+
+      const prevCount = occupancyNotifications;
+      await act(async () => {
+        findButton(panel.container, "End").click();
+      });
+      await flushAsync(8);
+
+      expect(isPrimaryPanelOccupiedInWorkspace("ws-1")).toBe(false);
+      expect(occupancyNotifications).toBeGreaterThan(prevCount);
+
+      await panel.unmount();
+    } finally {
+      unsubOcc();
+    }
+  });
+
+  it("streams >4 MiB CJK TTC-extracted fonts in 2 MiB chunks with SHA-256 verification, mounts fontSizeMode:'em', and syncs live Font Diagnostics to Settings screen", async () => {
+    const cjkTotalBytes = FONT_CHUNK_BYTES * 2 + 4096;
+    const cjkBytes = new Uint8Array(cjkTotalBytes);
+    // Valid TrueType SFNT magic header
+    cjkBytes[0] = 0x00;
+    cjkBytes[1] = 0x01;
+    cjkBytes[2] = 0x00;
+    cjkBytes[3] = 0x00;
+    cjkBytes[FONT_CHUNK_BYTES] = 0xab;
+    cjkBytes[cjkTotalBytes - 1] = 0xcd;
+    const cjkSha256 = createHash("sha256").update(cjkBytes).digest("hex");
+
+    const primaryBytes = new Uint8Array(64);
+    primaryBytes[0] = 0x00;
+    primaryBytes[1] = 0x01;
+    primaryBytes[2] = 0x00;
+    primaryBytes[3] = 0x00;
+
+    let refreshCount = 0;
+    harness.customRpcHandlers.set("ghostty.fonts.list", () => {
+      refreshCount += 1;
+      return {
+        fonts: [
+          {
+            id: "font-primary",
+            name: "JetBrains Mono",
+            kind: "primary",
+            bytes: primaryBytes.byteLength,
+            revision: "rev-jbm-1",
+            sourceFormat: "sfnt",
+            metrics: {
+              unitsPerEm: 1000,
+              ascent: 1020,
+              descent: -300,
+              lineGap: 0,
+              capHeight: 730,
+              xHeight: 550,
+            },
+          },
+          {
+            id: "font-cjk-ttc",
+            name: "PingFang SC",
+            kind: "cjk",
+            bytes: cjkTotalBytes,
+            revision: "rev-pf-1",
+            faceIndex: 2,
+            faceName: "PingFangSC-Regular",
+            weight: 400,
+            sourceFormat: "ttc-extracted",
+            sha256: cjkSha256,
+            fileSizeBytes: 54 * 1024 * 1024,
+            chunkedRecommended: true,
+            metrics: {
+              unitsPerEm: 1000,
+              ascent: 1060,
+              descent: -340,
+              lineGap: 0,
+              capHeight: 860,
+              xHeight: null,
+            },
+          },
+        ],
+        diagnostics: [
+          {
+            slot: "cjk",
+            familyName: "PingFang SC",
+            faceName: "PingFangSC-Regular",
+            filePath: "/System/Library/Fonts/PingFang.ttc",
+            faceIndex: 2,
+            fileSizeBytes: 54 * 1024 * 1024,
+            deliveredSizeBytes: cjkTotalBytes,
+            sourceFormat: "ttc-extracted",
+            status: "loaded",
+            reason: refreshCount > 1 ? "refreshed-ok" : null,
+          },
+        ],
+      };
+    });
+    harness.customRpcHandlers.set("ghostty.fonts.read", () =>
+      primaryBytes.slice(),
+    );
+    harness.customRpcHandlers.set("ghostty.fonts.read-chunk", (input) => {
+      const offset = Number(input.offset ?? 0);
+      const length = Number(input.length ?? 0);
+      return cjkBytes.slice(offset, offset + length);
+    });
+
+    const panel = createPanelHarness();
+    await panel.mount();
+
+    const chunkCalls = harness.rpcCalls.filter(
+      (c) => c.method === "ghostty.fonts.read-chunk",
+    );
+    expect(chunkCalls.map((c) => ({ offset: c.input.offset, length: c.input.length }))).toEqual([
+      { offset: 0, length: FONT_CHUNK_BYTES },
+      { offset: FONT_CHUNK_BYTES, length: FONT_CHUNK_BYTES },
+      { offset: FONT_CHUNK_BYTES * 2, length: 4096 },
+    ]);
+
+    const inst = harness.resttyInstances[0];
+    const termCfg =
+      typeof inst?.config.terminal === "function"
+        ? undefined
+        : inst?.config.terminal;
+    expect(termCfg?.fontSizeMode).toBe("em");
+    expect(getFontDiagnosticsSnapshot(panel.hostId)).toHaveLength(1);
+    expect(getFontDiagnosticsSnapshot(panel.hostId)[0]?.familyName).toBe(
+      "PingFang SC",
+    );
+
+    const settingsScreen = createSettingsHarness(panel.hostId);
+    await settingsScreen.mount();
+    expect(settingsScreen.container.textContent ?? "").toContain("PingFang SC");
+    expect(settingsScreen.container.textContent ?? "").toContain("ttc-extracted");
+
+    await act(async () => {
+      findButton(settingsScreen.container, "Refresh Diagnostics").click();
+    });
+    await flushAsync();
+    expect(settingsScreen.container.textContent ?? "").toContain("refreshed-ok");
+
+    await panel.unmount();
+  });
+
+  it("applies live lineHeight and cellWidth SFNT hhea/hmtx calibration via restty.setFonts without remounting the GPU renderer", async () => {
+    // Build a minimal valid TrueType SFNT with head, hhea (asc=1020, desc=-300), hmtx ([600, 0, 600])
+    const buildSfnt = (): Uint8Array => {
+      const bytes = new Uint8Array(152 + 12);
+      const view = new DataView(bytes.buffer);
+      view.setUint32(0, 0x00010000, false);
+      view.setUint16(4, 3, false);
+      const writeEntry = (idx: number, tag: string, off: number, len: number) => {
+        const p = 12 + idx * 16;
+        for (let i = 0; i < 4; i += 1) bytes[p + i] = tag.charCodeAt(i);
+        view.setUint32(p + 8, off, false);
+        view.setUint32(p + 12, len, false);
+      };
+      writeEntry(0, "head", 60, 54);
+      writeEntry(1, "hhea", 116, 36);
+      writeEntry(2, "hmtx", 152, 12);
+      view.setUint32(60 + 12, 0x5f0f3cf5, false);
+      view.setUint16(60 + 18, 1000, false);
+      view.setInt16(116 + 4, 1020, false);
+      view.setInt16(116 + 6, -300, false);
+      view.setUint16(116 + 10, 600, false);
+      view.setUint16(116 + 34, 3, false);
+      view.setUint16(152 + 0, 600, false);
+      view.setUint16(152 + 4, 0, false);
+      view.setUint16(152 + 8, 600, false);
+      return bytes;
+    };
+    const sfntBytes = buildSfnt();
+
+    harness.customRpcHandlers.set("ghostty.fonts.list", () => ({
+      fonts: [
+        {
+          id: "font-sfnt",
+          name: "CalibratedMono.ttf",
+          kind: "primary",
+          bytes: sfntBytes.byteLength,
+          revision: "rev-sfnt-1",
+        },
+      ],
+      diagnostics: [],
+    }));
+    harness.customRpcHandlers.set("ghostty.fonts.read", () => sfntBytes.slice());
+
+    const panel = createPanelHarness();
+    await panel.mount();
+    expect(harness.resttyInstances.length).toBe(1);
+    const inst = harness.resttyInstances[0];
+    expect(inst.setFontsCalls.length).toBe(0);
+
+    // Update lineHeight=1.25 and cellWidth=1.15 -> triggers live reconciler setFonts WITHOUT GPU remount!
+    harness.settingsState = {
+      ...harness.settingsState,
+      values: {
+        ...(harness.settingsState.values as Record<string, unknown>),
+        lineHeight: 1.25,
+        cellWidth: 1.15,
+      },
+    };
+    await panel.rerender();
+    await flushAsync(16);
+
+    expect(harness.resttyInstances.length).toBe(1);
+    expect(inst.setFontsCalls.length).toBe(1);
+    const appliedFonts = inst.setFontsCalls[0] as Array<{ data?: Uint8Array }>;
+    const patched = appliedFonts[0]?.data;
+    expect(patched).toBeInstanceOf(Uint8Array);
+    const view = new DataView(
+      patched!.buffer,
+      patched!.byteOffset,
+      patched!.byteLength,
+    );
+    expect(view.getInt16(116 + 4, false)).toBe(1185);
+    expect(view.getInt16(116 + 6, false)).toBe(-465);
+    expect(view.getUint16(152 + 0, false)).toBe(690);
+    expect(view.getUint16(152 + 4, false)).toBe(0);
+    expect(view.getUint16(152 + 8, false)).toBe(690);
+    expect(view.getUint16(116 + 10, false)).toBe(690);
+
+    await panel.unmount();
+  });
+
+  it("handles keyboard shortcuts (Shift+Enter legacy vs Kitty, Cmd+Left, Cmd+= zoom), screenshot paste chunked upload, oversized cap, and local drag-drop verify fast-path", async () => {
+    const prevNavDesc = Object.getOwnPropertyDescriptor(
+      globalThis,
+      "navigator",
+    );
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      writable: true,
+      value: { platform: "MacIntel", userAgent: "Mozilla/5.0 Macintosh" },
+    });
+
+    try {
+      const panel = createPanelHarness(null, { minimalMode: false });
+      await panel.mount();
+
+      const inst = harness.resttyInstances[0];
+      const surfaceEl = panel.container.querySelector?.(
+        '[data-testid="terminal-surface"]',
+      );
+      expect(surfaceEl).toBeTruthy();
+
+      const EventCtor = getTestGlobals().Event!;
+      const dispatchKey = (props: Record<string, unknown>) => {
+        const evt = new EventCtor("keydown", { bubbles: true, cancelable: true });
+        for (const [k, v] of Object.entries(props)) {
+          Object.defineProperty(evt, k, { configurable: true, value: v });
+        }
+        surfaceEl!.dispatchEvent(evt);
+        return evt;
+      };
+
+      harness.rpcCalls.length = 0;
+
+      // 1. Shift+Enter (legacy mode) -> writes "\x1b\r"
+      dispatchKey({
+        key: "Enter",
+        code: "Enter",
+        shiftKey: true,
+        altKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        isComposing: false,
+      });
+      // 2. Cmd+ArrowLeft -> writes "\x01"
+      dispatchKey({
+        key: "ArrowLeft",
+        code: "ArrowLeft",
+        metaKey: true,
+        shiftKey: false,
+        altKey: false,
+        ctrlKey: false,
+        isComposing: false,
+      });
+      // 3. Cmd+= -> zooms fontSize from 14 to 15 without closing PTY
+      dispatchKey({
+        key: "=",
+        code: "Equal",
+        metaKey: true,
+        shiftKey: false,
+        altKey: false,
+        ctrlKey: false,
+        isComposing: false,
+      });
+      await flushAsync();
+
+      const keyWrites = harness.rpcCalls
+        .filter((c) => c.method === "ghostty.session.write")
+        .map((c) => c.input.data);
+      expect(keyWrites).toEqual(["\x1b\r", "\x01"]);
+      expect(inst.fontSizeHistory).toContain(15);
+
+      // 4. Enable Kitty keyboard protocol (\x1b[>1u) + bracketed paste (\x1b[?2004h)
+      const outSub = requireActiveOutputSub("sess-1");
+      await act(async () => {
+        outSub.setState({ status: "live" });
+        outSub.onEventRef.current(
+          makeFrame(
+            0,
+            "\x1b[>1u\x1b[?2004h",
+            STREAM_FLAG_REPLAY_END |
+              STREAM_FLAG_SESSION_ALIVE |
+              STREAM_FLAG_PRIMARY_VIEWER,
+          ),
+        );
+      });
+      await flushAsync();
+
+      // With Kitty active, Shift+Enter passes through to restty (NO legacy "\x1b\r" write!)
+      harness.rpcCalls.length = 0;
+      dispatchKey({
+        key: "Enter",
+        code: "Enter",
+        shiftKey: true,
+        altKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        isComposing: false,
+      });
+      await flushAsync();
+      expect(
+        harness.rpcCalls.filter((c) => c.method === "ghostty.session.write"),
+      ).toEqual([]);
+
+      // 5. Screenshot clipboard paste -> uploads via ghostty.attachment.upload-chunk -> bracketed paste path injection!
+      const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+      const pasteEvt = new EventCtor("paste", { bubbles: true, cancelable: true });
+      Object.defineProperty(pasteEvt, "clipboardData", {
+        configurable: true,
+        value: {
+          getData: () => "",
+          items: [
+            {
+              kind: "file",
+              type: "image/png",
+              getAsFile: () => ({
+                name: "",
+                size: pngBytes.byteLength,
+                type: "image/png",
+                slice: (start = 0, end = pngBytes.byteLength) => ({
+                  arrayBuffer: async () => pngBytes.slice(start, end).buffer,
+                }),
+              }),
+            },
+          ],
+        },
+      });
+      await act(async () => {
+        surfaceEl!.dispatchEvent(pasteEvt);
+      });
+      await flushAsync(16);
+
+      expect(
+        harness.rpcCalls.some(
+          (c) => c.method === "ghostty.attachment.upload-chunk",
+        ),
+      ).toBe(true);
+      expect(
+        harness.rpcCalls
+          .filter((c) => c.method === "ghostty.session.write")
+          .map((c) => c.input.data),
+      ).toContain("\x1b[200~/tmp/ghostty-attachments/screenshot.png \x1b[201~");
+      expect(harness.toastShow).not.toHaveBeenCalled();
+      expect(harness.toastError).not.toHaveBeenCalled();
+
+      // 6. Oversized > 24 MiB paste shows inline error notice without uploading
+      harness.rpcCalls.length = 0;
+      const hugePasteEvt = new EventCtor("paste", {
+        bubbles: true,
+        cancelable: true,
+      });
+      Object.defineProperty(hugePasteEvt, "clipboardData", {
+        configurable: true,
+        value: {
+          getData: () => "",
+          items: [
+            {
+              kind: "file",
+              type: "image/png",
+              getAsFile: () => ({
+                name: "huge.png",
+                size: 25 * 1024 * 1024,
+                type: "image/png",
+              }),
+            },
+          ],
+        },
+      });
+      await act(async () => {
+        surfaceEl!.dispatchEvent(hugePasteEvt);
+      });
+      await flushAsync();
+      expect(
+        harness.rpcCalls.filter(
+          (c) => c.method === "ghostty.attachment.upload-chunk",
+        ),
+      ).toEqual([]);
+      expect(panel.container.textContent ?? "").toContain("huge.png");
+      expect(harness.toastError).not.toHaveBeenCalled();
+
+      // 7. Drag-and-drop local file -> verify-local fast-path (ZERO chunk upload, shell-quoted path!)
+      harness.rpcCalls.length = 0;
+      harness.customRpcHandlers.set("ghostty.attachment.verify-local", () => ({
+        exists: true,
+        normalizedPath: "/Users/dev/my diagram.png",
+      }));
+      const dropEvt = new EventCtor("drop", { bubbles: true, cancelable: true });
+      Object.defineProperty(dropEvt, "dataTransfer", {
+        configurable: true,
+        value: {
+          getData: () => "",
+          items: [
+            {
+              kind: "file",
+              type: "image/png",
+              getAsFile: () => ({
+                name: "my diagram.png",
+                size: 128,
+                type: "image/png",
+                path: "/Users/dev/my diagram.png",
+              }),
+            },
+          ],
+        },
+      });
+      await act(async () => {
+        surfaceEl!.dispatchEvent(dropEvt);
+      });
+      await flushAsync(12);
+
+      expect(
+        harness.rpcCalls.filter(
+          (c) => c.method === "ghostty.attachment.upload-chunk",
+        ),
+      ).toEqual([]);
+      expect(
+        harness.rpcCalls
+          .filter((c) => c.method === "ghostty.session.write")
+          .map((c) => c.input.data),
+      ).toContain("\x1b[200~'/Users/dev/my diagram.png' \x1b[201~");
+
+      await panel.unmount();
+    } finally {
+      if (prevNavDesc) {
+        Object.defineProperty(globalThis, "navigator", prevNavDesc);
+      } else {
+        Reflect.deleteProperty(globalThis, "navigator");
+      }
+    }
   });
 });

@@ -61,82 +61,110 @@ vi.mock("restty/internal/runtime", () => {
 });
 
 import contribute, { sanitizeButtonMenuId } from "../index.client";
-import { ghosttyMessages } from "../client/i18n";
 import { GHOSTTY_PLUGIN_ICON, GHOSTTY_SVG } from "../client/icon";
 import {
   clearPanelSlotReservationForPanel,
   getEvictedPanelSession,
   getLaunchTargetPanel,
   isPanelSlotReserved,
+  isPrimaryPanelOccupiedInWorkspace,
+  notifyPanelBusyStateChanged,
   recordEvictedPanelSession,
   registerMountedPanel,
   resetPanelRegistryForTests,
+  subscribePanelOccupancyChange,
 } from "../client/panel-registry";
 import {
   ackPendingClientLaunch,
   claimPendingClientLaunch,
+  clearFontDiagnosticsForTests,
   clearPendingLaunchErrorsForTests,
+  clearPendingPanelNoticesForTests,
   consumePendingLaunchError,
+  consumePendingPanelNotice,
   createReloadCoordinator,
   createTextDraft,
   detectSettingsFieldConflicts,
+  getFontDiagnosticsSnapshot,
+  publishFontDiagnostics,
   publishGhosttyLauncherSettings,
   publishPendingClientLaunch,
+  publishPendingPanelNotice,
   requestToggleMinimalMode,
   requestTogglePaseoTakeover,
+  subscribeFontDiagnostics,
   subscribePendingClientLaunch,
+  subscribePendingPanelNotice,
   unregisterMinimalModeToggle,
   unregisterTakeoverToggle,
 } from "../client/settings-screen";
 import {
   AUTO_GPU_RECOVERY_WINDOW_MS,
+  CHUNKED_FONT_THRESHOLD_BYTES,
   computeSuppressReplies,
   createAutoRecoveryBudget,
   createResyncTracker,
   createStagedHandoverBuffer,
   decideGapRecovery,
+  FONT_CHUNK_BYTES,
+  loadFontBytesChunked,
   mapWithConcurrencyLimit,
+  MAX_ATTACHMENT_BYTES,
   MAX_AUTO_GPU_RECOVERIES,
   MAX_CONCURRENT_FONT_FETCHES,
+  MAX_FONT_CACHE_BYTES,
   MAX_STAGED_HANDOVER_BYTES,
   resolveRecoverySubscribeMode,
 } from "../client/terminal-panel";
 import {
+  buildCjkFontScaleOverrides,
   CANONICAL_EMOJI_FONT_NAME,
   CANONICAL_NERD_SYMBOLS_FONT_NAME,
-  clearPersistedOverflowPanels,
+  clearLegacyOverflowPanels,
   clearRendererBackendFailure,
+  computeAutoCjkScale,
+  computeEffectiveFontSize,
   computeMinRenderableSize,
+  computeSha256Hex,
   createFontReconciler,
   createLatestOnlySerializer,
+  encodeImportedPathsForTerminal,
   ensureLocalOnlyFonts,
   evaluateContainerVisibility,
+  extractFilePathsFromUriList,
+  extractImportedFilesFromDataTransfer,
   filterValidLocalFonts,
   getAvailableBuiltinGhosttyThemes,
   ghosttyColorToHex,
   hasPrimaryLocalFont,
   hasValidFontMagicBytes,
   INITIAL_SYNC_OUTPUT_STATE,
+  INITIAL_TERMINAL_MODE_STATE,
+  isKittyKeyboardProtocolActive,
   isTerminalAutoReply,
   isTerminalKeyTarget,
   isWebHost,
-  loadPersistedOverflowPanels,
   mapMacOptionKeyToMetaSequence,
   MAX_PENDING_OUTPUT_BYTES,
   MIN_RENDERABLE_CONTAINER_PX,
   normalizeLocalFontName,
+  patchPrimaryFontMetricsSfnt,
   probeWebGpuAdapterAsync,
   probeWebGpuOrWebGl2Support,
   reportRendererBackendFailure,
   resetGpuSupportProbeCache,
   resolveGhosttyTheme,
-  savePersistedOverflowPanels,
+  resolveTerminalShortcutAction,
+  shellQuoteTerminalPath,
   subscribeGpuSupportChange,
   updateSynchronizedOutputState,
+  updateTerminalModeState,
   VT_FULL_RESET_SEQUENCE,
   type LocalFontBuffer,
+  type WebDataTransferLike,
   type WebElementLike,
   type WebEventTargetLike,
+  type WebFileLike,
   type WebKeyboardEventLike,
 } from "../client/web";
 import { DEFAULT_GHOSTTY_SETTINGS } from "../shared/contracts";
@@ -178,6 +206,7 @@ const FORBIDDEN_DOM_PATTERNS: readonly { label: string; regex: RegExp }[] = [
   { label: "window.", regex: /\bwindow\s*\./ },
   { label: "localStorage", regex: /\blocalStorage\b/ },
   { label: "navigator.", regex: /\bnavigator\s*\./ },
+  { label: "crypto.", regex: /\bcrypto\s*\./ },
   { label: "className=", regex: /\bclassName\s*=/ },
   { label: "onClick=", regex: /\bonClick\s*=/ },
 ];
@@ -292,6 +321,8 @@ afterEach(() => {
   mockPlatform.OS = "ios";
   resetPanelRegistryForTests();
   clearPendingLaunchErrorsForTests();
+  clearPendingPanelNoticesForTests();
+  clearFontDiagnosticsForTests();
   if ("document" in globalThis) {
     Reflect.deleteProperty(globalThis, "document");
   }
@@ -375,6 +406,8 @@ describe("client static DOM, Node isolation, and Round 1/2/3 safety invariants",
     expect(webSource).toMatch(/\bMAX_PENDING_OUTPUT_BYTES\b/);
     expect(webSource).toMatch(/\bdefaultContextMenu\s*:\s*false\b/);
     expect(webSource).toMatch(/\bcontextMenu\s*:\s*null\b/);
+    expect(webSource).toMatch(/\bfontSizeMode\s*:\s*"em"/);
+    expect(webSource).toMatch(/searchUi\s*:\s*\{[^}]*\bshortcut\s*:\s*false\b/s);
     expect(webSource).not.toMatch(/\.setRenderer\s*\(/);
     expect(webSource).not.toMatch(/\.sendInput\s*\(/);
     // BR1-H1 + BR1-M1: No global window "error" wildcard listener in client/web.ts
@@ -387,11 +420,15 @@ describe("client static DOM, Node isolation, and Round 1/2/3 safety invariants",
       fs.readFileSync(path.join(ROOT, "client/terminal-panel.tsx"), "utf8"),
     );
 
-    // Never pass customFontPath from client RPC; always pass revision to readFontFile
+    // Never pass customFontPath from client RPC; always pass revision to readSingle & readChunk via loadFontBytesChunked
     expect(panelSource).not.toMatch(
       /\blistFonts\s*\(\s*\{[^}]*\bcustomFontPath\b/s,
     );
-    expect(panelSource).toMatch(/\breadFontFile\s*\(\s*\{[^}]*\brevision\b/s);
+    expect(panelSource).toMatch(/\breadSingle\s*\(\s*\{[^}]*\brevision\b/s);
+    expect(panelSource).toMatch(/\breadChunk\s*\(\s*\{[^}]*\brevision\b/s);
+    expect(panelSource).toMatch(
+      /\bloadFontBytesChunked\s*\(\s*descriptor\s*,\s*readFontFile\s*,\s*readFontChunk/s,
+    );
 
     // Subscription mounting gated on activeSessionId, rendererReady, and !suspendingForReload
     expect(panelSource).toMatch(
@@ -2791,10 +2828,10 @@ describe("index.client.tsx registration contract", () => {
       workspaceId: "ws-close-check",
     });
 
-    // Legacy / omitted reason still opens cleanly
+    // Legacy / omitted reason still opens cleanly on a workspace whose primary slot is free
     launchCallback!({
       requestId: "req-launch-2",
-      workspaceId: "ws-close-check",
+      workspaceId: "ws-close-check-legacy",
       sessionId: "sess-launch-2",
       title: "Default Shell",
       shell: "/bin/zsh",
@@ -2804,6 +2841,9 @@ describe("index.client.tsx registration contract", () => {
       source: "paseo-terminal",
     });
     expect(openPanel).toHaveBeenCalledTimes(2);
+    expect(openPanel).toHaveBeenLastCalledWith("terminal", {
+      workspaceId: "ws-close-check-legacy",
+    });
 
     // Also verify claimPendingClientLaunch excludeIds skips excluded entries to return next eligible entry
     const skipped = publishPendingClientLaunch({
@@ -2856,14 +2896,36 @@ describe("index.client.tsx registration contract", () => {
     void cleanup();
   });
 
-  it("#286 & #287: top-right header quick-launch, Command Center open, and Paseo takeover launches allocate dynamic Paseo overflow tabs when 'terminal' is busy, reuse idle tabs, persist across reload, and clean up", async () => {
+  it("Clean Single-Menu-Entry Architecture: registers ONLY 'terminal' (zero terminal-2..9), clears legacy overflow keys, excludes busy workspaces from launchEventsSub, and focuses without clobbering or spawning orphans", async () => {
     resetPanelRegistryForTests();
+    clearPendingPanelNoticesForTests();
     mockPlatform.OS = "web";
-    const storageMap = new Map<string, string>();
+    const storageMap = new Map<string, string>([
+      [
+        "paseo.ghostty.overflowPanels.v1",
+        JSON.stringify([{ id: "terminal-2", title: "Ghostty Terminal 2" }]),
+      ],
+      [
+        "paseo.ghostty.overflowPanels.v2:daemon-clean",
+        JSON.stringify([{ id: "terminal-3", title: "Ghostty Terminal 3" }]),
+      ],
+      ["unrelated.paseo.key", "keep-me"],
+    ]);
     const prevDoc = Reflect.get(globalThis, "document");
     const prevStorage = Reflect.get(globalThis, "localStorage");
-    Reflect.set(globalThis, "document", {});
+    Reflect.set(globalThis, "document", {
+      createElement: () => ({
+        getContext: (id: string) =>
+          id === "webgl2"
+            ? { getExtension: () => ({ loseContext: vi.fn() }) }
+            : null,
+      }),
+    });
     Reflect.set(globalThis, "localStorage", {
+      get length() {
+        return storageMap.size;
+      },
+      key: (index: number) => Array.from(storageMap.keys())[index] ?? null,
       getItem: (key: string) => storageMap.get(key) ?? null,
       setItem: (key: string, value: string) => {
         storageMap.set(key, value);
@@ -2872,13 +2934,13 @@ describe("index.client.tsx registration contract", () => {
         storageMap.delete(key);
       },
     });
+    resetGpuSupportProbeCache();
 
     try {
       const registeredPanels = new Map<
         string,
         { readonly id: string; readonly title: unknown }
       >();
-      const removedPanelIds: string[] = [];
       const openedPanels: Array<{
         readonly panelId: string;
         readonly opts?: unknown;
@@ -2891,6 +2953,8 @@ describe("index.client.tsx registration contract", () => {
         string,
         { onSelect: (ctx: Record<string, unknown>) => unknown }
       >();
+      const launchSubInputs: Array<{ workspaceIds?: string[] }> = [];
+      const createdPayloads: Array<Record<string, unknown>> = [];
       let launchCallback:
         | ((event: Record<string, unknown>) => void)
         | undefined;
@@ -2900,12 +2964,12 @@ describe("index.client.tsx registration contract", () => {
 
       const makeMockClient = () =>
         ({
+          host: { id: "daemon-clean" },
           addWorkspacePanel: vi.fn(
             (def: { readonly id: string; readonly title: unknown }) => {
               registeredPanels.set(def.id, def);
               return () => {
                 registeredPanels.delete(def.id);
-                removedPanelIds.push(def.id);
               };
             },
           ),
@@ -2945,13 +3009,52 @@ describe("index.client.tsx registration contract", () => {
           openPanel: vi.fn((panelId: string, opts?: unknown) => {
             openedPanels.push({ panelId, opts });
           }),
+          rpc: vi.fn(
+            async (
+              contract: { name?: string },
+              input: Record<string, unknown>,
+            ) => {
+              if (contract?.name === "ghostty.profiles.list") {
+                return {
+                  profiles: [
+                    {
+                      id: "prof-claude",
+                      name: "Claude Code",
+                      command: "claude",
+                      args: [],
+                      icon: null,
+                    },
+                  ],
+                  useGhosttyForPaseoTerminal: true,
+                  showHeaderLauncher: true,
+                  minimalMode: true,
+                };
+              }
+              if (contract?.name === "ghostty.session.create") {
+                createdPayloads.push(input);
+                return {
+                  sessionId: `sess-clean-${createdPayloads.length}`,
+                  cwd: "/tmp",
+                  shell: "/bin/zsh",
+                  backend: "node-pty",
+                  createdAt: Date.now(),
+                  tmuxSession: null,
+                  streamOffset: 0,
+                  ready: true,
+                  title: "Claude Code",
+                };
+              }
+              return { ok: true };
+            },
+          ),
           subscribe: vi.fn(
             (
               contract: { name?: string },
-              _input: Record<string, unknown>,
+              input: { workspaceIds?: string[] },
               cb: (event: Record<string, unknown>) => void,
             ) => {
               if (contract?.name === "ghostty.launch.events") {
+                launchSubInputs.push(input);
                 launchCallback = cb;
               }
               return vi.fn();
@@ -2960,7 +3063,10 @@ describe("index.client.tsx registration contract", () => {
           paseo: {
             workspaces: {
               list: async () => ({
-                entries: [{ id: "ws-overflow", archivedAt: null }],
+                entries: [
+                  { id: "ws-clean", archivedAt: null },
+                  { id: "ws-other", archivedAt: null },
+                ],
               }),
               subscribe: (cb: (update: Record<string, unknown>) => void) => {
                 workspaceSubCallback = cb;
@@ -2971,39 +3077,48 @@ describe("index.client.tsx registration contract", () => {
         }) as unknown as PluginClientContext;
 
       const cleanup1 = contribute(makeMockClient());
-      for (let i = 0; i < 6; i += 1) {
+      for (let i = 0; i < 8; i += 1) {
         await Promise.resolve();
       }
-      expect(registeredPanels.has("terminal")).toBe(true);
-      expect(headerButtons.has("ws-overflow")).toBe(true);
 
-      // 1. When "terminal" is mounted and IDLE, header button reuses "terminal" and wakes for new shell (R3-M2) without registering overflow slots
+      // 1. Legacy overflow keys wiped; unrelated keys preserved; ONLY "terminal" registered!
+      expect(storageMap.has("paseo.ghostty.overflowPanels.v1")).toBe(false);
+      expect(
+        storageMap.has("paseo.ghostty.overflowPanels.v2:daemon-clean"),
+      ).toBe(false);
+      expect(storageMap.get("unrelated.paseo.key")).toBe("keep-me");
+      expect([...registeredPanels.keys()]).toEqual(["terminal"]);
+      expect(headerButtons.has("ws-clean")).toBe(true);
+      expect(
+        launchSubInputs[launchSubInputs.length - 1]?.workspaceIds,
+      ).toEqual(["ws-clean", "ws-other"]);
+
+      // 2. Idle "terminal" reuses "terminal" and wakes for new shell on header button click
       let primaryBusy = false;
       const wakePrimary = vi.fn();
       const wakePrimaryNewShell = vi.fn();
       const unregPrimary = registerMountedPanel({
         instanceId: "inst-primary",
-        workspaceId: "ws-overflow",
+        workspaceId: "ws-clean",
         panelId: "terminal",
         isBusy: () => primaryBusy,
         wakeForLaunch: wakePrimary,
         wakeForNewShell: wakePrimaryNewShell,
       });
 
-      headerButtons.get("ws-overflow")!.button.behavior.onPress!();
+      headerButtons.get("ws-clean")!.button.behavior.onPress!();
       expect(openedPanels).toEqual([
-        { panelId: "terminal", opts: { workspaceId: "ws-overflow" } },
+        { panelId: "terminal", opts: { workspaceId: "ws-clean" } },
       ]);
       expect(wakePrimaryNewShell).toHaveBeenCalledTimes(1);
-      expect(registeredPanels.has("terminal-2")).toBe(false);
+      expect([...registeredPanels.keys()]).toEqual(["terminal"]);
 
-      // Simulate tab bootstrap finishing and releasing its synchronous slot reservation
-      clearPanelSlotReservationForPanel("ws-overflow", "terminal");
+      clearPanelSlotReservationForPanel("ws-clean", "terminal");
 
-      // Idle "terminal" also reuses "terminal" on incoming Paseo takeover launch and wakes directly
+      // Idle "terminal" also accepts incoming Paseo takeover launch
       launchCallback!({
         requestId: "req-idle-reuse",
-        workspaceId: "ws-overflow",
+        workspaceId: "ws-clean",
         sessionId: "sess-idle-reuse",
         title: "Antigravity Limited",
         shell: "/usr/local/bin/antigravity",
@@ -3015,151 +3130,72 @@ describe("index.client.tsx registration contract", () => {
       });
       expect(wakePrimary).toHaveBeenCalledWith("req-idle-reuse");
       expect(getLaunchTargetPanel("req-idle-reuse")).toBe("terminal");
-      expect(registeredPanels.has("terminal-2")).toBe(false);
 
-      // 2. #287: Now "terminal" is BUSY -> pressing top-right header [👻] allocates & opens "terminal-2" with stable localized slot title (R3-L1)!
+      // 3. When "terminal" becomes BUSY -> ws-clean is excluded from launchEventsSub so Paseo opens native Terminal tabs cleanly!
+      clearPanelSlotReservationForPanel("ws-clean", "terminal");
       primaryBusy = true;
-      openedPanels.length = 0;
-      headerButtons.get("ws-overflow")!.button.behavior.onPress!();
-      expect(registeredPanels.has("terminal-2")).toBe(true);
-      expect(registeredPanels.get("terminal-2")?.title).toEqual(
-        ghosttyMessages.message("panel.slotTitle", { slot: 2 }),
-      );
-      expect(openedPanels).toEqual([
-        { panelId: "terminal-2", opts: { workspaceId: "ws-overflow" } },
-      ]);
-      expect(loadPersistedOverflowPanels()).toEqual([
-        {
-          id: "terminal-2",
-          title: "Ghostty Terminal 2",
-          workspaceId: "ws-overflow",
-        },
-      ]);
+      notifyPanelBusyStateChanged();
+      expect(isPrimaryPanelOccupiedInWorkspace("ws-clean")).toBe(true);
+      expect(
+        launchSubInputs[launchSubInputs.length - 1]?.workspaceIds,
+      ).toEqual(["ws-other"]);
 
-      // 3. #287: Command Center "open-ghostty-terminal" while "terminal" & "terminal-2" are busy opens "terminal-3"!
-      const unregSlot2 = registerMountedPanel({
-        instanceId: "inst-slot-2",
-        workspaceId: "ws-overflow",
-        panelId: "terminal-2",
-        isBusy: () => true,
-        wakeForLaunch: vi.fn(),
-      });
+      // Header [👻] and Command Center open focus existing "terminal" without creating terminal-2 or waking new shell
       openedPanels.length = 0;
+      wakePrimaryNewShell.mockClear();
+      headerButtons.get("ws-clean")!.button.behavior.onPress!();
       commandItems.get("open-ghostty-terminal")!.onSelect({
-        workspace: { id: "ws-overflow" },
+        workspace: { id: "ws-clean" },
         openPanel: vi.fn(),
       });
-      expect(registeredPanels.has("terminal-3")).toBe(true);
       expect(openedPanels).toEqual([
-        { panelId: "terminal-3", opts: { workspaceId: "ws-overflow" } },
+        { panelId: "terminal", opts: { workspaceId: "ws-clean" } },
+        { panelId: "terminal", opts: { workspaceId: "ws-clean" } },
       ]);
+      expect(wakePrimaryNewShell).not.toHaveBeenCalled();
+      expect([...registeredPanels.keys()]).toEqual(["terminal"]);
 
-      // 4. #286 + R3-L1: Paseo takeover launch while "terminal", "terminal-2", "terminal-3" are busy opens "terminal-4" with stable localized slot label (never freezing a transient profile name)!
-      const unregSlot3 = registerMountedPanel({
-        instanceId: "inst-slot-3",
-        workspaceId: "ws-overflow",
-        panelId: "terminal-3",
-        isBusy: () => true,
-        wakeForLaunch: vi.fn(),
-      });
+      // Command Center profile while busy focuses "terminal" + publishes "panel.busyProfileHint" with ZERO orphan PTYs!
       openedPanels.length = 0;
-      launchCallback!({
-        requestId: "req-busy-overflow",
-        workspaceId: "ws-overflow",
-        sessionId: "sess-busy-overflow",
-        title: "Antigravity Limited",
-        shell: "/usr/local/bin/antigravity",
-        cwd: "/tmp",
-        backend: "node-pty",
-        createdAt: Date.now(),
-        source: "paseo-terminal",
-        reason: "launch",
-      });
-      expect(registeredPanels.get("terminal-4")?.title).toEqual(
-        ghosttyMessages.message("panel.slotTitle", { slot: 4 }),
-      );
-      expect(getLaunchTargetPanel("req-busy-overflow")).toBe("terminal-4");
+      createdPayloads.length = 0;
+      const profileCmd = commandItems.get("launch-profile-prof-claude");
+      expect(profileCmd).toBeDefined();
+      await profileCmd!.onSelect({ workspace: { id: "ws-clean" } });
+      expect(createdPayloads).toHaveLength(0);
       expect(openedPanels).toEqual([
-        { panelId: "terminal-4", opts: { workspaceId: "ws-overflow" } },
+        { panelId: "terminal", opts: { workspaceId: "ws-clean" } },
       ]);
+      expect(consumePendingPanelNotice("ws-clean", "terminal")).toMatchObject({
+        workspaceId: "ws-clean",
+        targetPanelId: "terminal",
+        messageKey: "panel.busyProfileHint",
+        variant: "info",
+      });
 
-      // 5. Teardown removes all dynamic overflow panels cleanly while preserving persistence for Cmd+R reload
-      unregSlot3();
-      unregSlot2();
-      unregPrimary();
-      void cleanup1();
-      expect(removedPanelIds).toEqual(
-        expect.arrayContaining([
-          "terminal",
-          "terminal-2",
-          "terminal-3",
-          "terminal-4",
-        ]),
-      );
-      expect(loadPersistedOverflowPanels().map((e) => e.id)).toEqual([
-        "terminal-2",
-        "terminal-3",
-        "terminal-4",
-      ]);
+      // 4. Ending session / becoming idle re-includes ws-clean in launchEventsSub immediately!
+      primaryBusy = false;
+      notifyPanelBusyStateChanged();
+      expect(isPrimaryPanelOccupiedInWorkspace("ws-clean")).toBe(false);
+      expect(
+        launchSubInputs[launchSubInputs.length - 1]?.workspaceIds,
+      ).toEqual(["ws-clean", "ws-other"]);
 
-      // 6. Startup reload synchronously re-registers persisted overflow panels (no "Plugin unavailable") with stable localized slot labels
-      registeredPanels.clear();
-      removedPanelIds.length = 0;
-      const cleanup2 = contribute(makeMockClient());
-      expect(registeredPanels.has("terminal")).toBe(true);
-      expect(registeredPanels.has("terminal-2")).toBe(true);
-      expect(registeredPanels.has("terminal-3")).toBe(true);
-      expect(registeredPanels.get("terminal-4")?.title).toEqual(
-        ghosttyMessages.message("panel.slotTitle", { slot: 4 }),
-      );
-
-      // 7. R3-M6: Workspace archive/removal clears ONLY that workspace's occupancy/eviction state and NEVER globally unregisters shared overflow slots!
-      recordEvictedPanelSession("ws-overflow", "terminal-2", "sess-evicted-ws");
+      // Workspace removal cleans evicted state cleanly while keeping single "terminal" registered
+      recordEvictedPanelSession("ws-clean", "terminal", "sess-evicted-ws");
       workspaceSubCallback!({
         kind: "remove",
-        workspace: { id: "ws-overflow" },
+        workspace: { id: "ws-clean" },
       });
-      expect(getEvictedPanelSession("ws-overflow", "terminal-2")).toBeUndefined();
-      expect(registeredPanels.has("terminal-2")).toBe(true);
-      expect(registeredPanels.has("terminal-3")).toBe(true);
-      expect(registeredPanels.has("terminal-4")).toBe(true);
+      expect(getEvictedPanelSession("ws-clean", "terminal")).toBeUndefined();
+      expect([...registeredPanels.keys()]).toEqual(["terminal"]);
 
-      // Also verify client launch queue targetPanelId routing
-      const targetedLaunch = publishPendingClientLaunch({
-        workspaceId: "ws-target",
-        sessionId: "sess-target-2",
-        title: "Codex Limited",
-        shell: "/usr/local/bin/codex",
-        cwd: "/tmp",
-        backend: "node-pty",
-        streamOffset: 0,
-        targetPanelId: "terminal-2",
-      });
-      expect(
-        claimPendingClientLaunch("ws-target", undefined, undefined, "terminal"),
-      ).toBeNull();
-      const matched = claimPendingClientLaunch(
-        "ws-target",
-        undefined,
-        undefined,
-        "terminal-2",
-      );
-      expect(matched?.launch.id).toBe(targetedLaunch.id);
-      if (matched) {
-        expect(
-          ackPendingClientLaunch(
-            "ws-target",
-            matched.launch.id,
-            matched.claimId,
-            "attached",
-          ),
-        ).toBe(true);
-      }
-
-      void cleanup2();
+      unregPrimary();
+      void cleanup1();
     } finally {
-      clearPersistedOverflowPanels();
+      clearLegacyOverflowPanels("daemon-clean");
+      clearPendingPanelNoticesForTests();
       resetPanelRegistryForTests();
+      resetGpuSupportProbeCache();
       if (prevDoc === undefined) {
         Reflect.deleteProperty(globalThis, "document");
       } else {
@@ -3288,17 +3324,24 @@ describe("index.client.tsx registration contract", () => {
     }
   });
 
-  it("R3-M5: namespaces overflow persistence per daemon, preserves sibling windows via read-merge-write, and syncs via storage events", () => {
+  it("clearLegacyOverflowPanels wipes all legacy v1/v2 overflow keys across namespaces without touching unrelated keys", () => {
     mockPlatform.OS = "web";
-    const storageMap = new Map<string, string>();
-    const storageListeners = new Set<(event: Record<string, unknown>) => void>();
+    const storageMap = new Map<string, string>([
+      ["paseo.ghostty.overflowPanels.v1", "[]"],
+      ["paseo.ghostty.overflowPanels.v2:default", "[]"],
+      ["paseo.ghostty.overflowPanels.v2:daemon-alpha", '[{"id":"terminal-2"}]'],
+      ["paseo.ghostty.overflowPanels.v2:daemon-beta", '[{"id":"terminal-3"}]'],
+      ["other.plugin.state", "preserved"],
+    ]);
     const prevDoc = Reflect.get(globalThis, "document");
     const prevStorage = Reflect.get(globalThis, "localStorage");
-    const prevAddListener = Reflect.get(globalThis, "addEventListener");
-    const prevRemoveListener = Reflect.get(globalThis, "removeEventListener");
 
     Reflect.set(globalThis, "document", {});
     Reflect.set(globalThis, "localStorage", {
+      get length() {
+        return storageMap.size;
+      },
+      key: (index: number) => Array.from(storageMap.keys())[index] ?? null,
       getItem: (key: string) => storageMap.get(key) ?? null,
       setItem: (key: string, value: string) => {
         storageMap.set(key, value);
@@ -3307,84 +3350,12 @@ describe("index.client.tsx registration contract", () => {
         storageMap.delete(key);
       },
     });
-    Reflect.set(
-      globalThis,
-      "addEventListener",
-      (type: string, fn: (event: Record<string, unknown>) => void) => {
-        if (type === "storage") {
-          storageListeners.add(fn);
-        }
-      },
-    );
-    Reflect.set(
-      globalThis,
-      "removeEventListener",
-      (type: string, fn: (event: Record<string, unknown>) => void) => {
-        if (type === "storage") {
-          storageListeners.delete(fn);
-        }
-      },
-    );
 
     try {
-      // Daemon-namespaced isolation
-      savePersistedOverflowPanels(
-        [{ id: "terminal-2", title: "Ghostty Terminal 2", workspaceId: "ws-a" }],
-        "daemon-alpha",
-      );
-      savePersistedOverflowPanels(
-        [{ id: "terminal-3", title: "Ghostty Terminal 3", workspaceId: "ws-b" }],
-        "daemon-beta",
-      );
-      expect(loadPersistedOverflowPanels("daemon-alpha").map((e) => e.id)).toEqual([
-        "terminal-2",
-      ]);
-      expect(loadPersistedOverflowPanels("daemon-beta").map((e) => e.id)).toEqual([
-        "terminal-3",
-      ]);
-
-      // Read-merge-write preserves sibling window slots on the same daemon
-      savePersistedOverflowPanels(
-        [{ id: "terminal-4", title: "Ghostty Terminal 4", workspaceId: "ws-c" }],
-        "daemon-alpha",
-      );
-      expect(loadPersistedOverflowPanels("daemon-alpha").map((e) => e.id)).toEqual([
-        "terminal-2",
-        "terminal-4",
-      ]);
-
-      // Cross-window storage event dynamically registers new overflow slots on sibling window!
-      const registeredPanelIds = new Set<string>();
-      const client = {
-        host: { id: "daemon-alpha" },
-        addWorkspacePanel: vi.fn((def: { id: string }) => {
-          registeredPanelIds.add(def.id);
-          return () => {
-            registeredPanelIds.delete(def.id);
-          };
-        }),
-        addCommandCenterItem: vi.fn(() => vi.fn()),
-        addSettingsScreen: vi.fn(() => vi.fn()),
-      } as unknown as PluginClientContext;
-
-      const cleanup = contribute(client);
-      expect(registeredPanelIds.has("terminal-2")).toBe(true);
-      expect(registeredPanelIds.has("terminal-4")).toBe(true);
-      expect(registeredPanelIds.has("terminal-5")).toBe(false);
-
-      savePersistedOverflowPanels(
-        [{ id: "terminal-5", title: "Ghostty Terminal 5", workspaceId: "ws-d" }],
-        "daemon-alpha",
-      );
-      for (const listener of storageListeners) {
-        listener({ key: "paseo.ghostty.overflowPanels.v2:daemon-alpha" });
-      }
-      expect(registeredPanelIds.has("terminal-5")).toBe(true);
-
-      void cleanup();
+      clearLegacyOverflowPanels("daemon-alpha");
+      expect([...storageMap.keys()]).toEqual(["other.plugin.state"]);
+      expect(storageMap.get("other.plugin.state")).toBe("preserved");
     } finally {
-      clearPersistedOverflowPanels("daemon-alpha");
-      clearPersistedOverflowPanels("daemon-beta");
       if (prevDoc === undefined) {
         Reflect.deleteProperty(globalThis, "document");
       } else {
@@ -3395,22 +3366,13 @@ describe("index.client.tsx registration contract", () => {
       } else {
         Reflect.set(globalThis, "localStorage", prevStorage);
       }
-      if (prevAddListener === undefined) {
-        Reflect.deleteProperty(globalThis, "addEventListener");
-      } else {
-        Reflect.set(globalThis, "addEventListener", prevAddListener);
-      }
-      if (prevRemoveListener === undefined) {
-        Reflect.deleteProperty(globalThis, "removeEventListener");
-      } else {
-        Reflect.set(globalThis, "removeEventListener", prevRemoveListener);
-      }
     }
   });
 
-  it("R3-M1, R3-H2, R3-M7 & R3-M10: prevents double-click collisions via synchronous reservations, protects evicted tabs, surfaces profile failures without default shell, closes orphans on open failure, and chunks >128 workspace launch subscriptions make-before-break", async () => {
+  it("R3-M1, R3-H2, R3-M7 & R3-M10: prevents double-click collisions via synchronous reservations, protects evicted tabs with liveness pruning, surfaces profile failures without default shell, closes orphans on open failure, and chunks >128 workspace launch subscriptions make-before-break", async () => {
     resetPanelRegistryForTests();
     clearPendingLaunchErrorsForTests();
+    clearPendingPanelNoticesForTests();
     mockPlatform.OS = "web";
     const prevDoc = Reflect.get(globalThis, "document");
     Reflect.set(globalThis, "document", {
@@ -3583,7 +3545,6 @@ describe("index.client.tsx registration contract", () => {
       // 1. R3-M10: 135 workspaces split into 2 chunks (128 + 7) using make-before-break!
       expect(subChunks[subChunks.length - 2]?.length).toBe(128);
       expect(subChunks[subChunks.length - 1]?.length).toBe(7);
-      // Both replacement chunks subscribed BEFORE the initial empty sub was unsubscribed!
       const idxNewChunk1 = subEvents.indexOf("subscribe:sub-2(len=128)");
       const idxNewChunk2 = subEvents.indexOf("subscribe:sub-3(len=7)");
       const idxOldUnsub = subEvents.indexOf("unsubscribe:sub-1(len=0)");
@@ -3591,7 +3552,7 @@ describe("index.client.tsx registration contract", () => {
       expect(idxNewChunk2).toBeGreaterThan(idxNewChunk1);
       expect(idxOldUnsub).toBeGreaterThan(idxNewChunk2);
 
-      // Replaying an already-routed server launch event does not double-allocate a second tab
+      // Replaying an already-routed server launch event does not double-open
       openedPanels.length = 0;
       latestLaunchCb!({
         requestId: "req-replay-dedup",
@@ -3619,45 +3580,40 @@ describe("index.client.tsx registration contract", () => {
       });
       expect(openedPanels).toEqual([{ panelId: "terminal", wsId: "ws-000" }]);
 
-      // 2. R3-M1: Rapid double-click BEFORE React mounts reserves "terminal" then allocates "terminal-2"!
+      // 2. R3-M1 (Single-Menu-Entry): Rapid double-click BEFORE React mounts reserves "terminal" and focuses "terminal" without allocating terminal-2!
       openedPanels.length = 0;
       const btnWs1 = headerButtons.get("ws-001")!;
       btnWs1.behavior.onPress!();
       btnWs1.behavior.onPress!();
       expect(isPanelSlotReserved("ws-001", "terminal")).toBe(true);
-      expect(isPanelSlotReserved("ws-001", "terminal-2")).toBe(true);
+      expect(isPanelSlotReserved("ws-001", "terminal-2")).toBe(false);
       expect(openedPanels).toEqual([
         { panelId: "terminal", wsId: "ws-001" },
-        { panelId: "terminal-2", wsId: "ws-001" },
+        { panelId: "terminal", wsId: "ws-001" },
       ]);
 
-      // 3. R3-H2: Evicted live "terminal" slot is protected from reuse; when all 9 slots are occupied,
-      // dead evicted slots are pruned via getSessionRpc and zero orphan PTYs are created if still full!
+      // 3. R3-H2 (Single-Menu-Entry): Evicted live "terminal" slot is protected from overwrite; zero orphan PTYs created and busy hint published!
       openedPanels.length = 0;
-      recordEvictedPanelSession("ws-002", "terminal", "sess-evicted-live");
-      headerButtons.get("ws-002")!.behavior.onPress!();
-      expect(openedPanels).toEqual([{ panelId: "terminal-2", wsId: "ws-002" }]);
-
-      // Occupy remaining slots 3..9 for ws-002 (all 9 occupied/evicted)
-      for (let slot = 3; slot <= 9; slot += 1) {
-        recordEvictedPanelSession("ws-002", `terminal-${slot}`, "sess-evicted-live");
-      }
       createdPayloads.length = 0;
-      openedPanels.length = 0;
+      recordEvictedPanelSession("ws-002", "terminal", "sess-evicted-live");
       const profileCmd = commandItems.get("launch-profile-prof-codex");
       expect(profileCmd).toBeDefined();
       await profileCmd!.onSelect({ workspace: { id: "ws-002" } });
       expect(createdPayloads).toHaveLength(0);
-      expect(openedPanels).toHaveLength(0);
+      expect(openedPanels).toEqual([{ panelId: "terminal", wsId: "ws-002" }]);
+      expect(consumePendingPanelNotice("ws-002", "terminal")?.messageKey).toBe(
+        "panel.busyProfileHint",
+      );
 
-      // Mark slot 9's evicted session dead -> pruning frees slot 9 cleanly!
-      recordEvictedPanelSession("ws-002", "terminal-9", "sess-evicted-dead");
+      // Mark ws-002's evicted session dead -> pruning via getSessionRpc frees "terminal" cleanly!
+      openedPanels.length = 0;
+      recordEvictedPanelSession("ws-002", "terminal", "sess-evicted-dead");
       await profileCmd!.onSelect({ workspace: { id: "ws-002" } });
       expect(createdPayloads).toHaveLength(1);
-      expect(createdPayloads[0]?.ownerPanelId).toBe("terminal-9");
-      expect(openedPanels).toEqual([{ panelId: "terminal-9", wsId: "ws-002" }]);
+      expect(createdPayloads[0]?.ownerPanelId).toBe("terminal");
+      expect(openedPanels).toEqual([{ panelId: "terminal", wsId: "ws-002" }]);
 
-      // 4. R3-M7: Failed Command Center profile launch publishes pending launch error + opens panel WITHOUT spawning default shell
+      // 4. R3-M7: Failed Command Center profile launch publishes pending launch error + opens "terminal" WITHOUT spawning default shell
       openedPanels.length = 0;
       failCreateWithError = "Profile binary missing";
       await profileCmd!.onSelect({ workspace: { id: "ws-003" } });
@@ -3679,12 +3635,11 @@ describe("index.client.tsx registration contract", () => {
       expect(closedSessions.length).toBe(1);
       expect(isPanelSlotReserved("ws-004", "terminal")).toBe(false);
 
-      // Ensure wsSubCb still works cleanly
       wsSubCb?.({ kind: "remove", id: "ws-000" });
       void cleanup();
     } finally {
       clearPendingLaunchErrorsForTests();
-      clearPersistedOverflowPanels();
+      clearPendingPanelNoticesForTests();
       resetPanelRegistryForTests();
       resetGpuSupportProbeCache();
       if (prevDoc === undefined) {
@@ -3693,5 +3648,630 @@ describe("index.client.tsx registration contract", () => {
         Reflect.set(globalThis, "document", prevDoc);
       }
     }
+  });
+});
+
+function buildSyntheticTrueTypeSfnt(options: {
+  readonly ascender: number;
+  readonly descender: number;
+  readonly advances: readonly number[];
+}): Uint8Array {
+  // 3 tables: head (54 bytes -> padded 56), hhea (36 bytes), hmtx (advances.length * 4)
+  const headLen = 54;
+  const hheaLen = 36;
+  const hmtxLen = options.advances.length * 4;
+  const dirSize = 12 + 3 * 16;
+  const headOff = dirSize; // 60 (4-byte aligned)
+  const hheaOff = headOff + 56; // 116
+  const hmtxOff = hheaOff + 36; // 152
+  const totalLen = hmtxOff + hmtxLen;
+
+  const bytes = new Uint8Array(totalLen);
+  const view = new DataView(bytes.buffer);
+
+  // SFNT offset table
+  view.setUint32(0, 0x00010000, false); // TrueType
+  view.setUint16(4, 3, false); // numTables
+
+  const writeTag = (pos: number, tag: string) => {
+    for (let i = 0; i < 4; i += 1) {
+      bytes[pos + i] = tag.charCodeAt(i);
+    }
+  };
+  const writeEntry = (idx: number, tag: string, offset: number, length: number) => {
+    const pos = 12 + idx * 16;
+    writeTag(pos, tag);
+    view.setUint32(pos + 4, 0, false);
+    view.setUint32(pos + 8, offset, false);
+    view.setUint32(pos + 12, length, false);
+  };
+  writeEntry(0, "head", headOff, headLen);
+  writeEntry(1, "hhea", hheaOff, hheaLen);
+  writeEntry(2, "hmtx", hmtxOff, hmtxLen);
+
+  // head: magicNumber @ +12, unitsPerEm @ +18
+  view.setUint32(headOff + 12, 0x5f0f3cf5, false);
+  view.setUint16(headOff + 18, 1000, false);
+
+  // hhea: ascender @ +4, descender @ +6, advanceWidthMax @ +10, numberOfHMetrics @ +34
+  view.setInt16(hheaOff + 4, options.ascender, false);
+  view.setInt16(hheaOff + 6, options.descender, false);
+  const maxAdv = options.advances.reduce((m, a) => Math.max(m, a), 0);
+  view.setUint16(hheaOff + 10, maxAdv, false);
+  view.setUint16(hheaOff + 34, options.advances.length, false);
+
+  // hmtx: longHorMetric[i] = { uint16 advanceWidth, int16 lsb }
+  for (let i = 0; i < options.advances.length; i += 1) {
+    view.setUint16(hmtxOff + i * 4, options.advances[i], false);
+    view.setInt16(hmtxOff + i * 4 + 2, 10, false);
+  }
+
+  return bytes;
+}
+
+function sumSfntWords(bytes: Uint8Array, offset: number, length: number): number {
+  let sum = 0;
+  const end = offset + length;
+  let pos = offset;
+  while (pos + 4 <= end) {
+    const word =
+      ((bytes[pos]! << 24) |
+        (bytes[pos + 1]! << 16) |
+        (bytes[pos + 2]! << 8) |
+        bytes[pos + 3]!) >>>
+      0;
+    sum = (sum + word) >>> 0;
+    pos += 4;
+  }
+  if (pos < end) {
+    let tail = 0;
+    const rem = end - pos;
+    if (rem >= 1) tail |= bytes[pos]! << 24;
+    if (rem >= 2) tail |= bytes[pos + 1]! << 16;
+    if (rem >= 3) tail |= bytes[pos + 2]! << 8;
+    sum = (sum + (tail >>> 0)) >>> 0;
+  }
+  return sum >>> 0;
+}
+
+describe("CJK/English font calibration, SFNT metric patching, and chunked 2 MiB font loader", () => {
+  it("patchPrimaryFontMetricsSfnt patches hhea vertical centering + hmtx advanceWidths, preserves 0-width combining marks, recomputes SFNT checksums, and keeps input immutable", () => {
+    const orig = buildSyntheticTrueTypeSfnt({
+      ascender: 1020,
+      descender: -300,
+      advances: [600, 0, 600, 1200],
+    });
+    const origCopy = orig.slice();
+
+    // Neutral 1.0 / 1.0 returns original buffer untouched
+    expect(patchPrimaryFontMetricsSfnt(orig, 1.0, 1.0)).toBe(orig);
+
+    // Non-SFNT buffers (WOFF2 / TTC / short) return original buffer untouched
+    const woff2 = makeFontBytes([0x77, 0x4f, 0x46, 0x32], 64);
+    expect(patchPrimaryFontMetricsSfnt(woff2, 1.2, 1.1)).toBe(woff2);
+    const ttc = makeFontBytes([0x74, 0x74, 0x63, 0x66], 64);
+    expect(patchPrimaryFontMetricsSfnt(ttc, 1.2, 1.1)).toBe(ttc);
+
+    // Patch lineHeight=1.25 and cellWidth=1.15
+    const patched = patchPrimaryFontMetricsSfnt(orig, 1.25, 1.15);
+    expect(patched).not.toBe(orig);
+    // Input buffer strictly immutable
+    expect(orig).toEqual(origCopy);
+
+    const view = new DataView(patched.buffer, patched.byteOffset, patched.byteLength);
+    // head @ 60, hhea @ 116, hmtx @ 152
+    // H0 = 1020 - (-300) = 1320; delta = round(1320 * 0.25) = 330; top = 165, bottom = 165
+    expect(view.getInt16(116 + 4, false)).toBe(1185);
+    expect(view.getInt16(116 + 6, false)).toBe(-465);
+    expect(view.getInt16(116 + 4, false) - view.getInt16(116 + 6, false)).toBe(1650);
+
+    // hmtx advances scaled by 1.15; 0-width combining mark stays 0; advanceWidthMax updated!
+    expect(view.getUint16(152 + 0, false)).toBe(690);
+    expect(view.getUint16(152 + 4, false)).toBe(0);
+    expect(view.getUint16(152 + 8, false)).toBe(690);
+    expect(view.getUint16(152 + 12, false)).toBe(1380);
+    expect(view.getUint16(116 + 10, false)).toBe(1380);
+
+    // Directory table checksums valid
+    expect(view.getUint32(12 + 16 + 4, false)).toBe(sumSfntWords(patched, 116, 36));
+    expect(view.getUint32(12 + 32 + 4, false)).toBe(sumSfntWords(patched, 152, 16));
+
+    // Full-file OpenType checksum === 0xB1B0AFBA
+    expect(sumSfntWords(patched, 0, patched.byteLength)).toBe(0xb1b0afba);
+  });
+
+  it("computeAutoCjkScale, buildCjkFontScaleOverrides, and computeEffectiveFontSize calibrate em-mode CJK optical scale and zoom bounds cleanly", () => {
+    // JetBrains Mono (cap 730/1000) + PingFang SC (cap 860/1000) -> ~1.002 (clean balance)
+    const jbmScale = computeAutoCjkScale(
+      { unitsPerEm: 1000, ascent: 1020, descent: -300, lineGap: 0, capHeight: 730 },
+      { unitsPerEm: 1000, ascent: 1060, descent: -340, lineGap: 0, capHeight: 860 },
+      1.0,
+    );
+    expect(jbmScale).toBeGreaterThanOrEqual(0.98);
+    expect(jbmScale).toBeLessThanOrEqual(1.03);
+    expect(buildCjkFontScaleOverrides(1.0)).toEqual([]);
+
+    // Consolas (compact cap 1306/2048 = 0.638) + YaHei (cap 1753/2048 = 0.856) -> scales CJK gently down
+    const consolasScale = computeAutoCjkScale(
+      { unitsPerEm: 2048, ascent: 1521, descent: -432, lineGap: 0, capHeight: 1306 },
+      { unitsPerEm: 2048, ascent: 2167, descent: -536, lineGap: 0, capHeight: 1753 },
+      1.0,
+    );
+    expect(consolasScale).toBeGreaterThanOrEqual(0.88);
+    expect(consolasScale).toBeLessThanOrEqual(0.92);
+
+    const overrides = buildCjkFontScaleOverrides(consolasScale);
+    expect(overrides).toHaveLength(1);
+    expect(overrides[0]?.match.test("PingFang SC")).toBe(true);
+    expect(overrides[0]?.match.test("Noto Sans CJK SC")).toBe(true);
+    expect(overrides[0]?.match.test("JetBrains Mono")).toBe(false);
+
+    // User scale multiplies and clamps to [0.75, 1.35]
+    expect(computeAutoCjkScale(null, null, 2.5)).toBe(1.35);
+    expect(computeAutoCjkScale(null, null, 0.2)).toBe(0.75);
+
+    // Zoom clamping [8, 36]
+    expect(computeEffectiveFontSize(14, 0)).toBe(14);
+    expect(computeEffectiveFontSize(14, 3)).toBe(17);
+    expect(computeEffectiveFontSize(14, -20)).toBe(8);
+    expect(computeEffectiveFontSize(30, 20)).toBe(36);
+  });
+
+  it("loadFontBytesChunked streams 2 MiB chunks when bytes > 4 MiB or chunkedRecommended, verifies SHA-256, rejects mismatches/truncation, and exposes 96 MiB cache / 24 MiB attachment limits", async () => {
+    expect(MAX_FONT_CACHE_BYTES).toBe(96 * 1024 * 1024);
+    expect(FONT_CHUNK_BYTES).toBe(2 * 1024 * 1024);
+    expect(CHUNKED_FONT_THRESHOLD_BYTES).toBe(4 * 1024 * 1024);
+    expect(MAX_ATTACHMENT_BYTES).toBe(24 * 1024 * 1024);
+
+    // 1. Small font uses single readFontFile RPC
+    const smallBytes = new Uint8Array([0x00, 0x01, 0x00, 0x00, 1, 2, 3, 4]);
+    const readSingle = vi.fn(async () => smallBytes);
+    const readChunk = vi.fn(async () => new Uint8Array(0));
+    const singleOut = await loadFontBytesChunked(
+      {
+        id: "font-small",
+        revision: "rev-1",
+        bytes: smallBytes.byteLength,
+        chunkedRecommended: false,
+      },
+      readSingle,
+      readChunk,
+      () => false,
+      async () => null,
+    );
+    expect(singleOut).toEqual(smallBytes);
+    expect(readSingle).toHaveBeenCalledWith({ id: "font-small", revision: "rev-1" });
+    expect(readChunk).not.toHaveBeenCalled();
+
+    // 2. Large/chunkedRecommended font streams exact 2 MiB slices + verifies SHA-256
+    const totalLen = FONT_CHUNK_BYTES * 2 + 1234;
+    const largeBytes = new Uint8Array(totalLen);
+    for (let i = 0; i < totalLen; i += 1024) {
+      largeBytes[i] = i % 251;
+    }
+    const chunkCalls: Array<{ offset: number; length: number; revision?: string }> = [];
+    const readChunkOk = vi.fn(
+      async (input: { id: string; revision?: string; offset: number; length: number }) => {
+        chunkCalls.push({
+          offset: input.offset,
+          length: input.length,
+          revision: input.revision,
+        });
+        return largeBytes.subarray(input.offset, input.offset + input.length);
+      },
+    );
+    const assembled = await loadFontBytesChunked(
+      {
+        id: "font-cjk-ttc",
+        revision: "rev-ttc-1",
+        bytes: totalLen,
+        sha256: "deadbeef0123456789",
+        chunkedRecommended: true,
+      },
+      readSingle,
+      readChunkOk,
+      () => false,
+      async () => "deadbeef0123456789",
+    );
+    expect(assembled.byteLength).toBe(totalLen);
+    expect(assembled[0]).toBe(largeBytes[0]);
+    expect(assembled[FONT_CHUNK_BYTES]).toBe(largeBytes[FONT_CHUNK_BYTES]);
+    expect(assembled[totalLen - 1]).toBe(largeBytes[totalLen - 1]);
+    expect(chunkCalls).toEqual([
+      { offset: 0, length: FONT_CHUNK_BYTES, revision: "rev-ttc-1" },
+      { offset: FONT_CHUNK_BYTES, length: FONT_CHUNK_BYTES, revision: "rev-ttc-1" },
+      { offset: FONT_CHUNK_BYTES * 2, length: 1234, revision: "rev-ttc-1" },
+    ]);
+
+    // 3. SHA-256 mismatch throws descriptive error
+    await expect(
+      loadFontBytesChunked(
+        {
+          id: "font-corrupt",
+          revision: "rev-2",
+          bytes: 16,
+          sha256: "aaaaaaaaaaaaaaaa",
+          chunkedRecommended: true,
+        },
+        readSingle,
+        async () => new Uint8Array(16),
+        () => false,
+        async () => "bbbbbbbbbbbbbbbb",
+      ),
+    ).rejects.toThrow(/SHA-256 mismatch/);
+
+    // 4. Unexpected EOF throws
+    await expect(
+      loadFontBytesChunked(
+        {
+          id: "font-eof",
+          revision: "rev-3",
+          bytes: 32,
+          chunkedRecommended: true,
+        },
+        readSingle,
+        async () => new Uint8Array(0),
+        () => false,
+        async () => null,
+      ),
+    ).rejects.toThrow(/Unexpected EOF/);
+
+    // 5. computeSha256Hex returns real lowercase SHA-256 when subtle crypto is available
+    const hash = await computeSha256Hex(new TextEncoder().encode("ghostty"));
+    if (hash !== null) {
+      expect(hash).toMatch(/^[0-9a-f]{64}$/);
+    }
+  });
+});
+
+describe("Terminal mode state, complete keyboard shortcut matrix, and screenshot/file import", () => {
+  it("tracks DEC ?2004h/l bracketed paste and Kitty keyboard protocol stack across split chunks and RIS resets", () => {
+    let state = INITIAL_TERMINAL_MODE_STATE;
+    expect(state.bracketedPaste).toBe(false);
+    expect(isKittyKeyboardProtocolActive(state)).toBe(false);
+
+    // Split ?2004h across two chunks
+    state = updateTerminalModeState(state, "hello \x1b[?20");
+    expect(state.bracketedPaste).toBe(false);
+    state = updateTerminalModeState(state, "04h world");
+    expect(state.bracketedPaste).toBe(true);
+
+    // Push Kitty flags = 1, then nested push = 5, pop 1 -> back to 1, pop 1 -> inactive
+    state = updateTerminalModeState(state, "\x1b[>1u");
+    expect(isKittyKeyboardProtocolActive(state)).toBe(true);
+    state = updateTerminalModeState(state, "\x1b[>5u");
+    expect(state.kittyFlagsStack).toEqual([1, 5]);
+    state = updateTerminalModeState(state, "\x1b[<1u");
+    expect(state.kittyFlagsStack).toEqual([1]);
+    expect(isKittyKeyboardProtocolActive(state)).toBe(true);
+    state = updateTerminalModeState(state, "\x1b[<u");
+    expect(isKittyKeyboardProtocolActive(state)).toBe(false);
+
+    // Set/OR/AND-NOT modes (`CSI = flags ; mode u`)
+    state = updateTerminalModeState(state, "\x1b[=1;1u");
+    expect(state.kittyFlagsStack).toEqual([1]);
+    state = updateTerminalModeState(state, "\x1b[=2;2u");
+    expect(state.kittyFlagsStack).toEqual([3]);
+    state = updateTerminalModeState(state, "\x1b[=3;3u");
+    expect(isKittyKeyboardProtocolActive(state)).toBe(false);
+
+    // RIS resets both bracketed paste and Kitty stack
+    state = updateTerminalModeState(state, "\x1b[?2004h\x1b[>1u");
+    expect(state.bracketedPaste).toBe(true);
+    expect(isKittyKeyboardProtocolActive(state)).toBe(true);
+    state = updateTerminalModeState(state, "\x1bc");
+    expect(state.bracketedPaste).toBe(false);
+    expect(isKittyKeyboardProtocolActive(state)).toBe(false);
+  });
+
+  it("resolveTerminalShortcutAction covers macOS + non-mac shortcuts, IME safety, Paseo host pass-through, Shift+Enter Kitty awareness, and Ctrl+V 0x16", () => {
+    const macCtx = { isMac: true, macOptionIsMeta: true, kittyKeyboardActive: false };
+    const linuxCtx = { isMac: false, macOptionIsMeta: false, kittyKeyboardActive: false };
+
+    // IME composition NEVER intercepted
+    expect(
+      resolveTerminalShortcutAction(
+        makeKeyEvent({ altKey: false, shiftKey: true, key: "Enter", code: "Enter", isComposing: true }),
+        macCtx,
+      ),
+    ).toBeNull();
+    expect(
+      resolveTerminalShortcutAction(
+        makeKeyEvent({ altKey: false, shiftKey: true, key: "Enter", code: "Enter", keyCode: 229 }),
+        macCtx,
+      ),
+    ).toBeNull();
+
+    // Paseo host shortcuts on macOS pass through untouched
+    for (const code of ["KeyW", "KeyT", "KeyK", "Digit1", "Comma", "KeyB", "Backslash"]) {
+      expect(
+        resolveTerminalShortcutAction(
+          makeKeyEvent({ altKey: false, metaKey: true, key: code.slice(-1).toLowerCase(), code }),
+          macCtx,
+        ),
+      ).toBeNull();
+    }
+    // Cmd+Shift+F is Paseo Focus Mode -> pass through!
+    expect(
+      resolveTerminalShortcutAction(
+        makeKeyEvent({ altKey: false, metaKey: true, shiftKey: true, key: "F", code: "KeyF" }),
+        macCtx,
+      ),
+    ).toBeNull();
+
+    // Search: Cmd+F (mac) & Ctrl+Shift+F (non-mac)
+    expect(
+      resolveTerminalShortcutAction(
+        makeKeyEvent({ altKey: false, metaKey: true, key: "f", code: "KeyF" }),
+        macCtx,
+      ),
+    ).toEqual({ kind: "toggle_search" });
+    expect(
+      resolveTerminalShortcutAction(
+        makeKeyEvent({ altKey: false, ctrlKey: true, shiftKey: true, key: "F", code: "KeyF" }),
+        linuxCtx,
+      ),
+    ).toEqual({ kind: "toggle_search" });
+
+    // Clear: Cmd+Shift+K (mac) & Ctrl+Shift+L (non-mac)
+    expect(
+      resolveTerminalShortcutAction(
+        makeKeyEvent({ altKey: false, metaKey: true, shiftKey: true, key: "K", code: "KeyK" }),
+        macCtx,
+      ),
+    ).toEqual({ kind: "clear_screen" });
+    expect(
+      resolveTerminalShortcutAction(
+        makeKeyEvent({ altKey: false, ctrlKey: true, shiftKey: true, key: "L", code: "KeyL" }),
+        linuxCtx,
+      ),
+    ).toEqual({ kind: "clear_screen" });
+
+    // Zoom: =, -, 0
+    expect(
+      resolveTerminalShortcutAction(
+        makeKeyEvent({ altKey: false, metaKey: true, key: "=", code: "Equal" }),
+        macCtx,
+      ),
+    ).toEqual({ kind: "zoom", delta: 1 });
+    expect(
+      resolveTerminalShortcutAction(
+        makeKeyEvent({ altKey: false, ctrlKey: true, key: "-", code: "Minus" }),
+        linuxCtx,
+      ),
+    ).toEqual({ kind: "zoom", delta: -1 });
+    expect(
+      resolveTerminalShortcutAction(
+        makeKeyEvent({ altKey: false, metaKey: true, key: "0", code: "Digit0" }),
+        macCtx,
+      ),
+    ).toEqual({ kind: "zoom", delta: 0 });
+
+    // Smart Copy: Cmd+C (mac) & Ctrl+Shift+C (non-mac); NEVER steal bare Ctrl+C!
+    expect(
+      resolveTerminalShortcutAction(
+        makeKeyEvent({ altKey: false, metaKey: true, key: "c", code: "KeyC" }),
+        macCtx,
+      ),
+    ).toEqual({ kind: "copy" });
+    expect(
+      resolveTerminalShortcutAction(
+        makeKeyEvent({ altKey: false, ctrlKey: true, shiftKey: true, key: "C", code: "KeyC" }),
+        linuxCtx,
+      ),
+    ).toEqual({ kind: "copy" });
+    expect(
+      resolveTerminalShortcutAction(
+        makeKeyEvent({ altKey: false, ctrlKey: true, key: "c", code: "KeyC" }),
+        linuxCtx,
+      ),
+    ).toBeNull();
+
+    // Select All guard: Cmd+A (mac) only; NEVER steal Ctrl+A!
+    expect(
+      resolveTerminalShortcutAction(
+        makeKeyEvent({ altKey: false, metaKey: true, key: "a", code: "KeyA" }),
+        macCtx,
+      ),
+    ).toEqual({ kind: "select_all" });
+    expect(
+      resolveTerminalShortcutAction(
+        makeKeyEvent({ altKey: false, ctrlKey: true, key: "a", code: "KeyA" }),
+        macCtx,
+      ),
+    ).toBeNull();
+
+    // Non-mac bare Ctrl+V -> \x16 (Claude Code / Codex / agy); Ctrl+Shift+V -> null (native paste)
+    expect(
+      resolveTerminalShortcutAction(
+        makeKeyEvent({ altKey: false, ctrlKey: true, key: "v", code: "KeyV" }),
+        linuxCtx,
+      ),
+    ).toEqual({ kind: "send", data: "\x16" });
+    expect(
+      resolveTerminalShortcutAction(
+        makeKeyEvent({ altKey: false, ctrlKey: true, shiftKey: true, key: "V", code: "KeyV" }),
+        linuxCtx,
+      ),
+    ).toBeNull();
+
+    // Shift+Enter: legacy -> \x1b\r; Kitty active -> null (let restty send CSI 13;2 u)
+    expect(
+      resolveTerminalShortcutAction(
+        makeKeyEvent({ altKey: false, shiftKey: true, key: "Enter", code: "Enter" }),
+        macCtx,
+      ),
+    ).toEqual({ kind: "send", data: "\x1b\r" });
+    expect(
+      resolveTerminalShortcutAction(
+        makeKeyEvent({ altKey: false, shiftKey: true, key: "Enter", code: "Enter" }),
+        { ...macCtx, kittyKeyboardActive: true },
+      ),
+    ).toBeNull();
+
+    // Option/Alt+Enter -> \x1b\r
+    expect(
+      resolveTerminalShortcutAction(
+        makeKeyEvent({ altKey: true, key: "Enter", code: "Enter" }),
+        macCtx,
+      ),
+    ).toEqual({ kind: "send", data: "\x1b\r" });
+
+    // macOS readline editing & navigation fixes
+    expect(
+      resolveTerminalShortcutAction(
+        makeKeyEvent({ altKey: false, metaKey: true, key: "ArrowLeft", code: "ArrowLeft" }),
+        macCtx,
+      ),
+    ).toEqual({ kind: "send", data: "\x01" });
+    expect(
+      resolveTerminalShortcutAction(
+        makeKeyEvent({ altKey: false, metaKey: true, key: "ArrowRight", code: "ArrowRight" }),
+        macCtx,
+      ),
+    ).toEqual({ kind: "send", data: "\x05" });
+    expect(
+      resolveTerminalShortcutAction(
+        makeKeyEvent({ altKey: false, metaKey: true, key: "Backspace", code: "Backspace" }),
+        macCtx,
+      ),
+    ).toEqual({ kind: "send", data: "\x15" });
+    expect(
+      resolveTerminalShortcutAction(
+        makeKeyEvent({ altKey: true, key: "ArrowLeft", code: "ArrowLeft" }),
+        macCtx,
+      ),
+    ).toEqual({ kind: "send", data: "\x1bb" });
+    expect(
+      resolveTerminalShortcutAction(
+        makeKeyEvent({ altKey: true, key: "ArrowRight", code: "ArrowRight" }),
+        macCtx,
+      ),
+    ).toEqual({ kind: "send", data: "\x1bf" });
+    expect(
+      resolveTerminalShortcutAction(
+        makeKeyEvent({ altKey: true, key: "Backspace", code: "Backspace" }),
+        macCtx,
+      ),
+    ).toEqual({ kind: "send", data: "\x1b\x7f" });
+  });
+
+  it("shellQuoteTerminalPath, encodeImportedPathsForTerminal, extractFilePathsFromUriList, and extractImportedFilesFromDataTransfer safely handle paths and screenshots", async () => {
+    expect(shellQuoteTerminalPath("/tmp/simple_file-1.png")).toBe(
+      "/tmp/simple_file-1.png",
+    );
+    expect(shellQuoteTerminalPath("/Users/a b/it's $HOME;rm.png")).toBe(
+      "'/Users/a b/it'\\''s $HOME;rm.png'",
+    );
+    expect(shellQuoteTerminalPath("C:\\My Docs\\shot.png", true)).toBe(
+      '"C:\\My Docs\\shot.png"',
+    );
+    expect(shellQuoteTerminalPath("/tmp/line1\nline2\0.png")).toBe(
+      "/tmp/line1line2.png",
+    );
+
+    expect(
+      encodeImportedPathsForTerminal(["/tmp/a.png", "/tmp/my shot.png"], false),
+    ).toBe("/tmp/a.png '/tmp/my shot.png' ");
+    expect(
+      encodeImportedPathsForTerminal(["/tmp/my shot.png"], true),
+    ).toBe("\x1b[200~'/tmp/my shot.png' \x1b[201~");
+
+    expect(
+      extractFilePathsFromUriList(
+        "# comment\nfile:///Users/dev/my%20shot.png\nhttps://example.com/skip\nfile://localhost/tmp/ok.txt\nfile:///C:/Users/dev/a%20b.png\n",
+      ),
+    ).toEqual([
+      "/Users/dev/my shot.png",
+      "/tmp/ok.txt",
+      "C:/Users/dev/a b.png",
+    ]);
+
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const mockFile: WebFileLike = {
+      name: "",
+      size: pngBytes.byteLength,
+      type: "image/png",
+      path: "/tmp/local-shot.png",
+      slice: (start = 0, end = pngBytes.byteLength) => ({
+        arrayBuffer: async () => pngBytes.slice(start, end).buffer,
+      }),
+    };
+
+    // When clipboard ALSO carries text/plain, ignoreWhenPlainTextPresent=true lets normal text paste flow!
+    const textWithImageDt: WebDataTransferLike = {
+      getData: (fmt) => (fmt === "text/plain" ? "copied text" : ""),
+      items: [{ kind: "file", type: "image/png", getAsFile: () => mockFile }],
+    };
+    expect(
+      extractImportedFilesFromDataTransfer(textWithImageDt, {
+        ignoreWhenPlainTextPresent: true,
+      }).files,
+    ).toEqual([]);
+
+    // Pure screenshot clipboard extracts inferred name + localPath + slice reader
+    const pureImageDt: WebDataTransferLike = {
+      getData: () => "",
+      items: [{ kind: "file", type: "image/png", getAsFile: () => mockFile }],
+    };
+    const extracted = extractImportedFilesFromDataTransfer(pureImageDt, {
+      ignoreWhenPlainTextPresent: true,
+    });
+    expect(extracted.files).toHaveLength(1);
+    expect(extracted.files[0]?.name).toBe("screenshot.png");
+    expect(extracted.files[0]?.mimeType).toBe("image/png");
+    expect(extracted.files[0]?.localPath).toBe("/tmp/local-shot.png");
+    expect(await extracted.files[0]!.readSlice(0, 4)).toEqual(
+      new Uint8Array([0x89, 0x50, 0x4e, 0x47]),
+    );
+  });
+
+  it("publishes live font diagnostics, pending panel notices, and panel occupancy change notifications cleanly", () => {
+    const diagEvents: number[] = [];
+    const unsubDiag = subscribeFontDiagnostics((entries) => {
+      diagEvents.push(entries.length);
+    });
+    publishFontDiagnostics("host-1", [
+      {
+        slot: "cjk",
+        familyName: "PingFang SC",
+        faceName: "PingFangSC-Regular",
+        filePath: "/System/Library/Fonts/PingFang.ttc",
+        faceIndex: 2,
+        fileSizeBytes: 54 * 1024 * 1024,
+        deliveredSizeBytes: 12 * 1024 * 1024,
+        sourceFormat: "ttc-extracted",
+        status: "loaded",
+        reason: null,
+      },
+    ]);
+    expect(getFontDiagnosticsSnapshot("host-1")).toHaveLength(1);
+    expect(diagEvents).toEqual([1]);
+    unsubDiag();
+
+    const noticeEvents: string[] = [];
+    const unsubNotice = subscribePendingPanelNotice("ws-n1", (notice) => {
+      noticeEvents.push(notice.messageKey);
+    });
+    publishPendingPanelNotice({
+      workspaceId: "ws-n1",
+      targetPanelId: "terminal",
+      messageKey: "panel.busyProfileHint",
+      variant: "info",
+    });
+    expect(noticeEvents).toEqual(["panel.busyProfileHint"]);
+    expect(consumePendingPanelNotice("ws-n1", "terminal")?.messageKey).toBe(
+      "panel.busyProfileHint",
+    );
+    expect(consumePendingPanelNotice("ws-n1", "terminal")).toBeNull();
+    unsubNotice();
+
+    const occEvents: number[] = [];
+    const unsubOcc = subscribePanelOccupancyChange(() => {
+      occEvents.push(1);
+    });
+    notifyPanelBusyStateChanged();
+    expect(occEvents).toEqual([1]);
+    unsubOcc();
   });
 });

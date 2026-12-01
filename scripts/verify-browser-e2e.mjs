@@ -14,7 +14,7 @@ const PASEO_VERSION = "0.18.2";
 const EXPECTED_PLUGIN_ID = "ghostty-terminal";
 const STEP_TIMEOUT_MS = 25_000;
 const WORKER_TIMEOUT_MS = 15_000;
-const MAX_WS_INBOUND_BYTES = 512 * 1024;
+const MAX_WS_INBOUND_BYTES = 3 * 1024 * 1024;
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 const ALLOWED_RPC_METHODS = new Set([
@@ -28,6 +28,9 @@ const ALLOWED_RPC_METHODS = new Set([
   "ghostty.session.confirm-handover",
   "ghostty.fonts.list",
   "ghostty.fonts.read",
+  "ghostty.fonts.read-chunk",
+  "ghostty.attachment.upload-chunk",
+  "ghostty.attachment.verify-local",
   "ghostty.tmux.list",
   "ghostty.profiles.list",
   "ghostty.launch.claim",
@@ -1452,10 +1455,12 @@ async function assertMarkersInResttyWasmFind(cdp, markers, getDiagnostics) {
         throw new Error(`Could not click Find button or focus terminal IME for Find shortcut\nDiagnostics: ${await getDiagnostics()}`);
       }
       // CDP modifiers bitmask: Alt=1, Ctrl=2, Meta=4, Shift=8.
-      const modifiers = shortcutMeta.isMac ? 4 : 2;
+      // macOS: Cmd+F (4); Linux/Windows: Ctrl+Shift+F (2 | 8) so bare Ctrl+F stays free for shell!
+      const modifiers = shortcutMeta.isMac ? 4 : 2 | 8;
+      const keyChar = shortcutMeta.isMac ? "f" : "F";
       await cdp.sendPage("Input.dispatchKeyEvent", {
         type: "keyDown",
-        key: "f",
+        key: keyChar,
         code: "KeyF",
         modifiers,
         windowsVirtualKeyCode: 70,
@@ -1463,7 +1468,7 @@ async function assertMarkersInResttyWasmFind(cdp, markers, getDiagnostics) {
       });
       await cdp.sendPage("Input.dispatchKeyEvent", {
         type: "keyUp",
-        key: "f",
+        key: keyChar,
         code: "KeyF",
         modifiers,
         windowsVirtualKeyCode: 70,
@@ -1770,7 +1775,7 @@ async function runWsSecuritySelfTests(NodeWebSocket, wsUrl, bridgeToken) {
     );
     if (oversizedCloseCode !== 1009) {
       throw new Error(
-        `Expected >512 KiB inbound WS frame to close with 1009, got ${oversizedCloseCode}`,
+        `Expected >${MAX_WS_INBOUND_BYTES} B inbound WS frame to close with 1009, got ${oversizedCloseCode}`,
       );
     }
   } finally {
@@ -2067,6 +2072,8 @@ async function main() {
   let activeBrowserWs = null;
   let binaryOutputFrameCount = 0;
   let binaryEventFrameCount = 0;
+  let binaryInputFrameCount = 0;
+  let chunkedFontReadCount = 0;
   const binaryOutputFrames = [];
   const createdSessionIds = [];
   const closedSessionIds = [];
@@ -2075,7 +2082,9 @@ async function main() {
   const ackInitialCalls = [];
   const confirmHandoverCalls = [];
   const listedFontsById = new Map();
+  const chunkedFontStateById = new Map();
   const loadedFonts = [];
+  const uploadedAttachments = [];
   const offsetGapEvents = [];
   const continueSubEvents = [];
   const faultState = {
@@ -2243,6 +2252,45 @@ async function main() {
             kind: desc?.kind ?? null,
             bytes: output.byteLength,
             magicHex: Buffer.from(output.subarray(0, 4)).toString("hex"),
+            chunked: false,
+          });
+        } else if (method === "ghostty.fonts.read-chunk" && output instanceof Uint8Array) {
+          chunkedFontReadCount += 1;
+          const fontId = input?.id;
+          const desc = listedFontsById.get(fontId);
+          let entry = chunkedFontStateById.get(fontId);
+          if (!entry || input?.offset === 0) {
+            entry = {
+              requestId,
+              bytes: 0,
+              magicHex: Buffer.from(output.subarray(0, 4)).toString("hex"),
+              completed: false,
+            };
+            chunkedFontStateById.set(fontId, entry);
+          }
+          entry.bytes += output.byteLength;
+          const expectedBytes = typeof desc?.bytes === "number" ? desc.bytes : entry.bytes;
+          if (!entry.completed && entry.bytes >= expectedBytes) {
+            entry.completed = true;
+            loadedFonts.push({
+              requestId: entry.requestId,
+              id: fontId,
+              name: desc?.name ?? null,
+              kind: desc?.kind ?? null,
+              bytes: entry.bytes,
+              magicHex: entry.magicHex,
+              chunked: true,
+            });
+          }
+        } else if (
+          method === "ghostty.attachment.upload-chunk" &&
+          output?.ok === true &&
+          output?.completed === true &&
+          typeof output?.path === "string"
+        ) {
+          uploadedAttachments.push({
+            path: output.path,
+            sizeBytes: output.sizeBytes ?? 0,
           });
         }
 
@@ -2261,7 +2309,10 @@ async function main() {
               `Binary 0x21 Output frame encoding verification failed for requestId=${requestId} method=${method}`,
             );
           }
-          const desc = method === "ghostty.fonts.read" ? listedFontsById.get(input?.id) : null;
+          const desc =
+            method === "ghostty.fonts.read" || method === "ghostty.fonts.read-chunk"
+              ? listedFontsById.get(input?.id)
+              : null;
           binaryOutputFrames.push({
             requestId: decodedWire.requestId,
             opcode: decodedWire.opcode,
@@ -2323,6 +2374,7 @@ async function main() {
                   : new Uint8Array(rawData);
             const frame = decodePluginFrame(bytes);
             if (frame?.opcode === PluginFrameOpcode.Input) {
+              binaryInputFrameCount += 1;
               await handlePluginInvoke(ws, frame.requestId, frame.pluginId, frame.method, frame.payload);
             }
             return;
@@ -2622,7 +2674,7 @@ async function main() {
     });
 
     pass(
-      "Browser E2E security gates verified (private --remote-debugging-pipe fds 3/4, 256-bit localCredential token via Page.addScriptToEvaluateOnNewDocument, WS hello.rejected -> 4001, disallowed RPC -> access_denied, >512 KiB WS -> 1009)",
+      `Browser E2E security gates verified (private --remote-debugging-pipe fds 3/4, 256-bit localCredential token via Page.addScriptToEvaluateOnNewDocument, WS hello.rejected -> 4001, disallowed RPC -> access_denied, >${Math.round(MAX_WS_INBOUND_BYTES / (1024 * 1024))} MiB WS -> 1009)`,
     );
 
     const getDiagnostics = async () => {
@@ -2655,6 +2707,9 @@ async function main() {
         wsConnectionCount,
         binaryOutputFrameCount,
         binaryEventFrameCount,
+        binaryInputFrameCount,
+        chunkedFontReadCount,
+        uploadedAttachments,
         createdSessionIds,
         closedSessionIds,
         resizeRpcCalls,
@@ -3052,9 +3107,9 @@ async function main() {
           (frame) =>
             frame.requestId === loaded.requestId &&
             frame.opcode === PluginFrameOpcode.Output &&
-            frame.method === "ghostty.fonts.read" &&
+            (frame.method === "ghostty.fonts.read" || frame.method === "ghostty.fonts.read-chunk") &&
             frame.id === loaded.id &&
-            frame.bytes === loaded.bytes &&
+            (loaded.chunked ? frame.bytes > 0 : frame.bytes === loaded.bytes) &&
             frame.magicHex === loaded.magicHex,
         ) || null
       );
@@ -3379,6 +3434,225 @@ async function main() {
 
     pass(
       `Browser E2E Step A3 passed (minimalMode=false toggled reactively preserving exact <canvas> & PTY, toolbarHeight=${Math.round(stepAFullToolbarLayout.toolbarHeight)}px, backend=${stepAFullToolbarLayout.backendLabel}, grid=${stepAFullToolbarLayout.gridCols}x${stepAFullToolbarLayout.gridRows}, narrow 540px split ${narrowCheck.buttonsInfo.buttons.length} toolbar buttons unclipped & clickable, restored 2x canvas=${stepARestored2x.canvasWidth}x${stepARestored2x.canvasHeight})`,
+    );
+
+    // === Step A4: Mixed CJK/English Rendering + Live SFNT lineHeight/cellWidth Calibration + Shift+Enter & Screenshot Paste (0x22 Binary WS) ===
+    const stepA4SessionInfo = await invokeWorkerRpc("ghostty.session.get", {
+      sessionId: initialSessionId,
+    });
+    const stepA4Rows =
+      typeof stepA4SessionInfo?.rows === "number" && stepA4SessionInfo.rows >= 16
+        ? stepA4SessionInfo.rows
+        : 32;
+    const stepA4PromptRow = Math.max(12, Math.min(stepA4Rows - 2, 24));
+    const cjkMixedRow = "❯ 中英文对齐测试 Claude Code · Codex · 终端状态 ✓";
+    const cjkPureRow = "中文终端渲染";
+    const cjkMixedProbe = await invokeWorkerRpc("ghostty.session.write", {
+      sessionId: initialSessionId,
+      data: `printf '\\033[2J\\033[2;1HMMMMMMMMMM 1234567890\\033[4;1H${cjkMixedRow}\\033[6;1H${cjkPureRow}\\033[8;1H%s-%s\\033[${stepA4PromptRow};1H' cjk e2e-ok\n`,
+    });
+    if (!cjkMixedProbe?.ok) {
+      throw new Error(`Step A4 mixed CJK/English probe write failed: ${JSON.stringify(cjkMixedProbe)}`);
+    }
+    await assertMarkersInResttyWasmFind(cdp, ["cjk-e2e-ok"], getDiagnostics);
+    await sleep(250);
+
+    const stepA4Layout = await inspectFullBleedLayout();
+    const stepA4CellHeightCss = stepA4Layout.canvasRect.height / Math.max(16, stepA4Rows);
+    const stepA4ClipHeightCss = Math.min(
+      Math.floor(stepA4Layout.canvasRect.height),
+      Math.ceil(9.5 * stepA4CellHeightCss),
+    );
+    const cjkShot = await cdp.sendPage("Page.captureScreenshot", {
+      format: "png",
+      clip: {
+        x: Math.max(0, Math.floor(stepA4Layout.canvasRect.x)),
+        y: Math.max(0, Math.floor(stepA4Layout.canvasRect.y)),
+        width: Math.min(Math.floor(stepA4Layout.canvasRect.width), 640),
+        height: stepA4ClipHeightCss,
+        scale: 1,
+      },
+    });
+    const decodedCjkClip = decodePngPixels(Buffer.from(cjkShot.data, "base64"));
+    const cjkScaleY = decodedCjkClip.height / Math.max(1, stepA4ClipHeightCss);
+    const cjkCellHeightPng = stepA4CellHeightCss * cjkScaleY;
+    const latinBand = extractExpectedRowGlyphBand(decodedCjkClip, 2, cjkCellHeightPng);
+    const mixedBand = extractExpectedRowGlyphBand(decodedCjkClip, 4, cjkCellHeightPng);
+    if (latinBand.litPixels < 40 || mixedBand.litPixels < 40) {
+      throw new Error(
+        `Step A4: Latin or mixed CJK+English row rendered blank (latin=${latinBand.litPixels}px, mixed=${mixedBand.litPixels}px)`,
+      );
+    }
+    if (mixedBand.y0 <= latinBand.y1) {
+      throw new Error(
+        `Step A4: mixed CJK+English row vertically overlapped Latin row (latin.y1=${latinBand.y1}, mixed.y0=${mixedBand.y0})`,
+      );
+    }
+    const cjkFontLoaded = loadedFonts.find((f) => f.kind === "cjk") || null;
+    let cjkVisualDetail = "no system CJK font on runner";
+    if (cjkFontLoaded) {
+      const pureCjkBand = extractExpectedRowGlyphBand(decodedCjkClip, 6, cjkCellHeightPng);
+      if (pureCjkBand.litPixels < 60) {
+        throw new Error(
+          `Step A4: pure CJK row rendered blank despite loaded CJK font "${cjkFontLoaded.name}" (${pureCjkBand.litPixels}px)`,
+        );
+      }
+      const heightRatio = pureCjkBand.height / Math.max(1, latinBand.height);
+      if (heightRatio < 0.55 || heightRatio > 1.95) {
+        throw new Error(
+          `Step A4: CJK/Latin height ratio out of optical balance (${heightRatio.toFixed(2)}, cjkH=${pureCjkBand.height}, latinH=${latinBand.height})`,
+        );
+      }
+      if (pureCjkBand.width < latinBand.width * 0.4) {
+        throw new Error(
+          `Step A4: 6-char CJK row width collapsed (${pureCjkBand.width}px vs Latin 21-col ${latinBand.width}px)`,
+        );
+      }
+      cjkVisualDetail = `cjk="${cjkFontLoaded.name}" (${cjkFontLoaded.bytes} B${cjkFontLoaded.chunked ? ", chunked" : ""}) hRatio=${heightRatio.toFixed(2)} cjkW=${pureCjkBand.width}px`;
+    }
+
+    // Step A4.2: Live SFNT hhea/hmtx lineHeight + cellWidth calibration without remounting <canvas>!
+    const primarySfntLoaded = loadedFonts.find(
+      (f) =>
+        f.kind === "primary" &&
+        (f.magicHex === "00010000" || f.magicHex === "4f54544f" || f.magicHex === "74727565"),
+    );
+    let sfntMetricDetail = "no standalone primary SFNT";
+    if (primarySfntLoaded) {
+      const beforeMetricSession = await invokeWorkerRpc("ghostty.session.get", {
+        sessionId: initialSessionId,
+      });
+      await cdp.evaluate("window.__paseoE2E.setSettingsPatch({ lineHeight: 1.25, cellWidth: 1.15 })");
+      const calibratedGrid = await waitFor(
+        "Step A4.2: live SFNT lineHeight=1.25 & cellWidth=1.15 shrinks PTY rows & cols on SAME <canvas>",
+        10_000,
+        async () => {
+          const info = await invokeWorkerRpc("ghostty.session.get", { sessionId: initialSessionId });
+          const sameCanvas = await cdp.evaluate("window.__paseoE2E.isSameCanvasAsOriginal()");
+          return info &&
+            sameCanvas &&
+            info.rows < beforeMetricSession.rows &&
+            info.cols < beforeMetricSession.cols
+            ? info
+            : null;
+        },
+        getDiagnostics,
+      );
+      await cdp.evaluate("window.__paseoE2E.setSettingsPatch({ lineHeight: 1.0, cellWidth: 1.0 })");
+      const restoredGrid = await waitFor(
+        "Step A4.2: restore lineHeight=1.0 & cellWidth=1.0 back to baseline PTY grid on SAME <canvas>",
+        10_000,
+        async () => {
+          const info = await invokeWorkerRpc("ghostty.session.get", { sessionId: initialSessionId });
+          const sameCanvas = await cdp.evaluate("window.__paseoE2E.isSameCanvasAsOriginal()");
+          return info &&
+            sameCanvas &&
+            info.rows >= beforeMetricSession.rows - 1 &&
+            info.cols >= beforeMetricSession.cols - 1
+            ? info
+            : null;
+        },
+        getDiagnostics,
+      );
+      sfntMetricDetail = `SFNT live ${beforeMetricSession.cols}x${beforeMetricSession.rows} -> ${calibratedGrid.cols}x${calibratedGrid.rows} -> ${restoredGrid.cols}x${restoredGrid.rows} (sameCanvas=true)`;
+    }
+
+    // Step A4.3: Real Shift+Enter shortcut + Real Screenshot PNG Paste via Paseo Binary 0x22 Input WS -> Daemon AttachmentStore -> Live PTY!
+    const writesBeforeA4Keys = writeSessionIds.length;
+    const binaryInBeforeA4 = binaryInputFrameCount;
+    const uploadsBeforeA4 = uploadedAttachments.length;
+
+    const a4DispatchResult = await cdp.evaluate(`(() => {
+      const surfaces = Array.from(document.querySelectorAll('[data-testid="terminal-surface"]'));
+      const surface = surfaces.find((el) => {
+        let cur = el;
+        while (cur && cur !== document.body) {
+          const cs = window.getComputedStyle(cur);
+          if (cs.opacity === "0" || cs.pointerEvents === "none" || cs.display === "none") return false;
+          cur = cur.parentElement;
+        }
+        const rect = el.getBoundingClientRect();
+        return rect.width > 10 && rect.height > 10;
+      });
+      if (!surface) return { ok: false, reason: "no visible surface" };
+      const ime = surface.querySelector("textarea.ghostty-ime-input, textarea") || surface;
+      if (typeof ime.focus === "function") ime.focus();
+
+      const shiftEnterEvt = new KeyboardEvent("keydown", {
+        key: "Enter",
+        code: "Enter",
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      ime.dispatchEvent(shiftEnterEvt);
+
+      const pngBytes = new Uint8Array([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+        0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+        0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41,
+        0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+        0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+        0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+        0x42, 0x60, 0x82,
+      ]);
+      const dt = new DataTransfer();
+      dt.items.add(new File([pngBytes], "", { type: "image/png" }));
+      const pasteEvt = new Event("paste", { bubbles: true, cancelable: true });
+      Object.defineProperty(pasteEvt, "clipboardData", { value: dt, configurable: true });
+      ime.dispatchEvent(pasteEvt);
+      return {
+        ok: true,
+        shiftEnterPrevented: shiftEnterEvt.defaultPrevented,
+        pastePrevented: pasteEvt.defaultPrevented,
+        pngSize: pngBytes.byteLength,
+      };
+    })()`);
+    if (!a4DispatchResult?.ok || !a4DispatchResult.shiftEnterPrevented || !a4DispatchResult.pastePrevented) {
+      throw new Error(`Step A4.3: Shift+Enter or PNG paste dispatch was not handled (${JSON.stringify(a4DispatchResult)})`);
+    }
+
+    const stepA4ImportState = await waitFor(
+      "Step A4.3: Shift+Enter '\\x1b\\r' + screenshot PNG upload via binary 0x22 WS + temp path injection into live PTY",
+      STEP_TIMEOUT_MS,
+      async () => {
+        const recentWrites = writeSessionIds.slice(writesBeforeA4Keys);
+        const hasShiftEnter = recentWrites.some(
+          (w) => w.sessionId === initialSessionId && w.data === "\x1b\r",
+        );
+        const uploaded = uploadedAttachments[uploadsBeforeA4] || null;
+        const hasInjectedPath = Boolean(
+          uploaded?.path &&
+            recentWrites.some(
+              (w) => w.sessionId === initialSessionId && typeof w.data === "string" && w.data.includes(uploaded.path),
+            ),
+        );
+        if (hasShiftEnter && uploaded && hasInjectedPath && binaryInputFrameCount > binaryInBeforeA4) {
+          return { uploaded, toastCount: await cdp.evaluate("(window.__paseoE2E?.toasts || []).length") };
+        }
+        return null;
+      },
+      getDiagnostics,
+    );
+    const uploadedStat = fs.statSync(stepA4ImportState.uploaded.path);
+    if (uploadedStat.size !== a4DispatchResult.pngSize || !stepA4ImportState.uploaded.path.endsWith(".png")) {
+      throw new Error(
+        `Step A4.3: uploaded temp PNG file mismatch (path=${stepA4ImportState.uploaded.path}, size=${uploadedStat.size}, expected=${a4DispatchResult.pngSize})`,
+      );
+    }
+    if (stepA4ImportState.toastCount !== 0) {
+      throw new Error(`Step A4.3: expected zero host toasts on screenshot paste, got ${stepA4ImportState.toastCount}`);
+    }
+    // Clear the injected line on the shell prompt so Step B starts cleanly.
+    await invokeWorkerRpc("ghostty.session.write", {
+      sessionId: initialSessionId,
+      data: "\x15",
+    });
+
+    pass(
+      `Browser E2E Step A4 passed (mixed CJK/English row rendered non-overlapping [${cjkVisualDetail}], ${sfntMetricDetail}, chunkedFontReads=${chunkedFontReadCount}, Shift+Enter -> '\\x1b\\r', screenshot PNG pasted over binary 0x22 WS [${binaryInputFrameCount} frame(s)] -> temp file ${path.basename(stepA4ImportState.uploaded.path)} (${uploadedStat.size} B) injected into live PTY, 0 toasts)`,
     );
 
     // === Step B: Atomic handover rollback on staging output subscription rpc_error + canvas/sub identity survival ===

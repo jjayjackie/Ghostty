@@ -65,6 +65,8 @@ interface WebStyleLike {
   minWidth?: string;
   minHeight?: string;
   backgroundColor?: string;
+  outline?: string;
+  outlineOffset?: string;
 }
 
 interface WebIntersectionObserverEntryLike {
@@ -131,10 +133,66 @@ export interface WebKeyboardEventLike {
   readonly shiftKey: boolean;
   readonly key: string;
   readonly code: string;
+  readonly keyCode?: number;
   readonly isComposing?: boolean;
   readonly target?: WebEventTargetLike | null;
   preventDefault(): void;
   stopPropagation(): void;
+}
+
+export interface WebFileSliceLike {
+  arrayBuffer(): Promise<ArrayBuffer>;
+}
+
+export interface WebFileLike {
+  readonly name?: string;
+  readonly size?: number;
+  readonly type?: string;
+  readonly path?: string;
+  arrayBuffer?(): Promise<ArrayBuffer>;
+  slice?(start?: number, end?: number): WebFileSliceLike;
+}
+
+export interface WebDataTransferItemLike {
+  readonly kind?: string;
+  readonly type?: string;
+  getAsFile?(): WebFileLike | null;
+}
+
+export interface WebDataTransferLike {
+  readonly items?: ArrayLike<WebDataTransferItemLike> | null;
+  readonly files?: ArrayLike<WebFileLike> | null;
+  readonly types?: ArrayLike<string> | null;
+  dropEffect?: string;
+  getData?(format: string): string;
+}
+
+export interface WebClipboardEventLike {
+  readonly clipboardData?: WebDataTransferLike | null;
+  readonly target?: WebEventTargetLike | null;
+  preventDefault(): void;
+  stopPropagation(): void;
+}
+
+export interface WebDragEventLike {
+  readonly dataTransfer?: WebDataTransferLike | null;
+  readonly target?: WebEventTargetLike | null;
+  preventDefault(): void;
+  stopPropagation(): void;
+}
+
+export interface ImportedTerminalFile {
+  readonly name: string;
+  readonly size: number;
+  readonly mimeType: string;
+  readonly localPath: string | null;
+  readonly readSlice: (offset: number, length: number) => Promise<Uint8Array>;
+}
+
+export interface TerminalImportPayload {
+  readonly files: readonly ImportedTerminalFile[];
+  readonly uriPaths: readonly string[];
+  readonly bracketedPaste: boolean;
 }
 
 export interface WebElementLike extends WebEventTargetLike {
@@ -147,12 +205,12 @@ export interface WebElementLike extends WebEventTargetLike {
   contains?(node: WebEventTargetLike | null | undefined): boolean;
   addEventListener?(
     type: string,
-    listener: (event: WebKeyboardEventLike) => void,
+    listener: (event: unknown) => void,
     options?: boolean | { capture?: boolean },
   ): void;
   removeEventListener?(
     type: string,
-    listener: (event: WebKeyboardEventLike) => void,
+    listener: (event: unknown) => void,
     options?: boolean | { capture?: boolean },
   ): void;
 }
@@ -199,15 +257,34 @@ interface WebDocumentLike {
 }
 
 interface WebStorageLike {
+  readonly length?: number;
+  key?(index: number): string | null;
   getItem?(key: string): string | null;
   setItem?(key: string, value: string): void;
   removeItem?(key: string): void;
+}
+
+interface WebSubtleCryptoLike {
+  digest?(algorithm: string, data: Uint8Array): Promise<ArrayBuffer>;
+}
+
+interface WebCryptoLike {
+  readonly subtle?: WebSubtleCryptoLike;
+}
+
+interface WebElectronHostLike {
+  readonly webUtils?: {
+    getPathForFile?(file: WebFileLike): string;
+  };
 }
 
 interface WebGlobalScope {
   readonly document?: WebDocumentLike;
   readonly navigator?: WebNavigatorLike;
   readonly localStorage?: WebStorageLike;
+  readonly crypto?: WebCryptoLike;
+  readonly electron?: WebElectronHostLike;
+  readonly desktopHost?: WebElectronHostLike;
   readonly devicePixelRatio?: number;
   readonly visualViewport?: WebVisualViewportLike;
   readonly ResizeObserver?: WebResizeObserverConstructorLike;
@@ -243,6 +320,8 @@ export interface LocalFontBuffer {
   readonly data: Uint8Array;
   readonly name: string;
   readonly kind?: FontKind;
+  readonly weight?: number | null;
+  readonly metrics?: FontMetricsLike;
 }
 
 export interface TerminalConnectInfo {
@@ -276,6 +355,7 @@ export interface GhosttyWebTerminalHandle {
   clearScreen(): void;
   copySelection(): Promise<boolean>;
   pasteClipboard(): Promise<boolean>;
+  isBracketedPasteEnabled(): boolean;
   focus(): void;
   fit(): void;
   getBackend(): string;
@@ -322,6 +402,8 @@ export interface GhosttyWebTerminalCanvasProps {
   readonly onSurfaceWidthChange?: (width: number) => void;
   readonly onFontWarning?: (missing: boolean) => void;
   readonly onFontsLoadingChange?: (loading: boolean) => void;
+  readonly onImportFiles?: (payload: TerminalImportPayload) => void;
+  readonly onDragActiveChange?: (active: boolean) => void;
 }
 
 export const MAX_PENDING_OUTPUT_BYTES = 512 * 1024;
@@ -1302,6 +1384,505 @@ export const INITIAL_SYNC_OUTPUT_STATE: SynchronizedOutputState = {
 
 export const SYNC_OUTPUT_HOLD_MAX_MS = 1_250;
 
+export async function computeSha256Hex(
+  bytes: Uint8Array,
+): Promise<string | null> {
+  const subtle = getWebGlobals().crypto?.subtle;
+  if (!subtle || typeof subtle.digest !== "function") {
+    return null;
+  }
+  try {
+    const digestBuf = await subtle.digest("SHA-256", bytes);
+    const view = new Uint8Array(digestBuf);
+    let hex = "";
+    for (let i = 0; i < view.length; i += 1) {
+      hex += view[i].toString(16).padStart(2, "0");
+    }
+    return hex;
+  } catch {
+    return null;
+  }
+}
+
+export function computeEffectiveFontSize(
+  baseFontSize: number,
+  zoomDelta: number = 0,
+): number {
+  const safeBase =
+    typeof baseFontSize === "number" && Number.isFinite(baseFontSize)
+      ? baseFontSize
+      : 14;
+  const safeDelta =
+    typeof zoomDelta === "number" && Number.isFinite(zoomDelta) ? zoomDelta : 0;
+  const raw = Math.round(safeBase + safeDelta);
+  return Math.max(8, Math.min(36, raw));
+}
+
+export interface TerminalModeState {
+  readonly bracketedPaste: boolean;
+  readonly kittyFlagsStack: readonly number[];
+  readonly tail: string;
+}
+
+export const INITIAL_TERMINAL_MODE_STATE: TerminalModeState = {
+  bracketedPaste: false,
+  kittyFlagsStack: [],
+  tail: "",
+};
+
+const MAX_KITTY_FLAGS_STACK_DEPTH = 32;
+
+export function isKittyKeyboardProtocolActive(
+  state: TerminalModeState,
+): boolean {
+  const top =
+    state.kittyFlagsStack.length > 0
+      ? state.kittyFlagsStack[state.kittyFlagsStack.length - 1]
+      : 0;
+  return top > 0;
+}
+
+/**
+ * Tracks DEC private mode 2004 (bracketed paste) and Kitty keyboard protocol
+ * push/pop/set sequences (`CSI > flags u`, `CSI < n u`, `CSI = flags ; mode u`)
+ * plus RIS (`\x1bc`) across arbitrary UTF-8 stream chunk boundaries.
+ */
+export function updateTerminalModeState(
+  prev: TerminalModeState,
+  chunk: string,
+): TerminalModeState {
+  if (!chunk) {
+    return prev;
+  }
+  const combined = prev.tail + chunk;
+  let bracketedPaste = prev.bracketedPaste;
+  let stack = [...prev.kittyFlagsStack];
+  let lastMatchEnd = 0;
+  const re =
+    /\x1b\[\?2004([hl])|\x1b\[>(\d*)u|\x1b\[<(\d*)u|\x1b\[=(\d*)(?:;(\d*))?u|\x1bc/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(combined)) !== null) {
+    lastMatchEnd = match.index + match[0].length;
+    if (match[1] !== undefined) {
+      bracketedPaste = match[1] === "h";
+    } else if (match[2] !== undefined) {
+      const flags = match[2].length > 0 ? Number.parseInt(match[2], 10) : 0;
+      const safeFlags = Number.isFinite(flags) && flags >= 0 ? flags : 0;
+      stack.push(safeFlags);
+      if (stack.length > MAX_KITTY_FLAGS_STACK_DEPTH) {
+        stack.shift();
+      }
+    } else if (match[3] !== undefined) {
+      const count = match[3].length > 0 ? Number.parseInt(match[3], 10) : 1;
+      const safeCount =
+        Number.isFinite(count) && count > 0 ? Math.min(count, stack.length) : 1;
+      stack.splice(Math.max(0, stack.length - safeCount), safeCount);
+    } else if (match[4] !== undefined) {
+      const flags = match[4].length > 0 ? Number.parseInt(match[4], 10) : 0;
+      const mode =
+        match[5] !== undefined && match[5].length > 0
+          ? Number.parseInt(match[5], 10)
+          : 1;
+      const safeFlags = Number.isFinite(flags) && flags >= 0 ? flags : 0;
+      const current = stack.length > 0 ? stack[stack.length - 1] : 0;
+      let next = safeFlags;
+      if (mode === 2) {
+        next = current | safeFlags;
+      } else if (mode === 3) {
+        next = current & ~safeFlags;
+      }
+      if (stack.length === 0) {
+        stack.push(next);
+      } else {
+        stack[stack.length - 1] = next;
+      }
+    } else {
+      bracketedPaste = false;
+      stack = [];
+    }
+  }
+  const remainder = lastMatchEnd > 0 ? combined.slice(lastMatchEnd) : combined;
+  const tail = remainder.length > 32 ? remainder.slice(-32) : remainder;
+  return {
+    bracketedPaste,
+    kittyFlagsStack: stack,
+    tail,
+  };
+}
+
+export type TerminalShortcutAction =
+  | { readonly kind: "send"; readonly data: string }
+  | { readonly kind: "toggle_search" }
+  | { readonly kind: "copy" }
+  | { readonly kind: "clear_screen" }
+  | { readonly kind: "select_all" }
+  | { readonly kind: "zoom"; readonly delta: 1 | -1 | 0 };
+
+export interface TerminalShortcutContext {
+  readonly isMac: boolean;
+  readonly macOptionIsMeta: boolean;
+  readonly kittyKeyboardActive: boolean;
+}
+
+const MAC_HOST_PASSTHROUGH_CODES = new Set<string>([
+  "KeyW",
+  "KeyT",
+  "KeyB",
+  "KeyE",
+  "KeyO",
+  "KeyN",
+  "Comma",
+  "BracketLeft",
+  "BracketRight",
+  "Backslash",
+  "Digit1",
+  "Digit2",
+  "Digit3",
+  "Digit4",
+  "Digit5",
+  "Digit6",
+  "Digit7",
+  "Digit8",
+  "Digit9",
+]);
+
+/**
+ * Resolves terminal keyboard shortcuts with strict IME composition safety,
+ * Paseo host shortcut pass-through, macOS readline editing fixes, `Shift+Enter`
+ * / `Option+Enter` multiline support for Claude Code / Codex / Antigravity CLI,
+ * non-mac `Ctrl+V` (0x16) pass-through, zoom, search, copy, and clear scrollback.
+ */
+export function resolveTerminalShortcutAction(
+  event: WebKeyboardEventLike,
+  ctx: TerminalShortcutContext,
+): TerminalShortcutAction | null {
+  if (event.isComposing === true || event.keyCode === 229) {
+    return null;
+  }
+
+  const keyLower = (event.key ?? "").toLowerCase();
+  const code = event.code ?? "";
+
+  // 1. Guaranteed Paseo host shortcut pass-through on macOS (never steal!)
+  if (ctx.isMac && event.metaKey && !event.ctrlKey && !event.altKey) {
+    if (MAC_HOST_PASSTHROUGH_CODES.has(code)) {
+      return null;
+    }
+    // Cmd+K (without Shift) is Paseo Command Center; Cmd+Shift+F is Paseo Focus Mode!
+    if (!event.shiftKey && (code === "KeyK" || keyLower === "k")) {
+      return null;
+    }
+    if (event.shiftKey && (code === "KeyF" || keyLower === "f")) {
+      return null;
+    }
+  }
+
+  // 2. Search UI: Cmd+F (macOS, !shiftKey) / Ctrl+Shift+F (non-mac)
+  if (
+    ctx.isMac &&
+    event.metaKey &&
+    !event.ctrlKey &&
+    !event.altKey &&
+    !event.shiftKey &&
+    (code === "KeyF" || keyLower === "f")
+  ) {
+    return { kind: "toggle_search" };
+  }
+  if (
+    !ctx.isMac &&
+    event.ctrlKey &&
+    event.shiftKey &&
+    !event.metaKey &&
+    !event.altKey &&
+    (code === "KeyF" || keyLower === "f")
+  ) {
+    return { kind: "toggle_search" };
+  }
+
+  // 3. Clear Scrollback: Cmd+Shift+K (macOS) / Ctrl+Shift+L (non-mac)
+  if (
+    ctx.isMac &&
+    event.metaKey &&
+    event.shiftKey &&
+    !event.ctrlKey &&
+    !event.altKey &&
+    (code === "KeyK" || keyLower === "k")
+  ) {
+    return { kind: "clear_screen" };
+  }
+  if (
+    !ctx.isMac &&
+    event.ctrlKey &&
+    event.shiftKey &&
+    !event.metaKey &&
+    !event.altKey &&
+    (code === "KeyL" || keyLower === "l")
+  ) {
+    return { kind: "clear_screen" };
+  }
+
+  // 4. Zoom: Cmd+(=/+/-/0) on macOS, Ctrl+(=/+/-/0) on non-mac
+  const zoomMod = ctx.isMac
+    ? event.metaKey && !event.ctrlKey && !event.altKey
+    : event.ctrlKey && !event.metaKey && !event.altKey;
+  if (zoomMod) {
+    if (
+      code === "Equal" ||
+      code === "NumpadAdd" ||
+      event.key === "+" ||
+      event.key === "="
+    ) {
+      return { kind: "zoom", delta: 1 };
+    }
+    if (code === "Minus" || code === "NumpadSubtract" || event.key === "-") {
+      return { kind: "zoom", delta: -1 };
+    }
+    if (
+      !event.shiftKey &&
+      (code === "Digit0" || code === "Numpad0" || event.key === "0")
+    ) {
+      return { kind: "zoom", delta: 0 };
+    }
+  }
+
+  // 5. Smart Copy: Cmd+C (macOS) / Ctrl+Shift+C (non-mac) — NEVER steal Ctrl+C SIGINT!
+  if (
+    ctx.isMac &&
+    event.metaKey &&
+    !event.ctrlKey &&
+    !event.altKey &&
+    !event.shiftKey &&
+    (code === "KeyC" || keyLower === "c")
+  ) {
+    return { kind: "copy" };
+  }
+  if (
+    !ctx.isMac &&
+    event.ctrlKey &&
+    event.shiftKey &&
+    !event.metaKey &&
+    !event.altKey &&
+    (code === "KeyC" || keyLower === "c")
+  ) {
+    return { kind: "copy" };
+  }
+
+  // 6. Select All guard: Cmd+A (macOS only — NEVER steal Ctrl+A \x01!)
+  if (
+    ctx.isMac &&
+    event.metaKey &&
+    !event.ctrlKey &&
+    !event.altKey &&
+    !event.shiftKey &&
+    (code === "KeyA" || keyLower === "a")
+  ) {
+    return { kind: "select_all" };
+  }
+
+  // 7. Non-mac bare Ctrl+V passes 0x16 straight to PTY (Claude Code / Codex / agy)
+  // while Ctrl+Shift+V flows through native paste / screenshot import!
+  if (
+    !ctx.isMac &&
+    event.ctrlKey &&
+    !event.shiftKey &&
+    !event.metaKey &&
+    !event.altKey &&
+    (code === "KeyV" || keyLower === "v")
+  ) {
+    return { kind: "send", data: "\x16" };
+  }
+
+  // 8. Shift+Enter multiline newline in legacy mode (kittyFlags === 0 -> \x1b\r;
+  // when Kitty keyboard protocol is active, return null so restty sends \x1b[13;2u!)
+  if (
+    event.shiftKey &&
+    !event.metaKey &&
+    !event.ctrlKey &&
+    !event.altKey &&
+    (code === "Enter" || event.key === "Enter")
+  ) {
+    return ctx.kittyKeyboardActive ? null : { kind: "send", data: "\x1b\r" };
+  }
+
+  // 9. Option/Alt+Enter -> \x1b\r multiline newline (Claude Code / Codex / agy / zsh)
+  if (
+    event.altKey &&
+    !event.ctrlKey &&
+    !event.metaKey &&
+    !event.shiftKey &&
+    (code === "Enter" || event.key === "Enter")
+  ) {
+    return { kind: "send", data: "\x1b\r" };
+  }
+
+  // 10. macOS editing & navigation fixes (fixing restty@0.3.0 default-mapping bugs)
+  if (ctx.isMac && event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
+    if (code === "ArrowLeft" || event.key === "ArrowLeft") {
+      return { kind: "send", data: "\x01" };
+    }
+    if (code === "ArrowRight" || event.key === "ArrowRight") {
+      return { kind: "send", data: "\x05" };
+    }
+    if (code === "Backspace" || event.key === "Backspace") {
+      return { kind: "send", data: "\x15" };
+    }
+  }
+
+  if (ctx.isMac && event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+    if (code === "ArrowLeft" || event.key === "ArrowLeft") {
+      return { kind: "send", data: "\x1bb" };
+    }
+    if (code === "ArrowRight" || event.key === "ArrowRight") {
+      return { kind: "send", data: "\x1bf" };
+    }
+    if (code === "Backspace" || event.key === "Backspace") {
+      return { kind: "send", data: "\x1b\x7f" };
+    }
+  }
+
+  // 11. macOS Option-as-Meta letters/digits/symbols
+  if (ctx.isMac && ctx.macOptionIsMeta) {
+    const metaSeq = mapMacOptionKeyToMetaSequence(event);
+    if (metaSeq) {
+      return { kind: "send", data: metaSeq };
+    }
+  }
+
+  return null;
+}
+
+function inferDefaultFileNameForMime(mimeType: string, index: number): string {
+  const lower = mimeType.toLowerCase();
+  const suffix = index > 0 ? `-${index + 1}` : "";
+  if (lower.includes("png")) {
+    return `screenshot${suffix}.png`;
+  }
+  if (lower.includes("jpeg") || lower.includes("jpg")) {
+    return `screenshot${suffix}.jpg`;
+  }
+  if (lower.includes("webp")) {
+    return `screenshot${suffix}.webp`;
+  }
+  if (lower.includes("gif")) {
+    return `screenshot${suffix}.gif`;
+  }
+  return `attachment${suffix}.bin`;
+}
+
+function resolveElectronLocalFilePath(file: WebFileLike): string | null {
+  const globals = getWebGlobals();
+  try {
+    const fromDesktop = globals.desktopHost?.webUtils?.getPathForFile?.(file);
+    if (typeof fromDesktop === "string" && fromDesktop.trim().length > 0) {
+      return fromDesktop.trim();
+    }
+  } catch {
+    // Ignore Electron webUtils lookup errors.
+  }
+  try {
+    const fromElectron = globals.electron?.webUtils?.getPathForFile?.(file);
+    if (typeof fromElectron === "string" && fromElectron.trim().length > 0) {
+      return fromElectron.trim();
+    }
+  } catch {
+    // Ignore Electron webUtils lookup errors.
+  }
+  if (typeof file.path === "string" && file.path.trim().length > 0) {
+    return file.path.trim();
+  }
+  return null;
+}
+
+function wrapWebFileForImport(
+  file: WebFileLike,
+  index: number,
+): ImportedTerminalFile {
+  const mimeType =
+    typeof file.type === "string" && file.type.trim().length > 0
+      ? file.type.trim()
+      : "application/octet-stream";
+  const rawName =
+    typeof file.name === "string" && file.name.trim().length > 0
+      ? file.name.trim()
+      : inferDefaultFileNameForMime(mimeType, index);
+  const size =
+    typeof file.size === "number" && Number.isFinite(file.size) && file.size >= 0
+      ? Math.floor(file.size)
+      : 0;
+  const localPath = resolveElectronLocalFilePath(file);
+
+  return {
+    name: rawName,
+    size,
+    mimeType,
+    localPath,
+    readSlice: async (offset: number, length: number): Promise<Uint8Array> => {
+      const start = Math.max(0, Math.floor(offset));
+      const end = Math.max(start, start + Math.max(0, Math.floor(length)));
+      if (typeof file.slice === "function") {
+        const sliced = file.slice(start, end);
+        const ab = await sliced.arrayBuffer();
+        return new Uint8Array(ab);
+      }
+      if (typeof file.arrayBuffer === "function") {
+        const ab = await file.arrayBuffer();
+        return new Uint8Array(ab).subarray(start, end);
+      }
+      throw new Error("File bytes cannot be read in this browser context");
+    },
+  };
+}
+
+export function extractImportedFilesFromDataTransfer(
+  dataTransfer: WebDataTransferLike | null | undefined,
+  options?: { readonly ignoreWhenPlainTextPresent?: boolean },
+): {
+  readonly files: ImportedTerminalFile[];
+  readonly uriPaths: string[];
+} {
+  if (!dataTransfer) {
+    return { files: [], uriPaths: [] };
+  }
+  if (options?.ignoreWhenPlainTextPresent) {
+    const plainText = dataTransfer.getData?.("text/plain") ?? "";
+    if (plainText.length > 0) {
+      return { files: [], uriPaths: [] };
+    }
+  }
+
+  const rawFiles: WebFileLike[] = [];
+  const seenFiles = new Set<WebFileLike>();
+  const items = dataTransfer.items;
+  if (items && items.length > 0) {
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      if (item && item.kind === "file" && typeof item.getAsFile === "function") {
+        const file = item.getAsFile();
+        if (file && !seenFiles.has(file)) {
+          seenFiles.add(file);
+          rawFiles.push(file);
+        }
+      }
+    }
+  }
+  if (rawFiles.length === 0 && dataTransfer.files && dataTransfer.files.length > 0) {
+    for (let i = 0; i < dataTransfer.files.length; i += 1) {
+      const file = dataTransfer.files[i];
+      if (file && !seenFiles.has(file)) {
+        seenFiles.add(file);
+        rawFiles.push(file);
+      }
+    }
+  }
+
+  const files = rawFiles.map((file, idx) => wrapWebFileForImport(file, idx));
+  const uriText = options?.ignoreWhenPlainTextPresent
+    ? ""
+    : (dataTransfer.getData?.("text/uri-list") ?? "");
+  const uriPaths = uriText ? extractFilePathsFromUriList(uriText) : [];
+  return { files, uriPaths };
+}
+
 /**
  * M1: Tracks DEC private mode 2026 synchronized output (`\x1b[?2026h` enable,
  * `\x1b[?2026l` disable, `\x1bc` RIS reset) across arbitrary chunk splits using
@@ -1598,6 +2179,8 @@ export const GhosttyWebTerminalCanvas = forwardRef<
     onSurfaceWidthChange,
     onFontWarning,
     onFontsLoadingChange,
+    onImportFiles,
+    onDragActiveChange,
   } = props;
 
   const containerRef = useRef<WebElementLike | null>(null);
@@ -1617,6 +2200,10 @@ export const GhosttyWebTerminalCanvas = forwardRef<
   const syncOutputStateRef = useRef<SynchronizedOutputState>(
     INITIAL_SYNC_OUTPUT_STATE,
   );
+  const terminalModeStateRef = useRef<TerminalModeState>(
+    INITIAL_TERMINAL_MODE_STATE,
+  );
+  const zoomDeltaRef = useRef<number>(0);
   const pendingConnectDeferralRef = useRef<boolean>(false);
   const pendingChunksRef = useRef<PendingOutputEntry[]>([]);
   const pendingBytesRef = useRef<number>(0);
@@ -1676,6 +2263,12 @@ export const GhosttyWebTerminalCanvas = forwardRef<
 
   const onFontsLoadingChangeRef = useRef(onFontsLoadingChange);
   onFontsLoadingChangeRef.current = onFontsLoadingChange;
+
+  const onImportFilesRef = useRef(onImportFiles);
+  onImportFilesRef.current = onImportFiles;
+
+  const onDragActiveChangeRef = useRef(onDragActiveChange);
+  onDragActiveChangeRef.current = onDragActiveChange;
 
   const resolveCurrentThemeAndBg = () => {
     const curSettings = settingsRef.current;
@@ -1768,6 +2361,10 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       syncOutputStateRef.current,
       decoded,
       Date.now(),
+    );
+    terminalModeStateRef.current = updateTerminalModeState(
+      terminalModeStateRef.current,
+      decoded,
     );
     const prevSuppress = suppressRepliesForCurrentChunkRef.current;
     processingOutputDepthRef.current += 1;
@@ -1869,11 +2466,13 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       resetDecoder(): void {
         decoderRef.current.reset();
         syncOutputStateRef.current = INITIAL_SYNC_OUTPUT_STATE;
+        terminalModeStateRef.current = INITIAL_TERMINAL_MODE_STATE;
         clearPendingOutput();
       },
       resetForReplay(): void {
         decoderRef.current.reset();
         syncOutputStateRef.current = INITIAL_SYNC_OUTPUT_STATE;
+        terminalModeStateRef.current = INITIAL_TERMINAL_MODE_STATE;
         clearPendingOutput();
         const callbacks = ptyCallbacksRef.current;
         if (callbacks?.onData) {
@@ -1924,6 +2523,9 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         } catch {
           return false;
         }
+      },
+      isBracketedPasteEnabled(): boolean {
+        return terminalModeStateRef.current.bracketedPaste;
       },
       focus(): void {
         resttyRef.current?.focus();
@@ -2150,7 +2752,12 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       hiddenMetricsDirtyRef.current = false;
       observedTermSizeRef.current = null;
       try {
-        instance.setFontSize(settingsRef.current.fontSize);
+        instance.setFontSize(
+          computeEffectiveFontSize(
+            settingsRef.current.fontSize,
+            zoomDeltaRef.current,
+          ),
+        );
       } catch {
         // Ignore font size re-application errors during teardown.
       }
@@ -2861,25 +3468,240 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       });
     };
 
-    const handleKeyDown = (event: WebKeyboardEventLike) => {
-      if (!macHost || !settingsRef.current.macOptionIsMeta) {
+    let dragDepth = 0;
+
+    const setDropHighlight = (active: boolean) => {
+      if (container.style) {
+        if (active) {
+          container.style.outline = `2px solid ${paseoThemeColorsRef.current.accent}`;
+          container.style.outlineOffset = "-2px";
+        } else {
+          container.style.outline = "none";
+          container.style.outlineOffset = "0px";
+        }
+      }
+      onDragActiveChangeRef.current?.(active);
+    };
+
+    const hasDroppablePayload = (
+      dt: WebDataTransferLike | null | undefined,
+    ): boolean => {
+      if (!dt) {
+        return false;
+      }
+      if (dt.files && dt.files.length > 0) {
+        return true;
+      }
+      if (dt.items && dt.items.length > 0) {
+        for (let i = 0; i < dt.items.length; i += 1) {
+          if (dt.items[i]?.kind === "file") {
+            return true;
+          }
+        }
+      }
+      if (dt.types && dt.types.length > 0) {
+        for (let i = 0; i < dt.types.length; i += 1) {
+          const t = dt.types[i];
+          if (t === "Files" || t === "text/uri-list") {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    const handleKeyDown = (rawEvent: unknown) => {
+      const event = rawEvent as WebKeyboardEventLike | null | undefined;
+      const instance = resttyRef.current;
+      if (!event || !instance) {
         return;
       }
-      if (!ptyConnectedRef.current || !resttyRef.current) {
+      const inTerminalTarget = isTerminalKeyTarget(event.target, container);
+      const inContainer =
+        inTerminalTarget ||
+        (event.target != null && Boolean(container.contains?.(event.target)));
+      if (!inContainer) {
         return;
       }
-      if (!isTerminalKeyTarget(event.target, container)) {
+
+      const action = resolveTerminalShortcutAction(event, {
+        isMac: macHost,
+        macOptionIsMeta: settingsRef.current.macOptionIsMeta,
+        kittyKeyboardActive: isKittyKeyboardProtocolActive(
+          terminalModeStateRef.current,
+        ),
+      });
+      if (!action) {
         return;
       }
-      const sequence = mapMacOptionKeyToMetaSequence(event);
-      if (!sequence) {
+
+      if (action.kind === "toggle_search") {
+        event.preventDefault();
+        event.stopPropagation();
+        try {
+          instance.toggleSearch();
+        } catch {
+          // Ignore search toggle errors during teardown.
+        }
         return;
       }
-      const sent = onSendInputRef.current(sequence, { isEmulatorReply: false });
+
+      // Remaining shortcuts apply strictly when focus is on the terminal surface
+      // / IME input (never hijacking the search input box!).
+      if (!inTerminalTarget) {
+        return;
+      }
+
+      if (action.kind === "clear_screen") {
+        event.preventDefault();
+        event.stopPropagation();
+        try {
+          instance.clearScreen();
+        } catch {
+          // Ignore clearScreen errors during teardown.
+        }
+        return;
+      }
+
+      if (action.kind === "copy") {
+        event.preventDefault();
+        event.stopPropagation();
+        void instance.copySelectionToClipboard().catch(() => false);
+        return;
+      }
+
+      if (action.kind === "select_all") {
+        event.preventDefault();
+        event.stopPropagation();
+        const maybeSelectAll = (
+          instance as unknown as { selectAll?: () => void }
+        ).selectAll;
+        if (typeof maybeSelectAll === "function") {
+          try {
+            maybeSelectAll.call(instance);
+          } catch {
+            // Ignore optional selectAll failures.
+          }
+        }
+        return;
+      }
+
+      if (action.kind === "zoom") {
+        event.preventDefault();
+        event.stopPropagation();
+        const nextDelta =
+          action.delta === 0
+            ? 0
+            : Math.max(-6, Math.min(16, zoomDeltaRef.current + action.delta));
+        zoomDeltaRef.current = nextDelta;
+        const nextSize = computeEffectiveFontSize(
+          settingsRef.current.fontSize,
+          nextDelta,
+        );
+        try {
+          instance.setFontSize(nextSize);
+          if (!safeUpdateSize(true)) {
+            hiddenMetricsDirtyRef.current = true;
+          }
+        } catch {
+          // Ignore zoom errors during teardown.
+        }
+        return;
+      }
+
+      if (!ptyConnectedRef.current) {
+        return;
+      }
+      const sent = onSendInputRef.current(action.data, {
+        isEmulatorReply: false,
+      });
       if (sent) {
         event.preventDefault();
         event.stopPropagation();
       }
+    };
+
+    const handlePaste = (rawEvent: unknown) => {
+      const event = rawEvent as WebClipboardEventLike | null | undefined;
+      if (!event || !onImportFilesRef.current) {
+        return;
+      }
+      if (
+        event.target != null &&
+        !isTerminalKeyTarget(event.target, container)
+      ) {
+        return;
+      }
+      const extracted = extractImportedFilesFromDataTransfer(
+        event.clipboardData,
+        { ignoreWhenPlainTextPresent: true },
+      );
+      if (extracted.files.length === 0) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      onImportFilesRef.current({
+        files: extracted.files,
+        uriPaths: [],
+        bracketedPaste: terminalModeStateRef.current.bracketedPaste,
+      });
+    };
+
+    const handleDragEnter = (rawEvent: unknown) => {
+      const event = rawEvent as WebDragEventLike | null | undefined;
+      if (!event || !hasDroppablePayload(event.dataTransfer)) {
+        return;
+      }
+      dragDepth += 1;
+      event.preventDefault();
+      setDropHighlight(true);
+    };
+
+    const handleDragOver = (rawEvent: unknown) => {
+      const event = rawEvent as WebDragEventLike | null | undefined;
+      if (!event || !hasDroppablePayload(event.dataTransfer)) {
+        return;
+      }
+      event.preventDefault();
+      if (event.dataTransfer) {
+        try {
+          event.dataTransfer.dropEffect = "copy";
+        } catch {
+          // Ignore read-only dropEffect in mock environments.
+        }
+      }
+      setDropHighlight(true);
+    };
+
+    const handleDragLeave = () => {
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) {
+        setDropHighlight(false);
+      }
+    };
+
+    const handleDrop = (rawEvent: unknown) => {
+      const event = rawEvent as WebDragEventLike | null | undefined;
+      dragDepth = 0;
+      setDropHighlight(false);
+      if (!event || !onImportFilesRef.current) {
+        return;
+      }
+      const extracted = extractImportedFilesFromDataTransfer(
+        event.dataTransfer,
+        { ignoreWhenPlainTextPresent: false },
+      );
+      if (extracted.files.length === 0 && extracted.uriPaths.length === 0) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      onImportFilesRef.current({
+        files: extracted.files,
+        uriPaths: extracted.uriPaths,
+        bracketedPaste: terminalModeStateRef.current.bracketedPaste,
+      });
     };
 
     const mountRestty = async () => {
@@ -2905,8 +3727,25 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       onFontWarningRef.current?.(!hasPrimaryLocalFont(validFonts));
 
       const initialSettings = settingsRef.current;
-      const resolvedFonts = ensureLocalOnlyFonts(
+      const primaryFont = validFonts.find((f) => f.kind === "primary");
+      const cjkFont = validFonts.find((f) => f.kind === "cjk");
+      const effectiveCjkScale = computeAutoCjkScale(
+        primaryFont?.metrics,
+        cjkFont?.metrics,
+        initialSettings.cjkFontScale,
+      );
+      const fontScaleOverrides = buildCjkFontScaleOverrides(effectiveCjkScale);
+      const effectiveFontSize = computeEffectiveFontSize(
+        initialSettings.fontSize,
+        zoomDeltaRef.current,
+      );
+      const calibratedFonts = applyPrimaryFontMetrics(
         validFonts,
+        initialSettings.lineHeight,
+        initialSettings.cellWidth,
+      );
+      const resolvedFonts = ensureLocalOnlyFonts(
+        calibratedFonts,
         initialSettings.fontFamily,
       );
       const { theme: initialTheme, bgHex: initialBgHex } =
@@ -2934,6 +3773,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
           ptyConnectedRef.current = true;
           decoderRef.current.reset();
           syncOutputStateRef.current = INITIAL_SYNC_OUTPUT_STATE;
+          terminalModeStateRef.current = INITIAL_TERMINAL_MODE_STATE;
 
           if (pendingShellRef.current !== null) {
             const shell = pendingShellRef.current;
@@ -3063,7 +3903,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
           shortcuts: false,
           searchUi: {
             enabled: true,
-            shortcut: true,
+            shortcut: false,
           },
           defaultContextMenu: false,
           contextMenu: null,
@@ -3082,7 +3922,11 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         },
         terminal: {
           renderer: initialSettings.renderer,
-          fontSize: initialSettings.fontSize,
+          fontSize: effectiveFontSize,
+          fontSizeMode: "em",
+          ...(fontScaleOverrides.length > 0
+            ? { fontScaleOverrides: [...fontScaleOverrides] }
+            : {}),
           ligatures: initialSettings.ligatures,
           fontHinting: initialSettings.fontHinting,
           fonts: resolvedFonts,
@@ -3125,8 +3969,14 @@ export const GhosttyWebTerminalCanvas = forwardRef<
           }
           const nextValid = filterValidLocalFonts(nextLoadedFonts);
           onFontWarningRef.current?.(!hasPrimaryLocalFont(nextValid));
+          const nextSettings = settingsRef.current;
+          const nextCalibrated = applyPrimaryFontMetrics(
+            nextValid,
+            nextSettings.lineHeight,
+            nextSettings.cellWidth,
+          );
           await restty.setFonts(
-            ensureLocalOnlyFonts(nextValid, settingsRef.current.fontFamily),
+            ensureLocalOnlyFonts(nextCalibrated, nextSettings.fontFamily),
           );
           if (!disposed && resttyRef.current === restty) {
             if (!safeUpdateSize(true)) {
@@ -3322,6 +4172,11 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       instrumentPaneCanvasGetContext(activePaneRef);
 
       container.addEventListener?.("keydown", handleKeyDown, { capture: true });
+      container.addEventListener?.("paste", handlePaste, { capture: true });
+      container.addEventListener?.("dragenter", handleDragEnter);
+      container.addEventListener?.("dragover", handleDragOver);
+      container.addEventListener?.("dragleave", handleDragLeave);
+      container.addEventListener?.("drop", handleDrop);
 
       const ResizeObserverCtor = globals.ResizeObserver;
       if (typeof ResizeObserverCtor === "function") {
@@ -3445,6 +4300,9 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       mountInitialized = false;
       pendingConnectDeferralRef.current = false;
       syncOutputStateRef.current = INITIAL_SYNC_OUTPUT_STATE;
+      terminalModeStateRef.current = INITIAL_TERMINAL_MODE_STATE;
+      dragDepth = 0;
+      setDropHighlight(false);
       safeUpdateSizeRef.current = () => false;
       stopFrameProbe();
       cancelVisibilityWait?.();
@@ -3498,6 +4356,13 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       container.removeEventListener?.("keydown", handleKeyDown, {
         capture: true,
       });
+      container.removeEventListener?.("paste", handlePaste, {
+        capture: true,
+      });
+      container.removeEventListener?.("dragenter", handleDragEnter);
+      container.removeEventListener?.("dragover", handleDragOver);
+      container.removeEventListener?.("dragleave", handleDragLeave);
+      container.removeEventListener?.("drop", handleDrop);
 
       const activeInstance = resttyRef.current;
       resttyRef.current = null;
@@ -3530,7 +4395,9 @@ export const GhosttyWebTerminalCanvas = forwardRef<
     if (!instance) {
       return;
     }
-    instance.setFontSize(settings.fontSize);
+    instance.setFontSize(
+      computeEffectiveFontSize(settings.fontSize, zoomDeltaRef.current),
+    );
     if (!safeUpdateSizeRef.current(true)) {
       hiddenMetricsDirtyRef.current = true;
     }
@@ -3614,197 +4481,450 @@ export const GhosttyWebTerminalCanvas = forwardRef<
   });
 });
 
-export interface PersistedOverflowPanelEntry {
-  readonly id: string;
-  readonly title: string;
-  readonly workspaceId: string;
-}
-
-const OVERFLOW_PANELS_LEGACY_KEY = "paseo.ghostty.overflowPanels.v1";
-const OVERFLOW_PANELS_KEY_PREFIX = "paseo.ghostty.overflowPanels.v2:";
-const OVERFLOW_PANEL_ID_PATTERN = /^terminal-[2-9]\d*$/;
-const MAX_PERSISTED_OVERFLOW_PANELS = 8;
-const MAX_OVERFLOW_PANEL_TITLE_LEN = 64;
-
-function resolveOverflowStorageKey(namespace?: string): string {
-  const clean =
-    typeof namespace === "string"
-      ? namespace
-          .trim()
-          .replace(/[^a-zA-Z0-9._-]+/g, "_")
-          .slice(0, 64)
-      : "";
-  return `${OVERFLOW_PANELS_KEY_PREFIX}${clean || "default"}`;
-}
-
-function sanitizeOverflowPanelEntries(
-  rawEntries: readonly unknown[],
-): PersistedOverflowPanelEntry[] {
-  const seenIds = new Set<string>();
-  const sanitized: PersistedOverflowPanelEntry[] = [];
-  for (const item of rawEntries) {
-    if (sanitized.length >= MAX_PERSISTED_OVERFLOW_PANELS) {
-      break;
-    }
-    if (!item || typeof item !== "object") {
-      continue;
-    }
-    const record = item as Record<string, unknown>;
-    const id = typeof record.id === "string" ? record.id.trim() : "";
-    const title = typeof record.title === "string" ? record.title.trim() : "";
-    const workspaceId =
-      typeof record.workspaceId === "string" ? record.workspaceId.trim() : "";
-    if (
-      !OVERFLOW_PANEL_ID_PATTERN.test(id) ||
-      seenIds.has(id) ||
-      title.length === 0 ||
-      workspaceId.length === 0
-    ) {
-      continue;
-    }
-    seenIds.add(id);
-    sanitized.push({
-      id,
-      title: title.slice(0, MAX_OVERFLOW_PANEL_TITLE_LEN),
-      workspaceId,
-    });
-  }
-  return sanitized;
-}
-
-function readRawOverflowEntries(
-  storage: WebStorageLike,
-  key: string,
-): PersistedOverflowPanelEntry[] {
-  if (typeof storage.getItem !== "function") {
-    return [];
-  }
-  const raw = storage.getItem(key);
-  if (!raw) {
-    return [];
-  }
-  const parsed: unknown = JSON.parse(raw);
-  if (!Array.isArray(parsed)) {
-    return [];
-  }
-  return sanitizeOverflowPanelEntries(parsed);
-}
+const LEGACY_OVERFLOW_PANELS_PREFIX = "paseo.ghostty.overflowPanels.";
+const LEGACY_OVERFLOW_PANELS_V1_KEY = "paseo.ghostty.overflowPanels.v1";
+const LEGACY_OVERFLOW_PANELS_V2_DEFAULT_KEY =
+  "paseo.ghostty.overflowPanels.v2:default";
 
 /**
- * R3-M5: Loads persisted overflow panel registrations scoped to `namespace`
- * (sanitized daemon/host ID, defaulting to `"default"`), falling back to legacy
- * v1 storage only for the default namespace.
+ * Clean Single-Menu-Entry Architecture: removes any legacy overflow panel keys
+ * (`paseo.ghostty.overflowPanels.*`) left behind in `localStorage` by older
+ * builds so Paseo's `+` New Tab menu stays strictly clean with a single
+ * `Ghostty Terminal` entry.
  */
-export function loadPersistedOverflowPanels(
-  namespace?: string,
-): readonly PersistedOverflowPanelEntry[] {
-  if (!isWebHost()) {
-    return [];
-  }
-  try {
-    const storage = getWebGlobals().localStorage;
-    if (!storage) {
-      return [];
-    }
-    const key = resolveOverflowStorageKey(namespace);
-    const entries = readRawOverflowEntries(storage, key);
-    if (entries.length > 0 || (namespace && namespace.trim().length > 0)) {
-      return entries;
-    }
-    return readRawOverflowEntries(storage, OVERFLOW_PANELS_LEGACY_KEY);
-  } catch {
-    return [];
-  }
-}
-
-/**
- * R3-M5: Persists overflow panel registrations using read-merge-write scoped to
- * `namespace` so concurrent same-origin Paseo windows never clobber each
- * other's registered overflow slots (pass `{ replace: true }` only when
- * explicitly clearing or replacing the entire namespace).
- */
-export function savePersistedOverflowPanels(
-  entries: readonly PersistedOverflowPanelEntry[],
-  namespace?: string,
-  options?: { readonly replace?: boolean },
-): void {
+export function clearLegacyOverflowPanels(namespace?: string): void {
   if (!isWebHost()) {
     return;
   }
   try {
     const storage = getWebGlobals().localStorage;
-    if (!storage || typeof storage.setItem !== "function") {
+    if (!storage || typeof storage.removeItem !== "function") {
       return;
     }
-    const key = resolveOverflowStorageKey(namespace);
-    const incoming = sanitizeOverflowPanelEntries(entries);
-    if (options?.replace === true) {
-      if (incoming.length === 0 && typeof storage.removeItem === "function") {
-        storage.removeItem(key);
-        return;
+    const keysToRemove = new Set<string>([
+      LEGACY_OVERFLOW_PANELS_V1_KEY,
+      LEGACY_OVERFLOW_PANELS_V2_DEFAULT_KEY,
+    ]);
+    if (typeof namespace === "string" && namespace.trim().length > 0) {
+      const clean = namespace
+        .trim()
+        .replace(/[^a-zA-Z0-9._-]+/g, "_")
+        .slice(0, 64);
+      if (clean) {
+        keysToRemove.add(`${LEGACY_OVERFLOW_PANELS_PREFIX}v2:${clean}`);
       }
-      storage.setItem(key, JSON.stringify(incoming));
-      return;
     }
-
-    const mergedById = new Map<string, PersistedOverflowPanelEntry>();
-    for (const existing of readRawOverflowEntries(storage, key)) {
-      mergedById.set(existing.id, existing);
+    if (
+      typeof storage.length === "number" &&
+      Number.isFinite(storage.length) &&
+      typeof storage.key === "function"
+    ) {
+      for (let i = 0; i < storage.length; i += 1) {
+        const k = storage.key(i);
+        if (typeof k === "string" && k.startsWith(LEGACY_OVERFLOW_PANELS_PREFIX)) {
+          keysToRemove.add(k);
+        }
+      }
     }
-    for (const entry of incoming) {
-      mergedById.set(entry.id, entry);
-    }
-    const merged = sanitizeOverflowPanelEntries([...mergedById.values()]);
-    if (merged.length === 0 && typeof storage.removeItem === "function") {
+    for (const key of keysToRemove) {
       storage.removeItem(key);
-      return;
     }
-    storage.setItem(key, JSON.stringify(merged));
   } catch {
-    // Ignore storage quota or restricted context errors.
+    // Ignore restricted storage environments.
   }
 }
 
-export function clearPersistedOverflowPanels(namespace?: string): void {
-  savePersistedOverflowPanels([], namespace, { replace: true });
+export interface FontMetricsLike {
+  readonly unitsPerEm: number;
+  readonly ascent: number;
+  readonly descent: number;
+  readonly lineGap: number;
+  readonly capHeight?: number | null;
+  readonly xHeight?: number | null;
+}
+
+export const CJK_FONT_SCALE_OVERRIDE_REGEX =
+  /cjk|pingfang|hiragino|source han|noto sans.*cjk|yahei|stheiti|songti|sarasa|lxgw|wenquanyi|yu gothic|meiryo|simhei|simsun|nanum|apple sd gothic/i;
+
+const SFNT_VERSION_TRUETYPE = 0x00010000;
+const SFNT_VERSION_OTTO = 0x4f54544f;
+const SFNT_VERSION_APPLE_TRUE = 0x74727565;
+const SFNT_TAG_HEAD = 0x68656164;
+const SFNT_TAG_HHEA = 0x68686561;
+const SFNT_TAG_HMTX = 0x686d7478;
+const SFNT_HEAD_CHECKSUM_MAGIC = 0xb1b0afba;
+
+function computeSfntChecksum(
+  bytes: Uint8Array,
+  offset: number,
+  length: number,
+): number {
+  let sum = 0;
+  const end = offset + length;
+  let pos = offset;
+  while (pos + 4 <= end) {
+    const word =
+      ((bytes[pos]! << 24) |
+        (bytes[pos + 1]! << 16) |
+        (bytes[pos + 2]! << 8) |
+        bytes[pos + 3]!) >>>
+      0;
+    sum = (sum + word) >>> 0;
+    pos += 4;
+  }
+  if (pos < end) {
+    let tail = 0;
+    const rem = end - pos;
+    if (rem >= 1) tail |= bytes[pos]! << 24;
+    if (rem >= 2) tail |= bytes[pos + 1]! << 16;
+    if (rem >= 3) tail |= bytes[pos + 2]! << 8;
+    sum = (sum + (tail >>> 0)) >>> 0;
+  }
+  return sum >>> 0;
 }
 
 /**
- * R3-M5: Subscribes to cross-window `storage` events for the given overflow
- * persistence namespace so same-origin windows immediately register overflow
- * slots allocated by sibling windows.
+ * Pure SFNT metric calibrator for `restty@0.3.0` (`fontSizeMode: "em"`):
+ * - Clones the input buffer (never mutating cached font bytes in place).
+ * - Scales `hhea.ascender` (offset 4) and `hhea.descender` (offset 6)
+ *   symmetrically around the vertical center when `lineHeight !== 1.0`,
+ *   producing real, vertically centered `cellH` changes in `text-shaper`.
+ * - Scales every non-zero `advanceWidth` in `hmtx` (`0..hhea.numberOfHMetrics-1`)
+ *   and updates `hhea.advanceWidthMax` (offset 10) when `cellWidth !== 1.0`,
+ *   producing real `cellW` changes across primary glyphs, ligatures, and
+ *   fallback alignment (preserving zero-width combining marks).
+ * - Recomputes patched SFNT table checksums and `head.checkSumAdjustment`.
+ * - Safely returns the original buffer untouched for non-SFNT inputs
+ *   (WOFF2, TTC, truncated data) or neutral `1.0 / 1.0` settings.
  */
-export function subscribeOverflowPanelsStorage(
-  namespace: string | undefined,
-  listener: (entries: readonly PersistedOverflowPanelEntry[]) => void,
-): () => void {
-  if (!isWebHost()) {
-    return () => {};
+export function patchPrimaryFontMetricsSfnt(
+  bytes: Uint8Array,
+  lineHeight: number = 1.0,
+  cellWidth: number = 1.0,
+): Uint8Array {
+  const safeLineHeight =
+    typeof lineHeight === "number" && Number.isFinite(lineHeight)
+      ? Math.max(0.9, Math.min(1.8, lineHeight))
+      : 1.0;
+  const safeCellWidth =
+    typeof cellWidth === "number" && Number.isFinite(cellWidth)
+      ? Math.max(0.85, Math.min(1.25, cellWidth))
+      : 1.0;
+
+  const patchLineHeight = Math.abs(safeLineHeight - 1.0) >= 0.001;
+  const patchCellWidth = Math.abs(safeCellWidth - 1.0) >= 0.001;
+  if (!patchLineHeight && !patchCellWidth) {
+    return bytes;
   }
-  const globals = getWebGlobals();
+  if (bytes.byteLength < 12) {
+    return bytes;
+  }
+
+  const inView = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const sfntVersion = inView.getUint32(0, false);
   if (
-    typeof globals.addEventListener !== "function" ||
-    typeof globals.removeEventListener !== "function"
+    sfntVersion !== SFNT_VERSION_TRUETYPE &&
+    sfntVersion !== SFNT_VERSION_OTTO &&
+    sfntVersion !== SFNT_VERSION_APPLE_TRUE
   ) {
-    return () => {};
+    return bytes;
   }
-  const storageKey = resolveOverflowStorageKey(namespace);
-  const handler = (event?: unknown) => {
-    const key =
-      event && typeof event === "object" && "key" in event
-        ? (event as { readonly key?: string | null }).key
-        : undefined;
-    if (key !== undefined && key !== null && key !== storageKey) {
-      return;
+
+  const numTables = inView.getUint16(4, false);
+  if (numTables === 0 || 12 + numTables * 16 > bytes.byteLength) {
+    return bytes;
+  }
+
+  interface SfntTableEntry {
+    readonly entryOffset: number;
+    readonly offset: number;
+    readonly length: number;
+  }
+
+  let head: SfntTableEntry | null = null;
+  let hhea: SfntTableEntry | null = null;
+  let hmtx: SfntTableEntry | null = null;
+
+  for (let i = 0; i < numTables; i += 1) {
+    const entryOffset = 12 + i * 16;
+    const tag = inView.getUint32(entryOffset, false);
+    const offset = inView.getUint32(entryOffset + 8, false);
+    const length = inView.getUint32(entryOffset + 12, false);
+    if (offset > bytes.byteLength || length > bytes.byteLength - offset) {
+      return bytes;
+    }
+    if (tag === SFNT_TAG_HEAD) {
+      head = { entryOffset, offset, length };
+    } else if (tag === SFNT_TAG_HHEA) {
+      hhea = { entryOffset, offset, length };
+    } else if (tag === SFNT_TAG_HMTX) {
+      hmtx = { entryOffset, offset, length };
+    }
+  }
+
+  if (!head || head.length < 54 || !hhea || hhea.length < 36) {
+    return bytes;
+  }
+
+  const out = bytes.slice();
+  const outView = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  let hheaModified = false;
+  let hmtxModified = false;
+
+  if (patchLineHeight) {
+    const asc0 = outView.getInt16(hhea.offset + 4, false);
+    const desc0 = outView.getInt16(hhea.offset + 6, false);
+    const h0 = asc0 - desc0;
+    if (h0 > 0) {
+      const delta = Math.round(h0 * (safeLineHeight - 1.0));
+      const topDelta = Math.round(delta / 2);
+      const bottomDelta = delta - topDelta;
+      const newAsc = Math.max(-32768, Math.min(32767, asc0 + topDelta));
+      const newDesc = Math.max(-32768, Math.min(32767, desc0 - bottomDelta));
+      if (newAsc - newDesc >= 1 && (newAsc !== asc0 || newDesc !== desc0)) {
+        outView.setInt16(hhea.offset + 4, newAsc, false);
+        outView.setInt16(hhea.offset + 6, newDesc, false);
+        hheaModified = true;
+      }
+    }
+  }
+
+  if (patchCellWidth && hmtx) {
+    const numberOfHMetrics = outView.getUint16(hhea.offset + 34, false);
+    if (numberOfHMetrics > 0 && numberOfHMetrics * 4 <= hmtx.length) {
+      let maxAdv = 0;
+      for (let i = 0; i < numberOfHMetrics; i += 1) {
+        const metricPos = hmtx.offset + i * 4;
+        const adv = outView.getUint16(metricPos, false);
+        const scaledAdv =
+          adv === 0
+            ? 0
+            : Math.max(1, Math.min(65535, Math.round(adv * safeCellWidth)));
+        outView.setUint16(metricPos, scaledAdv, false);
+        if (scaledAdv > maxAdv) {
+          maxAdv = scaledAdv;
+        }
+      }
+      outView.setUint16(hhea.offset + 10, maxAdv, false);
+      hmtxModified = true;
+      hheaModified = true;
+    }
+  }
+
+  if (!hheaModified && !hmtxModified) {
+    return bytes;
+  }
+
+  if (hheaModified) {
+    outView.setUint32(
+      hhea.entryOffset + 4,
+      computeSfntChecksum(out, hhea.offset, hhea.length),
+      false,
+    );
+  }
+  if (hmtxModified && hmtx) {
+    outView.setUint32(
+      hmtx.entryOffset + 4,
+      computeSfntChecksum(out, hmtx.offset, hmtx.length),
+      false,
+    );
+  }
+
+  outView.setUint32(head.offset + 8, 0, false);
+  outView.setUint32(
+    head.entryOffset + 4,
+    computeSfntChecksum(out, head.offset, head.length),
+    false,
+  );
+  const totalSum = computeSfntChecksum(out, 0, out.byteLength);
+  const adjustment = (SFNT_HEAD_CHECKSUM_MAGIC - totalSum) >>> 0;
+  outView.setUint32(head.offset + 8, adjustment, false);
+
+  return out;
+}
+
+function applyPrimaryFontMetrics(
+  fonts: readonly LocalFontBuffer[],
+  lineHeight: number,
+  cellWidth: number,
+): LocalFontBuffer[] {
+  if (
+    Math.abs(lineHeight - 1.0) < 0.001 &&
+    Math.abs(cellWidth - 1.0) < 0.001
+  ) {
+    return [...fonts];
+  }
+  let patchedUntaggedPrimary = false;
+  return fonts.map((font) => {
+    const isPrimary =
+      font.kind === "primary" ||
+      (font.kind === undefined &&
+        !NERD_SYMBOLS_FONT_NAME_RE.test(font.name) &&
+        !NOTO_EMOJI_FONT_NAME_RE.test(font.name) &&
+        !patchedUntaggedPrimary);
+    if (!isPrimary) {
+      return font;
+    }
+    if (font.kind === undefined) {
+      patchedUntaggedPrimary = true;
+    }
+    return {
+      ...font,
+      data: patchPrimaryFontMetricsSfnt(font.data, lineHeight, cellWidth),
+    };
+  });
+}
+
+/**
+ * Computes a balanced optical scale factor for CJK fallback glyphs relative to
+ * the active Latin primary monospace font under `fontSizeMode: "em"`, balancing
+ * Latin `capHeight / unitsPerEm` against CJK ideographic body proportion and
+ * multiplying by the user's `cjkFontScale` override (`1.0` = pure auto).
+ *
+ * Clamped conservatively to `[0.88, 1.15]` before user multiplier and `[0.75, 1.35]`
+ * overall so 2-cell CJK glyphs stay crisp, optically matched to Latin caps, and
+ * never clip or overflow their 2-cell bounding box.
+ */
+export function computeAutoCjkScale(
+  primaryMetrics?: FontMetricsLike | null,
+  cjkMetrics?: FontMetricsLike | null,
+  userCjkScale: number = 1.0,
+): number {
+  const safeUserScale =
+    typeof userCjkScale === "number" && Number.isFinite(userCjkScale)
+      ? Math.max(0.75, Math.min(1.35, userCjkScale))
+      : 1.0;
+
+  let autoScale = 1.0;
+  if (
+    primaryMetrics &&
+    cjkMetrics &&
+    primaryMetrics.unitsPerEm > 0 &&
+    cjkMetrics.unitsPerEm > 0
+  ) {
+    const primaryCapRatio =
+      typeof primaryMetrics.capHeight === "number" &&
+      primaryMetrics.capHeight > 0
+        ? primaryMetrics.capHeight / primaryMetrics.unitsPerEm
+        : 0.72;
+    const cjkCapRatio =
+      typeof cjkMetrics.capHeight === "number" && cjkMetrics.capHeight > 0
+        ? cjkMetrics.capHeight / cjkMetrics.unitsPerEm
+        : 0.85;
+    if (primaryCapRatio > 0 && cjkCapRatio > 0) {
+      // Standard CJK-to-Latin optical balance in em-sizing: ideographs sit ~18%
+      // taller than Latin uppercase cap-height (0.72 * 1.18 ~= 0.85).
+      const targetCjkRatio = primaryCapRatio * 1.18;
+      const rawAuto = targetCjkRatio / cjkCapRatio;
+      if (Number.isFinite(rawAuto) && rawAuto > 0) {
+        autoScale = Math.max(0.88, Math.min(1.15, rawAuto));
+      }
+    }
+  }
+
+  const combined = autoScale * safeUserScale;
+  return Math.round(Math.max(0.75, Math.min(1.35, combined)) * 1000) / 1000;
+}
+
+export function buildCjkFontScaleOverrides(
+  effectiveScale: number,
+): ReadonlyArray<{ readonly match: RegExp; readonly scale: number }> {
+  const clamped = Math.max(0.75, Math.min(1.35, effectiveScale));
+  if (Math.abs(clamped - 1.0) < 0.005) {
+    return [];
+  }
+  return [
+    {
+      match: CJK_FONT_SCALE_OVERRIDE_REGEX,
+      scale: clamped,
+    },
+  ];
+}
+
+/**
+ * Safely quotes a file path for injection into a POSIX shell (default) or
+ * Windows shell, neutralizing spaces, quotes, metacharacters, and control chars.
+ */
+export function shellQuoteTerminalPath(
+  filePath: string,
+  isWindows: boolean = false,
+): string {
+  const cleaned = filePath.replace(/[\r\n\0]+/g, "").trim();
+  if (!cleaned) {
+    return "";
+  }
+  if (isWindows) {
+    if (!/[\s"&|<>^()%!]/.test(cleaned)) {
+      return cleaned;
+    }
+    return `"${cleaned.replace(/"/g, '\\"')}"`;
+  }
+  if (/^[a-zA-Z0-9_./:@%+=,-]+$/.test(cleaned)) {
+    return cleaned;
+  }
+  return `'${cleaned.replace(/'/g, "'\\''")}'`;
+}
+
+/**
+ * Formats one or more imported file paths for PTY injection (space-separated
+ * with trailing space), wrapping in bracketed paste sequences (`ESC[200~...ESC[201~`)
+ * when the terminal has bracketed paste mode enabled.
+ */
+export function encodeImportedPathsForTerminal(
+  paths: readonly string[],
+  bracketedPasteEnabled: boolean = false,
+  isWindows: boolean = false,
+): string {
+  const quoted = paths
+    .map((p) => shellQuoteTerminalPath(p, isWindows))
+    .filter((p) => p.length > 0);
+  if (quoted.length === 0) {
+    return "";
+  }
+  const payload = `${quoted.join(" ")} `;
+  if (bracketedPasteEnabled) {
+    return `\x1b[200~${payload}\x1b[201~`;
+  }
+  return payload;
+}
+
+/**
+ * Safely parses `text/uri-list` drop data into decoded local file paths,
+ * skipping comments (`#...`) and non-`file://` URLs.
+ */
+export function extractFilePathsFromUriList(uriList: string): string[] {
+  if (!uriList || typeof uriList !== "string") {
+    return [];
+  }
+  const paths: string[] = [];
+  for (const rawLine of uriList.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) {
+      continue;
+    }
+    if (!line.toLowerCase().startsWith("file://")) {
+      continue;
     }
     try {
-      listener(loadPersistedOverflowPanels(namespace));
+      const rest = line.slice("file://".length);
+      let rawPath = rest;
+      if (rest.toLowerCase().startsWith("localhost/")) {
+        rawPath = rest.slice("localhost".length);
+      } else if (!rest.startsWith("/")) {
+        // Skip non-local file://host/... URIs unless Windows drive letter (file:///C:/...)
+        continue;
+      }
+      const decoded = decodeURIComponent(rawPath);
+      // Normalize Windows file:///C:/... -> C:/...
+      const normalized = /^\/[a-zA-Z]:[\\/]/.test(decoded)
+        ? decoded.slice(1)
+        : decoded;
+      if (normalized) {
+        paths.push(normalized);
+      }
     } catch {
-      // Isolate listener errors.
+      // Ignore malformed percent-encoding.
     }
-  };
-  globals.addEventListener("storage", handler);
-  return () => {
-    globals.removeEventListener?.("storage", handler);
-  };
+  }
+  return paths;
 }

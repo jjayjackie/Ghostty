@@ -9,6 +9,9 @@ import {
   createSessionRpc,
   DEFAULT_GHOSTTY_SETTINGS,
   DEFAULT_GHOSTTY_TAB_STATE,
+  FontDescriptorSchema,
+  FontDiagnosticEntrySchema,
+  FontMetricsSchema,
   formatStreamRecoveryError,
   getSessionRpc,
   GhosttyLaunchEventSchema,
@@ -22,6 +25,7 @@ import {
   listTmuxSessionsRpc,
   parseStreamRecoveryError,
   patchLauncherSettingsRpc,
+  readFontChunkRpc,
   readFontFileRpc,
   resizeSessionRpc,
   sessionOutputSub,
@@ -29,9 +33,17 @@ import {
   STREAM_ERROR_OFFSET_GAP_PREFIX,
   STREAM_ERROR_OVERFLOW_PREFIX,
   TerminalProfileInfoSchema,
+  UploadAttachmentChunkMetaSchema,
+  uploadAttachmentChunkRpc,
+  verifyLocalFileRpc,
   workspaceSessionsSub,
   writeInputRpc,
 } from "../shared/contracts";
+import {
+  ATTACHMENT_FRAME_HEADER_BYTES,
+  decodeAttachmentChunkFrame,
+  encodeAttachmentChunkFrame,
+} from "../shared/attachment-frame";
 import { TRANSLATION_RESOURCES } from "../shared/i18n";
 import {
   computeStartupReplyKey,
@@ -165,6 +177,47 @@ describe("shared/contracts", () => {
         tmuxSessionPrefix: "p".repeat(65),
       }).success,
     ).toBe(false);
+
+    // Feature A: CJK font & typography layout bounds
+    expect(
+      GhosttySettingsSchema.safeParse({
+        cjkFontFamily: "PingFang SC",
+        cjkFontScale: 0.75,
+        lineHeight: 0.9,
+        cellWidth: 0.85,
+      }).success,
+    ).toBe(true);
+    expect(
+      GhosttySettingsSchema.safeParse({
+        cjkFontFamily: "Hiragino Sans GB",
+        cjkFontScale: 1.35,
+        lineHeight: 1.8,
+        cellWidth: 1.25,
+      }).success,
+    ).toBe(true);
+    expect(
+      GhosttySettingsSchema.safeParse({
+        cjkFontFamily: "c".repeat(129),
+      }).success,
+    ).toBe(false);
+    expect(
+      GhosttySettingsSchema.safeParse({ cjkFontScale: 0.74 }).success,
+    ).toBe(false);
+    expect(
+      GhosttySettingsSchema.safeParse({ cjkFontScale: 1.36 }).success,
+    ).toBe(false);
+    expect(
+      GhosttySettingsSchema.safeParse({ lineHeight: 0.89 }).success,
+    ).toBe(false);
+    expect(
+      GhosttySettingsSchema.safeParse({ lineHeight: 1.81 }).success,
+    ).toBe(false);
+    expect(
+      GhosttySettingsSchema.safeParse({ cellWidth: 0.84 }).success,
+    ).toBe(false);
+    expect(
+      GhosttySettingsSchema.safeParse({ cellWidth: 1.26 }).success,
+    ).toBe(false);
   });
 
   it("validates GhosttyTabState as strict JSON-compatible tab state", () => {
@@ -209,6 +262,9 @@ describe("shared/contracts", () => {
       sessionStatusSub,
       listFontsRpc,
       readFontFileRpc,
+      readFontChunkRpc,
+      uploadAttachmentChunkRpc,
+      verifyLocalFileRpc,
       listTmuxSessionsRpc,
       listTerminalProfilesRpc,
       patchLauncherSettingsRpc,
@@ -1076,6 +1132,302 @@ describe("shared/contracts", () => {
         closedCount: 1.5,
       }).success,
     ).toBe(false);
+  });
+
+  it("validates font metrics, chunked font transfer, diagnostics, and attachment RPC contracts", () => {
+    expect(readFontChunkRpc.name).toBe("ghostty.fonts.read-chunk");
+    expect(uploadAttachmentChunkRpc.name).toBe("ghostty.attachment.upload-chunk");
+    expect(verifyLocalFileRpc.name).toBe("ghostty.attachment.verify-local");
+
+    // FontMetricsSchema
+    expect(
+      FontMetricsSchema.parse({
+        unitsPerEm: 1000,
+        ascent: 860,
+        descent: -140,
+        lineGap: 0,
+      }),
+    ).toEqual({
+      unitsPerEm: 1000,
+      ascent: 860,
+      descent: -140,
+      lineGap: 0,
+      capHeight: null,
+      xHeight: null,
+    });
+    expect(
+      FontMetricsSchema.safeParse({
+        unitsPerEm: 0,
+        ascent: 800,
+        descent: -200,
+        lineGap: 0,
+      }).success,
+    ).toBe(false);
+
+    // FontDescriptorSchema backward-compatible defaults + full metadata
+    expect(
+      FontDescriptorSchema.parse({
+        id: "font-1",
+        name: "PingFang SC",
+        kind: "cjk",
+        bytes: 12_345_678,
+        revision: "0123456789abcdef",
+      }),
+    ).toEqual({
+      id: "font-1",
+      name: "PingFang SC",
+      kind: "cjk",
+      bytes: 12_345_678,
+      revision: "0123456789abcdef",
+      faceIndex: 0,
+      faceName: null,
+      weight: null,
+      sourceFormat: "sfnt",
+      chunkedRecommended: false,
+    });
+    const fullDesc = FontDescriptorSchema.parse({
+      id: "font-ttc-2",
+      name: "PingFang SC",
+      kind: "cjk",
+      bytes: 8_400_000,
+      revision: "fedcba9876543210",
+      faceIndex: 2,
+      faceName: "PingFangSC-Regular",
+      weight: 400,
+      sourceFormat: "ttc-extracted",
+      sha256: "a".repeat(64),
+      fileSizeBytes: 75_000_000,
+      chunkedRecommended: true,
+      metrics: {
+        unitsPerEm: 1000,
+        ascent: 1060,
+        descent: -340,
+        lineGap: 0,
+        capHeight: 860,
+        xHeight: 600,
+      },
+    });
+    expect(fullDesc.sourceFormat).toBe("ttc-extracted");
+    expect(fullDesc.faceIndex).toBe(2);
+    expect(fullDesc.metrics?.capHeight).toBe(860);
+    expect(
+      FontDescriptorSchema.safeParse({
+        id: "bad-sha",
+        name: "Test",
+        kind: "primary",
+        bytes: 100,
+        revision: "abcdef0123456789",
+        sha256: "not-hex",
+      }).success,
+    ).toBe(false);
+    expect(
+      FontDescriptorSchema.safeParse({
+        id: "bad-weight",
+        name: "Test",
+        kind: "primary",
+        bytes: 100,
+        revision: "abcdef0123456789",
+        weight: 50,
+      }).success,
+    ).toBe(false);
+
+    // FontDiagnosticEntrySchema & listFontsRpc
+    const diag = FontDiagnosticEntrySchema.parse({
+      slot: "cjk",
+      familyName: "PingFang SC",
+      filePath: "/System/Library/Fonts/PingFang.ttc",
+      status: "loaded",
+    });
+    expect(diag).toEqual({
+      slot: "cjk",
+      familyName: "PingFang SC",
+      faceName: null,
+      filePath: "/System/Library/Fonts/PingFang.ttc",
+      faceIndex: 0,
+      fileSizeBytes: 0,
+      deliveredSizeBytes: 0,
+      sourceFormat: "none",
+      status: "loaded",
+      reason: null,
+    });
+    expect(
+      listFontsRpc.input.parse({
+        preferredFamily: "JetBrains Mono",
+        preferredCjkFamily: "PingFang SC",
+      }),
+    ).toEqual({
+      preferredFamily: "JetBrains Mono",
+      preferredCjkFamily: "PingFang SC",
+    });
+    expect(listFontsRpc.output.parse({ fonts: [fullDesc] })).toEqual({
+      fonts: [fullDesc],
+      diagnostics: [],
+    });
+
+    // readFontChunkRpc bounds
+    expect(
+      readFontChunkRpc.input.parse({
+        id: "font-1",
+        revision: "0123456789abcdef",
+        offset: 0,
+        length: 2 * 1024 * 1024,
+      }),
+    ).toEqual({
+      id: "font-1",
+      revision: "0123456789abcdef",
+      offset: 0,
+      length: 2 * 1024 * 1024,
+    });
+    expect(
+      readFontChunkRpc.input.safeParse({
+        id: "font-1",
+        offset: -1,
+        length: 1024,
+      }).success,
+    ).toBe(false);
+    expect(
+      readFontChunkRpc.input.safeParse({
+        id: "font-1",
+        offset: 128 * 1024 * 1024 + 1,
+        length: 1024,
+      }).success,
+    ).toBe(false);
+    expect(
+      readFontChunkRpc.input.safeParse({
+        id: "font-1",
+        offset: 0,
+        length: 0,
+      }).success,
+    ).toBe(false);
+    expect(
+      readFontChunkRpc.input.safeParse({
+        id: "font-1",
+        offset: 0,
+        length: 4 * 1024 * 1024 + 1,
+      }).success,
+    ).toBe(false);
+    expect(readFontChunkRpc.output.safeParse(new Uint8Array([1, 2, 3])).success).toBe(
+      true,
+    );
+
+    // uploadAttachmentChunkRpc top-level Uint8Array wire contract + GAF\x01 framing
+    const sampleChunk = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+    expect(
+      UploadAttachmentChunkMetaSchema.parse({
+        uploadId: "upload_12345678",
+        fileName: "screenshot.png",
+        totalSize: 4,
+        offset: 0,
+        isFinal: true,
+      }),
+    ).toEqual({
+      uploadId: "upload_12345678",
+      fileName: "screenshot.png",
+      mimeType: "application/octet-stream",
+      totalSize: 4,
+      offset: 0,
+      isFinal: true,
+    });
+    expect(
+      UploadAttachmentChunkMetaSchema.safeParse({
+        uploadId: "short",
+        fileName: "a.png",
+        totalSize: 4,
+        offset: 0,
+        isFinal: true,
+      }).success,
+    ).toBe(false);
+    expect(
+      UploadAttachmentChunkMetaSchema.safeParse({
+        uploadId: "upload_12345678",
+        fileName: "a.png",
+        totalSize: 24 * 1024 * 1024 + 1,
+        offset: 0,
+        isFinal: true,
+      }).success,
+    ).toBe(false);
+
+    const encodedFrame = encodeAttachmentChunkFrame(
+      {
+        uploadId: "upload_12345678",
+        fileName: "screenshot.png",
+        totalSize: 4,
+        offset: 0,
+        isFinal: true,
+      },
+      sampleChunk,
+    );
+    expect(uploadAttachmentChunkRpc.input.safeParse(encodedFrame).success).toBe(
+      true,
+    );
+    // Rejects plain JSON objects (Paseo requires top-level Uint8Array for binary frames)
+    expect(
+      uploadAttachmentChunkRpc.input.safeParse({
+        uploadId: "upload_12345678",
+        chunk: sampleChunk,
+      }).success,
+    ).toBe(false);
+
+    expect(encodedFrame.byteLength).toBeGreaterThan(
+      ATTACHMENT_FRAME_HEADER_BYTES + sampleChunk.byteLength,
+    );
+    const decodedFrame = decodeAttachmentChunkFrame(encodedFrame);
+    expect(decodedFrame).not.toBeNull();
+    expect(decodedFrame?.meta).toEqual({
+      uploadId: "upload_12345678",
+      fileName: "screenshot.png",
+      mimeType: "application/octet-stream",
+      totalSize: 4,
+      offset: 0,
+      isFinal: true,
+    });
+    expect(Array.from(decodedFrame!.chunk)).toEqual(Array.from(sampleChunk));
+
+    // Corrupt / truncated / invalid-meta frames decode cleanly to null
+    expect(decodeAttachmentChunkFrame(new Uint8Array([0x47, 0x41, 0x46]))).toBeNull();
+    const badMagic = encodedFrame.slice();
+    badMagic[0] = 0x58;
+    expect(decodeAttachmentChunkFrame(badMagic)).toBeNull();
+    const truncatedMeta = encodedFrame.slice(0, ATTACHMENT_FRAME_HEADER_BYTES + 4);
+    expect(decodeAttachmentChunkFrame(truncatedMeta)).toBeNull();
+    const badJsonFrame = new Uint8Array(ATTACHMENT_FRAME_HEADER_BYTES + 4);
+    badJsonFrame.set([0x47, 0x41, 0x46, 0x01, 0, 0, 0, 4, 0x7b, 0x7b, 0x7b, 0x7b]);
+    expect(decodeAttachmentChunkFrame(badJsonFrame)).toBeNull();
+
+    expect(
+      uploadAttachmentChunkRpc.output.parse({
+        ok: true,
+        completed: true,
+        path: "/tmp/paseo-ghostty-attachments-abc/pasted.png",
+        sizeBytes: 4,
+      }),
+    ).toEqual({
+      ok: true,
+      completed: true,
+      path: "/tmp/paseo-ghostty-attachments-abc/pasted.png",
+      sizeBytes: 4,
+      error: null,
+    });
+
+    // verifyLocalFileRpc bounds
+    expect(
+      verifyLocalFileRpc.input.parse({
+        filePath: "/Users/dev/Desktop/shot.png",
+        expectedSize: 1024,
+      }),
+    ).toEqual({
+      filePath: "/Users/dev/Desktop/shot.png",
+      expectedSize: 1024,
+    });
+    expect(
+      verifyLocalFileRpc.input.safeParse({ filePath: "" }).success,
+    ).toBe(false);
+    expect(
+      verifyLocalFileRpc.output.parse({ exists: false }),
+    ).toEqual({
+      exists: false,
+      normalizedPath: null,
+    });
   });
 
   it("enforces top-level Uint8Array wire contracts, offset resume, and host-owned font settings", () => {

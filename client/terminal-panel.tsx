@@ -28,11 +28,16 @@ import {
   listTerminalProfilesRpc,
   listTmuxSessionsRpc,
   parseStreamRecoveryError,
+  readFontChunkRpc,
   readFontFileRpc,
   resizeSessionRpc,
   sessionOutputSub,
   sessionStatusSub,
+  uploadAttachmentChunkRpc,
+  verifyLocalFileRpc,
   writeInputRpc,
+  type FontDescriptor,
+  type FontDiagnosticEntry,
   type GhosttyLaunchEvent,
   type GhosttyRenderer,
   type GhosttySettings,
@@ -44,6 +49,7 @@ import {
   type TerminalProfileInfo,
   type TmuxSessionInfo,
 } from "../shared/contracts";
+import { encodeAttachmentChunkFrame } from "../shared/attachment-frame";
 import {
   computeStartupReplyKey,
   decodeStreamFrame,
@@ -61,6 +67,7 @@ import {
   getLaunchTargetPanel,
   getRequestIdsTargetedToOtherPanels,
   getTargetedRequestIdsForPanel,
+  notifyPanelBusyStateChanged,
   recordEvictedPanelSession,
   registerMountedPanel,
 } from "./panel-registry";
@@ -68,17 +75,23 @@ import {
   ackPendingClientLaunch,
   claimPendingClientLaunch,
   consumePendingLaunchError,
+  consumePendingPanelNotice,
+  publishFontDiagnostics,
   publishGhosttyLauncherSettings,
   subscribePendingClientLaunch,
   subscribePendingLaunchError,
+  subscribePendingPanelNotice,
   unregisterMinimalModeToggle,
   unregisterTakeoverToggle,
   type GhosttyPendingLaunchError,
+  type GhosttyPendingPanelNotice,
   type LeasedPendingClientLaunch,
 } from "./settings-screen";
 import {
   GhosttyWebTerminalCanvas,
   clearRendererBackendFailure,
+  computeSha256Hex,
+  encodeImportedPathsForTerminal,
   isWebHost,
   probeWebGpuOrWebGl2Support,
   reportRendererBackendFailure,
@@ -86,6 +99,7 @@ import {
   type GhosttyWebTerminalHandle,
   type LocalFontBuffer,
   type TerminalConnectInfo,
+  type TerminalImportPayload,
   type TerminalInputMeta,
 } from "./web";
 
@@ -106,6 +120,7 @@ interface RendererMountConfig {
   readonly renderer: GhosttyRenderer;
   readonly scrollbackMb: number;
   readonly showResizeOverlay: boolean;
+  readonly cjkFontScale: number;
 }
 
 interface SessionGridSize {
@@ -318,7 +333,11 @@ export const LAUNCH_RETRY_BACKOFF_MS: readonly number[] = [250, 500, 1000];
 export const MAX_LAUNCH_ATTACH_ATTEMPTS = LAUNCH_RETRY_BACKOFF_MS.length;
 const LEASED_WAIT_BACKOFF_MS: readonly number[] = [100, 200, 300];
 
-const MAX_FONT_CACHE_BYTES = 32 * 1024 * 1024;
+export const MAX_FONT_CACHE_BYTES = 96 * 1024 * 1024;
+export const FONT_CHUNK_BYTES = 2 * 1024 * 1024;
+export const CHUNKED_FONT_THRESHOLD_BYTES = 4 * 1024 * 1024;
+export const MAX_ATTACHMENT_BYTES = 24 * 1024 * 1024;
+export const ATTACHMENT_CHUNK_BYTES = 2 * 1024 * 1024;
 const FONT_CACHE_TTL_MS = 5 * 60 * 1000;
 const MAX_CONSECUTIVE_RESYNC_ATTEMPTS = 5;
 const MAX_CONSECUTIVE_STATUS_SUB_RETRIES = 5;
@@ -328,9 +347,104 @@ const MAX_DRAIN_CLAIMS_PER_PASS = 16;
 const MAX_CONSECUTIVE_DRAIN_PASSES = 4;
 const MAX_TRACKED_LAUNCH_ATTEMPTS = 128;
 const INLINE_NOTICE_AUTO_DISMISS_MS = 2_500;
+const BUSY_HINT_AUTO_DISMISS_MS = 5_000;
 const INPUT_ERROR_TOAST_COOLDOWN_MS = 3000;
 
 let nextPanelInstanceId = 0;
+let nextAttachmentUploadSeq = 0;
+
+export async function loadFontBytesChunked(
+  descriptor: Pick<
+    FontDescriptor,
+    "id" | "revision" | "bytes" | "sha256" | "chunkedRecommended"
+  >,
+  readSingle: (input: {
+    id: string;
+    revision?: string;
+  }) => Promise<Uint8Array>,
+  readChunk: (input: {
+    id: string;
+    revision?: string;
+    offset: number;
+    length: number;
+  }) => Promise<Uint8Array>,
+  shouldAbort: () => boolean = () => false,
+  computeHash: (bytes: Uint8Array) => Promise<string | null> = computeSha256Hex,
+): Promise<Uint8Array> {
+  const expectedTotal = Math.max(0, Math.floor(descriptor.bytes));
+  if (expectedTotal <= 0) {
+    throw new Error("Font descriptor has zero length");
+  }
+  const useChunked =
+    descriptor.chunkedRecommended === true ||
+    expectedTotal > CHUNKED_FONT_THRESHOLD_BYTES;
+
+  let assembled: Uint8Array;
+  if (!useChunked) {
+    assembled = await readSingle({
+      id: descriptor.id,
+      revision: descriptor.revision,
+    });
+    if (shouldAbort()) {
+      return new Uint8Array(0);
+    }
+    if (assembled.byteLength === 0) {
+      throw new Error("Font read returned empty payload");
+    }
+  } else {
+    assembled = new Uint8Array(expectedTotal);
+    let offset = 0;
+    while (offset < expectedTotal) {
+      if (shouldAbort()) {
+        return new Uint8Array(0);
+      }
+      const length = Math.min(FONT_CHUNK_BYTES, expectedTotal - offset);
+      const chunk = await readChunk({
+        id: descriptor.id,
+        revision: descriptor.revision,
+        offset,
+        length,
+      });
+      if (shouldAbort()) {
+        return new Uint8Array(0);
+      }
+      if (chunk.byteLength === 0) {
+        throw new Error(
+          `Unexpected EOF while streaming font chunk at offset ${offset}/${expectedTotal}`,
+        );
+      }
+      if (offset + chunk.byteLength > expectedTotal) {
+        throw new Error(
+          `Chunk overflow for font ${descriptor.id}: ${offset + chunk.byteLength} > ${expectedTotal}`,
+        );
+      }
+      assembled.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    if (offset !== expectedTotal) {
+      throw new Error(
+        `Truncated chunked font transfer: got ${offset} of ${expectedTotal} bytes`,
+      );
+    }
+  }
+
+  if (descriptor.sha256) {
+    const actualSha256 = await computeHash(assembled);
+    if (shouldAbort()) {
+      return new Uint8Array(0);
+    }
+    if (
+      actualSha256 !== null &&
+      actualSha256.toLowerCase() !== descriptor.sha256.toLowerCase()
+    ) {
+      throw new Error(
+        `SHA-256 mismatch for font ${descriptor.id}: expected ${descriptor.sha256.slice(0, 12)}, got ${actualSha256.slice(0, 12)}`,
+      );
+    }
+  }
+
+  return assembled;
+}
 
 function createViewerId(
   panelId: number,
@@ -1277,6 +1391,9 @@ export function GhosttyTerminalPanel({
   const confirmHandover = useRpc(confirmHandoverRpc);
   const listFonts = useRpc(listFontsRpc);
   const readFontFile = useRpc(readFontFileRpc);
+  const readFontChunk = useRpc(readFontChunkRpc);
+  const uploadAttachmentChunk = useRpc(uploadAttachmentChunkRpc);
+  const verifyLocalFile = useRpc(verifyLocalFileRpc);
   const listTmuxSessions = useRpc(listTmuxSessionsRpc);
   const listTerminalProfiles = useRpc(listTerminalProfilesRpc);
   const claimLaunchRequest = useRpc(claimLaunchRequestRpc);
@@ -1423,6 +1540,9 @@ export function GhosttyTerminalPanel({
   const [isResyncing, setIsResyncing] = useState<boolean>(false);
   const [resyncExhausted, setResyncExhausted] = useState<boolean>(false);
   const [isSwitchingSession, setIsSwitchingSession] = useState<boolean>(false);
+  const isSwitchingSessionRef = useRef<boolean>(isSwitchingSession);
+  isSwitchingSessionRef.current = isSwitchingSession;
+  const [dragOverlayActive, setDragOverlayActive] = useState<boolean>(false);
   const [endingSession, setEndingSession] = useState<boolean>(false);
   const [exitCode, setExitCode] = useState<number | null>(null);
   const exitCodeRef = useRef<number | null>(exitCode);
@@ -1467,15 +1587,27 @@ export function GhosttyTerminalPanel({
   const [togglingTakeover, setTogglingTakeover] = useState<boolean>(false);
 
   const isPanelBusy = useCallback((): boolean => {
-    if (bootstrapInFlightRef.current) {
+    if (bootstrapInFlightRef.current || isSwitchingSessionRef.current) {
+      return true;
+    }
+    const status = connectionStatusRef.current;
+    if (status === "loading_fonts" || status === "connecting") {
       return true;
     }
     return (
       activeSessionIdRef.current !== null &&
-      connectionStatusRef.current !== "ended" &&
-      connectionStatusRef.current !== "exited"
+      status !== "ended" &&
+      status !== "exited" &&
+      status !== "error"
     );
   }, []);
+
+  useEffect(() => {
+    if (!webSupported) {
+      return;
+    }
+    notifyPanelBusyStateChanged();
+  }, [activeSessionId, connectionStatus, isSwitchingSession, webSupported]);
 
   const getSlotRefCallback = useCallback((slotId: number) => {
     let cb = slotRefCallbacksRef.current.get(slotId);
@@ -2355,27 +2487,44 @@ export function GhosttyTerminalPanel({
       renderer: snap.renderer,
       scrollbackMb: snap.scrollbackMb,
       showResizeOverlay: snap.showResizeOverlay,
+      cjkFontScale: snap.cjkFontScale,
     });
   }, [activeSlotId, settingsState.status, webSupported]);
 
-  const fontReloadKey = `${host.id}\0${effectiveSettings.fontFamily.trim()}\0${effectiveSettings.customFontPath.trim()}`;
+  const fontReloadKey = `${host.id}\0${effectiveSettings.fontFamily.trim()}\0${effectiveSettings.customFontPath.trim()}\0${effectiveSettings.cjkFontFamily.trim()}\0${effectiveSettings.lineHeight.toFixed(2)}\0${effectiveSettings.cellWidth.toFixed(2)}`;
 
   /**
-   * R5-M5: Fetch discovered local fonts with bounded concurrency
-   * (MAX_CONCURRENT_FONT_FETCHES = 2) while sharing the bounded LRU cache
-   * safely across active and off-screen staging slots.
+   * R5-M5 + CJK/TTC 128 MiB Upgrade: Fetch discovered local fonts with bounded
+   * concurrency (MAX_CONCURRENT_FONT_FETCHES = 2), using 2 MiB chunked transfer
+   * (`readFontChunkRpc`) + SHA-256 verification whenever `chunkedRecommended`
+   * or `bytes > 4 MiB`, sharing the 96 MiB LRU cache across slots, and
+   * publishing live merged font diagnostics for the Settings screen.
    */
   const loadHostFonts = useCallback(async (): Promise<LocalFontBuffer[]> => {
     if (unmountedRef.current) {
       return [];
     }
     const preferredFamily = effectiveSettings.fontFamily.trim();
+    const preferredCjkFamily = effectiveSettings.cjkFontFamily.trim();
 
     const listed = await listFonts({
       preferredFamily: preferredFamily || undefined,
+      preferredCjkFamily: preferredCjkFamily || undefined,
     }).catch(() => null);
 
-    if (!listed || unmountedRef.current || listed.fonts.length === 0) {
+    if (!listed || unmountedRef.current) {
+      return [];
+    }
+
+    const baseDiagnostics: FontDiagnosticEntry[] = Array.isArray(
+      listed.diagnostics,
+    )
+      ? listed.diagnostics.map((entry) => ({ ...entry }))
+      : [];
+    const clientLoadErrors = new Map<string, string>();
+
+    if (listed.fonts.length === 0) {
+      publishFontDiagnostics(host.id, baseDiagnostics);
       return [];
     }
 
@@ -2393,30 +2542,87 @@ export function GhosttyTerminalPanel({
             data: cached.data.slice(),
             name: descriptor.name,
             kind: descriptor.kind,
+            weight: descriptor.weight,
+            metrics: descriptor.metrics,
           };
         }
 
-        const bytes = await readFontFile({
-          id: descriptor.id,
-          revision: descriptor.revision,
-        });
-        if (unmountedRef.current || bytes.byteLength === 0) {
+        try {
+          const bytes = await loadFontBytesChunked(
+            descriptor,
+            readFontFile,
+            readFontChunk,
+            () => unmountedRef.current,
+          );
+          if (unmountedRef.current || bytes.byteLength === 0) {
+            return null;
+          }
+          boundedFontCache.set(cacheKey, bytes, descriptor.name);
+          return {
+            data: bytes.slice(),
+            name: descriptor.name,
+            kind: descriptor.kind,
+            weight: descriptor.weight,
+            metrics: descriptor.metrics,
+          };
+        } catch (err) {
+          const reason = err instanceof Error ? err.message : String(err);
+          clientLoadErrors.set(descriptor.name, reason);
           return null;
         }
-        boundedFontCache.set(cacheKey, bytes, descriptor.name);
-        return {
-          data: bytes.slice(),
-          name: descriptor.name,
-          kind: descriptor.kind,
-        };
       },
     );
 
     if (unmountedRef.current) {
       return [];
     }
+
+    const mergedDiagnostics: FontDiagnosticEntry[] = baseDiagnostics.map(
+      (entry) => {
+        const loadErr =
+          clientLoadErrors.get(entry.familyName) ??
+          (entry.faceName ? clientLoadErrors.get(entry.faceName) : undefined);
+        if (loadErr) {
+          return {
+            ...entry,
+            status: "error",
+            reason: loadErr,
+          };
+        }
+        return entry;
+      },
+    );
+    for (const [fontName, reason] of clientLoadErrors) {
+      const alreadyMatched = mergedDiagnostics.some(
+        (d) =>
+          (d.familyName === fontName || d.faceName === fontName) &&
+          d.status === "error",
+      );
+      if (!alreadyMatched) {
+        mergedDiagnostics.push({
+          slot: "client",
+          familyName: fontName,
+          faceName: null,
+          filePath: "",
+          faceIndex: 0,
+          fileSizeBytes: 0,
+          deliveredSizeBytes: 0,
+          sourceFormat: "none",
+          status: "error",
+          reason,
+        });
+      }
+    }
+    publishFontDiagnostics(host.id, mergedDiagnostics);
     return buffers;
-  }, [effectiveSettings.fontFamily, host.id, listFonts, readFontFile]);
+  }, [
+    effectiveSettings.cjkFontFamily,
+    effectiveSettings.fontFamily,
+    host.id,
+    listFonts,
+    readFontChunk,
+    readFontFile,
+  ]);
 
   const reportInputFailure = useCallback(
     (message: string) => {
@@ -3379,6 +3585,216 @@ export function GhosttyTerminalPanel({
       resetActiveStartupDelivery,
       writeInput,
       writeStartupReplyWithRetry,
+    ],
+  );
+
+  /**
+   * Screenshot / Image / File Import (`#300`, `#316`):
+   * - Local path fast-path: verifies `file.localPath` (or dropped `file://` URI)
+   *   via `verifyLocalFileRpc` — zero upload overhead on local hosts!
+   * - Remote / clipboard screenshot fallback: enforces 24 MiB cap and streams
+   *   in 2 MiB chunks via `uploadAttachmentChunkRpc` into daemon's bounded temp
+   *   store, then injects shell-escaped paths into the active PTY (honoring
+   *   bracketed paste mode!).
+   */
+  const handleImportFiles = useCallback(
+    async (payload: TerminalImportPayload) => {
+      const sessionId = activeSessionIdRef.current;
+      if (
+        unmountedRef.current ||
+        !sessionId ||
+        connectionStatusRef.current === "exited" ||
+        connectionStatusRef.current === "ended"
+      ) {
+        return;
+      }
+
+      const totalCount =
+        payload.files.length > 0
+          ? payload.files.length
+          : payload.uriPaths.length;
+      if (totalCount === 0) {
+        return;
+      }
+
+      showInlineNotice(t("status.importingFiles", { count: totalCount }), "info");
+      const resolvedPaths: string[] = [];
+      let lastErrorMessage: string | null = null;
+
+      try {
+        if (payload.files.length > 0) {
+          for (const file of payload.files) {
+            if (unmountedRef.current) {
+              return;
+            }
+            if (file.localPath) {
+              try {
+                const verified = await verifyLocalFile({
+                  filePath: file.localPath,
+                  ...(file.size > 0 ? { expectedSize: file.size } : {}),
+                });
+                if (verified.exists && verified.normalizedPath) {
+                  resolvedPaths.push(verified.normalizedPath);
+                  continue;
+                }
+              } catch {
+                // Fall back to chunked upload when daemon cannot access localPath directly.
+              }
+            }
+
+            if (file.size > MAX_ATTACHMENT_BYTES) {
+              lastErrorMessage = t("status.fileTooLarge", { name: file.name });
+              continue;
+            }
+
+            try {
+              const totalSize = file.size;
+              if (totalSize <= 0) {
+                const whole = await file.readSlice(0, MAX_ATTACHMENT_BYTES + 1);
+                if (whole.byteLength === 0) {
+                  lastErrorMessage = t("status.importFailed", {
+                    message: `${file.name} is empty`,
+                  });
+                  continue;
+                }
+                if (whole.byteLength > MAX_ATTACHMENT_BYTES) {
+                  lastErrorMessage = t("status.fileTooLarge", {
+                    name: file.name,
+                  });
+                  continue;
+                }
+                const uploadId = `up-${Date.now().toString(36)}-${(++nextAttachmentUploadSeq).toString(36)}`;
+                let uploadedPath: string | null = null;
+                let offset = 0;
+                while (offset < whole.byteLength) {
+                  const end = Math.min(
+                    whole.byteLength,
+                    offset + ATTACHMENT_CHUNK_BYTES,
+                  );
+                  const chunk = whole.subarray(offset, end);
+                  const isFinal = end >= whole.byteLength;
+                  const frame = encodeAttachmentChunkFrame(
+                    {
+                      uploadId,
+                      fileName: file.name,
+                      mimeType: file.mimeType,
+                      totalSize: whole.byteLength,
+                      offset,
+                      isFinal,
+                    },
+                    chunk,
+                  );
+                  const res = await uploadAttachmentChunk(frame);
+                  if (!res.ok) {
+                    throw new Error(res.error ?? "Upload rejected");
+                  }
+                  if (isFinal && res.completed && res.path) {
+                    uploadedPath = res.path;
+                  }
+                  offset = end;
+                }
+                if (uploadedPath) {
+                  resolvedPaths.push(uploadedPath);
+                }
+                continue;
+              }
+
+              const uploadId = `up-${Date.now().toString(36)}-${(++nextAttachmentUploadSeq).toString(36)}`;
+              let uploadedPath: string | null = null;
+              let offset = 0;
+              while (offset < totalSize) {
+                if (unmountedRef.current) {
+                  return;
+                }
+                const length = Math.min(
+                  ATTACHMENT_CHUNK_BYTES,
+                  totalSize - offset,
+                );
+                const chunk = await file.readSlice(offset, length);
+                if (chunk.byteLength === 0) {
+                  throw new Error("Unexpected EOF reading attachment bytes");
+                }
+                const nextOffset = offset + chunk.byteLength;
+                const isFinal = nextOffset >= totalSize;
+                const frame = encodeAttachmentChunkFrame(
+                  {
+                    uploadId,
+                    fileName: file.name,
+                    mimeType: file.mimeType,
+                    totalSize,
+                    offset,
+                    isFinal,
+                  },
+                  chunk,
+                );
+                const res = await uploadAttachmentChunk(frame);
+                if (!res.ok) {
+                  throw new Error(res.error ?? "Upload rejected");
+                }
+                if (isFinal && res.completed && res.path) {
+                  uploadedPath = res.path;
+                }
+                offset = nextOffset;
+              }
+              if (uploadedPath) {
+                resolvedPaths.push(uploadedPath);
+              }
+            } catch (err) {
+              const message = err instanceof Error ? err.message : String(err);
+              lastErrorMessage = t("status.importFailed", { message });
+            }
+          }
+        } else {
+          for (const uriPath of payload.uriPaths) {
+            if (unmountedRef.current) {
+              return;
+            }
+            try {
+              const verified = await verifyLocalFile({ filePath: uriPath });
+              if (verified.exists && verified.normalizedPath) {
+                resolvedPaths.push(verified.normalizedPath);
+              }
+            } catch (err) {
+              const message = err instanceof Error ? err.message : String(err);
+              lastErrorMessage = t("status.importFailed", { message });
+            }
+          }
+        }
+
+        if (unmountedRef.current) {
+          return;
+        }
+
+        if (resolvedPaths.length > 0) {
+          const encoded = encodeImportedPathsForTerminal(
+            resolvedPaths,
+            payload.bracketedPaste,
+          );
+          if (encoded) {
+            handleSendInput(encoded, { isEmulatorReply: false });
+            terminalRef.current?.focus();
+          }
+        }
+
+        if (lastErrorMessage) {
+          showInlineNotice(lastErrorMessage, "error");
+        } else {
+          clearInlineNotice();
+        }
+      } catch (err) {
+        if (!unmountedRef.current) {
+          const message = err instanceof Error ? err.message : String(err);
+          showInlineNotice(t("status.importFailed", { message }), "error");
+        }
+      }
+    },
+    [
+      clearInlineNotice,
+      handleSendInput,
+      showInlineNotice,
+      t,
+      uploadAttachmentChunk,
+      verifyLocalFile,
     ],
   );
 
@@ -5044,7 +5460,10 @@ export function GhosttyTerminalPanel({
    * subscription seamlessly across promotion and closing the old PTY only after.
    */
   const handleAtomicSwitchSession = useCallback(
-    async (tmuxTarget?: { readonly id: string; readonly name: string }) => {
+    async (
+      tmuxTarget?: { readonly id: string; readonly name: string },
+      profileTarget?: { readonly id: string; readonly name: string },
+    ) => {
       if (isSwitchingSession || endingSession) {
         return;
       }
@@ -5077,6 +5496,7 @@ export function GhosttyTerminalPanel({
             ? { replaceSessionId: previousSessionId }
             : {}),
           ...(tmuxTarget ? { tmuxAttachTarget: tmuxTarget.id } : {}),
+          ...(profileTarget ? { profileId: profileTarget.id } : {}),
         });
 
         if (attempt !== bootstrapAttemptRef.current) {
@@ -5858,6 +6278,36 @@ export function GhosttyTerminalPanel({
     if (!webSupported) {
       return;
     }
+    const existingNotice = consumePendingPanelNotice(workspaceId, panelId);
+    if (existingNotice) {
+      showInlineNotice(
+        t(existingNotice.messageKey as never),
+        existingNotice.variant,
+        BUSY_HINT_AUTO_DISMISS_MS,
+      );
+    }
+    return subscribePendingPanelNotice(
+      workspaceId,
+      (notice: GhosttyPendingPanelNotice) => {
+        if (unmountedRef.current || notice.targetPanelId !== panelId) {
+          return;
+        }
+        const consumed = consumePendingPanelNotice(workspaceId, panelId);
+        if (consumed) {
+          showInlineNotice(
+            t(consumed.messageKey as never),
+            consumed.variant,
+            BUSY_HINT_AUTO_DISMISS_MS,
+          );
+        }
+      },
+    );
+  }, [panelId, showInlineNotice, t, webSupported, workspaceId]);
+
+  useEffect(() => {
+    if (!webSupported) {
+      return;
+    }
     return registerMountedPanel({
       instanceId: `panel-${panelIdRef.current}`,
       workspaceId,
@@ -5987,7 +6437,8 @@ export function GhosttyTerminalPanel({
     (mountedRendererConfig.renderer !== effectiveSettings.renderer ||
       mountedRendererConfig.scrollbackMb !== effectiveSettings.scrollbackMb ||
       mountedRendererConfig.showResizeOverlay !==
-        effectiveSettings.showResizeOverlay);
+        effectiveSettings.showResizeOverlay ||
+      mountedRendererConfig.cjkFontScale !== effectiveSettings.cjkFontScale);
 
   const statusDotColor =
     rendererError !== null || connectionStatus === "error"
@@ -6906,6 +7357,25 @@ export function GhosttyTerminalPanel({
         </View>
       ) : null}
 
+      {dragOverlayActive ? (
+        <View
+          style={[
+            styles.statusBanner,
+            {
+              backgroundColor: theme.colors.surface1,
+              borderBottomColor: theme.colors.accent,
+            },
+          ]}
+        >
+          <Text
+            numberOfLines={1}
+            style={[styles.statusBannerText, { color: theme.colors.accent }]}
+          >
+            {t("status.dropFilesHint")}
+          </Text>
+        </View>
+      ) : null}
+
       <View
         style={[
           styles.terminalSurfaceHost,
@@ -6960,6 +7430,16 @@ export function GhosttyTerminalPanel({
                 onFontsLoadingChange={(loading) => {
                   handleSlotFontsLoadingChange(slotId, loading);
                 }}
+                onImportFiles={
+                  isStaging
+                    ? undefined
+                    : (payload) => {
+                        void handleImportFiles(payload);
+                      }
+                }
+                onDragActiveChange={
+                  isStaging ? undefined : setDragOverlayActive
+                }
               />
             </View>
           );

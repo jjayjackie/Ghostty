@@ -91,6 +91,10 @@ export const GhosttySettingsSchema = z.object({
   fontFamily: z.string().max(128).default("JetBrains Mono"),
   fontSize: z.number().int().min(8).max(36).default(14),
   customFontPath: z.string().max(512).default(""),
+  cjkFontFamily: z.string().max(128).default(""),
+  cjkFontScale: z.number().min(0.75).max(1.35).default(1.0),
+  lineHeight: z.number().min(0.9).max(1.8).default(1.0),
+  cellWidth: z.number().min(0.85).max(1.25).default(1.0),
   ligatures: z.boolean().default(true),
   fontHinting: z.boolean().default(false),
   scrollbackMb: z.number().int().min(1).max(100).default(10),
@@ -114,6 +118,10 @@ export const DEFAULT_GHOSTTY_SETTINGS: GhosttySettings = {
   fontFamily: "JetBrains Mono",
   fontSize: 14,
   customFontPath: "",
+  cjkFontFamily: "",
+  cjkFontScale: 1.0,
+  lineHeight: 1.0,
+  cellWidth: 1.0,
   ligatures: true,
   fontHinting: false,
   scrollbackMb: 10,
@@ -212,15 +220,61 @@ export const SessionStatusEventSchema = z.discriminatedUnion("type", [
 
 export type SessionStatusEvent = z.output<typeof SessionStatusEventSchema>;
 
+export const FontMetricsSchema = z.object({
+  unitsPerEm: z.number().int().positive(),
+  ascent: z.number().int(),
+  descent: z.number().int(),
+  lineGap: z.number().int(),
+  capHeight: z.number().int().nullable().default(null),
+  xHeight: z.number().int().nullable().default(null),
+});
+
+export type FontMetrics = z.output<typeof FontMetricsSchema>;
+
+export const FontSourceFormatSchema = z.enum([
+  "sfnt",
+  "ttc-extracted",
+  "ttc-raw",
+  "woff2",
+  "bundled",
+]);
+
+export type FontSourceFormat = z.output<typeof FontSourceFormatSchema>;
+
 export const FontDescriptorSchema = z.object({
   id: z.string(),
   name: z.string(),
   kind: FontKindSchema,
   bytes: z.number().int(),
   revision: z.string().min(1),
+  faceIndex: z.number().int().min(0).max(255).default(0),
+  faceName: z.string().nullable().default(null),
+  weight: z.number().int().min(100).max(1000).nullable().default(null),
+  sourceFormat: FontSourceFormatSchema.default("sfnt"),
+  sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  fileSizeBytes: z.number().int().min(0).optional(),
+  chunkedRecommended: z.boolean().default(false),
+  metrics: FontMetricsSchema.optional(),
 });
 
 export type FontDescriptor = z.output<typeof FontDescriptorSchema>;
+
+export const FontDiagnosticEntrySchema = z.object({
+  slot: z.string(),
+  familyName: z.string(),
+  faceName: z.string().nullable().default(null),
+  filePath: z.string(),
+  faceIndex: z.number().int().min(0).default(0),
+  fileSizeBytes: z.number().int().min(0).default(0),
+  deliveredSizeBytes: z.number().int().min(0).default(0),
+  sourceFormat: z
+    .enum(["sfnt", "ttc-extracted", "ttc-raw", "woff2", "bundled", "none"])
+    .default("none"),
+  status: z.enum(["loaded", "bundled", "skipped", "fallback", "error"]),
+  reason: z.string().nullable().default(null),
+});
+
+export type FontDiagnosticEntry = z.output<typeof FontDiagnosticEntrySchema>;
 
 export const TmuxSessionInfoSchema = z.object({
   id: z.string().min(1),
@@ -373,9 +427,11 @@ export const listFontsRpc = defineRpc({
   name: "ghostty.fonts.list",
   input: z.object({
     preferredFamily: z.string().max(128).optional(),
+    preferredCjkFamily: z.string().max(128).optional(),
   }),
   output: z.object({
     fonts: z.array(FontDescriptorSchema),
+    diagnostics: z.array(FontDiagnosticEntrySchema).default([]),
   }),
 });
 
@@ -386,6 +442,67 @@ export const readFontFileRpc = defineRpc({
     revision: z.string().min(1).optional(),
   }),
   output: z.instanceof(Uint8Array),
+});
+
+export const readFontChunkRpc = defineRpc({
+  name: "ghostty.fonts.read-chunk",
+  input: z.object({
+    id: z.string().min(1),
+    revision: z.string().min(1).optional(),
+    offset: z.number().int().min(0).max(128 * 1024 * 1024),
+    length: z.number().int().min(1).max(4 * 1024 * 1024),
+  }),
+  output: z.instanceof(Uint8Array),
+});
+
+export const UploadAttachmentChunkMetaSchema = z.object({
+  uploadId: z.string().min(8).max(64),
+  fileName: z.string().min(1).max(255),
+  mimeType: z.string().max(128).default("application/octet-stream"),
+  totalSize: z.number().int().min(1).max(24 * 1024 * 1024),
+  offset: z.number().int().min(0).max(24 * 1024 * 1024),
+  isFinal: z.boolean(),
+});
+
+export type UploadAttachmentChunkMeta = z.output<
+  typeof UploadAttachmentChunkMetaSchema
+>;
+export type UploadAttachmentChunkMetaInput = z.input<
+  typeof UploadAttachmentChunkMetaSchema
+>;
+
+export interface UploadAttachmentChunkPayload extends UploadAttachmentChunkMeta {
+  readonly chunk: Uint8Array;
+}
+
+/**
+ * Paseo's wire protocol (`PluginFrameOpcode.Input`) transmits binary payloads
+ * ONLY as top-level `Uint8Array` (nested `Uint8Array` inside JSON objects is
+ * rejected by `assertPluginWireValue`). Each chunk is framed via
+ * `encodeAttachmentChunkFrame` (`GAF\x01` + uint32 BE metaLen + UTF-8 JSON meta + chunk).
+ */
+export const uploadAttachmentChunkRpc = defineRpc({
+  name: "ghostty.attachment.upload-chunk",
+  input: z.instanceof(Uint8Array),
+  output: z.object({
+    ok: z.boolean(),
+    completed: z.boolean(),
+    path: z.string().nullable().default(null),
+    sizeBytes: z.number().int().min(0).default(0),
+    error: z.string().nullable().default(null),
+  }),
+});
+
+export const verifyLocalFileRpc = defineRpc({
+  name: "ghostty.attachment.verify-local",
+  input: z.object({
+    filePath: z.string().min(1).max(4096),
+    expectedSize: z.number().int().min(0).optional(),
+  }),
+  output: z.object({
+    exists: z.boolean(),
+    normalizedPath: z.string().nullable().default(null),
+  }),
 });
 
 export const listTmuxSessionsRpc = defineRpc({
@@ -512,6 +629,12 @@ export type ListFontsInput = RpcInput<typeof listFontsRpc>;
 export type ListFontsOutput = RpcOutput<typeof listFontsRpc>;
 export type ReadFontFileInput = RpcInput<typeof readFontFileRpc>;
 export type ReadFontFileOutput = RpcOutput<typeof readFontFileRpc>;
+export type ReadFontChunkInput = RpcInput<typeof readFontChunkRpc>;
+export type ReadFontChunkOutput = RpcOutput<typeof readFontChunkRpc>;
+export type UploadAttachmentChunkInput = RpcInput<typeof uploadAttachmentChunkRpc>;
+export type UploadAttachmentChunkOutput = RpcOutput<typeof uploadAttachmentChunkRpc>;
+export type VerifyLocalFileInput = RpcInput<typeof verifyLocalFileRpc>;
+export type VerifyLocalFileOutput = RpcOutput<typeof verifyLocalFileRpc>;
 export type ListTmuxSessionsInput = RpcInput<typeof listTmuxSessionsRpc>;
 export type ListTmuxSessionsOutput = RpcOutput<typeof listTmuxSessionsRpc>;
 export type ListTerminalProfilesInput = RpcInput<
