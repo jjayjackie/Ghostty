@@ -433,6 +433,9 @@ function buildBrowserBootstrapScript(workspaceDir) {
 
     const translationApiCache = new WeakMap();
     const rpcFnCache = new Map();
+    // Faithfully mirrors Paseo's single FIFO WebSocket ordering for PTY input writes
+    // so rapid character-by-character CDP keystrokes cannot race across HTTP/1.1 sockets.
+    let writeRpcQueue = Promise.resolve();
     const workspaceSnapshot = Object.freeze({
       id: "ws-browser-e2e",
       name: "browser-e2e",
@@ -502,7 +505,7 @@ function buildBrowserBootstrapScript(workspaceDir) {
         const method = contract.name;
         let fn = rpcFnCache.get(method);
         if (!fn) {
-          fn = async (input) => {
+          const runRpc = async (input) => {
             const res = await fetch("/rpc", {
               method: "POST",
               headers: {
@@ -519,6 +522,14 @@ function buildBrowserBootstrapScript(workspaceDir) {
               ? base64ToUint8Array(data.binaryBase64)
               : data.output;
           };
+          fn =
+            method === "ghostty.session.write"
+              ? (input) => {
+                  const next = writeRpcQueue.then(() => runRpc(input));
+                  writeRpcQueue = next.catch(() => {});
+                  return next;
+                }
+              : runRpc;
           rpcFnCache.set(method, fn);
         }
         return fn;
@@ -1943,8 +1954,13 @@ async function main() {
           })),
         }))()`)
         .catch(() => null);
+      const latestSessionId = pageState?.tabState?.sessionId || createdSessionIds[0] || null;
+      const serverSessionInfo = latestSessionId
+        ? await invokeWorkerRpc("ghostty.session.get", { sessionId: latestSessionId }).catch(() => null)
+        : null;
       return JSON.stringify({
         pageState,
+        serverSessionInfo,
         createdSessionIds,
         closedSessionIds,
         ackInitialCalls,
@@ -2157,24 +2173,35 @@ async function main() {
     );
 
     // === Step C (R7-L1 + R7-H1): Wrapped-ring (>1 MiB) transparent Paseo original-input reconnect continuity ===
-    // Emit ~1.21 MiB across 6 paced batches (~206 KiB each) so the 1 MiB server replay ring wraps cleanly
-    // without bursting >512 subscriber queue chunks before the browser drains.
-    await typeTerminalCommandViaCdp(
-      cdp,
-      "for k in 1 2 3 4 5 6; do seq -f wrap-%04.0f-0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghij 1 3200; sleep 0.15; done\n",
-    );
+    // Emit paced ~210 KiB batches via simple `seq` commands until the 1 MiB server replay ring wraps
+    // cleanly without bursting >512 subscriber queue chunks before the browser drains.
+    let wrappedInfo = null;
+    for (let batch = 0; batch < 8; batch += 1) {
+      await typeTerminalCommandViaCdp(
+        cdp,
+        "seq -f wrap-0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghij-%g 1 3200\n",
+      );
+      await sleep(250);
+      const info = await invokeWorkerRpc("ghostty.session.get", { sessionId: initialSessionId });
+      if (info?.exists && typeof info.replayStartOffset === "number" && info.replayStartOffset > 0) {
+        wrappedInfo = info;
+        break;
+      }
+    }
 
-    const wrappedInfo = await waitFor(
-      "Step C: server 1 MiB replay ring to wrap (replayStartOffset > 0)",
-      STEP_TIMEOUT_MS,
-      async () => {
-        const info = await invokeWorkerRpc("ghostty.session.get", { sessionId: initialSessionId });
-        return info?.exists && typeof info.replayStartOffset === "number" && info.replayStartOffset > 0
-          ? info
-          : null;
-      },
-      getDiagnostics,
-    );
+    if (!wrappedInfo) {
+      wrappedInfo = await waitFor(
+        "Step C: server 1 MiB replay ring to wrap (replayStartOffset > 0)",
+        STEP_TIMEOUT_MS,
+        async () => {
+          const info = await invokeWorkerRpc("ghostty.session.get", { sessionId: initialSessionId });
+          return info?.exists && typeof info.replayStartOffset === "number" && info.replayStartOffset > 0
+            ? info
+            : null;
+        },
+        getDiagnostics,
+      );
+    }
 
     await typeTerminalCommandViaCdp(cdp, "printf %s-%s pre-wrap marker\n");
     await assertMarkersInResttyWasmFind(cdp, ["pre-wrap-marker"], getDiagnostics);
