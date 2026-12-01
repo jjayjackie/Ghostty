@@ -1012,6 +1012,7 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
 
     // 0c. Subscribe to ghostty.sessions.watch (M4) and verify live empty -> created updates.
     let watchedInitialEmpty = false;
+    const watchedSessionIds = new Set();
     let resolveWatchInitial;
     let rejectWatchSub;
     const watchInitialPromise = new Promise((resolve, reject) => {
@@ -1041,10 +1042,12 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
               watchedInitialEmpty = true;
               resolveWatchInitial();
             }
-            if (
-              expectedCreatedSessionId &&
-              event.sessions.some((s) => s?.sessionId === expectedCreatedSessionId && s?.alive === true)
-            ) {
+            for (const s of event.sessions) {
+              if (s?.sessionId && s?.alive === true) {
+                watchedSessionIds.add(s.sessionId);
+              }
+            }
+            if (expectedCreatedSessionId && watchedSessionIds.has(expectedCreatedSessionId)) {
               resolveWatchCreated();
             }
           } catch (err) {
@@ -1072,6 +1075,9 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
       );
     }
     expectedCreatedSessionId = created.sessionId;
+    if (watchedSessionIds.has(expectedCreatedSessionId)) {
+      resolveWatchCreated();
+    }
     await withTimeout(watchCreatedPromise, RUNTIME_SMOKE_TIMEOUT_MS, "worker IPC ghostty.sessions.watch live session create update");
     subWatchSessions.unsubscribe();
 
