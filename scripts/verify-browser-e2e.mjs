@@ -4034,13 +4034,17 @@ async function main() {
       };
     };
 
-    const e2eReq = createRequire(import.meta.url);
-    let textShaperEntryPath;
-    try {
-      textShaperEntryPath = e2eReq.resolve("text-shaper");
-    } catch {
-      const resttyReq = createRequire(e2eReq.resolve("restty"));
-      textShaperEntryPath = resttyReq.resolve("text-shaper");
+    const textShaperCandidates = [
+      path.join(TARGET_DIR, "node_modules", "text-shaper", "dist", "index.js"),
+      path.join(TARGET_DIR, "node_modules", "restty", "node_modules", "text-shaper", "dist", "index.js"),
+      path.join(REPO_ROOT, "node_modules", "text-shaper", "dist", "index.js"),
+      path.join(REPO_ROOT, "node_modules", "restty", "node_modules", "text-shaper", "dist", "index.js"),
+    ];
+    const textShaperEntryPath = textShaperCandidates.find((p) => fs.existsSync(p));
+    if (!textShaperEntryPath) {
+      throw new Error(
+        `Step A4.1b (#439): could not locate patched text-shaper/dist/index.js in ${JSON.stringify(textShaperCandidates)}`,
+      );
     }
     const textShaperMod = await import(pathToFileURL(textShaperEntryPath).href);
     const sfMonoMSfnt = buildSfMonoUpperMSfnt();
