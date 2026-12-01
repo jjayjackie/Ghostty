@@ -1330,6 +1330,7 @@ interface LaunchAttemptState {
   readonly sessionId: string;
   attempts: number;
   nextRetryAt: number;
+  transient: boolean;
 }
 
 function getLaunchAttemptKey(
@@ -2154,6 +2155,7 @@ export function GhosttyTerminalPanel({
       source: "server" | "client",
       requestId: string,
       sessionId: string,
+      transient: boolean = false,
     ): LaunchAttemptState => {
       const key = getLaunchAttemptKey(source, requestId, sessionId);
       const map = launchAttemptCountsRef.current;
@@ -2169,6 +2171,7 @@ export function GhosttyTerminalPanel({
         sessionId,
         attempts: nextAttempts,
         nextRetryAt: Date.now() + LAUNCH_RETRY_BACKOFF_MS[backoffIdx],
+        transient,
       };
       map.delete(key);
       map.set(key, nextState);
@@ -3184,20 +3187,6 @@ export function GhosttyTerminalPanel({
         return checkAttemptValid();
       };
 
-      const attemptedClientIds = new Set<string>();
-      const attemptedServerIds = new Set<string>();
-      const excludedClientIds = new Set<string>();
-      const nowAtStart = Date.now();
-      for (const state of launchAttemptCountsRef.current.values()) {
-        if (
-          state.source === "client" &&
-          (state.attempts >= MAX_LAUNCH_ATTACH_ATTEMPTS ||
-            state.nextRetryAt > nowAtStart)
-        ) {
-          excludedClientIds.add(state.requestId);
-        }
-      }
-
       let totalClaims = 0;
       const transientRetry = { earliestAt: null as number | null };
       const recordTransientRetry = (state: LaunchAttemptState) => {
@@ -3210,6 +3199,28 @@ export function GhosttyTerminalPanel({
           }
         }
       };
+
+      const attemptedClientIds = new Set<string>();
+      const attemptedServerIds = new Set<string>();
+      const excludedClientIds = new Set<string>();
+      const nowAtStart = Date.now();
+      for (const state of launchAttemptCountsRef.current.values()) {
+        if (
+          state.source === "client" &&
+          (state.attempts >= MAX_LAUNCH_ATTACH_ATTEMPTS ||
+            state.nextRetryAt > nowAtStart)
+        ) {
+          excludedClientIds.add(state.requestId);
+          if (
+            !allowReplaceBusy &&
+            state.transient &&
+            state.attempts < MAX_LAUNCH_ATTACH_ATTEMPTS &&
+            state.nextRetryAt > nowAtStart
+          ) {
+            recordTransientRetry(state);
+          }
+        }
+      }
 
       // 1. Drain client-bridge FIFO queue first (skipped during explicit busy
       // server-takeover wakes so we attach the targeted Paseo Terminal launch).
@@ -3269,6 +3280,7 @@ export function GhosttyTerminalPanel({
                 "client",
                 clientLease.requestId,
                 clientLease.sessionId,
+                reason === "rpc_error",
               );
               if (reason === "rpc_error") {
                 recordTransientRetry(failureState);
@@ -3389,14 +3401,32 @@ export function GhosttyTerminalPanel({
             deferredServerReleases.push(serverLease);
             continue;
           }
+          const nowForEligibility = Date.now();
           if (
             isLaunchIneligible(
               "server",
               serverLaunch.requestId,
               serverLaunch.sessionId,
-              Date.now(),
+              nowForEligibility,
             )
           ) {
+            // Re-arm transient backoff timer if a retry fired slightly early (e.g.
+            // 1-2ms OS/Node setTimeout timer drift) or a concurrent wake arrived
+            // before `nextRetryAt`, so targeted takeovers can never strand!
+            const backedOffState = launchAttemptCountsRef.current.get(
+              getLaunchAttemptKey(
+                "server",
+                serverLaunch.requestId,
+                serverLaunch.sessionId,
+              ),
+            );
+            if (
+              backedOffState?.transient &&
+              backedOffState.attempts < MAX_LAUNCH_ATTACH_ATTEMPTS &&
+              backedOffState.nextRetryAt > nowForEligibility
+            ) {
+              recordTransientRetry(backedOffState);
+            }
             deferredServerReleases.push(serverLease);
             continue;
           }
@@ -3427,6 +3457,7 @@ export function GhosttyTerminalPanel({
                   "server",
                   serverLease.requestId,
                   serverLease.sessionId,
+                  reason === "rpc_error",
                 );
                 if (reason === "rpc_error") {
                   recordTransientRetry(failureState);
@@ -3461,7 +3492,7 @@ export function GhosttyTerminalPanel({
 
       if (transientRetry.earliestAt !== null && checkAttemptValid()) {
         scheduleLaunchRetryTimer(
-          Math.max(10, transientRetry.earliestAt - Date.now()),
+          Math.max(10, transientRetry.earliestAt - Date.now() + 5),
         );
       }
 

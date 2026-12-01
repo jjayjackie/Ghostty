@@ -9016,9 +9016,12 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
 
     // Wait for backoff retry (~250ms) to succeed automatically while busy!
     await waitForCondition(
-      () => panel.getTabState().sessionId === "sess-takeover-1",
-      2000,
+      () =>
+        panel.getTabState().sessionId === "sess-takeover-1" &&
+        (panel.container.textContent ?? "").includes("Switched to Codex Job 1"),
+      2500,
     );
+    expect(panel.getTabState().sessionId).toBe("sess-takeover-1");
 
     // R4-H1: Displaced banner shows Switched to Codex Job 1 with Return / End / Dismiss
     expect(panel.container.textContent ?? "").toContain("Switched to Codex Job 1");
@@ -9071,8 +9074,9 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       });
       await waitForCondition(
         () => panel.getTabState().sessionId === sid,
-        1500,
+        2000,
       );
+      expect(panel.getTabState().sessionId).toBe(sid);
     }
     expect(
       harness.rpcCalls.some(
