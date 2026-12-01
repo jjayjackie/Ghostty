@@ -606,7 +606,11 @@ describe("client/web.ts pure helpers", () => {
     ];
     const resolved = ensureLocalOnlyFonts(ordered, "JetBrains Mono");
     expect(
-      resolved.map((entry) => ("name" in entry ? entry.name : "")),
+      resolved.map((entry) =>
+        typeof entry === "object" && entry !== null && "name" in entry
+          ? entry.name
+          : "",
+      ),
     ).toEqual([
       "JetBrainsMonoNerdFont-Regular.ttf",
       "Symbols Nerd Font",
