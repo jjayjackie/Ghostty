@@ -712,6 +712,61 @@ export function buildTmuxControlEnv(baseEnv?: NodeJS.ProcessEnv): Record<string,
 }
 
 /**
+ * Derives a stable key identifying the target tmux server socket under
+ * `buildTmuxControlEnv` (which strips `TMUX`, leaving `TMUX_TMPDIR` or the
+ * host default socket directory).
+ */
+export function getTmuxSocketKey(env: NodeJS.ProcessEnv = process.env): string {
+  const raw = typeof env.TMUX_TMPDIR === "string" ? env.TMUX_TMPDIR.trim() : "";
+  if (raw.length === 0) {
+    return "default";
+  }
+  if (path.isAbsolute(raw)) {
+    const normalized = path.normalize(raw);
+    return normalized.length > 1 ? normalized.replace(/\/+$/, "") : normalized;
+  }
+  return raw;
+}
+
+/**
+ * Builds the serialization lock key `${workspaceId}\0${tmuxSocketKey}` used to
+ * serialize auto-tmux lookup + creation per workspace and tmux server socket.
+ */
+export function buildAutoTmuxLockKey(
+  workspaceId: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  return `${workspaceId}\0${getTmuxSocketKey(env)}`;
+}
+
+/**
+ * Serializes async work in FIFO order per string key without blocking unrelated keys.
+ */
+export async function withKeyedAsyncLock<T>(
+  locks: Map<string, Promise<void>>,
+  key: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const previous = locks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = previous.then(() => current);
+  locks.set(key, tail);
+
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (locks.get(key) === tail) {
+      locks.delete(key);
+    }
+  }
+}
+
+/**
  * Canonicalizes a tmux session name by replacing `.` and `:` with `_`
  * (matching tmux's own `session.c` normalization so created names match
  * `list-sessions` output verbatim).
@@ -1074,6 +1129,84 @@ export async function resolveAutoTmuxSession(
   }
 
   return selectAutoTmuxSession(prefix, workspaceId, existingSessions, ownerMap);
+}
+
+const TMUX_DUPLICATE_SESSION_ERROR_PATTERN = /duplicate session/i;
+const TMUX_EARLY_EXIT_ERROR_PATTERN =
+  /^Failed to (?:create|attach) tmux session .+ \(exit code [1-9]\d*\)/i;
+
+export function isTmuxDuplicateSessionError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return TMUX_DUPLICATE_SESSION_ERROR_PATTERN.test(message);
+}
+
+export function isTmuxEarlyExitError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return TMUX_EARLY_EXIT_ERROR_PATTERN.test(message);
+}
+
+export interface ExecuteAutoTmuxCreateOptions<T> {
+  readonly locks: Map<string, Promise<void>>;
+  readonly workspaceId: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly assertNotDisposed?: () => void;
+  readonly listSessions: () => Promise<TmuxSessionListResult>;
+  readonly resolveAction: (
+    sessions: readonly TmuxSessionInfo[],
+  ) => Promise<AutoTmuxSessionAction>;
+  readonly createWithAction: (action: AutoTmuxSessionAction) => Promise<T>;
+}
+
+/**
+ * Serializes auto-tmux session lookup + creation per `${workspaceId}\0${tmuxSocketKey}`
+ * and performs ONE bounded recovery retry when a create-only `tmux new-session`
+ * loses an external duplicate-session race (re-listing, rechecking `@paseo_workspace_id`
+ * ownership to attach by `$N` if owned, or picking the next unused suffix).
+ */
+export async function executeAutoTmuxCreate<T>(
+  options: ExecuteAutoTmuxCreateOptions<T>,
+): Promise<T> {
+  const lockKey = buildAutoTmuxLockKey(options.workspaceId, options.env);
+  const checkAlive = (): void => {
+    options.assertNotDisposed?.();
+  };
+
+  return withKeyedAsyncLock(options.locks, lockKey, async () => {
+    checkAlive();
+    const listed = await options.listSessions();
+    checkAlive();
+    const action = await options.resolveAction(listed.sessions);
+    checkAlive();
+
+    try {
+      return await options.createWithAction(action);
+    } catch (err) {
+      checkAlive();
+      if (action.mode !== "create") {
+        throw err;
+      }
+
+      const explicitDuplicate = isTmuxDuplicateSessionError(err);
+      if (!explicitDuplicate && !isTmuxEarlyExitError(err)) {
+        throw err;
+      }
+
+      const relisted = await options.listSessions();
+      checkAlive();
+      const targetCanonical = canonicalizeTmuxSessionName(action.sessionName);
+      const collidedInRelist = relisted.sessions.some(
+        (session) => canonicalizeTmuxSessionName(session.name) === targetCanonical,
+      );
+
+      if (!explicitDuplicate && !collidedInRelist) {
+        throw err;
+      }
+
+      const retryAction = await options.resolveAction(relisted.sessions);
+      checkAlive();
+      return await options.createWithAction(retryAction);
+    }
+  });
 }
 
 /**

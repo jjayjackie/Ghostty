@@ -55,7 +55,7 @@ jobs:
       - name: Run unit and integration tests
         run: npm test
 
-      - name: Compile clean production-only fixture and run live binary PTY smoke
+      - name: Compile clean production-only fixture, run worker IPC smoke, and run real Chromium browser E2E
         shell: bash
         run: |
           set -euo pipefail
@@ -71,6 +71,7 @@ jobs:
             node scripts/patch-restty-types.mjs --strict
           )
           node scripts/verify-paseo-plugin.mjs --target "$FIXTURE_DIR" --runtime-smoke
+          node scripts/verify-browser-e2e.mjs --target "$FIXTURE_DIR"
           rm -rf "$FIXTURE_DIR"
 
   verify-macos:

@@ -59,6 +59,7 @@ import {
   mapWithConcurrencyLimit,
   MAX_CONCURRENT_FONT_FETCHES,
   MAX_STAGED_HANDOVER_BYTES,
+  resolveRecoverySubscribeMode,
 } from "../client/terminal-panel";
 import {
   createFontReconciler,
@@ -322,7 +323,10 @@ describe("client static DOM, Node isolation, and Round 1/2/3 safety invariants",
       /\bshouldSubscribe\s*=\s*activeSessionId\s*!==\s*null\s*&&\s*rendererReady\s*&&\s*!suspendingForReload\b/,
     );
     expect(panelSource).toMatch(
-      /\{\s*shouldSubscribe\s*\?\s*\(\s*<GhosttySessionSubscriber\b/s,
+      /\bif\s*\(\s*shouldSubscribe\s*&&\s*activeSessionId\s*!==\s*null\s*\)\s*\{\s*renderedSubscriptions\.push\(/s,
+    );
+    expect(panelSource).toMatch(
+      /\{\s*renderedSubscriptions\.map\s*\([^)]*\)\s*=>\s*\(\s*<SlotSessionSubscriber\b/s,
     );
 
     // Framed deduplication & gap recovery wired through decodeStreamFrame + reconcileStreamFrame
@@ -809,7 +813,7 @@ describe("client/web.ts pure helpers", () => {
   });
 });
 
-describe("client/terminal-panel.tsx Round 3/4/5 coordinators and UTF-8 reconnect dedup", () => {
+describe("client/terminal-panel.tsx Round 3/4/5/6 coordinators and UTF-8 reconnect dedup", () => {
   it("computes reply suppression from reconstruction state, primary-viewer ownership, and initial-attach flag, and exports VT_FULL_RESET_SEQUENCE", () => {
     // Default (isInitial = false): historical reconstruction suppresses replies even on primary viewer
     expect(computeSuppressReplies(true, true)).toBe(true);
@@ -835,6 +839,13 @@ describe("client/terminal-panel.tsx Round 3/4/5 coordinators and UTF-8 reconnect
     expect(VT_FULL_RESET_SEQUENCE).toContain("\x1b[?1003l");
     expect(VT_FULL_RESET_SEQUENCE).toContain("\x1b[?1006l");
     expect(VT_FULL_RESET_SEQUENCE).toContain("\x1b[?2004l");
+  });
+
+  it("selects recovery subscribe mode via resolveRecoverySubscribeMode (R6-M2)", () => {
+    expect(resolveRecoverySubscribeMode(true, true)).toBe("initial");
+    expect(resolveRecoverySubscribeMode(true, false)).toBe("initial");
+    expect(resolveRecoverySubscribeMode(false, true)).toBe("reconstruct");
+    expect(resolveRecoverySubscribeMode(false, false)).toBe("continue");
   });
 
   it("bounds concurrent font fetches in mapWithConcurrencyLimit to <= 2 while preserving input order and isolating failures", async () => {
@@ -1040,28 +1051,52 @@ describe("client/terminal-panel.tsx Round 3/4/5 coordinators and UTF-8 reconnect
     ).toEqual({ kind: "exited", canCommit: false, overflowed: false });
     expect(explicitExitBuf.canCommit()).toBe(false);
 
-    // Bounded cap drops oldest staged frames and flags overflowed=true
+    // Bounded cap drops oldest staged frames, flags overflowed=true, and NEVER allows canCommit() (R6-M1)
     const bounded = createStagedHandoverBuffer(10, 0);
+    expect(bounded.isOverflowed()).toBe(false);
     expect(
       bounded.pushRawFrame(
         encodeStreamFrame({
-          flags: STREAM_FLAG_REPLAY,
+          flags: STREAM_FLAG_REPLAY | STREAM_FLAG_PRIMARY_VIEWER,
           offset: 0,
           streamGeneration: 1,
           payload: enc.encode("abcdef"),
         }),
       ),
     ).toEqual({ kind: "staged", canCommit: false, overflowed: false });
+    expect(bounded.isOverflowed()).toBe(false);
     expect(
       bounded.pushRawFrame(
         encodeStreamFrame({
-          flags: STREAM_FLAG_REPLAY,
+          flags: STREAM_FLAG_REPLAY | STREAM_FLAG_PRIMARY_VIEWER,
           offset: 6,
           streamGeneration: 1,
           payload: enc.encode("ghijkl"),
         }),
       ),
     ).toEqual({ kind: "staged", canCommit: false, overflowed: true });
+    expect(bounded.isOverflowed()).toBe(true);
+    // Even after live + REPLAY_END | SESSION_ALIVE, overflowed staging buffer MUST block commit
+    expect(bounded.markLive()).toBe(false);
+    expect(
+      bounded.pushRawFrame(
+        encodeStreamFrame({
+          flags:
+            STREAM_FLAG_REPLAY |
+            STREAM_FLAG_REPLAY_END |
+            STREAM_FLAG_SESSION_ALIVE |
+            STREAM_FLAG_PRIMARY_VIEWER,
+          offset: 12,
+          streamGeneration: 1,
+          payload: new Uint8Array(0),
+        }),
+      ),
+    ).toEqual({ kind: "staged", canCommit: false, overflowed: true });
+    expect(bounded.isOverflowed()).toBe(true);
+    expect(bounded.hasReplayEnd()).toBe(true);
+    expect(bounded.getAppliedOffset()).toBe(12);
+    expect(bounded.isPrimaryViewer()).toBe(true);
+    expect(bounded.canCommit()).toBe(false);
     const boundedDrain = bounded.drain();
     expect(boundedDrain.overflowed).toBe(true);
     expect(boundedDrain.appliedOffset).toBe(12);

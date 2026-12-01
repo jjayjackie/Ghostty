@@ -24,6 +24,7 @@ import {
   buildAutoTmuxLaunchArgs,
   buildPtyEnv,
   buildTmuxControlEnv,
+  executeAutoTmuxCreate,
   hasTmuxSession,
   listTmuxSessions,
   resolveAutoTmuxSession,
@@ -32,6 +33,16 @@ import {
   sanitizeTmuxAttachTarget,
 } from "./server/pty-adapter";
 import { SessionManager, scrollbackMbToReplayBytes } from "./server/session-manager";
+
+export interface ServerPluginDeps {
+  readonly sessionManager?: SessionManager;
+  readonly fontDiscovery?: FontDiscoveryService;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly resolveTmuxBinary?: typeof resolveTmuxBinary;
+  readonly listTmuxSessions?: typeof listTmuxSessions;
+  readonly hasTmuxSession?: typeof hasTmuxSession;
+  readonly resolveAutoTmuxSession?: typeof resolveAutoTmuxSession;
+}
 
 const MACOS_LOGIN_CAPABLE_SHELLS = new Set(["zsh", "bash", "fish", "ksh", "tcsh", "csh"]);
 
@@ -74,10 +85,19 @@ function getInteractiveShellArgs(shellPath: string): string[] {
   return [];
 }
 
-export default function contribute(server: PluginServerContext): PluginCleanup {
+export function createServerPlugin(
+  server: PluginServerContext,
+  deps?: ServerPluginDeps,
+): PluginCleanup {
   const settingsStore = server.registerSettings(ghosttySettings);
-  const sessionManager = new SessionManager();
-  const fontDiscovery = new FontDiscoveryService();
+  const sessionManager = deps?.sessionManager ?? new SessionManager();
+  const fontDiscovery = deps?.fontDiscovery ?? new FontDiscoveryService();
+  const baseEnv = deps?.env;
+  const resolveTmuxBinaryFn = deps?.resolveTmuxBinary ?? resolveTmuxBinary;
+  const listTmuxSessionsFn = deps?.listTmuxSessions ?? listTmuxSessions;
+  const hasTmuxSessionFn = deps?.hasTmuxSession ?? hasTmuxSession;
+  const resolveAutoTmuxSessionFn = deps?.resolveAutoTmuxSession ?? resolveAutoTmuxSession;
+  const autoTmuxLocks = new Map<string, Promise<void>>();
 
   let currentSettings: GhosttySettings = DEFAULT_GHOSTTY_SETTINGS;
 
@@ -124,12 +144,6 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
     const maxReplayBytes = scrollbackMbToReplayBytes(settings.scrollbackMb);
     const requestedAttachTarget = input.tmuxAttachTarget;
 
-    let shell: string;
-    let args: string[];
-    let env: Record<string, string>;
-    let tmuxSession: string | null = null;
-    let earlyExitWindowMs = 30;
-
     if (requestedAttachTarget !== undefined) {
       const sanitizedTarget = sanitizeTmuxAttachTarget(requestedAttachTarget);
       if (!sanitizedTarget) {
@@ -137,50 +151,78 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
           "Invalid tmux attach target: expected a tmux session ID ($0) or safe session name",
         );
       }
-      const tmuxBinary = resolveTmuxBinary();
+      const tmuxBinary = resolveTmuxBinaryFn({ env: baseEnv });
       if (!tmuxBinary) {
         throw new Error("tmux is not installed or could not be found on PATH");
       }
-      const exists = await hasTmuxSession(sanitizedTarget, cwd, { tmuxBinary });
+      const exists = await hasTmuxSessionFn(sanitizedTarget, cwd, {
+        tmuxBinary,
+        env: baseEnv,
+      });
       assertNotDisposed();
       if (!exists) {
         throw new Error(
           `Failed to attach tmux session ${sanitizedTarget}: session not found`,
         );
       }
-      shell = tmuxBinary;
-      args = ["attach-session", "-t", sanitizedTarget];
-      env = buildTmuxControlEnv();
-      tmuxSession = sanitizedTarget;
-      earlyExitWindowMs = 120;
-    } else if (settings.tmuxAutoAttach) {
-      const tmuxBinary = resolveTmuxBinary();
-      if (tmuxBinary) {
-        const listed = await listTmuxSessions(cwd, { tmuxBinary });
-        assertNotDisposed();
-        const autoAction = await resolveAutoTmuxSession(
-          settings.tmuxSessionPrefix,
-          input.workspaceId,
+      return sessionManager.createSessionReady(
+        {
+          workspaceId: input.workspaceId,
           cwd,
-          listed.sessions,
-          { tmuxBinary },
-        );
-        assertNotDisposed();
-        shell = tmuxBinary;
-        args = buildAutoTmuxLaunchArgs(autoAction, input.workspaceId);
-        env = buildTmuxControlEnv();
-        tmuxSession = autoAction.sessionName;
-        earlyExitWindowMs = 120;
-      } else {
-        shell = resolveShell(settings.defaultShell);
-        args = getInteractiveShellArgs(shell);
-        env = buildPtyEnv();
-      }
-    } else {
-      shell = resolveShell(settings.defaultShell);
-      args = getInteractiveShellArgs(shell);
-      env = buildPtyEnv();
+          shell: tmuxBinary,
+          args: ["attach-session", "-t", sanitizedTarget],
+          cols: input.cols,
+          rows: input.rows,
+          env: buildTmuxControlEnv(baseEnv),
+          maxReplayBytes,
+          tmuxSession: sanitizedTarget,
+          replaceSessionId: input.replaceSessionId,
+        },
+        { earlyExitWindowMs: 120 },
+      );
     }
+
+    if (settings.tmuxAutoAttach) {
+      const tmuxBinary = resolveTmuxBinaryFn({ env: baseEnv });
+      if (tmuxBinary) {
+        const tmuxEnv = buildTmuxControlEnv(baseEnv);
+        return executeAutoTmuxCreate({
+          locks: autoTmuxLocks,
+          workspaceId: input.workspaceId,
+          env: tmuxEnv,
+          assertNotDisposed,
+          listSessions: () => listTmuxSessionsFn(cwd, { tmuxBinary, env: baseEnv }),
+          resolveAction: (sessions) =>
+            resolveAutoTmuxSessionFn(
+              settings.tmuxSessionPrefix,
+              input.workspaceId,
+              cwd,
+              sessions,
+              { tmuxBinary, env: baseEnv },
+            ),
+          createWithAction: (autoAction) =>
+            sessionManager.createSessionReady(
+              {
+                workspaceId: input.workspaceId,
+                cwd,
+                shell: tmuxBinary,
+                args: buildAutoTmuxLaunchArgs(autoAction, input.workspaceId),
+                cols: input.cols,
+                rows: input.rows,
+                env: tmuxEnv,
+                maxReplayBytes,
+                tmuxSession: autoAction.sessionName,
+                replaceSessionId: input.replaceSessionId,
+              },
+              { earlyExitWindowMs: 120 },
+            ),
+        });
+      }
+    }
+
+    const shell = resolveShell(settings.defaultShell, { env: baseEnv });
+    const args = getInteractiveShellArgs(shell);
+    const env = buildPtyEnv({ baseEnv });
 
     assertNotDisposed();
 
@@ -194,10 +236,10 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
         rows: input.rows,
         env,
         maxReplayBytes,
-        tmuxSession,
+        tmuxSession: null,
         replaceSessionId: input.replaceSessionId,
       },
-      { earlyExitWindowMs },
+      { earlyExitWindowMs: 30 },
     );
   });
 
@@ -242,9 +284,10 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
     });
   });
 
-  // Returning synchronously (void) keeps the status stream open until `signal` aborts.
+  // R6-M3: Returns a lifecycle Promise that stays pending while alive and settles
+  // cleanly on abort, final exit drain, or deadline so Paseo emits `subscription.closed`.
   server.handle(sessionStatusSub, (input, { push, signal }) => {
-    sessionManager.subscribeStatus(input.sessionId, {
+    return sessionManager.subscribeStatus(input.sessionId, {
       push,
       signal,
     });
@@ -269,7 +312,7 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
 
   server.handle(listTmuxSessionsRpc, async (input, { paseo }) => {
     const cwd = await resolveWorkspaceCwd(paseo, input.workspaceId);
-    return listTmuxSessions(cwd);
+    return listTmuxSessionsFn(cwd, { env: baseEnv });
   });
 
   return async () => {
@@ -284,4 +327,8 @@ export default function contribute(server: PluginServerContext): PluginCleanup {
       await Promise.allSettled([sessionDispose, fontDispose]);
     }
   };
+}
+
+export default function contribute(server: PluginServerContext): PluginCleanup {
+  return createServerPlugin(server);
 }

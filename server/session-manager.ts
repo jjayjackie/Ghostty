@@ -39,10 +39,12 @@ export const DEFAULT_MAX_SUBSCRIBER_QUEUE_BYTES = 2 * 1024 * 1024; // 2 MiB payl
 export const DEFAULT_CLOSE_SIGTERM_DELAY_MS = 1500;
 export const DEFAULT_CLOSE_SIGKILL_DELAY_MS = 1500;
 export const DEFAULT_DISPOSE_TIMEOUT_MS = 5000;
+export const STATUS_CLOSE_DRAIN_MS = 1000;
 const DISPOSE_SIGKILL_DELAY_MS = 1000;
 const CLOSE_SUBSCRIBER_FLUSH_TIMEOUT_MS = 1000;
 const REPLAY_COALESCE_THRESHOLD = 64;
 const REPLAY_COALESCE_CHUNK_BYTES = 32 * 1024;
+const earlyExitTextDecoder = new TextDecoder("utf-8", { fatal: false });
 
 export interface DisposeAllResult {
   readonly closed: number;
@@ -61,6 +63,7 @@ export interface SessionManagerOptions {
   maxSubscriberQueueBytes?: number;
   closeSigtermDelayMs?: number;
   closeSigkillDelayMs?: number;
+  statusCloseDrainMs?: number;
   now?: () => number;
 }
 
@@ -111,6 +114,7 @@ interface QueuedStreamFrame {
   readonly frame: Uint8Array;
   readonly payloadBytes: number;
   readonly endOffset: number;
+  readonly completesInitialAttach?: boolean;
 }
 
 interface OutputSubscriber {
@@ -136,11 +140,14 @@ interface OutputSubscriber {
 interface StatusSubscriber {
   queue: SessionStatusEvent[];
   closingAfterDrain: boolean;
+  closeDrainTimer: ReturnType<typeof setTimeout> | null;
   draining: boolean;
   closed: boolean;
+  settled: boolean;
   push: (event: SessionStatusEvent) => Promise<void>;
   signal: AbortSignal;
   onAbort: () => void;
+  resolveLifecycle: () => void;
 }
 
 interface ClosingProcessEntry {
@@ -166,7 +173,7 @@ interface ManagedSession {
   readonly outputSubscribers: Set<OutputSubscriber>;
   readonly statusSubscribers: Set<StatusSubscriber>;
   primarySubscriberId: number | null;
-  hasDeliveredInitialAttach: boolean;
+  initialAttachCompleted: boolean;
   cols: number;
   rows: number;
   alive: boolean;
@@ -356,6 +363,7 @@ export class SessionManager {
   private readonly maxSubscriberQueueBytes: number;
   private readonly closeSigtermDelayMs: number;
   private readonly closeSigkillDelayMs: number;
+  private readonly statusCloseDrainMs: number;
   private readonly now: () => number;
   private readonly sessions = new Map<string, ManagedSession>();
   private readonly closingProcesses = new Set<ClosingProcessEntry>();
@@ -406,6 +414,10 @@ export class SessionManager {
     this.closeSigkillDelayMs = Math.max(
       0,
       Math.floor(options?.closeSigkillDelayMs ?? DEFAULT_CLOSE_SIGKILL_DELAY_MS),
+    );
+    this.statusCloseDrainMs = Math.max(
+      0,
+      Math.floor(options?.statusCloseDrainMs ?? STATUS_CLOSE_DRAIN_MS),
     );
     this.now = options?.now ?? (() => Date.now());
   }
@@ -508,8 +520,32 @@ export class SessionManager {
     // R4-H1: Reject ANY exit (including exit code 0!) occurring before readiness settles.
     if (!session.alive) {
       const exitCode = session.exitCode ?? 0;
+      let earlyOutputSnippet = "";
+      try {
+        const snapshot = session.replayBuffer.snapshot();
+        if (snapshot.length > 0) {
+          let total = 0;
+          for (const chunk of snapshot) total += chunk.byteLength;
+          const merged = new Uint8Array(Math.min(total, 512));
+          let written = 0;
+          for (const chunk of snapshot) {
+            if (written >= merged.byteLength) break;
+            const take = Math.min(chunk.byteLength, merged.byteLength - written);
+            merged.set(chunk.subarray(0, take), written);
+            written += take;
+          }
+          earlyOutputSnippet = earlyExitTextDecoder.decode(merged).trim();
+        }
+      } catch {
+        // Ignore diagnostic decode issues
+      }
       this.purgeSession(session);
       if (params.tmuxSession) {
+        if (/duplicate session/i.test(earlyOutputSnippet)) {
+          throw new Error(
+            `Failed to create tmux session ${params.tmuxSession}: duplicate session (exit code ${exitCode})`,
+          );
+        }
         throw new Error(
           `Failed to attach tmux session ${params.tmuxSession} (exit code ${exitCode})`,
         );
@@ -600,7 +636,7 @@ export class SessionManager {
       outputSubscribers: new Set(),
       statusSubscribers: new Set(),
       primarySubscriberId: null,
-      hasDeliveredInitialAttach: false,
+      initialAttachCompleted: false,
       cols,
       rows,
       alive: true,
@@ -841,6 +877,7 @@ export class SessionManager {
           subscriber.queue.shift();
         }
         subscriber.queue.push({ type: "exit", exitCode });
+        this.armStatusCloseDrainTimer(session, subscriber);
         if (!subscriber.draining) {
           void this.drainStatusSubscriber(session, subscriber);
         }
@@ -861,13 +898,14 @@ export class SessionManager {
    *   of `[startOffset, endOffset]` (`ERR_OFFSET_GAP:<startOffset>`), refusing
    *   the subscription immediately.
    * - Honors explicit `mode`:
-   *   - `"initial"` (only on first attach at `fromOffset === 0`): marks buffered
-   *     startup output and boundary with `STREAM_FLAG_INITIAL` so the primary
-   *     viewer can answer startup terminal queries without stalling (R5-M1);
-   *     subsequent `"initial"` attaches or `fromOffset > 0` safely downgrade to
-   *     `STREAM_FLAG_REPLAY`.
-   *   - `"reconstruct"` -> `STREAM_FLAG_REPLAY`.
-   *   - `"continue"` -> `STREAM_FLAG_CATCHUP`.
+   *   - `"initial"` while `!session.initialAttachCompleted`: marks buffered
+   *     startup chunks `[fromOffset, endOffset)` and boundary with
+   *     `STREAM_FLAG_INITIAL`, flipping `initialAttachCompleted = true` ONLY
+   *     after the boundary frame's `await push(...)` resolves cleanly (R6-M2);
+   *     once `initialAttachCompleted === true`, later `"initial"` attaches
+   *     safely downgrade to `STREAM_FLAG_REPLAY`.
+   *   - `"reconstruct"` -> `STREAM_FLAG_REPLAY` (never flips `initialAttachCompleted`).
+   *   - `"continue"` -> `STREAM_FLAG_CATCHUP` (never flips `initialAttachCompleted`).
    * - Emits a deterministic 0-byte `STREAM_FLAG_REPLAY_END` boundary frame
    *   carrying ordered `STREAM_FLAG_SESSION_ALIVE` or `STREAM_FLAG_SESSION_EXITED` (R4-H1).
    * - Designates a single primary reply-owning viewer per PTY via
@@ -934,22 +972,15 @@ export class SessionManager {
     }
     options.signal.addEventListener("abort", subscriber.onAbort, { once: true });
 
-    // R5-M1 & R4-M1: Honor explicit mode; grant STREAM_FLAG_INITIAL strictly once
-    // on the first attach at fromOffset === 0, downgrading later "initial" attaches
-    // or nonzero offsets safely to STREAM_FLAG_REPLAY.
-    let bufferedFlag: number;
-    if (
-      mode === "initial" &&
-      options.fromOffset === 0 &&
-      !session.hasDeliveredInitialAttach
-    ) {
-      bufferedFlag = STREAM_FLAG_INITIAL;
-    } else if (mode === "continue") {
-      bufferedFlag = STREAM_FLAG_CATCHUP;
-    } else {
-      bufferedFlag = STREAM_FLAG_REPLAY;
-    }
-    session.hasDeliveredInitialAttach = true;
+    // R6-M2 & R4-M1: Grant STREAM_FLAG_INITIAL for mode === "initial" until a
+    // boundary frame's await push(...) actually succeeds; never let "reconstruct"
+    // or "continue" consume initialAttachCompleted.
+    const isInitialHandshake = mode === "initial" && !session.initialAttachCompleted;
+    const bufferedFlag = isInitialHandshake
+      ? STREAM_FLAG_INITIAL
+      : mode === "continue"
+        ? STREAM_FLAG_CATCHUP
+        : STREAM_FLAG_REPLAY;
 
     const replayChunks = coalesceReplayChunks(ringRead.chunks);
     let cursor = options.fromOffset;
@@ -991,6 +1022,7 @@ export class SessionManager {
         frame: boundaryFrame,
         payloadBytes: 0,
         endOffset: cursor,
+        completesInitialAttach: isInitialHandshake,
       });
     } else {
       subscriber.initializing = false;
@@ -999,25 +1031,41 @@ export class SessionManager {
     return lifecyclePromise;
   }
 
-  subscribeStatus(sessionId: string, options: SubscribeStatusOptions): void {
+  /**
+   * R6-M3: Subscribes to session status events and returns a lifecycle Promise
+   * that stays pending while the session is alive and `!signal.aborted`, settling
+   * cleanly on signal abort, after draining the final `{ type: "exit" }` event on
+   * natural exit or explicit `close()`, or on the bounded `statusCloseDrainMs`
+   * deadline if a status push stalls.
+   */
+  subscribeStatus(sessionId: string, options: SubscribeStatusOptions): Promise<void> {
     const session = this.sessions.get(sessionId);
     if (!session) {
       throw new Error(`Terminal session not found: ${sessionId}`);
     }
     if (options.signal.aborted) {
-      return;
+      return Promise.resolve();
     }
 
+    let resolveLifecycle!: () => void;
+    const lifecyclePromise = new Promise<void>((resolve) => {
+      resolveLifecycle = resolve;
+    });
+
+    const alreadyExited = !session.alive;
     const subscriber: StatusSubscriber = {
       queue: [],
-      closingAfterDrain: false,
+      closingAfterDrain: alreadyExited,
+      closeDrainTimer: null,
       draining: false,
       closed: false,
+      settled: false,
       push: options.push,
       signal: options.signal,
       onAbort: () => {
         this.detachStatusSubscriber(session, subscriber);
       },
+      resolveLifecycle,
     };
 
     const initialEvent: SessionStatusEvent = session.alive
@@ -1036,7 +1084,12 @@ export class SessionManager {
     session.statusSubscribers.add(subscriber);
     options.signal.addEventListener("abort", subscriber.onAbort, { once: true });
 
+    if (alreadyExited) {
+      this.armStatusCloseDrainTimer(session, subscriber);
+    }
+
     void this.drainStatusSubscriber(session, subscriber);
+    return lifecyclePromise;
   }
 
   /**
@@ -1535,6 +1588,13 @@ export class SessionManager {
         try {
           await subscriber.push(next.frame);
           subscriber.lastDeliveredOffset = next.endOffset;
+          if (
+            next.completesInitialAttach &&
+            !subscriber.closed &&
+            !subscriber.signal.aborted
+          ) {
+            session.initialAttachCompleted = true;
+          }
         } catch {
           this.detachOutputSubscriber(session, subscriber, null);
           return;
@@ -1554,13 +1614,33 @@ export class SessionManager {
     }
   }
 
+  private armStatusCloseDrainTimer(
+    session: ManagedSession,
+    subscriber: StatusSubscriber,
+  ): void {
+    if (subscriber.closed || subscriber.closeDrainTimer !== null) return;
+    const timer = setTimeout(() => {
+      subscriber.closeDrainTimer = null;
+      if (!subscriber.closed) {
+        this.detachStatusSubscriber(session, subscriber);
+      }
+    }, this.statusCloseDrainMs);
+    timer.unref?.();
+    subscriber.closeDrainTimer = timer;
+  }
+
   private broadcastStatus(session: ManagedSession, event: SessionStatusEvent): void {
+    const isTerminalExit = event.type === "exit";
     for (const subscriber of [...session.statusSubscribers]) {
       if (subscriber.closed || subscriber.signal.aborted) continue;
       if (subscriber.queue.length >= 64) {
         subscriber.queue.shift();
       }
       subscriber.queue.push(event);
+      if (isTerminalExit) {
+        subscriber.closingAfterDrain = true;
+        this.armStatusCloseDrainTimer(session, subscriber);
+      }
       if (!subscriber.draining) {
         void this.drainStatusSubscriber(session, subscriber);
       }
@@ -1669,9 +1749,17 @@ export class SessionManager {
   private detachStatusSubscriber(session: ManagedSession, subscriber: StatusSubscriber): void {
     if (subscriber.closed) return;
     subscriber.closed = true;
+    if (subscriber.closeDrainTimer !== null) {
+      clearTimeout(subscriber.closeDrainTimer);
+      subscriber.closeDrainTimer = null;
+    }
     subscriber.queue.length = 0;
     session.statusSubscribers.delete(subscriber);
     subscriber.signal.removeEventListener("abort", subscriber.onAbort);
+    if (!subscriber.settled) {
+      subscriber.settled = true;
+      subscriber.resolveLifecycle();
+    }
   }
 
   private detachAllSubscribers(session: ManagedSession): void {

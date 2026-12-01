@@ -1285,7 +1285,9 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
       throw new Error(`Worker post-exit boundary mismatch: ${JSON.stringify(postExitBoundary)}`);
     }
 
-    // 3. Explicit shared-PTY close delivers ordered STREAM_FLAG_SESSION_EXITED to BOTH viewers (R5-M3).
+    // 3. Explicit shared-PTY close delivers ordered STREAM_FLAG_SESSION_EXITED to BOTH viewers (R5-M3)
+    //    AND emits { type: "exit" } followed automatically by subscription.closed on ghostty.session.status
+    //    WITHOUT sending unsubscribe (R6-M3).
     const sharedCreated = await invokeRpc("ghostty.session.create", {
       workspaceId: "ws-ipc-smoke",
       cols: 80,
@@ -1294,6 +1296,59 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
     if (!sharedCreated?.ready) {
       throw new Error(`Unexpected worker sharedCreated output: ${JSON.stringify(sharedCreated)}`);
     }
+
+    let sawStatusConnected = false;
+    let sawStatusExit = false;
+    let sawStatusClosedWithoutUnsub = false;
+    let statusExitBeforeClosed = false;
+    let resolveStatusConnected;
+    let rejectStatusSub;
+    const statusConnectedPromise = new Promise((resolve, reject) => {
+      resolveStatusConnected = resolve;
+      rejectStatusSub = reject;
+    });
+    let resolveStatusAutoClosed;
+    const statusAutoClosedPromise = new Promise((resolve, reject) => {
+      resolveStatusAutoClosed = resolve;
+      const prevReject = rejectStatusSub;
+      rejectStatusSub = (err) => {
+        prevReject(err);
+        reject(err);
+      };
+    });
+
+    await openSubscription(
+      "ghostty.session.status",
+      { sessionId: sharedCreated.sessionId },
+      {
+        onEvent(event) {
+          try {
+            if (!event || typeof event !== "object") {
+              throw new Error(`Unexpected status event: ${JSON.stringify(event)}`);
+            }
+            if (event.type === "connected") {
+              sawStatusConnected = true;
+              resolveStatusConnected();
+            } else if (event.type === "exit") {
+              sawStatusExit = true;
+            } else if (event.type === "error") {
+              throw new Error(`Unexpected status error event: ${event.message}`);
+            }
+          } catch (err) {
+            rejectStatusSub(err);
+          }
+        },
+        onClosed(error) {
+          if (error) {
+            rejectStatusSub(new Error(`Worker sharedStatusSub closed with error: ${error}`));
+            return;
+          }
+          sawStatusClosedWithoutUnsub = true;
+          statusExitBeforeClosed = sawStatusExit;
+          resolveStatusAutoClosed();
+        },
+      },
+    );
 
     let sharedACursor = 0;
     let sharedABoundary = null;
@@ -1413,11 +1468,12 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
     );
 
     await withTimeout(
-      Promise.all([sharedABoundaryPromise, sharedBBoundaryPromise]),
+      Promise.all([statusConnectedPromise, sharedABoundaryPromise, sharedBBoundaryPromise]),
       RUNTIME_SMOKE_TIMEOUT_MS,
-      "worker IPC shared-PTY dual viewer boundaries",
+      "worker IPC shared-PTY dual viewer + status boundaries",
     );
     if (
+      !sawStatusConnected ||
       !sharedABoundary?.isInitial ||
       !sharedABoundary.isSessionAlive ||
       !sharedABoundary.isPrimaryViewer ||
@@ -1427,23 +1483,31 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
       sharedBBoundary.isPrimaryViewer
     ) {
       throw new Error(
-        `Worker shared-PTY dual viewer boundary mismatch (A=${JSON.stringify(sharedABoundary)}, B=${JSON.stringify(sharedBBoundary)})`,
+        `Worker shared-PTY dual viewer boundary mismatch (statusConnected=${sawStatusConnected}, A=${JSON.stringify(sharedABoundary)}, B=${JSON.stringify(sharedBBoundary)})`,
       );
     }
 
     const sharedClose1 = await invokeRpc("ghostty.session.close", { sessionId: sharedCreated.sessionId });
     await withTimeout(
-      Promise.all([sharedAExitedPromise, sharedBExitedPromise]),
+      Promise.all([sharedAExitedPromise, sharedBExitedPromise, statusAutoClosedPromise]),
       RUNTIME_SMOKE_TIMEOUT_MS,
-      "worker IPC explicit close STREAM_FLAG_SESSION_EXITED on both viewers",
+      "worker IPC explicit close STREAM_FLAG_SESSION_EXITED on both viewers + automatic status subscription.closed",
     );
     sharedSubA.unsubscribe();
     sharedSubB.unsubscribe();
 
     const sharedClose2 = await invokeRpc("ghostty.session.close", { sessionId: sharedCreated.sessionId });
-    if (!sharedClose1?.ok || !sharedClose2?.ok || !sharedASawExited || !sharedBSawExited) {
+    if (
+      !sharedClose1?.ok ||
+      !sharedClose2?.ok ||
+      !sharedASawExited ||
+      !sharedBSawExited ||
+      !sawStatusExit ||
+      !sawStatusClosedWithoutUnsub ||
+      !statusExitBeforeClosed
+    ) {
       throw new Error(
-        `Worker shared-PTY explicit close check failed (close1=${JSON.stringify(sharedClose1)}, close2=${JSON.stringify(sharedClose2)}, A=${sharedASawExited}, B=${sharedBSawExited})`,
+        `Worker shared-PTY explicit close check failed (close1=${JSON.stringify(sharedClose1)}, close2=${JSON.stringify(sharedClose2)}, A=${sharedASawExited}, B=${sharedBSawExited}, statusExit=${sawStatusExit}, statusAutoClosed=${sawStatusClosedWithoutUnsub}, exitBeforeClosed=${statusExitBeforeClosed})`,
       );
     }
 
@@ -1463,7 +1527,7 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
     }
 
     pass(
-      `Real Paseo plugin-process.js worker IPC smoke passed (${created.backend}, ${ipcFrames} frames, mode="initial" STREAM_FLAG_INITIAL + downgrade ok, primary promotion ok, ${droppedOverlapBytes}/${preReconnectOffset} reconnect bytes deduplicated, split UTF-8 "中文🚀-utf8-ok" STREAM_FLAG_CATCHUP ok, natural & shared-PTY explicit close STREAM_FLAG_SESSION_EXITED ok, idempotent close ok, exit code 0)`,
+      `Real Paseo plugin-process.js worker IPC smoke passed (${created.backend}, ${ipcFrames} frames, mode="initial" STREAM_FLAG_INITIAL + downgrade ok, primary promotion ok, ${droppedOverlapBytes}/${preReconnectOffset} reconnect bytes deduplicated, split UTF-8 "中文🚀-utf8-ok" STREAM_FLAG_CATCHUP ok, natural & shared-PTY explicit close STREAM_FLAG_SESSION_EXITED + status exit/auto-closed ok, idempotent close ok, exit code 0)`,
     );
   } finally {
     if (child.exitCode === null && child.signalCode === null) {

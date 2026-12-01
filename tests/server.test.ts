@@ -15,7 +15,7 @@ import type {
   PluginSubscriptionContext,
 } from "@getpaseo/plugin/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import contribute from "../index.server";
+import contribute, { createServerPlugin } from "../index.server";
 import {
   DEFAULT_GHOSTTY_SETTINGS,
   STREAM_ERROR_OFFSET_GAP_PREFIX,
@@ -35,6 +35,7 @@ import {
   writeInputRpc,
   type GhosttySettings,
   type SessionStatusEvent,
+  type TmuxSessionInfo,
 } from "../shared/contracts";
 import {
   decodeStreamFrame,
@@ -44,25 +45,31 @@ import {
 import {
   ALLOWED_FONT_EXTENSIONS,
   FontDiscoveryService,
+  MAX_CONCURRENT_FONT_HELPERS,
   MAX_FONT_FILE_BYTES,
   MAX_INFLIGHT_FONT_BYTES,
   getDefaultFontDirectories,
   hasValidFontMagicHeader,
   normalizeFontToken,
+  type FontHelperOperationKind,
 } from "../server/font-discovery";
 import {
   MAX_PENDING_INPUT_BYTES,
   PASEO_TMUX_WORKSPACE_OPTION,
   PYTHON_PTY_BRIDGE,
   buildAutoTmuxLaunchArgs,
+  buildAutoTmuxLockKey,
   buildAutoTmuxSessionName,
   buildLegacyAutoTmuxSessionName,
   buildPtyEnv,
   canonicalizeTmuxSessionName,
+  executeAutoTmuxCreate,
   formatSuffixedTmuxName,
   getNodePtyQueuedWriteBytes,
   getTmuxSessionOption,
+  getTmuxSocketKey,
   hasTmuxSession,
+  isTmuxDuplicateSessionError,
   listTmuxSessions,
   loadNodePty,
   matchesSuffixedTmuxName,
@@ -85,6 +92,7 @@ import {
   DEFAULT_MAX_REPLAY_BYTES,
   MAX_CONFIGURED_REPLAY_BYTES,
   ReplayRingBuffer,
+  STATUS_CLOSE_DRAIN_MS,
   SessionManager,
   scrollbackMbToReplayBytes,
 } from "../server/session-manager";
@@ -1431,7 +1439,10 @@ describe("SessionManager", () => {
       { initial: false, replay: true, end: true, alive: true, primary: false, len: 0 },
     ]);
 
-    // Brand-new session requesting mode="initial" with fromOffset > 0 MUST ALSO downgrade to STREAM_FLAG_REPLAY
+    // R6-M2: Brand-new session (initialAttachCompleted === false) requesting mode="initial"
+    // with fromOffset > 0 (e.g. resuming after partial startup delivery) MUST STILL receive
+    // STREAM_FLAG_INITIAL on remaining startup chunks + boundary, and ONLY after boundary
+    // drains does a subsequent mode="initial" downgrade to STREAM_FLAG_REPLAY!
     const created2 = await manager.createSession({
       workspaceId: "ws-init-2",
       cwd: "/tmp",
@@ -1452,18 +1463,39 @@ describe("SessionManager", () => {
     });
     await flushMicrotasks();
 
-    expect(nonzeroFrames[0].isInitial).toBe(false);
-    expect(nonzeroFrames[0].isReplay).toBe(true);
-    expect(nonzeroFrames[1].isInitial).toBe(false);
-    expect(nonzeroFrames[1].isReplay).toBe(true);
+    expect(nonzeroFrames[0].isInitial).toBe(true);
+    expect(nonzeroFrames[0].isReplay).toBe(false);
+    expect(textDecoder.decode(nonzeroFrames[0].payload)).toBe("def");
+    expect(nonzeroFrames[1].isInitial).toBe(true);
+    expect(nonzeroFrames[1].isReplay).toBe(false);
     expect(nonzeroFrames[1].isReplayEnd).toBe(true);
+
+    const afterDoneFrames: DecodedStreamFrame[] = [];
+    const ctrl4 = new AbortController();
+    const done4 = manager.subscribeOutput(created2.sessionId, {
+      fromOffset: 3,
+      mode: "initial",
+      signal: ctrl4.signal,
+      push: async (raw) => {
+        afterDoneFrames.push(decodeStreamFrame(raw)!);
+      },
+    });
+    await flushMicrotasks();
+
+    expect(afterDoneFrames[0].isInitial).toBe(false);
+    expect(afterDoneFrames[0].isReplay).toBe(true);
+    expect(afterDoneFrames[1].isInitial).toBe(false);
+    expect(afterDoneFrames[1].isReplay).toBe(true);
+    expect(afterDoneFrames[1].isReplayEnd).toBe(true);
 
     ctrl1.abort();
     ctrl2.abort();
     ctrl3.abort();
+    ctrl4.abort();
     await expect(done1).resolves.toBeUndefined();
     await expect(done2).resolves.toBeUndefined();
     await expect(done3).resolves.toBeUndefined();
+    await expect(done4).resolves.toBeUndefined();
     await manager.disposeAll();
   });
 
@@ -1575,6 +1607,301 @@ describe("SessionManager", () => {
 
     statusCtrl1.abort();
     statusCtrl2.abort();
+    await manager.disposeAll();
+  });
+
+  it("preserves STREAM_FLAG_INITIAL across failed/interrupted initial attaches and ignores reconstruct/continue until boundary push resolves (R6-M2)", async () => {
+    const harness = createMockPtyHarness({ autoExitOnKill: true });
+    const manager = new SessionManager({
+      spawner: harness.spawner,
+      detachedSessionTtlMs: Number.POSITIVE_INFINITY,
+    });
+
+    const created = await manager.createSession({
+      workspaceId: "ws-r6-m2",
+      cwd: "/tmp",
+      shell: "/bin/sh",
+      cols: 80,
+      rows: 24,
+    });
+    harness.spawned[0].emitData("hello");
+    harness.spawned[0].emitData("\x1b[c");
+
+    // 1. "reconstruct" and "continue" arriving before "initial" MUST NOT flip initialAttachCompleted
+    const reconFrames: DecodedStreamFrame[] = [];
+    const reconCtrl = new AbortController();
+    const reconDone = manager.subscribeOutput(created.sessionId, {
+      fromOffset: 0,
+      mode: "reconstruct",
+      signal: reconCtrl.signal,
+      push: async (raw) => {
+        reconFrames.push(decodeStreamFrame(raw)!);
+      },
+    });
+    const contFrames: DecodedStreamFrame[] = [];
+    const contCtrl = new AbortController();
+    const contDone = manager.subscribeOutput(created.sessionId, {
+      fromOffset: 5,
+      mode: "continue",
+      signal: contCtrl.signal,
+      push: async (raw) => {
+        contFrames.push(decodeStreamFrame(raw)!);
+      },
+    });
+    await flushMicrotasks();
+
+    expect(reconFrames.some((f) => f.isInitial)).toBe(false);
+    expect(reconFrames.every((f) => f.isReplay)).toBe(true);
+    expect(contFrames.some((f) => f.isInitial)).toBe(false);
+    expect(contFrames.every((f) => f.isCatchup)).toBe(true);
+    reconCtrl.abort();
+    contCtrl.abort();
+    await expect(reconDone).resolves.toBeUndefined();
+    await expect(contDone).resolves.toBeUndefined();
+
+    // 2. First "initial" attempt fails BEFORE frame 0 delivers -> MUST NOT consume initialAttachCompleted
+    const failedCtrl = new AbortController();
+    const failedDone = manager.subscribeOutput(created.sessionId, {
+      fromOffset: 0,
+      mode: "initial",
+      signal: failedCtrl.signal,
+      push: async () => {
+        throw new Error("transport disconnected before frame 0");
+      },
+    });
+    await expect(failedDone).resolves.toBeUndefined();
+
+    // 3. Second "initial" attempt receives chunk 0 ("hello", [0..5)) then aborts BEFORE chunk 1 & boundary
+    const partialFrames: DecodedStreamFrame[] = [];
+    const partialCtrl = new AbortController();
+    const partialDone = manager.subscribeOutput(created.sessionId, {
+      fromOffset: 0,
+      mode: "initial",
+      signal: partialCtrl.signal,
+      push: async (raw) => {
+        const decoded = decodeStreamFrame(raw)!;
+        partialFrames.push(decoded);
+        partialCtrl.abort();
+      },
+    });
+    await expect(partialDone).resolves.toBeUndefined();
+    expect(partialFrames).toHaveLength(1);
+    expect(partialFrames[0].isInitial).toBe(true);
+    expect(partialFrames[0].isReplayEnd).toBe(false);
+    expect(textDecoder.decode(partialFrames[0].payload)).toBe("hello");
+
+    // 4. Third "initial" attempt resumes at fromOffset=5, receives chunk 1 ("\x1b[c") with STREAM_FLAG_INITIAL,
+    //    and aborts WHILE the boundary frame's push() is still pending -> STILL does NOT flip initialAttachCompleted!
+    let releaseStalledBoundary!: () => void;
+    const stalledBoundaryGate = new Promise<void>((resolve) => {
+      releaseStalledBoundary = resolve;
+    });
+    const interruptedFrames: DecodedStreamFrame[] = [];
+    const interruptedCtrl = new AbortController();
+    const interruptedDone = manager.subscribeOutput(created.sessionId, {
+      fromOffset: 5,
+      mode: "initial",
+      signal: interruptedCtrl.signal,
+      push: async (raw) => {
+        const decoded = decodeStreamFrame(raw)!;
+        interruptedFrames.push(decoded);
+        if (decoded.isReplayEnd) {
+          await stalledBoundaryGate;
+        }
+      },
+    });
+    await flushMicrotasks();
+
+    expect(interruptedFrames.map((f) => ({
+      initial: f.isInitial,
+      replay: f.isReplay,
+      end: f.isReplayEnd,
+      text: textDecoder.decode(f.payload),
+    }))).toEqual([
+      { initial: true, replay: false, end: false, text: "\x1b[c" },
+      { initial: true, replay: false, end: true, text: "" },
+    ]);
+
+    // Abort BEFORE boundary push resolves!
+    interruptedCtrl.abort();
+    await expect(interruptedDone).resolves.toBeUndefined();
+    releaseStalledBoundary();
+    await flushMicrotasks();
+
+    // 5. Fourth "initial" attempt resumes at fromOffset=8 -> boundary STILL carries STREAM_FLAG_INITIAL
+    //    and completes cleanly, flipping initialAttachCompleted = true!
+    const completedFrames: DecodedStreamFrame[] = [];
+    const completedCtrl = new AbortController();
+    const completedDone = manager.subscribeOutput(created.sessionId, {
+      fromOffset: 8,
+      mode: "initial",
+      signal: completedCtrl.signal,
+      push: async (raw) => {
+        completedFrames.push(decodeStreamFrame(raw)!);
+      },
+    });
+    await flushMicrotasks();
+
+    expect(completedFrames).toHaveLength(1);
+    expect(completedFrames[0].isInitial).toBe(true);
+    expect(completedFrames[0].isReplay).toBe(false);
+    expect(completedFrames[0].isReplayEnd).toBe(true);
+    expect(completedFrames[0].isSessionAlive).toBe(true);
+
+    // 6. Fifth "initial" attempt AFTER confirmed completion MUST downgrade to STREAM_FLAG_REPLAY!
+    const downgradedFrames: DecodedStreamFrame[] = [];
+    const downgradedCtrl = new AbortController();
+    const downgradedDone = manager.subscribeOutput(created.sessionId, {
+      fromOffset: 0,
+      mode: "initial",
+      signal: downgradedCtrl.signal,
+      push: async (raw) => {
+        downgradedFrames.push(decodeStreamFrame(raw)!);
+      },
+    });
+    await flushMicrotasks();
+
+    expect(downgradedFrames.length).toBeGreaterThanOrEqual(2);
+    expect(downgradedFrames.some((f) => f.isInitial)).toBe(false);
+    expect(downgradedFrames.every((f) => f.isReplay)).toBe(true);
+    expect(downgradedFrames[downgradedFrames.length - 1].isReplayEnd).toBe(true);
+
+    completedCtrl.abort();
+    downgradedCtrl.abort();
+    await expect(completedDone).resolves.toBeUndefined();
+    await expect(downgradedDone).resolves.toBeUndefined();
+    await manager.disposeAll();
+  });
+
+  it("returns a status lifecycle Promise settling cleanly on abort, natural exit, already-exited subscribe, explicit close, and stalled-push deadline (R6-M3)", async () => {
+    expect(STATUS_CLOSE_DRAIN_MS).toBe(1000);
+
+    const harness = createMockPtyHarness({ autoExitOnKill: true });
+    const manager = new SessionManager({
+      spawner: harness.spawner,
+      detachedSessionTtlMs: Number.POSITIVE_INFINITY,
+      exitedSessionTtlMs: 60_000,
+      statusCloseDrainMs: 40,
+    });
+
+    // 1. Stays pending while alive, settles immediately on signal abort
+    const s1 = await manager.createSession({
+      workspaceId: "ws-r6-m3",
+      cwd: "/tmp",
+      shell: "/bin/sh",
+      cols: 80,
+      rows: 24,
+    });
+    const abortCtrl = new AbortController();
+    const abortEvents: SessionStatusEvent[] = [];
+    const abortState = { settled: false };
+    const abortPromise = manager.subscribeStatus(s1.sessionId, {
+      signal: abortCtrl.signal,
+      push: async (ev) => {
+        abortEvents.push(ev);
+      },
+    });
+    void abortPromise.then(() => {
+      abortState.settled = true;
+    });
+    await flushMicrotasks();
+    expect(abortEvents).toHaveLength(1);
+    expect(abortEvents[0].type).toBe("connected");
+    expect(abortState.settled).toBe(false);
+
+    abortCtrl.abort();
+    await expect(abortPromise).resolves.toBeUndefined();
+    expect(abortState.settled).toBe(true);
+
+    // 2. Natural PTY exit delivers { type: "exit" } and resolves Promise WITHOUT client abort
+    const naturalCtrl = new AbortController();
+    const naturalEvents: SessionStatusEvent[] = [];
+    const naturalState = { settled: false };
+    const naturalPromise = manager.subscribeStatus(s1.sessionId, {
+      signal: naturalCtrl.signal,
+      push: async (ev) => {
+        naturalEvents.push(ev);
+      },
+    });
+    void naturalPromise.then(() => {
+      naturalState.settled = true;
+    });
+    await flushMicrotasks();
+    expect(naturalState.settled).toBe(false);
+
+    harness.spawned[0].emitExit(42);
+    await expect(naturalPromise).resolves.toBeUndefined();
+    expect(naturalEvents.map((e) => e.type)).toEqual(["connected", "exit"]);
+    expect(naturalEvents[1]).toEqual({ type: "exit", exitCode: 42 });
+
+    // 3. Subscribing to an already-exited session drains { type: "exit" } and resolves WITHOUT abort
+    const lateCtrl = new AbortController();
+    const lateEvents: SessionStatusEvent[] = [];
+    const latePromise = manager.subscribeStatus(s1.sessionId, {
+      signal: lateCtrl.signal,
+      push: async (ev) => {
+        lateEvents.push(ev);
+      },
+    });
+    await expect(latePromise).resolves.toBeUndefined();
+    expect(lateEvents).toEqual([{ type: "exit", exitCode: 42 }]);
+
+    // 4. Explicit close() delivers { type: "exit", exitCode: 0 } and resolves WITHOUT client abort
+    const s2 = await manager.createSession({
+      workspaceId: "ws-r6-m3",
+      cwd: "/tmp",
+      shell: "/bin/sh",
+      cols: 80,
+      rows: 24,
+    });
+    const closeCtrl = new AbortController();
+    const closeEvents: SessionStatusEvent[] = [];
+    const closeState = { settled: false };
+    const closePromise = manager.subscribeStatus(s2.sessionId, {
+      signal: closeCtrl.signal,
+      push: async (ev) => {
+        closeEvents.push(ev);
+      },
+    });
+    void closePromise.then(() => {
+      closeState.settled = true;
+    });
+    await flushMicrotasks();
+    expect(closeState.settled).toBe(false);
+
+    expect(manager.close(s2.sessionId)).toBe(true);
+    await expect(closePromise).resolves.toBeUndefined();
+    expect(closeEvents.map((e) => e.type)).toEqual(["connected", "exit"]);
+    expect(closeEvents[1]).toEqual({ type: "exit", exitCode: 0 });
+
+    // 5. Stalled status push on exit/close resolves cleanly on bounded statusCloseDrainMs deadline!
+    const s3 = await manager.createSession({
+      workspaceId: "ws-r6-m3",
+      cwd: "/tmp",
+      shell: "/bin/sh",
+      cols: 80,
+      rows: 24,
+    });
+    const stalledCtrl = new AbortController();
+    const stalledTypes: string[] = [];
+    const stalledPromise = manager.subscribeStatus(s3.sessionId, {
+      signal: stalledCtrl.signal,
+      push: async (ev) => {
+        stalledTypes.push(ev.type);
+        if (ev.type === "exit") {
+          await new Promise<void>(() => {});
+        }
+      },
+    });
+    await flushMicrotasks();
+    expect(stalledTypes).toEqual(["connected"]);
+
+    const startedAt = Date.now();
+    expect(manager.close(s3.sessionId)).toBe(true);
+    await expect(stalledPromise).resolves.toBeUndefined();
+    expect(stalledTypes).toEqual(["connected", "exit"]);
+    expect(Date.now() - startedAt).toBeLessThan(500);
+
     await manager.disposeAll();
   });
 });
@@ -2085,6 +2412,231 @@ describe("FontDiscoveryService", () => {
       const scanOutcome = await scanOutcomePromise;
       expect(scanOutcome.rejected).toBe(true);
       expect(scanOutcome.message).toMatch(/disposed/i);
+    },
+    15000,
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "coalesces concurrent custom-font inspections and enforces shared helper concurrency limit across scan, inspect, and read (R6-M4)",
+    async () => {
+      expect(MAX_CONCURRENT_FONT_HELPERS).toBe(2);
+
+      const fontAPayload = makeFakeFontBytes("ttf", "r6-m4-primary-font-payload");
+      const fontBPayload = makeFakeFontBytes("otf", "r6-m4-symbol-font-payload");
+      const customPayload = makeFakeFontBytes("ttf", "r6-m4-custom-font-payload");
+      await fs.writeFile(path.join(fontsDir, "JetBrainsMono-Regular.ttf"), fontAPayload);
+      await fs.writeFile(path.join(fontsDir, "SymbolsNerdFont-Regular.otf"), fontBPayload);
+      const customPath = path.join(outsideDir, "MyCustomMono.ttf");
+      await fs.writeFile(customPath, customPayload);
+
+      const waitForCondition = async (
+        predicate: () => boolean,
+        timeoutMs = 5000,
+      ): Promise<void> => {
+        const deadline = Date.now() + timeoutMs;
+        while (!predicate()) {
+          if (Date.now() > deadline) {
+            throw new Error("Timed out waiting for helper concurrency condition");
+          }
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+      };
+
+      // 1. Concurrent listFonts() calls with the same customFontPath coalesce onto ONE inspection!
+      let releaseCustomInspect!: () => void;
+      const customInspectGate = new Promise<void>((resolve) => {
+        releaseCustomInspect = resolve;
+      });
+      const customInspectPaths: string[] = [];
+      const coalesceCustomService = new FontDiscoveryService({
+        fontDirs: [fontsDir],
+        homeDir,
+        scanCacheTtlMs: 60_000,
+        usePosixDirFdHelper: true,
+        onBeforeCustomInspect: async (normalizedPath) => {
+          customInspectPaths.push(normalizedPath);
+          await customInspectGate;
+        },
+      });
+
+      await coalesceCustomService.discoverFonts();
+
+      const c1 = coalesceCustomService.listFonts({ customFontPath: customPath });
+      const c2 = coalesceCustomService.listFonts({ customFontPath: customPath });
+      const c3 = coalesceCustomService.listFonts({ customFontPath: customPath });
+      await waitForCondition(() => customInspectPaths.length === 1);
+      await flushMicrotasks();
+
+      expect(customInspectPaths).toHaveLength(1);
+      releaseCustomInspect();
+
+      const [list1, list2, list3] = await Promise.all([c1, c2, c3]);
+      expect(coalesceCustomService.completedCustomInspectionCount).toBe(1);
+      expect(list1.find((f) => f.kind === "primary")?.name).toBe("MyCustomMono");
+      expect(list2.find((f) => f.kind === "primary")?.name).toBe("MyCustomMono");
+      expect(list3.find((f) => f.kind === "primary")?.name).toBe("MyCustomMono");
+      await coalesceCustomService.dispose();
+
+      // 2. Shared maxConcurrentHelpers semaphore bounds simultaneous helper spawns across scan, inspect, and read!
+      const gateState = { enabled: false, peakActive: 0 };
+      const startedKinds: FontHelperOperationKind[] = [];
+      const pendingReleases: Array<() => void> = [];
+
+      const helperLimitService = new FontDiscoveryService({
+        fontDirs: [fontsDir],
+        homeDir,
+        scanCacheTtlMs: 60_000,
+        usePosixDirFdHelper: true,
+        maxConcurrentHelpers: 2,
+        onBeforeHelperSpawn: async (kind) => {
+          if (!gateState.enabled) return;
+          startedKinds.push(kind);
+          gateState.peakActive = Math.max(
+            gateState.peakActive,
+            helperLimitService.activeHelperSlotCount,
+          );
+          await new Promise<void>((resolve) => {
+            pendingReleases.push(resolve);
+          });
+        },
+      });
+
+      const warmupListed = await helperLimitService.listFonts({
+        preferredFamily: "JetBrains Mono",
+      });
+      const fontA = warmupListed.find((f) => f.kind === "primary")!;
+      const fontB = warmupListed.find((f) => f.kind === "symbol")!;
+      expect(fontA).toBeDefined();
+      expect(fontB).toBeDefined();
+
+      gateState.enabled = true;
+
+      // Occupy both helper slots with a "read" and a custom-font "inspect"
+      const opReadA = helperLimitService.readFontById(fontA.id, fontA.revision);
+      const opInspect = helperLimitService.listFonts({ customFontPath: customPath });
+      await waitForCondition(() => pendingReleases.length === 2);
+
+      expect(startedKinds).toEqual(["read", "inspect"]);
+      expect(helperLimitService.activeHelperSlotCount).toBe(2);
+      expect(helperLimitService.queuedHelperSlotCount).toBe(0);
+
+      // Now queue a directory "scan" AND a second "read" — BOTH must wait on the shared 2-slot semaphore!
+      helperLimitService.invalidateCache();
+      const opScan = helperLimitService.discoverFonts();
+      const opReadB = helperLimitService.readFontById(fontB.id, fontB.revision);
+      await flushMicrotasks(16);
+
+      expect(startedKinds).toEqual(["read", "inspect"]);
+      expect(helperLimitService.activeHelperSlotCount).toBe(2);
+      expect(helperLimitService.queuedHelperSlotCount).toBe(2);
+      expect(gateState.peakActive).toBe(2);
+
+      // Release slot 1 -> once real Python read finishes, exactly 1 queued helper starts
+      pendingReleases[0]();
+      await waitForCondition(() => pendingReleases.length === 3);
+      expect(helperLimitService.activeHelperSlotCount).toBe(2);
+      expect(helperLimitService.queuedHelperSlotCount).toBe(1);
+      expect(gateState.peakActive).toBe(2);
+
+      // Release slot 2 -> final queued helper starts
+      pendingReleases[1]();
+      await waitForCondition(() => pendingReleases.length === 4);
+      expect(gateState.peakActive).toBe(2);
+
+      // Release remaining 2 helpers and verify all 4 complete cleanly
+      pendingReleases[2]();
+      pendingReleases[3]();
+
+      const [bytesA, inspectedList, scannedFiles, bytesB] = await Promise.all([
+        opReadA,
+        opInspect,
+        opScan,
+        opReadB,
+      ]);
+
+      expect(startedKinds).toHaveLength(4);
+      expect(new Set(startedKinds)).toEqual(new Set(["read", "inspect", "scan"]));
+      expect(gateState.peakActive).toBe(2);
+      expect(helperLimitService.activeHelperSlotCount).toBe(0);
+      expect(helperLimitService.queuedHelperSlotCount).toBe(0);
+      expect(Array.from(bytesA)).toEqual(Array.from(fontAPayload));
+      expect(Array.from(bytesB)).toEqual(Array.from(fontBPayload));
+      expect(inspectedList.find((f) => f.kind === "primary")?.name).toBe("MyCustomMono");
+      expect(scannedFiles.length).toBe(2);
+
+      await helperLimitService.dispose();
+    },
+    15000,
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "supervises POSIX helper process groups through SIGTERM -> SIGKILL escalation even when leader exits before a SIGTERM-ignoring grandchild (R6-L1)",
+    async () => {
+      const pidFile = path.join(tmpRoot, "grandchild.pid");
+      const launcherPath = path.join(tmpRoot, "orphan-grandchild-helper.sh");
+      const escapedPidFile = pidFile.replace(/'/g, "'\\''");
+      const launcherScript = [
+        "#!/bin/sh",
+        "trap '' TERM",
+        "sleep 30 </dev/null >/dev/null 2>&1 &",
+        `printf '%s\\n' "$!" > '${escapedPidFile}'`,
+        'printf \'{"scannedEntries":0,"files":[]}\'',
+        "exit 0",
+        "",
+      ].join("\n");
+      await fs.writeFile(launcherPath, launcherScript, { mode: 0o755 });
+      await fs.chmod(launcherPath, 0o755);
+
+      const service = new FontDiscoveryService({
+        fontDirs: [fontsDir],
+        homeDir,
+        scanCacheTtlMs: 0,
+        usePosixDirFdHelper: true,
+        pythonBinary: launcherPath,
+      });
+
+      let grandchildPid = -1;
+      try {
+        // Leader prints valid JSON and exits immediately while leaving a SIGTERM-ignoring grandchild in -pgid!
+        const discovered = await service.discoverFonts();
+        expect(discovered).toEqual([]);
+
+        const rawPid = (await fs.readFile(pidFile, "utf8")).trim();
+        grandchildPid = Number.parseInt(rawPid, 10);
+        expect(Number.isInteger(grandchildPid) && grandchildPid > 0).toBe(true);
+
+        // Leader exited, yet activeHelperGroups still tracks pgid because the grandchild survived
+        expect(service.activeHelperCount).toBe(0);
+        expect(service.activeHelperGroupCount).toBe(1);
+
+        // Verify the grandchild is alive and genuinely ignores SIGTERM
+        expect(() => process.kill(grandchildPid, 0)).not.toThrow();
+        process.kill(grandchildPid, "SIGTERM");
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        expect(() => process.kill(grandchildPid, 0)).not.toThrow();
+
+        // dispose() MUST escalate SIGTERM -> SIGKILL against -pgid and confirm ESRCH
+        await service.dispose(2000);
+        expect(service.activeHelperCount).toBe(0);
+        expect(service.activeHelperGroupCount).toBe(0);
+
+        let errCode: string | undefined;
+        try {
+          process.kill(grandchildPid, 0);
+        } catch (err) {
+          errCode = (err as NodeJS.ErrnoException).code;
+        }
+        expect(errCode).toBe("ESRCH");
+      } finally {
+        if (grandchildPid > 0) {
+          try {
+            process.kill(grandchildPid, "SIGKILL");
+          } catch {
+            // Already reaped
+          }
+        }
+        await service.dispose(1000);
+      }
     },
     15000,
   );
@@ -3025,7 +3577,7 @@ describe("index.server.ts contribute()", () => {
           },
         );
         expect(outputReturn).toBeInstanceOf(Promise);
-        expect(statusReturn).toBeUndefined();
+        expect(statusReturn).toBeInstanceOf(Promise);
 
         await flushMicrotasks();
         expect(statusEvents[0]?.type).toBe("connected");
@@ -3078,6 +3630,11 @@ describe("index.server.ts contribute()", () => {
           streamOffset: null,
           replayStartOffset: null,
         });
+
+        // R6-M3: Status subscription Promise drains { type: "exit" } and resolves automatically
+        // after close() WITHOUT waiting for client abort/unsubscribe!
+        await expect(statusReturn).resolves.toBeUndefined();
+        expect(statusEvents[statusEvents.length - 1]).toEqual({ type: "exit", exitCode: 0 });
 
         outputCtrl.abort();
         await expect(outputReturn).resolves.toBeUndefined();
@@ -3149,5 +3706,274 @@ describe("index.server.ts contribute()", () => {
       sessions: unknown[];
     };
     expect(listed.sessions).toEqual([]);
+  });
+
+  it("serializes per-workspace auto-tmux creation and recovers cleanly from external duplicate-name races (R6-M5)", async () => {
+    expect(getTmuxSocketKey({})).toBe("default");
+    expect(getTmuxSocketKey({ TMUX_TMPDIR: "   " })).toBe("default");
+    expect(getTmuxSocketKey({ TMUX_TMPDIR: "/tmp/custom-tmux/" })).toBe("/tmp/custom-tmux");
+    expect(buildAutoTmuxLockKey("ws-1", { TMUX_TMPDIR: "/tmp/custom-tmux/" })).toBe(
+      "ws-1\0/tmp/custom-tmux",
+    );
+    expect(
+      isTmuxDuplicateSessionError(
+        new Error("Failed to create tmux session paseo-ws: duplicate session (exit code 1)"),
+      ),
+    ).toBe(true);
+    expect(
+      isTmuxDuplicateSessionError(new Error("Maximum concurrent terminal sessions (32) reached")),
+    ).toBe(false);
+
+    const dirRace = path.join(tmpDir, "ws-race");
+    const dirA = path.join(tmpDir, "ws-block-a");
+    const dirB = path.join(tmpDir, "ws-block-b");
+    const dirExtOwn = path.join(tmpDir, "ws-ext-own");
+    const dirExtForeign = path.join(tmpDir, "ws-ext-foreign");
+    await Promise.all([
+      fs.mkdir(dirRace, { recursive: true }),
+      fs.mkdir(dirA, { recursive: true }),
+      fs.mkdir(dirB, { recursive: true }),
+      fs.mkdir(dirExtOwn, { recursive: true }),
+      fs.mkdir(dirExtForeign, { recursive: true }),
+    ]);
+
+    const paseo = createMockPaseo({
+      "ws-race": { workspaceDirectory: dirRace, projectRootPath: dirRace },
+      "ws-block-a": { workspaceDirectory: dirA, projectRootPath: dirA },
+      "ws-block-b": { workspaceDirectory: dirB, projectRootPath: dirB },
+      "ws-ext-own": { workspaceDirectory: dirExtOwn, projectRootPath: dirExtOwn },
+      "ws-ext-foreign": { workspaceDirectory: dirExtForeign, projectRootPath: dirExtForeign },
+    });
+
+    const tmuxSessions: TmuxSessionInfo[] = [];
+    const ownerById = new Map<string, string | null>();
+    let nextTmuxId = 0;
+
+    const concurrencyTracker = { activeRace: 0, peakRace: 0 };
+    let releaseBlockAGate!: () => void;
+    const blockAGate = new Promise<void>((resolve) => {
+      releaseBlockAGate = resolve;
+    });
+    const externalHooks = {
+      injectOwnedBeforeFirstCreate: false,
+      injectForeignBeforeFirstCreate: false,
+    };
+
+    const harness = createMockPtyHarness({
+      autoExitOnKill: true,
+      onSpawn: (controller) => {
+        const args = controller.options.args ?? [];
+        if (args[0] === "new-session") {
+          const name = args[2] ?? "";
+          const ownerWsId = args[7] ?? "";
+
+          if (
+            externalHooks.injectOwnedBeforeFirstCreate &&
+            ownerWsId === "ws-ext-own" &&
+            !tmuxSessions.some((s) => s.name === name)
+          ) {
+            externalHooks.injectOwnedBeforeFirstCreate = false;
+            const extId = "$90";
+            tmuxSessions.push({ id: extId, name, windows: 1, attached: true });
+            ownerById.set(extId, "ws-ext-own");
+          }
+
+          if (
+            externalHooks.injectForeignBeforeFirstCreate &&
+            ownerWsId === "ws-ext-foreign" &&
+            !tmuxSessions.some((s) => s.name === name)
+          ) {
+            externalHooks.injectForeignBeforeFirstCreate = false;
+            const extId = "$91";
+            tmuxSessions.push({ id: extId, name, windows: 1, attached: false });
+            ownerById.set(extId, null);
+          }
+
+          if (tmuxSessions.some((s) => s.name === name)) {
+            queueMicrotask(() => {
+              controller.emitData(`duplicate session: ${name}\n`);
+              controller.emitExit(1);
+            });
+            return;
+          }
+
+          const assignedId = `$${nextTmuxId++}`;
+          tmuxSessions.push({ id: assignedId, name, windows: 1, attached: true });
+          ownerById.set(assignedId, ownerWsId);
+        } else if (args[0] === "attach-session") {
+          const targetId = args[2] ?? "";
+          if (!tmuxSessions.some((s) => s.id === targetId)) {
+            queueMicrotask(() => {
+              controller.emitData(`can't find session: ${targetId}\n`);
+              controller.emitExit(1);
+            });
+          }
+        }
+      },
+    });
+
+    const fakeExec: ExecCommandLike = async (_cmd, args) => {
+      if (args[0] === "show-options") {
+        const targetId = args[3] ?? "";
+        const value = ownerById.get(targetId);
+        return { stdout: value ? `${value}\n` : "", stderr: "" };
+      }
+      return { stdout: "", stderr: "" };
+    };
+
+    const manager = new SessionManager({
+      spawner: harness.spawner,
+      detachedSessionTtlMs: Number.POSITIVE_INFINITY,
+    });
+
+    const mock = createMockServerHarness({
+      ...DEFAULT_GHOSTTY_SETTINGS,
+      tmuxAutoAttach: true,
+      tmuxSessionPrefix: "paseo",
+    });
+
+    const cleanup = createServerPlugin(mock.server, {
+      sessionManager: manager,
+      env: { ...process.env, TMUX_TMPDIR: "/tmp/paseo-r6-m5-test" },
+      resolveTmuxBinary: () => "/usr/bin/tmux",
+      listTmuxSessions: async (cwd) => {
+        if (cwd === dirRace) {
+          concurrencyTracker.activeRace++;
+          concurrencyTracker.peakRace = Math.max(
+            concurrencyTracker.peakRace,
+            concurrencyTracker.activeRace,
+          );
+          await new Promise((resolve) => setTimeout(resolve, 15));
+          concurrencyTracker.activeRace--;
+        } else if (cwd === dirA) {
+          await blockAGate;
+        }
+        return { available: true, sessions: [...tmuxSessions] };
+      },
+      resolveAutoTmuxSession: (prefix, workspaceId, cwd, existingSessions, options) =>
+        resolveAutoTmuxSession(prefix, workspaceId, cwd, existingSessions, {
+          ...options,
+          exec: fakeExec,
+        }),
+    });
+
+    const createHandler = mock.rpcHandlers.get(createSessionRpc.name)!;
+
+    try {
+      // 1. Two concurrent createSessionRpc calls for the SAME workspace serialize cleanly:
+      //    first creates with new-session + @paseo_workspace_id; second attaches strictly by $0!
+      const expectedRaceName = buildAutoTmuxSessionName("paseo", "ws-race");
+      const [firstRes, secondRes] = (await Promise.all([
+        createHandler({ workspaceId: "ws-race", cols: 80, rows: 24 }, { paseo }),
+        createHandler({ workspaceId: "ws-race", cols: 80, rows: 24 }, { paseo }),
+      ])) as Array<{ sessionId: string; tmuxSession: string | null; ready: boolean }>;
+
+      expect(firstRes.ready).toBe(true);
+      expect(secondRes.ready).toBe(true);
+      expect(firstRes.tmuxSession).toBe(expectedRaceName);
+      expect(secondRes.tmuxSession).toBe(expectedRaceName);
+      expect(concurrencyTracker.peakRace).toBe(1);
+      expect(harness.spawned).toHaveLength(2);
+      expect(harness.spawned[0].options.args).toEqual([
+        "new-session",
+        "-s",
+        expectedRaceName,
+        ";",
+        "set-option",
+        "-q",
+        PASEO_TMUX_WORKSPACE_OPTION,
+        "ws-race",
+      ]);
+      expect(harness.spawned[1].options.args).toEqual(["attach-session", "-t", "$0"]);
+
+      // 2. Concurrent createSessionRpc for a DIFFERENT workspace does NOT wait on ws-block-a's lock
+      const blockAState = { resolved: false };
+      const pendingBlockA = (
+        createHandler({ workspaceId: "ws-block-a", cols: 80, rows: 24 }, { paseo }) as Promise<{
+          tmuxSession: string | null;
+        }>
+      ).then((res) => {
+        blockAState.resolved = true;
+        return res;
+      });
+      const resBlockB = (await createHandler(
+        { workspaceId: "ws-block-b", cols: 80, rows: 24 },
+        { paseo },
+      )) as { tmuxSession: string | null; ready: boolean };
+      expect(resBlockB.ready).toBe(true);
+      expect(blockAState.resolved).toBe(false);
+      releaseBlockAGate();
+      await pendingBlockA;
+      expect(blockAState.resolved).toBe(true);
+
+      // 3. External duplicate-session race owned by SAME workspace -> re-lists once & attaches by $90!
+      const expectedExtOwnName = buildAutoTmuxSessionName("paseo", "ws-ext-own");
+      externalHooks.injectOwnedBeforeFirstCreate = true;
+      const beforeExtOwnCount = harness.spawned.length;
+      const extOwnRes = (await createHandler(
+        { workspaceId: "ws-ext-own", cols: 80, rows: 24 },
+        { paseo },
+      )) as { tmuxSession: string | null; ready: boolean };
+
+      expect(extOwnRes.ready).toBe(true);
+      expect(extOwnRes.tmuxSession).toBe(expectedExtOwnName);
+      expect(harness.spawned.length).toBe(beforeExtOwnCount + 2);
+      expect(harness.spawned[beforeExtOwnCount].options.args?.[0]).toBe("new-session");
+      expect(harness.spawned[beforeExtOwnCount + 1].options.args).toEqual([
+        "attach-session",
+        "-t",
+        "$90",
+      ]);
+
+      // 4. External duplicate-session race owned by FOREIGN/untagged actor -> re-lists once & creates -2!
+      const expectedExtForeignName = buildAutoTmuxSessionName("paseo", "ws-ext-foreign");
+      const expectedSuffixedName = formatSuffixedTmuxName(expectedExtForeignName, 2);
+      externalHooks.injectForeignBeforeFirstCreate = true;
+      const beforeExtForeignCount = harness.spawned.length;
+      const extForeignRes = (await createHandler(
+        { workspaceId: "ws-ext-foreign", cols: 80, rows: 24 },
+        { paseo },
+      )) as { tmuxSession: string | null; ready: boolean };
+
+      expect(extForeignRes.ready).toBe(true);
+      expect(extForeignRes.tmuxSession).toBe(expectedSuffixedName);
+      expect(harness.spawned.length).toBe(beforeExtForeignCount + 2);
+      expect(harness.spawned[beforeExtForeignCount].options.args?.[2]).toBe(
+        expectedExtForeignName,
+      );
+      expect(harness.spawned[beforeExtForeignCount + 1].options.args).toEqual([
+        "new-session",
+        "-s",
+        expectedSuffixedName,
+        ";",
+        "set-option",
+        "-q",
+        PASEO_TMUX_WORKSPACE_OPTION,
+        "ws-ext-foreign",
+      ]);
+
+      // 5. executeAutoTmuxCreate does NOT retry unrelated non-duplicate errors (e.g. capacity limit)
+      const directLocks = new Map<string, Promise<void>>();
+      let listCalls = 0;
+      await expect(
+        executeAutoTmuxCreate({
+          locks: directLocks,
+          workspaceId: "ws-no-retry",
+          listSessions: async () => {
+            listCalls++;
+            return { available: true, sessions: [] };
+          },
+          resolveAction: async () => ({ mode: "create", sessionName: "paseo-ws-no-retry" }),
+          createWithAction: async () => {
+            throw new Error("Maximum concurrent terminal sessions (32) reached");
+          },
+        }),
+      ).rejects.toThrow(/maximum concurrent terminal sessions/i);
+      expect(listCalls).toBe(1);
+      expect(directLocks.size).toBe(0);
+    } finally {
+      releaseBlockAGate();
+      await cleanup();
+    }
   });
 });
