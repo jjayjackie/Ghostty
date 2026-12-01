@@ -2132,7 +2132,9 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     expect(panel.container.textContent ?? "").not.toContain(
       "GPU renderer unavailable",
     );
-    expect(panel.container.textContent ?? "").toContain("Session switch failed:");
+    expect(panel.container.textContent ?? "").toContain(
+      "Could not start new session (",
+    );
     expect(harness.toastError).not.toHaveBeenCalled();
 
     const closedAfterReject = harness.rpcCalls
@@ -2175,7 +2177,9 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     expect(panel.container.textContent ?? "").not.toContain(
       "GPU renderer unavailable",
     );
-    expect(panel.container.textContent ?? "").toContain("Session switch failed:");
+    expect(panel.container.textContent ?? "").toContain(
+      "Could not start new session (",
+    );
     expect(harness.toastError).not.toHaveBeenCalled();
 
     const closedAfterBackendNone = harness.rpcCalls
@@ -2706,7 +2710,9 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     expect(getActiveOutputSubs("sess-1").length).toBe(1);
     expect(getActiveOutputSubs("sess-2").length).toBe(0);
     expect(panel.getTabState().sessionId).toBe("sess-1");
-    expect(panel.container.textContent ?? "").toContain("Session switch failed:");
+    expect(panel.container.textContent ?? "").toContain(
+      "Could not start new session (",
+    );
     expect(harness.toastError).not.toHaveBeenCalled();
 
     const closedIds = harness.rpcCalls
@@ -3419,7 +3425,9 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     ).toEqual(["sess-3"]);
     expect(inst2.destroyed).toBe(false);
     expect(panel.getTabState().sessionId).toBe("sess-2");
-    expect(panel.container.textContent ?? "").toContain("Session switch failed:");
+    expect(panel.container.textContent ?? "").toContain(
+      "Could not start new session (",
+    );
     expect(harness.toastError).not.toHaveBeenCalled();
 
     // Original sess-2 continues accepting user input untouched

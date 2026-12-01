@@ -3195,7 +3195,17 @@ describe("index.client.tsx registration contract", () => {
   it("R3-M4: does not blindly trust navigator.gpu when requestAdapter resolves null, reacts to async WebGPU confirmation and runtime GPU revocation", async () => {
     mockPlatform.OS = "web";
     const prevDoc = Reflect.get(globalThis, "document");
-    const prevNav = Reflect.get(globalThis, "navigator");
+    const prevNavDesc = Object.getOwnPropertyDescriptor(
+      globalThis,
+      "navigator",
+    );
+    const setMockNavigator = (value: Record<string, unknown>) => {
+      Object.defineProperty(globalThis, "navigator", {
+        configurable: true,
+        writable: true,
+        value,
+      });
+    };
 
     try {
       // 1. WebGL2 unavailable + navigator.gpu present with requestAdapter() -> null MUST stay false!
@@ -3203,7 +3213,7 @@ describe("index.client.tsx registration contract", () => {
       Reflect.set(globalThis, "document", {
         createElement: () => ({ getContext: () => null }),
       });
-      Reflect.set(globalThis, "navigator", {
+      setMockNavigator({
         gpu: { requestAdapter: vi.fn(async () => null) },
       });
       expect(probeWebGpuOrWebGl2Support()).toBe(false);
@@ -3216,7 +3226,7 @@ describe("index.client.tsx registration contract", () => {
       const adapterPromise = new Promise<object | null>((resolve) => {
         resolveAdapter = resolve;
       });
-      Reflect.set(globalThis, "navigator", {
+      setMockNavigator({
         gpu: { requestAdapter: vi.fn(() => adapterPromise) },
       });
 
@@ -3246,8 +3256,7 @@ describe("index.client.tsx registration contract", () => {
       expect(subInputs[subInputs.length - 1]?.gpuSupported).toBe(false);
 
       resolveAdapter({ features: new Set() });
-      await adapterPromise;
-      await Promise.resolve();
+      expect(await probeWebGpuAdapterAsync()).toBe(true);
       expect(probeWebGpuOrWebGl2Support()).toBe(true);
       expect(observedChanges).toContain(true);
       expect(subInputs[subInputs.length - 1]?.gpuSupported).toBe(true);
@@ -3271,10 +3280,10 @@ describe("index.client.tsx registration contract", () => {
       } else {
         Reflect.set(globalThis, "document", prevDoc);
       }
-      if (prevNav === undefined) {
-        Reflect.deleteProperty(globalThis, "navigator");
+      if (prevNavDesc) {
+        Object.defineProperty(globalThis, "navigator", prevNavDesc);
       } else {
-        Reflect.set(globalThis, "navigator", prevNav);
+        Reflect.deleteProperty(globalThis, "navigator");
       }
     }
   });
