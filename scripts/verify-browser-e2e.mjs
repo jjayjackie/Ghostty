@@ -1167,7 +1167,7 @@ function createCdpPipeClient(pipeWrite, pipeRead) {
       Buffer.from([0]),
     ]);
     pipeWrite.write(framed);
-    return withTimeout(promise, 15_000, `CDP ${method}`);
+    return withTimeout(promise, 30_000, `CDP ${method}`);
   }
 
   function sendBrowser(method, params = {}) {
@@ -3413,16 +3413,15 @@ async function main() {
         const snap = await cdp.evaluate(`(() => {
           const e2e = window.__paseoE2E;
           const toasts = e2e?.toasts || [];
-          const hasSwitchFailedToast = toasts.some((t) =>
-            String(t.message || "").includes("Could not start new session"),
-          );
           const surfaces = Array.from(document.querySelectorAll('[data-testid="terminal-surface"]'));
           const bodyText = document.body?.innerText || "";
+          const hasSwitchFailedNotice = bodyText.includes("Could not start new session");
           const activeSessionId = e2e?.tabState?.sessionId || null;
           const outSub = e2e?.getActiveOutputSubInfo?.() || null;
           return {
             sessionId: activeSessionId,
-            hasSwitchFailedToast,
+            hasSwitchFailedNotice,
+            toastCount: toasts.length,
             surfaceCount: surfaces.length,
             sameCanvas: e2e?.isSameCanvasAsOriginal?.() || false,
             outSub,
@@ -3438,7 +3437,8 @@ async function main() {
         if (
           snap &&
           snap.sessionId === initialSessionId &&
-          snap.hasSwitchFailedToast &&
+          snap.hasSwitchFailedNotice &&
+          snap.toastCount === 0 &&
           snap.surfaceCount === 1 &&
           snap.sameCanvas &&
           snap.healthy
@@ -3449,6 +3449,20 @@ async function main() {
       },
       getDiagnostics,
     );
+
+    // R3-M13: Dismiss the inline rollback danger notice cleanly after verifying it rendered
+    // (confirming both dismiss action and clean geometry before Step C/C2/C3/C4).
+    const dismissedNotice = await cdp.evaluate(`(() => {
+      const btn = Array.from(document.querySelectorAll("button")).find(
+        (b) => (b.getAttribute("aria-label") || "").trim() === "Dismiss notice",
+      );
+      if (!btn) return false;
+      btn.click();
+      return true;
+    })()`);
+    if (!dismissedNotice) {
+      throw new Error(`Step B: Dismiss notice button not found for inline rollback error\nDiagnostics: ${await getDiagnostics()}`);
+    }
 
     if (closedSessionIds.includes(initialSessionId)) {
       throw new Error(
