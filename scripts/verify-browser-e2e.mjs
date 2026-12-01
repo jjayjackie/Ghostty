@@ -5741,7 +5741,7 @@ async function main() {
       );
     }
 
-    await typeTerminalCommandViaCdp(cdp, "printf %s-%s takeover live-ok\n");
+    await typeTerminalCommandViaCdp(cdp, "printf %s-%s takeover live-ok; echo\n");
     await assertMarkersInResttyWasmFind(cdp, ["takeover-live-ok"], getDiagnostics);
 
     // 2. Click original session pill in ghostty-session-strip to switch back to original live PTY!
@@ -5773,8 +5773,9 @@ async function main() {
       },
       getDiagnostics,
     );
+    await sleep(150);
 
-    await typeTerminalCommandViaCdp(cdp, "printf %s-%s return orig-ok\n");
+    await typeTerminalCommandViaCdp(cdp, "printf %s-%s return orig-ok; echo\n");
     await assertMarkersInResttyWasmFind(cdp, ["return-orig-ok"], getDiagnostics);
 
     // 2b. R5-L7: Verify ARIA tablist roving tabIndex (active=0, inactive=-1) and ArrowRight keyboard navigation!

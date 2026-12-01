@@ -3948,9 +3948,12 @@ export function GhosttyTerminalPanel({
           terminalRef.current?.focus();
         }
 
+        // Defer flushing resize until `sessionOutputSub` reaches live / replay_end
+        // (`handleSlotSubLive` / `handleOutputChunk`) so resizing a session with a
+        // full 2 MiB replay ring cannot emit a premature SIGWINCH prompt redraw
+        // that advances `replayStartOffset` past `startOffset` before subscribe!
         if (existing.cols !== cols || existing.rows !== rows) {
           desiredSizeRef.current = { sessionId: targetSessionId, cols, rows };
-          flushDesiredResize(true);
         }
 
         return "attached";
@@ -4879,7 +4882,6 @@ export function GhosttyTerminalPanel({
           resetResizeSync(serverSize);
           if (info.cols !== cols || info.rows !== rows) {
             desiredSizeRef.current = { sessionId, cols, rows };
-            flushDesiredResize(true);
           }
         }
 
@@ -5703,7 +5705,6 @@ export function GhosttyTerminalPanel({
                   cols,
                   rows,
                 };
-                flushDesiredResize(true);
               }
               return;
             }
