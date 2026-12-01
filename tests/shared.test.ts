@@ -770,37 +770,70 @@ describe("shared/contracts", () => {
     ).toBe(false);
     expect(claimLaunchRequestRpc.output.parse({ launch: null })).toEqual({
       launch: null,
+      claimId: null,
     });
     expect(
-      claimLaunchRequestRpc.output.parse({ launch: sampleLaunch }),
-    ).toEqual({ launch: sampleLaunch });
+      claimLaunchRequestRpc.output.parse({
+        launch: sampleLaunch,
+        claimId: "claim-abc",
+      }),
+    ).toEqual({
+      launch: sampleLaunch,
+      claimId: "claim-abc",
+    });
+    expect(
+      claimLaunchRequestRpc.output.safeParse({
+        launch: sampleLaunch,
+        claimId: "",
+      }).success,
+    ).toBe(false);
 
     expect(
       ackLaunchRequestRpc.input.parse({
         workspaceId: "ws-1",
         requestId: "req-1",
+        claimId: "claim-abc",
         outcome: "attached",
       }),
     ).toEqual({
       workspaceId: "ws-1",
       requestId: "req-1",
+      claimId: "claim-abc",
       outcome: "attached",
     });
     expect(
       ackLaunchRequestRpc.input.parse({
         workspaceId: "ws-1",
         requestId: "req-1",
+        claimId: "claim-abc",
         outcome: "release",
       }),
     ).toEqual({
       workspaceId: "ws-1",
       requestId: "req-1",
+      claimId: "claim-abc",
       outcome: "release",
     });
     expect(
       ackLaunchRequestRpc.input.safeParse({
         workspaceId: "ws-1",
         requestId: "req-1",
+        outcome: "attached",
+      }).success,
+    ).toBe(false);
+    expect(
+      ackLaunchRequestRpc.input.safeParse({
+        workspaceId: "ws-1",
+        requestId: "req-1",
+        claimId: "",
+        outcome: "attached",
+      }).success,
+    ).toBe(false);
+    expect(
+      ackLaunchRequestRpc.input.safeParse({
+        workspaceId: "ws-1",
+        requestId: "req-1",
+        claimId: "claim-abc",
         outcome: "dropped",
       }).success,
     ).toBe(false);
@@ -808,6 +841,7 @@ describe("shared/contracts", () => {
       ackLaunchRequestRpc.input.safeParse({
         workspaceId: "",
         requestId: "req-1",
+        claimId: "claim-abc",
         outcome: "attached",
       }).success,
     ).toBe(false);
@@ -818,17 +852,25 @@ describe("shared/contracts", () => {
     expect(launchEventsSub.input.parse({})).toEqual({
       clientPlatform: "unknown",
       desktopRenderer: false,
+      gpuSupported: false,
+      canOpenPanel: false,
     });
     expect(
       launchEventsSub.input.parse({
         workspaceId: "ws-1",
+        workspaceIds: ["ws-1", "ws-2"],
         clientPlatform: "web",
         desktopRenderer: true,
+        gpuSupported: true,
+        canOpenPanel: true,
       }),
     ).toEqual({
       workspaceId: "ws-1",
+      workspaceIds: ["ws-1", "ws-2"],
       clientPlatform: "web",
       desktopRenderer: true,
+      gpuSupported: true,
+      canOpenPanel: true,
     });
     expect(
       launchEventsSub.input.parse({
@@ -838,10 +880,20 @@ describe("shared/contracts", () => {
     ).toEqual({
       clientPlatform: "native",
       desktopRenderer: false,
+      gpuSupported: false,
+      canOpenPanel: false,
     });
     expect(launchEventsSub.input.safeParse({ workspaceId: "" }).success).toBe(
       false,
     );
+    expect(
+      launchEventsSub.input.safeParse({ workspaceIds: [""] }).success,
+    ).toBe(false);
+    expect(
+      launchEventsSub.input.safeParse({
+        workspaceIds: Array.from({ length: 129 }, (_, i) => `ws-${i}`),
+      }).success,
+    ).toBe(false);
     expect(
       launchEventsSub.input.safeParse({ clientPlatform: "ios" }).success,
     ).toBe(false);
@@ -895,11 +947,25 @@ describe("shared/contracts", () => {
       cleanupDetachedSessionsRpc.input.parse({
         workspaceId: "ws-1",
         excludeSessionIds: ["s-keep-1", "s-keep-2"],
+        ownerPanelId: "panel-1",
       }),
     ).toEqual({
       workspaceId: "ws-1",
       excludeSessionIds: ["s-keep-1", "s-keep-2"],
+      ownerPanelId: "panel-1",
     });
+    expect(
+      cleanupDetachedSessionsRpc.input.safeParse({
+        workspaceId: "ws-1",
+        ownerPanelId: "",
+      }).success,
+    ).toBe(false);
+    expect(
+      cleanupDetachedSessionsRpc.input.safeParse({
+        workspaceId: "ws-1",
+        ownerPanelId: "p".repeat(65),
+      }).success,
+    ).toBe(false);
     expect(
       cleanupDetachedSessionsRpc.input.safeParse({ workspaceId: "" }).success,
     ).toBe(false);

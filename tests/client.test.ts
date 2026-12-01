@@ -72,6 +72,7 @@ import {
   publishPendingClientLaunch,
   requestToggleMinimalMode,
   requestTogglePaseoTakeover,
+  subscribePendingClientLaunch,
   unregisterMinimalModeToggle,
   unregisterTakeoverToggle,
 } from "../client/settings-screen";
@@ -109,6 +110,8 @@ import {
   MAX_PENDING_OUTPUT_BYTES,
   MIN_RENDERABLE_CONTAINER_PX,
   normalizeLocalFontName,
+  probeWebGpuOrWebGl2Support,
+  resetGpuSupportProbeCache,
   resolveGhosttyTheme,
   updateSynchronizedOutputState,
   VT_FULL_RESET_SEQUENCE,
@@ -2227,9 +2230,9 @@ describe("index.client.tsx registration contract", () => {
       workspaceId: "ws-1",
     });
 
-    // Cleanup releases launch subscription, workspace subscription, all header buttons, and all 6 commands (4 static + 2 profiles)
+    // Cleanup releases every launch subscription 1:1, workspace subscription, all header buttons, and all 6 commands
     void cleanup();
-    expect(releaseLaunchSub).toHaveBeenCalledTimes(1);
+    expect(releaseLaunchSub).toHaveBeenCalledTimes(subscribe.mock.calls.length);
     expect(unsubscribeWorkspaces).toHaveBeenCalledTimes(1);
     expect(headerButtonRemoves.get("ws-1")).toHaveBeenCalledTimes(1);
     expect(headerButtonRemoves.get("ws-42")).toHaveBeenCalledTimes(1);
@@ -2238,15 +2241,17 @@ describe("index.client.tsx registration contract", () => {
     expect(removeSettings).toHaveBeenCalledTimes(1);
   });
 
-  it("M6 & H2: hydrates showHeaderLauncher:false on cold start without flashing, persists toggles via patchLauncherSettingsRpc with zero panels mounted, and declares platform capabilities", async () => {
+  it("M6, H2 & R2-M2: hydrates showHeaderLauncher:false on cold start without flashing, probes WebGPU/WebGL2, and negotiates per-workspace launchEventsSub capabilities", async () => {
     const PASEO_ID_RE = /^[a-z][a-z0-9-]*$/;
     const visibilityHistory: boolean[] = [];
     const captured: {
       input: Record<string, unknown> | null;
       latestWs1Button: Record<string, unknown> | null;
+      wsUpdateCallback: ((update: unknown) => void) | null;
     } = {
       input: null,
       latestWs1Button: null,
+      wsUpdateCallback: null,
     };
     const serverFlags = {
       useGhosttyForPaseoTerminal: false,
@@ -2339,8 +2344,9 @@ describe("index.client.tsx registration contract", () => {
       },
     );
 
-    // 1. Mobile (non-web) host must declare clientPlatform="native", desktopRenderer=false
+    // 1. Mobile (non-web) host must declare clientPlatform="native", desktopRenderer=false, gpuSupported=false
     mockPlatform.OS = "ios";
+    resetGpuSupportProbeCache();
     Reflect.deleteProperty(globalThis, "document");
 
     const mockClient = {
@@ -2357,7 +2363,10 @@ describe("index.client.tsx registration contract", () => {
           list: vi.fn(async () => ({
             entries: [{ id: "ws-cold", archivedAt: null }],
           })),
-          subscribe: vi.fn(() => vi.fn()),
+          subscribe: vi.fn((cb: (update: unknown) => void) => {
+            captured.wsUpdateCallback = cb;
+            return vi.fn();
+          }),
         },
       },
     } as unknown as PluginClientContext;
@@ -2370,6 +2379,9 @@ describe("index.client.tsx registration contract", () => {
     expect(captured.input).toEqual({
       clientPlatform: "native",
       desktopRenderer: false,
+      gpuSupported: false,
+      canOpenPanel: true,
+      workspaceIds: ["ws-cold"],
     });
     // showHeaderLauncher: false stayed hidden from initial render through hydration (never flashed true!)
     expect(visibilityHistory.length).toBeGreaterThan(0);
@@ -2392,7 +2404,7 @@ describe("index.client.tsx registration contract", () => {
       expect(PASEO_ID_RE.test(id)).toBe(true);
     }
 
-    // Command Center toggles persist via patchLauncherSettingsRpc with zero panels mounted
+    // Command Center toggles fall back to patchLauncherSettingsRpc when settingsRpc unavailable
     const toggleMinimalCmd = (
       addCommandCenterItem.mock.calls as unknown[][]
     )
@@ -2419,18 +2431,163 @@ describe("index.client.tsx registration contract", () => {
 
     void cleanupMobile();
 
-    // 2. Desktop web host declares clientPlatform="web", desktopRenderer=true
+    // 2. Desktop web host with no WebGPU/WebGL2 reports gpuSupported: false;
+    // with WebGL2 reports gpuSupported: true, releases probe context, and updates workspaceIds live!
     mockPlatform.OS = "web";
-    Reflect.set(globalThis, "document", {});
+    resetGpuSupportProbeCache();
+    Reflect.set(globalThis, "document", {
+      createElement: () => ({ getContext: () => null }),
+    });
+    expect(probeWebGpuOrWebGl2Support()).toBe(false);
+
+    const loseContext = vi.fn();
+    resetGpuSupportProbeCache();
+    Reflect.set(globalThis, "document", {
+      createElement: () => ({
+        getContext: (id: string) =>
+          id === "webgl2"
+            ? { getExtension: () => ({ loseContext }) }
+            : null,
+      }),
+    });
+    expect(probeWebGpuOrWebGl2Support()).toBe(true);
+    expect(loseContext).toHaveBeenCalledTimes(1);
+
     const cleanupWeb = contribute(mockClient);
+    for (let i = 0; i < 8; i += 1) {
+      await Promise.resolve();
+    }
     expect(captured.input).toEqual({
       clientPlatform: "web",
       desktopRenderer: true,
+      gpuSupported: true,
+      canOpenPanel: true,
+      workspaceIds: ["ws-cold"],
+    });
+
+    // Adding & removing workspaces dynamically updates per-workspace launchEventsSub capability
+    captured.wsUpdateCallback?.({
+      kind: "upsert",
+      workspace: { id: "ws-added", archivedAt: null },
+    });
+    expect(captured.input).toEqual({
+      clientPlatform: "web",
+      desktopRenderer: true,
+      gpuSupported: true,
+      canOpenPanel: true,
+      workspaceIds: ["ws-added", "ws-cold"],
+    });
+    captured.wsUpdateCallback?.({ kind: "remove", id: "ws-cold" });
+    expect(captured.input).toEqual({
+      clientPlatform: "web",
+      desktopRenderer: true,
+      gpuSupported: true,
+      canOpenPanel: true,
+      workspaceIds: ["ws-added"],
     });
     void cleanupWeb();
+    resetGpuSupportProbeCache();
   });
 
-  it("M6 & H5: supports multi-subscriber launcher toggle handlers and FIFO leased client launch queue", async () => {
+  it("R2-M7: retries settingsRpc write on revision conflict (succeeds on attempt 2) and fails honestly without phantom success on permanent conflict", async () => {
+    const storeState = {
+      revision: "rev-1",
+      values: { ...DEFAULT_GHOSTTY_SETTINGS, minimalMode: true },
+      conflictCountRemaining: 1,
+      writeCalls: 0,
+    };
+
+    const rpc = vi.fn(
+      async (
+        contract: { name: string },
+        input: Record<string, unknown>,
+      ): Promise<unknown> => {
+        if (contract.name === "ghostty.profiles.list") {
+          return {
+            profiles: [],
+            useGhosttyForPaseoTerminal:
+              storeState.values.useGhosttyForPaseoTerminal,
+            showHeaderLauncher: storeState.values.showHeaderLauncher,
+            minimalMode: storeState.values.minimalMode,
+          };
+        }
+        if (contract.name.endsWith(".read")) {
+          return {
+            status: "ready",
+            revision: storeState.revision,
+            values: { ...storeState.values },
+          };
+        }
+        if (contract.name.endsWith(".write")) {
+          storeState.writeCalls += 1;
+          if (storeState.conflictCountRemaining > 0) {
+            storeState.conflictCountRemaining -= 1;
+            storeState.revision = `rev-${storeState.writeCalls + 1}`;
+            storeState.values = {
+              ...storeState.values,
+              fontSize: 16,
+            };
+            return { status: "conflict", error: "revision mismatch" };
+          }
+          storeState.revision = `rev-${storeState.writeCalls + 1}`;
+          storeState.values = input.values as typeof storeState.values;
+          return {
+            status: "saved",
+            revision: storeState.revision,
+            values: { ...storeState.values },
+          };
+        }
+        throw new Error(`Unexpected RPC: ${contract.name}`);
+      },
+    );
+
+    const addCommandCenterItem = vi.fn(() => vi.fn());
+    const mockClient = {
+      addWorkspacePanel: vi.fn(() => vi.fn()),
+      addCommandCenterItem,
+      addSettingsScreen: vi.fn(() => vi.fn()),
+      rpc,
+    } as unknown as PluginClientContext;
+
+    const cleanup = contribute(mockClient);
+    for (let i = 0; i < 6; i += 1) {
+      await Promise.resolve();
+    }
+
+    const toggleMinimalCmd = (
+      addCommandCenterItem.mock.calls as unknown[][]
+    )
+      .map(
+        (call) =>
+          call[0] as { id: string; onSelect: () => void | Promise<void> },
+      )
+      .find((cmd) => cmd.id === "toggle-ghostty-minimal-mode");
+    expect(toggleMinimalCmd).toBeDefined();
+
+    // Attempt 1 conflicts (remote bumped fontSize -> 16); Attempt 2 re-reads fresh revision and saves cleanly!
+    await toggleMinimalCmd!.onSelect();
+    expect(storeState.writeCalls).toBe(2);
+    expect(storeState.values.minimalMode).toBe(false);
+    expect(storeState.values.fontSize).toBe(16);
+
+    // Permanent conflict across all 3 attempts MUST NOT invoke patchLauncherSettingsRpc or flip local state!
+    storeState.writeCalls = 0;
+    storeState.conflictCountRemaining = 10;
+    await toggleMinimalCmd!.onSelect();
+    expect(storeState.writeCalls).toBe(3);
+    expect(storeState.values.minimalMode).toBe(false);
+    expect(
+      rpc.mock.calls.some(
+        (call) =>
+          (call[0] as { name?: string })?.name ===
+          "ghostty.launcher.patch-settings",
+      ),
+    ).toBe(false);
+
+    void cleanup();
+  });
+
+  it("M6, H5, R2-M4 & R2-M5: enforces multi-subscriber toggle isolation, unique claimId settlement, and release wake notifications on FIFO client launch queue", async () => {
     const handlerA = vi.fn(async () => true);
     const handlerB = vi.fn(async () => true);
     const minA = vi.fn(async () => true);
@@ -2470,7 +2627,10 @@ describe("index.client.tsx registration contract", () => {
     unregisterTakeoverToggle(handlerB);
     unregisterMinimalModeToggle(minB);
 
-    // FIFO per-workspace pending launch queue with lease + release + ack
+    // FIFO per-workspace pending launch queue with unique claimId + stale ack rejection + release wake
+    const wakeListener = vi.fn();
+    const unsubWake = subscribePendingClientLaunch("ws-fifo", wakeListener);
+
     const first = publishPendingClientLaunch({
       workspaceId: "ws-fifo",
       sessionId: "sess-fifo-1",
@@ -2489,19 +2649,60 @@ describe("index.client.tsx registration contract", () => {
       backend: "node-pty",
       streamOffset: 0,
     });
+    wakeListener.mockClear();
 
     const claimed1 = claimPendingClientLaunch("ws-fifo");
-    expect(claimed1?.id).toBe(first.id);
+    expect(claimed1?.launch.id).toBe(first.id);
+    expect(claimed1?.claimId).toBeTruthy();
+
     // While first is leased, next claim gets second (never duplicates first)
     const claimed2 = claimPendingClientLaunch("ws-fifo");
-    expect(claimed2?.id).toBe(second.id);
-    // Releasing first makes it re-claimable immediately
-    expect(ackPendingClientLaunch("ws-fifo", first.id, "release")).toBe(true);
+    expect(claimed2?.launch.id).toBe(second.id);
+    expect(claimed2?.claimId).toBeTruthy();
+
+    // R2-M4: Stale/wrong claimId MUST be rejected and MUST NOT release or delete first
+    expect(
+      ackPendingClientLaunch("ws-fifo", first.id, "stale-claim-id", "release"),
+    ).toBe(false);
+    expect(
+      ackPendingClientLaunch("ws-fifo", first.id, "stale-claim-id", "attached"),
+    ).toBe(false);
+    expect(wakeListener).not.toHaveBeenCalled();
+
+    // R2-M5: Releasing with active claimId wakes subscribers and makes first immediately re-claimable
+    expect(
+      ackPendingClientLaunch("ws-fifo", first.id, claimed1!.claimId, "release"),
+    ).toBe(true);
+    expect(wakeListener).toHaveBeenCalledTimes(1);
+    expect(wakeListener).toHaveBeenCalledWith(first);
+
     const reclaimed1 = claimPendingClientLaunch("ws-fifo");
-    expect(reclaimed1?.id).toBe(first.id);
-    // Attaching removes both permanently
-    expect(ackPendingClientLaunch("ws-fifo", first.id, "attached")).toBe(true);
-    expect(ackPendingClientLaunch("ws-fifo", second.id, "attached")).toBe(true);
+    expect(reclaimed1?.launch.id).toBe(first.id);
+    expect(reclaimed1?.claimId).not.toBe(claimed1!.claimId);
+
+    // Old claim1's stale claimId STILL cannot touch reclaimed1!
+    expect(
+      ackPendingClientLaunch("ws-fifo", first.id, claimed1!.claimId, "attached"),
+    ).toBe(false);
+
+    // Attaching with current claimIds removes both permanently
+    expect(
+      ackPendingClientLaunch(
+        "ws-fifo",
+        first.id,
+        reclaimed1!.claimId,
+        "attached",
+      ),
+    ).toBe(true);
+    expect(
+      ackPendingClientLaunch(
+        "ws-fifo",
+        second.id,
+        claimed2!.claimId,
+        "attached",
+      ),
+    ).toBe(true);
     expect(claimPendingClientLaunch("ws-fifo")).toBeNull();
+    unsubWake();
   });
 });

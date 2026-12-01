@@ -20,26 +20,40 @@ concurrency:
 jobs:
   detect-macos-changes:
     name: Detect macOS-relevant changes
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-latest
     outputs:
       run_macos: ${{ steps.filter.outputs.run_macos }}
 
     steps:
-      - name: Checkout repository (full history for PR diff)
+      - name: Checkout repository (full history for diff)
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Check PR diff for macOS-relevant paths
+      - name: Check diff for macOS-relevant paths
         id: filter
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
         run: |
           set -euo pipefail
-          CHANGED="$(git diff --name-only "${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}")"
+          ZERO_SHA="0000000000000000000000000000000000000000"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            CHANGED="$(git diff --name-only "${PR_BASE}...${PR_HEAD}")"
+          elif [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "$ZERO_SHA" ] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+            CHANGED="$(git diff --name-only "${PUSH_BEFORE}...${PUSH_AFTER}")"
+          else
+            # Initial branch push or force-push where previous SHA is absent: inspect commit tree safely.
+            CHANGED="$(git diff-tree --no-commit-id --name-only -r --root "${PUSH_AFTER}")"
+          fi
           echo "Changed files:"
           echo "$CHANGED"
-          if echo "$CHANGED" | grep -Eq '^(server/pty-adapter\.ts|server/font-discovery\.ts|scripts/verify-paseo-plugin\.mjs|scripts/verify-browser-e2e\.mjs|tests/server\.test\.ts|\.github/workflows/ci\.yml)$'; then
+          if echo "$CHANGED" | grep -Eq '^(server/.*|index\.server\.ts|index\.client\.tsx|client/web\.ts|client/terminal-panel\.tsx|shared/contracts\.ts|scripts/verify-[^/]+\.mjs|tests/server\.test\.ts|tests/client[^/]*\.test\.ts|\.github/workflows/ci\.yml)$'; then
             echo "run_macos=true" >> "$GITHUB_OUTPUT"
           else
             echo "run_macos=false" >> "$GITHUB_OUTPUT"
@@ -104,9 +118,10 @@ jobs:
   verify-macos:
     name: Verify (macos-latest)
     needs: [detect-macos-changes]
-    if: always() && ((github.event_name == 'workflow_dispatch' && inputs.run_macos == true) || (github.event_name == 'pull_request' && needs.detect-macos-changes.outputs.run_macos == 'true'))
+    if: always() && ((github.event_name == 'workflow_dispatch' && inputs.run_macos == true) || ((github.event_name == 'pull_request' || github.event_name == 'push') && needs.detect-macos-changes.outputs.run_macos == 'true'))
     runs-on: macos-latest
     timeout-minutes: 20
+    continue-on-error: false
 
     steps:
       - name: Checkout repository

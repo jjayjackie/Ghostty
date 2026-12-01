@@ -57,36 +57,43 @@ export const DEFAULT_LAUNCH_TTL_MS = 60_000;
 export const DEFAULT_LAUNCH_LEASE_MS = 10_000;
 export const MAX_PENDING_TAKEOVERS = 32;
 export const TAKEOVER_TOKEN_TTL_MS = 10_000;
-export const MAX_TAKEOVER_PAYLOAD_BYTES = 128 * 1024;
+export const MAX_TAKEOVER_PAYLOAD_BYTES = 256 * 1024;
+export const MAX_TAKEOVER_IPC_BYTES = MAX_TAKEOVER_PAYLOAD_BYTES;
+export const MAX_TAKEOVER_SOCKETS = 16;
 export const TAKEOVER_SOCKET_TIMEOUT_MS = 2_000;
+export const TAKEOVER_COMMIT_DEADLINE_MS = 6_500;
+export const TAKEOVER_WRAP_TIMEOUT_MS = 7_500;
 
 /**
- * Tiny Node `-e` commit wrapper returned by `terminal.create.before`.
- * Executed ONLY after all Paseo `terminal.create.before` hooks succeed and
- * Paseo actually launches the terminal: connects to the private local commit
- * socket, forwards `{ token, env }` (preserving env additions from later hooks),
- * waits up to 2s for a 1-byte ack, and exits 0 cleanly.
+ * Tiny Node `-e` commit wrapper returned by `terminal.create.before` (R2-H1 & R2-H2).
+ * Executed ONLY after all Paseo `terminal.create.before` hooks succeed and Paseo
+ * actually launches the terminal: serializes the COMPLETE authoritative `process.env`
+ * without truncating or dropping entries (failing visibly with exit 1 if > 256 KiB),
+ * connects to the private local commit socket, requires an explicit `0x06` ACK byte
+ * to exit `0`, and writes a clear diagnostic to stderr + exits `1` on NAK, EOF,
+ * socket error, or timeout (7.5s, strictly > 6.5s server commit deadline).
  */
 export const TAKEOVER_COMMIT_WRAP_SCRIPT = [
   'const net=require("node:net");',
   'const a=process.argv.slice(1);',
   'const i=a[0]==="--"?1:0;',
   'const s=a[i],t=a[i+1];',
-  'if(!s||!t)process.exit(0);',
-  'const env={};let approx=t.length+64;',
-  'for(const[k,v]of Object.entries(process.env)){',
-  'if(typeof v!=="string"||v.length>8192)continue;',
-  'if(approx+k.length+v.length+16>114688)break;',
-  'env[k]=v;approx+=k.length+v.length+16;',
-  '}',
+  'const fail=(m)=>{try{process.stderr.write("ghostty-terminal takeover failed: "+m+String.fromCharCode(10));}catch{}process.exit(1);};',
+  'if(!s||!t)fail("missing commit endpoint or token");',
+  'const env={};',
+  'for(const[k,v]of Object.entries(process.env)){if(typeof v==="string")env[k]=v;}',
   'const payload=JSON.stringify({token:t,env})+String.fromCharCode(10);',
+  'if(Buffer.byteLength(payload,"utf8")>262144)fail("environment payload exceeds 256 KiB IPC limit");',
   'let done=false,c=null;',
-  'const finish=()=>{if(done)return;done=true;clearTimeout(tm);try{if(c)c.destroy();}catch{}process.exit(0);};',
-  'const tm=setTimeout(finish,2000);',
+  'const finish=(code,msg)=>{if(done)return;done=true;clearTimeout(tm);if(code===0){try{if(c)c.end();}catch{}process.exit(0);}try{if(c)c.destroy();}catch{}fail(msg||"commit rejected");};',
+  'const tm=setTimeout(()=>finish(1,"commit timed out"),7500);',
   'try{',
-  'c=net.createConnection(s,()=>{try{c.write(payload);}catch{finish();}});',
-  'c.on("data",finish);c.on("end",finish);c.on("error",finish);c.on("close",finish);',
-  '}catch{finish();}',
+  'c=net.createConnection(s,()=>{try{c.write(payload);}catch(e){finish(1,e&&e.message||"write failed");}});',
+  'c.on("data",(b)=>{if(!b||b.length===0)return;if(b[0]===6){finish(0);}else{finish(1,"commit rejected by host (NAK)");}});',
+  'c.on("end",()=>finish(1,"commit connection closed without ACK"));',
+  'c.on("error",(e)=>finish(1,e&&e.message||"socket error"));',
+  'c.on("close",()=>finish(1,"commit socket closed without ACK"));',
+  '}catch(e){finish(1,e&&e.message||"connect failed");}',
 ].join("");
 
 export const DEFAULT_PASEO_TERMINAL_PROFILES: readonly TerminalProfileInfo[] = [
@@ -157,6 +164,95 @@ export async function loadPaseoTerminalProfiles(
   }));
 }
 
+/**
+ * R2-M1: Validates `reqArgs` strictly against a configured Paseo Terminal Profile's
+ * `args` template: either exact element-for-element match against `resolveProfileArgs(profileArgs, "")`
+ * (no prompt) OR exact `{{{prompt}}}` template substitution (every non-placeholder arg
+ * matches verbatim at its index, and all placeholders agree on the substituted prompt).
+ */
+export function matchesProfileArgsTemplate(
+  profileArgs: readonly string[],
+  reqArgs: readonly string[],
+): boolean {
+  const noPromptArgs = resolveProfileArgs(profileArgs, "");
+  if (
+    reqArgs.length === noPromptArgs.length &&
+    reqArgs.every((arg, index) => arg === noPromptArgs[index])
+  ) {
+    return true;
+  }
+
+  if (!profileArgs.some((arg) => arg.includes(PROMPT_SENTINEL))) {
+    return false;
+  }
+
+  if (reqArgs.length !== profileArgs.length) {
+    return false;
+  }
+
+  let extractedPrompt: string | null = null;
+  for (let i = 0; i < profileArgs.length; i++) {
+    const template = profileArgs[i];
+    const actual = reqArgs[i];
+    if (!template.includes(PROMPT_SENTINEL)) {
+      if (actual !== template) {
+        return false;
+      }
+      continue;
+    }
+
+    const parts = template.split(PROMPT_SENTINEL);
+    if (parts.length === 2) {
+      const [prefix, suffix] = parts;
+      if (
+        actual.length < prefix.length + suffix.length ||
+        !actual.startsWith(prefix) ||
+        !actual.endsWith(suffix)
+      ) {
+        return false;
+      }
+      const candidatePrompt = actual.slice(prefix.length, actual.length - suffix.length);
+      if (extractedPrompt === null) {
+        extractedPrompt = candidatePrompt;
+      } else if (extractedPrompt !== candidatePrompt) {
+        return false;
+      }
+      continue;
+    }
+
+    if (extractedPrompt !== null) {
+      if (actual !== parts.join(extractedPrompt)) {
+        return false;
+      }
+      continue;
+    }
+
+    const prefix = parts[0];
+    const suffix = parts[parts.length - 1];
+    if (
+      actual.length < prefix.length + suffix.length ||
+      !actual.startsWith(prefix) ||
+      !actual.endsWith(suffix)
+    ) {
+      return false;
+    }
+    const staticLen = parts.reduce((sum, part) => sum + part.length, 0);
+    const placeholderCount = parts.length - 1;
+    const remainder = actual.length - staticLen;
+    if (remainder < 0 || remainder % placeholderCount !== 0) {
+      return false;
+    }
+    const promptLen = remainder / placeholderCount;
+    const candidatePrompt = actual.slice(prefix.length, prefix.length + promptLen);
+    if (actual !== parts.join(candidatePrompt)) {
+      return false;
+    }
+    extractedPrompt = candidatePrompt;
+  }
+
+  return true;
+}
+
 export function isEligibleInteractiveTakeoverRequest(
   request: {
     readonly command: string | null;
@@ -173,20 +269,15 @@ export function isEligibleInteractiveTakeoverRequest(
     return reqArgs.length === 0;
   }
 
-  // Explicit command must match one of Paseo's configured terminalProfiles
-  // (`profile.command === request.command` with matching resolved args or name).
-  const reqName = typeof request.name === "string" ? request.name.trim() : "";
+  // R2-M1: Explicit command MUST match one of Paseo's configured terminalProfiles
+  // with exact resolved args or valid `{{{prompt}}}` template substitution.
+  // NEVER match by `command + title` alone when `args` differ!
   for (const profile of profiles) {
     const profileCommand = profile.command.split(PROMPT_SENTINEL).join("").trim();
     if (profileCommand.length === 0 || profileCommand !== rawCommand) {
       continue;
     }
-    const resolvedArgs = resolveProfileArgs(profile.args);
-    const argsMatch =
-      reqArgs.length === resolvedArgs.length &&
-      reqArgs.every((arg, index) => arg === resolvedArgs[index]);
-    const nameMatch = reqName.length > 0 && reqName === profile.name.trim();
-    if (argsMatch || nameMatch) {
+    if (matchesProfileArgsTemplate(profile.args, reqArgs)) {
       return true;
     }
   }
@@ -196,17 +287,26 @@ export function isEligibleInteractiveTakeoverRequest(
 
 export type LaunchClientPlatform = "web" | "native" | "unknown";
 
+export interface ClaimLaunchResult {
+  readonly launch: GhosttyLaunchEvent | null;
+  readonly claimId: string | null;
+}
+
 interface PendingLaunchEntry {
   readonly event: GhosttyLaunchEvent;
   readonly expiresAt: number;
   leaseExpiresAt: number;
+  activeClaimId: string | null;
 }
 
 interface LaunchSubscriber {
   readonly workspaceId: string | null;
+  readonly workspaceIds: ReadonlySet<string> | null;
   readonly clientPlatform: LaunchClientPlatform;
   readonly desktopRenderer: boolean;
-  readonly isDesktopWebRenderer: boolean;
+  readonly gpuSupported: boolean;
+  readonly canOpenPanel: boolean;
+  readonly eligibleDesktopRenderer: boolean;
   readonly queue: GhosttyLaunchEvent[];
   draining: boolean;
   closed: boolean;
@@ -227,8 +327,9 @@ export interface LaunchCoordinatorOptions {
 /**
  * Bounded per-daemon coordinator for pending Ghostty launch requests (from
  * `terminal.create.before` 2-phase takeover or profile launcher) with TTL
- * eviction, non-destructive claim leases + explicit ack/release (H5), desktop
- * web renderer capability tracking (H2), and reactive `launchEventsSub` fanout.
+ * eviction, non-destructive `claimId`-bound claim leases + explicit ack/release
+ * + release wake broadcast (H5, R2-M4, R2-M5), per-workspace GPU-ready desktop
+ * renderer capability tracking (H2, R2-M2), and reactive `launchEventsSub` fanout.
  */
 export class LaunchCoordinator {
   private readonly maxPending: number;
@@ -263,18 +364,34 @@ export class LaunchCoordinator {
     return this.activeDesktopWebRenderers;
   }
 
-  hasDesktopWebRendererForWorkspace(workspaceId: string): boolean {
+  /**
+   * R2-M2: Returns true ONLY when at least one active subscriber declared
+   * `clientPlatform === "web" && desktopRenderer === true && gpuSupported === true &&
+   * canOpenPanel === true` AND explicitly covers `workspaceId` via `workspaceId` or
+   * `workspaceIds`.
+   */
+  hasEligibleDesktopRendererForWorkspace(workspaceId: string): boolean {
     if (this.activeDesktopWebRenderers <= 0) {
       return false;
     }
     const target = workspaceId.trim();
+    if (!target) {
+      return false;
+    }
     for (const sub of this.subscribers) {
-      if (sub.closed || sub.signal.aborted || !sub.isDesktopWebRenderer) continue;
-      if (sub.workspaceId === null || sub.workspaceId === target) {
+      if (sub.closed || sub.signal.aborted || !sub.eligibleDesktopRenderer) continue;
+      if (
+        sub.workspaceId === target ||
+        (sub.workspaceIds !== null && sub.workspaceIds.has(target))
+      ) {
         return true;
       }
     }
     return false;
+  }
+
+  hasDesktopWebRendererForWorkspace(workspaceId: string): boolean {
+    return this.hasEligibleDesktopRendererForWorkspace(workspaceId);
   }
 
   publishLaunch(event: GhosttyLaunchEvent): void {
@@ -291,30 +408,19 @@ export class LaunchCoordinator {
       event,
       expiresAt: this.now() + this.ttlMs,
       leaseExpiresAt: 0,
+      activeClaimId: null,
     });
 
-    for (const sub of [...this.subscribers]) {
-      if (sub.closed || sub.signal.aborted) continue;
-      if (sub.workspaceId !== null && sub.workspaceId !== event.workspaceId) continue;
-      if (sub.queue.length >= 64) {
-        sub.queue.shift();
-      }
-      sub.queue.push(event);
-      if (!sub.draining) {
-        void this.drainSubscriber(sub);
-      }
-    }
+    this.notifySubscribers(event);
   }
 
   /**
-   * H5: Assigns a temporary claim lease (`leaseExpiresAt = now + leaseMs`) to an
-   * unclaimed or lease-expired pending launch without deleting it. Concurrent
-   * claimers receive `null` while the lease is active until either `ackLaunch(..., "attached")`
-   * permanently deletes it, `ackLaunch(..., "release")` immediately clears the lease,
-   * or the lease expires.
+   * H5 & R2-M4: Assigns a temporary claim lease (`leaseExpiresAt = now + leaseMs`)
+   * with a unique `claimId` without deleting the pending launch. Concurrent claimers
+   * receive `{ launch: null, claimId: null }` while the lease is active.
    */
-  claimLaunch(workspaceId: string, requestId?: string): GhosttyLaunchEvent | null {
-    if (this.disposed) return null;
+  claimLaunch(workspaceId: string, requestId?: string): ClaimLaunchResult {
+    if (this.disposed) return { launch: null, claimId: null };
     this.pruneExpired();
     const currentNow = this.now();
 
@@ -325,32 +431,51 @@ export class LaunchCoordinator {
         entry.event.workspaceId !== workspaceId ||
         entry.leaseExpiresAt > currentNow
       ) {
-        return null;
+        return { launch: null, claimId: null };
       }
+      const claimId = crypto.randomUUID();
+      entry.activeClaimId = claimId;
       entry.leaseExpiresAt = currentNow + this.leaseMs;
-      return entry.event;
+      return { launch: entry.event, claimId };
     }
 
     for (const entry of this.pending.values()) {
       if (entry.event.workspaceId === workspaceId && entry.leaseExpiresAt <= currentNow) {
+        const claimId = crypto.randomUUID();
+        entry.activeClaimId = claimId;
         entry.leaseExpiresAt = currentNow + this.leaseMs;
-        return entry.event;
+        return { launch: entry.event, claimId };
       }
     }
 
-    return null;
+    return { launch: null, claimId: null };
   }
 
+  /**
+   * R2-M4 & R2-M5: Settles a pending launch ONLY when `claimId` matches the entry's
+   * active `activeClaimId`. Stale claimants return `false` and never interfere with
+   * a newer claim's lease. On `"release"`, wakes active subscribers for `workspaceId`
+   * so waiting panels immediately re-drain the released launch.
+   */
   ackLaunch(
     workspaceId: string,
     requestId: string,
+    claimId: string,
     outcome: "attached" | "release",
   ): boolean {
     if (this.disposed) return false;
+    if (typeof claimId !== "string" || claimId.trim().length === 0) {
+      return false;
+    }
     this.pruneExpired();
 
     const entry = this.pending.get(requestId);
-    if (!entry || entry.event.workspaceId !== workspaceId) {
+    if (
+      !entry ||
+      entry.event.workspaceId !== workspaceId ||
+      entry.activeClaimId === null ||
+      entry.activeClaimId !== claimId
+    ) {
       return false;
     }
 
@@ -359,7 +484,9 @@ export class LaunchCoordinator {
       return true;
     }
 
+    entry.activeClaimId = null;
     entry.leaseExpiresAt = 0;
+    this.notifySubscribers(entry.event);
     return true;
   }
 
@@ -384,8 +511,11 @@ export class LaunchCoordinator {
 
   subscribe(options: {
     workspaceId?: string;
+    workspaceIds?: readonly string[];
     clientPlatform?: LaunchClientPlatform;
     desktopRenderer?: boolean;
+    gpuSupported?: boolean;
+    canOpenPanel?: boolean;
     push: (event: GhosttyLaunchEvent) => Promise<void>;
     signal: AbortSignal;
   }): Promise<void> {
@@ -400,16 +530,34 @@ export class LaunchCoordinator {
 
     const clientPlatform: LaunchClientPlatform = options.clientPlatform ?? "unknown";
     const desktopRenderer = options.desktopRenderer === true;
-    const isDesktopWebRenderer = clientPlatform === "web" && desktopRenderer;
+    const gpuSupported = options.gpuSupported === true;
+    const canOpenPanel = options.canOpenPanel === true;
+    const eligibleDesktopRenderer =
+      clientPlatform === "web" && desktopRenderer && gpuSupported && canOpenPanel;
+
+    const normalizedWorkspaceId =
+      typeof options.workspaceId === "string" && options.workspaceId.trim().length > 0
+        ? options.workspaceId.trim()
+        : null;
+    let normalizedWorkspaceIds: Set<string> | null = null;
+    if (Array.isArray(options.workspaceIds)) {
+      const set = new Set<string>();
+      for (const rawId of options.workspaceIds) {
+        if (typeof rawId === "string" && rawId.trim().length > 0) {
+          set.add(rawId.trim());
+        }
+      }
+      normalizedWorkspaceIds = set;
+    }
 
     const sub: LaunchSubscriber = {
-      workspaceId:
-        typeof options.workspaceId === "string" && options.workspaceId.trim().length > 0
-          ? options.workspaceId.trim()
-          : null,
+      workspaceId: normalizedWorkspaceId,
+      workspaceIds: normalizedWorkspaceIds,
       clientPlatform,
       desktopRenderer,
-      isDesktopWebRenderer,
+      gpuSupported,
+      canOpenPanel,
+      eligibleDesktopRenderer,
       queue: [],
       draining: false,
       closed: false,
@@ -423,7 +571,7 @@ export class LaunchCoordinator {
     };
 
     this.subscribers.add(sub);
-    if (sub.isDesktopWebRenderer) {
+    if (sub.eligibleDesktopRenderer) {
       this.activeDesktopWebRenderers++;
     }
     options.signal.addEventListener("abort", sub.onAbort, { once: true });
@@ -437,6 +585,28 @@ export class LaunchCoordinator {
       this.detachSubscriber(sub);
     }
     this.activeDesktopWebRenderers = 0;
+  }
+
+  private notifySubscribers(event: GhosttyLaunchEvent): void {
+    const targetWorkspace = event.workspaceId.trim();
+    for (const sub of [...this.subscribers]) {
+      if (sub.closed || sub.signal.aborted) continue;
+      const matchesSingle = sub.workspaceId === targetWorkspace;
+      const matchesMulti =
+        sub.eligibleDesktopRenderer &&
+        sub.workspaceIds !== null &&
+        sub.workspaceIds.has(targetWorkspace);
+      if (!matchesSingle && !matchesMulti) {
+        continue;
+      }
+      if (sub.queue.length >= 64) {
+        sub.queue.shift();
+      }
+      sub.queue.push(event);
+      if (!sub.draining) {
+        void this.drainSubscriber(sub);
+      }
+    }
   }
 
   private pruneExpired(): void {
@@ -475,7 +645,7 @@ export class LaunchCoordinator {
     sub.closed = true;
     sub.queue.length = 0;
     this.subscribers.delete(sub);
-    if (sub.isDesktopWebRenderer) {
+    if (sub.eligibleDesktopRenderer) {
       this.activeDesktopWebRenderers = Math.max(0, this.activeDesktopWebRenderers - 1);
     }
     sub.signal.removeEventListener("abort", sub.onAbort);
@@ -499,26 +669,28 @@ export interface PendingTakeoverEntry {
   readonly expiresAt: number;
 }
 
+export interface TakeoverCommitContext {
+  readonly commitDeadlineAt: number;
+  readonly isSocketAlive: () => boolean;
+  readonly sendAck: () => Promise<boolean>;
+  readonly now: () => number;
+}
+
 export interface TakeoverCommitServerOptions {
   readonly maxPending?: number;
   readonly ttlMs?: number;
+  readonly maxSockets?: number;
+  readonly commitDeadlineMs?: number;
+  readonly readTimeoutMs?: number;
   readonly now?: () => number;
   readonly onCommit: (
     entry: PendingTakeoverEntry,
     wrapEnv: Readonly<Record<string, string>>,
+    context: TakeoverCommitContext,
   ) => Promise<boolean>;
 }
 
-const TRANSIENT_WRAP_ENV_KEYS = new Set([
-  "TERM",
-  "COLORTERM",
-  "TERM_PROGRAM",
-  "TERM_PROGRAM_VERSION",
-  "SHLVL",
-  "PWD",
-  "OLDPWD",
-  "_",
-]);
+const TRANSIENT_WRAP_ENV_KEYS = new Set(["SHLVL", "OLDPWD", "_"]);
 
 function extractSafeWrapEnv(raw: unknown): Record<string, string> {
   const result: Record<string, string> = {};
@@ -540,43 +712,47 @@ function extractSafeWrapEnv(raw: unknown): Record<string, string> {
   return result;
 }
 
-function mergeCommittedTakeoverEnv(
-  stagedRequestEnv: Readonly<Record<string, string>>,
+/**
+ * R2-H2: Builds the authoritative post-hook PTY environment strictly from the
+ * wrapper's captured `process.env`, preserving variable removals and resets to
+ * baseline made by later policy hooks (never resurrecting stripped keys from
+ * staged request env or daemon `process.env`).
+ */
+export function buildAuthoritativeTakeoverEnv(
   wrapEnv: Readonly<Record<string, string>>,
-  daemonBaseEnv: NodeJS.ProcessEnv | undefined,
 ): Record<string, string> {
-  const baseline = daemonBaseEnv ?? process.env;
-  const merged: Record<string, string> = {};
-  for (const [key, value] of Object.entries(stagedRequestEnv)) {
-    if (key.length === 0 || key.includes("=") || key.includes("\0") || value.includes("\0")) {
-      continue;
-    }
-    merged[key] = value;
-  }
+  const authoritative: Record<string, string> = {};
   for (const [key, value] of Object.entries(wrapEnv)) {
-    if (key.length === 0 || key.includes("=") || key.includes("\0") || value.includes("\0")) {
+    if (
+      key.length === 0 ||
+      key.includes("=") ||
+      key.includes("\0") ||
+      value.includes("\0")
+    ) {
       continue;
     }
     if (TRANSIENT_WRAP_ENV_KEYS.has(key)) {
       continue;
     }
-    if (baseline[key] !== value) {
-      merged[key] = value;
-    }
+    authoritative[key] = value;
   }
-  return merged;
+  return authoritative;
 }
 
 /**
- * H1: Lazily initialized, private local-only 2-phase commit IPC server for
- * `terminal.create.before` takeover. On POSIX listens on a `0o600` Unix socket
- * inside an exclusive `0o700` temp directory; on win32 listens on a random
- * per-process named pipe. Staged single-use 256-bit tokens expire after 10s
- * and are verified in constant time via `crypto.timingSafeEqual`.
+ * H1, R2-H1, R2-H2, R2-M3: Lazily initialized, private local-only 2-phase commit
+ * IPC server for `terminal.create.before` takeover. On POSIX listens on a `0o600`
+ * Unix socket inside an exclusive `0o700` temp directory; on win32 listens on a
+ * random per-process named pipe. Enforces a 16-socket cap, absolute per-socket
+ * deadline timer, 256 KiB payload limit, token-first `crypto.timingSafeEqual`
+ * verification BEFORE iterating `env`, and explicit `0x06` ACK / `0x15` NAK framing.
  */
 export class TakeoverCommitServer {
   private readonly maxPending: number;
   private readonly ttlMs: number;
+  private readonly maxSockets: number;
+  private readonly commitDeadlineMs: number;
+  private readonly readTimeoutMs: number;
   private readonly now: () => number;
   private readonly onCommit: TakeoverCommitServerOptions["onCommit"];
   private readonly pendingTakeovers = new Map<string, PendingTakeoverEntry>();
@@ -591,6 +767,15 @@ export class TakeoverCommitServer {
   constructor(options: TakeoverCommitServerOptions) {
     this.maxPending = Math.max(1, Math.floor(options.maxPending ?? MAX_PENDING_TAKEOVERS));
     this.ttlMs = Math.max(1, Math.floor(options.ttlMs ?? TAKEOVER_TOKEN_TTL_MS));
+    this.maxSockets = Math.max(1, Math.floor(options.maxSockets ?? MAX_TAKEOVER_SOCKETS));
+    this.commitDeadlineMs = Math.max(
+      1,
+      Math.floor(options.commitDeadlineMs ?? TAKEOVER_COMMIT_DEADLINE_MS),
+    );
+    this.readTimeoutMs = Math.max(
+      1,
+      Math.floor(options.readTimeoutMs ?? TAKEOVER_SOCKET_TIMEOUT_MS),
+    );
     this.now = options.now ?? (() => Date.now());
     this.onCommit = options.onCommit;
   }
@@ -598,6 +783,10 @@ export class TakeoverCommitServer {
   get pendingCount(): number {
     this.pruneExpired();
     return this.pendingTakeovers.size;
+  }
+
+  get activeSocketCount(): number {
+    return this.activeSockets.size;
   }
 
   get listeningPath(): string | null {
@@ -764,27 +953,79 @@ export class TakeoverCommitServer {
   }
 
   private handleConnection(socket: net.Socket): void {
-    if (this.disposed) {
+    // R2-M3: Hard concurrent IPC connection cap (16 sockets) prevents fd exhaustion.
+    if (this.disposed || this.activeSockets.size >= this.maxSockets) {
       socket.destroy();
       return;
     }
 
     this.activeSockets.add(socket);
-    socket.setTimeout(TAKEOVER_SOCKET_TIMEOUT_MS);
+    const acceptedAt = this.now();
+    const commitDeadlineAt = acceptedAt + this.commitDeadlineMs;
+    socket.setTimeout(this.readTimeoutMs);
 
     const conn = {
       chunks: [] as Buffer[],
       totalBytes: 0,
       handled: false,
+      closed: false,
+      errored: false,
+      ackSent: false,
     };
 
-    const replyAndClose = (ok: boolean): void => {
-      if (socket.destroyed) return;
+    // R2-M3: Absolute deadline timer from socket acceptance (independent of slowloris trickle).
+    const absoluteGraceMs = Math.min(1000, Math.max(100, this.commitDeadlineMs));
+    const absoluteDeadlineTimer = setTimeout(() => {
+      conn.handled = true;
+      conn.closed = true;
+      conn.errored = true;
+      socket.destroy();
+    }, this.commitDeadlineMs + absoluteGraceMs);
+    absoluteDeadlineTimer.unref?.();
+
+    const isSocketAlive = (): boolean =>
+      !this.disposed && !conn.closed && !conn.errored && !socket.destroyed && socket.writable;
+
+    const replyNakAndClose = (): void => {
+      if (conn.ackSent || socket.destroyed) return;
       try {
-        socket.end(Buffer.from([ok ? 0x06 : 0x15]));
+        socket.end(Buffer.from([0x15]));
       } catch {
         socket.destroy();
       }
+    };
+
+    const sendAck = (): Promise<boolean> => {
+      if (conn.ackSent) {
+        return Promise.resolve(!conn.errored && !this.disposed);
+      }
+      if (!isSocketAlive() || this.now() >= commitDeadlineAt) {
+        return Promise.resolve(false);
+      }
+      conn.ackSent = true;
+      return new Promise<boolean>((resolve) => {
+        const ackState = { settled: false };
+        const finish = (ok: boolean): void => {
+          if (ackState.settled) return;
+          ackState.settled = true;
+          socket.off("error", onErr);
+          socket.off("close", onClose);
+          resolve(ok);
+        };
+        const onErr = (): void => finish(false);
+        // If the socket closes before the ACK write callback completes, we cannot
+        // prove the peer received the 0x06 byte — treat as failed so caller cancels.
+        const onClose = (): void => finish(false);
+        socket.once("error", onErr);
+        socket.once("close", onClose);
+        try {
+          socket.end(Buffer.from([0x06]), () => {
+            finish(!conn.errored && !this.disposed);
+          });
+        } catch {
+          finish(false);
+        }
+      });
     };
 
     const processPayload = async (rawText: string): Promise<void> => {
@@ -792,7 +1033,7 @@ export class TakeoverCommitServer {
       try {
         parsed = JSON.parse(rawText);
       } catch {
-        replyAndClose(false);
+        replyNakAndClose();
         return;
       }
 
@@ -802,25 +1043,41 @@ export class TakeoverCommitServer {
         Array.isArray(parsed) ||
         typeof (parsed as { token?: unknown }).token !== "string"
       ) {
-        replyAndClose(false);
+        replyNakAndClose();
         return;
       }
 
+      // R2-M3: Validate & consume token in constant time BEFORE iterating/validating `env`.
       const candidateToken = (parsed as { token: string }).token;
-      const wrapEnv = extractSafeWrapEnv((parsed as { env?: unknown }).env);
       const entry = this.consumeTokenConstantTime(candidateToken);
-      if (!entry || this.disposed) {
-        replyAndClose(false);
+      if (!entry || !isSocketAlive() || this.now() >= commitDeadlineAt) {
+        replyNakAndClose();
         return;
       }
+
+      // Extend inactivity timeout up to the shared commit deadline now that payload is validated.
+      socket.setTimeout(Math.max(50, commitDeadlineAt - this.now() + 1000));
+
+      const wrapEnv = extractSafeWrapEnv((parsed as { env?: unknown }).env);
+      const commitContext: TakeoverCommitContext = {
+        commitDeadlineAt,
+        isSocketAlive,
+        sendAck,
+        now: this.now,
+      };
 
       let ok = false;
       try {
-        ok = await this.onCommit(entry, wrapEnv);
+        ok = await this.onCommit(entry, wrapEnv, commitContext);
       } catch {
         ok = false;
       }
-      replyAndClose(ok);
+
+      if (ok && !conn.ackSent) {
+        await sendAck();
+      } else if (!ok && !conn.ackSent) {
+        replyNakAndClose();
+      }
     };
 
     socket.on("data", (chunk: Buffer) => {
@@ -828,6 +1085,8 @@ export class TakeoverCommitServer {
       conn.totalBytes += chunk.byteLength;
       if (conn.totalBytes > MAX_TAKEOVER_PAYLOAD_BYTES) {
         conn.handled = true;
+        conn.closed = true;
+        conn.errored = true;
         socket.destroy();
         return;
       }
@@ -845,7 +1104,7 @@ export class TakeoverCommitServer {
       if (conn.handled) return;
       conn.handled = true;
       if (conn.totalBytes === 0) {
-        replyAndClose(false);
+        replyNakAndClose();
         return;
       }
       const rawText = Buffer.concat(conn.chunks, conn.totalBytes).toString("utf8").trim();
@@ -854,15 +1113,21 @@ export class TakeoverCommitServer {
 
     socket.on("timeout", () => {
       conn.handled = true;
+      conn.closed = true;
+      conn.errored = true;
       socket.destroy();
     });
 
     socket.on("error", () => {
       conn.handled = true;
+      conn.closed = true;
+      conn.errored = true;
       socket.destroy();
     });
 
     socket.on("close", () => {
+      conn.closed = true;
+      clearTimeout(absoluteDeadlineTimer);
       this.activeSockets.delete(socket);
     });
   }
@@ -943,6 +1208,7 @@ export interface ServerPluginDeps {
   readonly fontDiscovery?: FontDiscoveryService;
   readonly launchCoordinator?: LaunchCoordinator;
   readonly takeoverTokenTtlMs?: number;
+  readonly takeoverCommitDeadlineMs?: number;
   readonly now?: () => number;
   readonly env?: NodeJS.ProcessEnv;
   readonly resolveTmuxBinary?: typeof resolveTmuxBinary;
@@ -1015,36 +1281,17 @@ export function createServerPlugin(
   >;
 
   let currentSettings: GhosttySettings = DEFAULT_GHOSTTY_SETTINGS;
-  let lastSettingsRevision: string | null = null;
-  let inMemoryLauncherOverlay: {
-    readonly baseRevision: string | null;
-    readonly patch: LauncherSettingsPatch;
-  } | null = null;
 
-  function applySettingsUpdate(next: GhosttySettings, revision?: string): void {
-    if (
-      revision !== undefined &&
-      inMemoryLauncherOverlay !== null &&
-      revision !== inMemoryLauncherOverlay.baseRevision
-    ) {
-      inMemoryLauncherOverlay = null;
-    }
-    if (revision !== undefined) {
-      lastSettingsRevision = revision;
-    }
-    const effective: GhosttySettings =
-      inMemoryLauncherOverlay !== null
-        ? { ...next, ...inMemoryLauncherOverlay.patch }
-        : next;
-    if (effective.customFontPath !== currentSettings.customFontPath) {
+  function applySettingsUpdate(next: GhosttySettings): void {
+    if (next.customFontPath !== currentSettings.customFontPath) {
       fontDiscovery.invalidateCache();
     }
-    currentSettings = effective;
+    currentSettings = next;
   }
 
   const unsubscribeSettings = settingsStore.subscribe((state) => {
     if (state.status === "ready") {
-      applySettingsUpdate(state.values, state.revision);
+      applySettingsUpdate(state.values);
     }
   });
 
@@ -1052,7 +1299,7 @@ export function createServerPlugin(
     try {
       const state = await settingsStore.read();
       if (state.status === "ready") {
-        applySettingsUpdate(state.values, state.revision);
+        applySettingsUpdate(state.values);
       }
     } catch {
       // Keep last known ready settings or defaults
@@ -1096,22 +1343,32 @@ export function createServerPlugin(
 
   const takeoverCommitServer = new TakeoverCommitServer({
     ttlMs: deps?.takeoverTokenTtlMs,
+    commitDeadlineMs: deps?.takeoverCommitDeadlineMs,
     now: deps?.now,
-    onCommit: async (entry, wrapEnv) => {
-      if (sessionManager.isDisposed) {
+    onCommit: async (entry, wrapEnv, commitCtx) => {
+      // R2-H1 & R2-M2: Verify deadline, socket liveness, and per-workspace GPU-ready
+      // desktop renderer BEFORE spawning any Ghostty PTY.
+      if (
+        sessionManager.isDisposed ||
+        !commitCtx.isSocketAlive() ||
+        commitCtx.now() >= commitCtx.commitDeadlineAt ||
+        !launchCoordinator.hasEligibleDesktopRendererForWorkspace(entry.workspaceId)
+      ) {
         return false;
       }
 
+      // R2-H2: Use the wrapper's complete post-hook environment as authoritativeEnv
+      // so policy variable removals and baseline resets are preserved 100%.
       const targetCwd = isExistingDirectory(entry.cwd) ? entry.cwd : os.homedir();
-      const extraEnv = mergeCommittedTakeoverEnv(entry.env, wrapEnv, baseEnv);
-      const mergedEnv = buildPtyEnv({ baseEnv, extraEnv });
+      const authoritativeEnv = buildAuthoritativeTakeoverEnv(wrapEnv);
+      const effectiveEnv = buildPtyEnv({ authoritativeEnv });
 
       let resolvedExecutable: string;
       let resolvedArgs: string[];
       let sessionTitle: string;
 
       if (typeof entry.command === "string" && entry.command.trim().length > 0) {
-        const cmd = resolveCommandExecutableFn(entry.command.trim(), { env: mergedEnv });
+        const cmd = resolveCommandExecutableFn(entry.command.trim(), { env: effectiveEnv });
         if (!cmd) {
           return false;
         }
@@ -1122,7 +1379,7 @@ export function createServerPlugin(
             ? entry.name.trim()
             : path.basename(cmd)) || "Terminal";
       } else {
-        resolvedExecutable = resolveShell(entry.defaultShell, { env: mergedEnv });
+        resolvedExecutable = resolveShell(entry.defaultShell, { env: effectiveEnv });
         resolvedArgs =
           entry.args.length > 0
             ? [...entry.args]
@@ -1131,6 +1388,11 @@ export function createServerPlugin(
           (typeof entry.name === "string" && entry.name.trim().length > 0
             ? entry.name.trim()
             : path.basename(resolvedExecutable)) || "Terminal";
+      }
+
+      const remainingBeforeSpawnMs = commitCtx.commitDeadlineAt - commitCtx.now();
+      if (remainingBeforeSpawnMs <= 0) {
+        return false;
       }
 
       let created: CreateSessionOutput;
@@ -1144,21 +1406,47 @@ export function createServerPlugin(
             args: resolvedArgs,
             cols: 120,
             rows: 36,
-            env: baseEnv,
-            extraEnv,
+            authoritativeEnv,
             initialInput: entry.input,
             maxReplayBytes: entry.maxReplayBytes,
             tmuxSession: null,
             title: sessionTitle,
           },
-          { earlyExitWindowMs: 30 },
+          {
+            readyTimeoutMs: Math.min(3000, remainingBeforeSpawnMs),
+            earlyExitWindowMs: 30,
+          },
         );
       } catch {
         return false;
       }
 
-      if (!created.ready || sessionManager.isDisposed) {
+      // R2-H1 & R2-M2: Atomic cancel-or-commit! If deadline expired, socket dropped,
+      // plugin disposed, or eligible renderer vanished while creating the PTY,
+      // immediately terminate the PTY and NEVER publish a GhosttyLaunchEvent!
+      const cancelCreatedSession = (): false => {
+        sessionManager.close(created.sessionId);
         return false;
+      };
+
+      if (
+        !created.ready ||
+        sessionManager.isDisposed ||
+        !commitCtx.isSocketAlive() ||
+        commitCtx.now() >= commitCtx.commitDeadlineAt ||
+        !launchCoordinator.hasEligibleDesktopRendererForWorkspace(entry.workspaceId)
+      ) {
+        return cancelCreatedSession();
+      }
+
+      // R2-H1: Confirm positive 0x06 ACK write succeeds BEFORE publishing launch event!
+      const acked = await commitCtx.sendAck();
+      if (
+        !acked ||
+        sessionManager.isDisposed ||
+        !launchCoordinator.hasEligibleDesktopRendererForWorkspace(entry.workspaceId)
+      ) {
+        return cancelCreatedSession();
       }
 
       launchCoordinator.publishLaunch({
@@ -1431,6 +1719,10 @@ export function createServerPlugin(
     };
   });
 
+  // R2-M7: Honest settings persistence — only returns `ok: true` when backed by a
+  // writable persistent store (`context.settings.set`). On Paseo 0.18.2's read-only
+  // server `PluginSettings`, returns `ok: false` without installing an ephemeral
+  // in-memory overlay (clients persist authoritatively via `settingsRpc`).
   server.handle(patchLauncherSettingsRpc, async (input, context) => {
     assertNotDisposed();
     const base = await readCurrentSettings();
@@ -1454,21 +1746,17 @@ export function createServerPlugin(
 
     const persisted = await tryPersistSettings(context, nextSettings);
     if (persisted) {
-      inMemoryLauncherOverlay = null;
       applySettingsUpdate(nextSettings);
-    } else {
-      inMemoryLauncherOverlay = {
-        baseRevision: lastSettingsRevision,
-        patch: {
-          ...(inMemoryLauncherOverlay?.patch ?? {}),
-          ...launcherPatch,
-        },
+      return {
+        ok: true,
+        useGhosttyForPaseoTerminal: currentSettings.useGhosttyForPaseoTerminal,
+        showHeaderLauncher: currentSettings.showHeaderLauncher,
+        minimalMode: currentSettings.minimalMode,
       };
-      currentSettings = nextSettings;
     }
 
     return {
-      ok: true,
+      ok: false,
       useGhosttyForPaseoTerminal: currentSettings.useGhosttyForPaseoTerminal,
       showHeaderLauncher: currentSettings.showHeaderLauncher,
       minimalMode: currentSettings.minimalMode,
@@ -1476,22 +1764,28 @@ export function createServerPlugin(
   });
 
   server.handle(claimLaunchRequestRpc, (input) => {
-    return {
-      launch: launchCoordinator.claimLaunch(input.workspaceId, input.requestId),
-    };
+    return launchCoordinator.claimLaunch(input.workspaceId, input.requestId);
   });
 
   server.handle(ackLaunchRequestRpc, (input) => {
     return {
-      ok: launchCoordinator.ackLaunch(input.workspaceId, input.requestId, input.outcome),
+      ok: launchCoordinator.ackLaunch(
+        input.workspaceId,
+        input.requestId,
+        input.claimId,
+        input.outcome,
+      ),
     };
   });
 
   server.handle(launchEventsSub, (input, { push, signal }) => {
     return launchCoordinator.subscribe({
       workspaceId: input.workspaceId,
+      workspaceIds: input.workspaceIds,
       clientPlatform: input.clientPlatform,
       desktopRenderer: input.desktopRenderer,
+      gpuSupported: input.gpuSupported,
+      canOpenPanel: input.canOpenPanel,
       push,
       signal,
     });
@@ -1560,10 +1854,7 @@ export function createServerPlugin(
           ) {
             return undefined;
           }
-          if (
-            launchCoordinator.activeDesktopWebRendererCount <= 0 ||
-            !launchCoordinator.hasDesktopWebRendererForWorkspace(request.workspaceId)
-          ) {
+          if (!launchCoordinator.hasEligibleDesktopRendererForWorkspace(request.workspaceId)) {
             return undefined;
           }
 
@@ -1571,10 +1862,7 @@ export function createServerPlugin(
           if (sessionManager.isDisposed || !settings.useGhosttyForPaseoTerminal) {
             return undefined;
           }
-          if (
-            launchCoordinator.activeDesktopWebRendererCount <= 0 ||
-            !launchCoordinator.hasDesktopWebRendererForWorkspace(request.workspaceId)
-          ) {
+          if (!launchCoordinator.hasEligibleDesktopRendererForWorkspace(request.workspaceId)) {
             return undefined;
           }
 

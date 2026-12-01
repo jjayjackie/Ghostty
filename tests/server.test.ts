@@ -21,10 +21,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import contribute, {
   DEFAULT_PASEO_TERMINAL_PROFILES,
   LaunchCoordinator,
+  MAX_TAKEOVER_IPC_BYTES,
+  MAX_TAKEOVER_SOCKETS,
+  TAKEOVER_COMMIT_DEADLINE_MS,
   TAKEOVER_COMMIT_WRAP_SCRIPT,
   TakeoverCommitServer,
+  buildAuthoritativeTakeoverEnv,
   createServerPlugin,
   isEligibleInteractiveTakeoverRequest,
+  matchesProfileArgsTemplate,
   resolveProfileArgs,
 } from "../index.server";
 import {
@@ -133,6 +138,7 @@ import {
 } from "../server/pty-adapter";
 import {
   DEFAULT_MAX_REPLAY_BYTES,
+  DEFAULT_SESSION_RESERVATION_MS,
   DEFAULT_UNWATCHED_DETACHED_SESSION_TTL_MS,
   MAX_CONFIGURED_REPLAY_BYTES,
   ReplayRingBuffer,
@@ -2581,10 +2587,11 @@ describe("SessionManager", () => {
     await expect(disposeWatcherDone).resolves.toBeUndefined();
   });
 
-  it("closes detached workspace sessions selectively via closeDetachedWorkspaceSessions and defaults unwatched detach TTL to 60s (Bug #230)", async () => {
+  it("closes detached workspace sessions selectively via closeDetachedWorkspaceSessions while guarding watched workspaces and 15s creation reservation (Bug #230, R2-H3)", async () => {
     vi.useFakeTimers();
     const harness = createMockPtyHarness({ autoExitOnKill: true });
     expect(DEFAULT_UNWATCHED_DETACHED_SESSION_TTL_MS).toBe(60_000);
+    expect(DEFAULT_SESSION_RESERVATION_MS).toBe(15_000);
 
     // Default SessionManager uses 60s unwatched detach TTL when no watcher is active
     const defaultManager = new SessionManager({ spawner: harness.spawner });
@@ -2601,8 +2608,9 @@ describe("SessionManager", () => {
     expect(defaultManager.getSession(autoReapSession.sessionId).exists).toBe(false);
     await defaultManager.disposeAll();
 
-    // closeDetachedWorkspaceSessions kills 0-viewer alive & exited sessions in target workspace,
-    // preserves active-viewer sessions, preserves excluded session IDs, and isolates other workspaces
+    // closeDetachedWorkspaceSessions protects watched workspaces & 15s unattached reservations,
+    // then kills only unreserved 0-viewer alive & exited sessions in target workspace while
+    // preserving active-viewer sessions, excluded session IDs, and other workspaces
     const manager = new SessionManager({
       spawner: harness.spawner,
       detachedSessionTtlMs: Number.POSITIVE_INFINITY,
@@ -2671,27 +2679,62 @@ describe("SessionManager", () => {
     });
     await flushMicrotasks();
 
-    const closedCount = manager.closeDetachedWorkspaceSessions("ws-target", [
+    // Attach & detach orphanAlive once so its 15s reservation is cleared (`reservedUntil = 0`)
+    const detachCtrl = new AbortController();
+    const detachDone = manager.subscribeOutput(orphanAlive.sessionId, {
+      fromOffset: 0,
+      signal: detachCtrl.signal,
+      push: async () => {},
+    });
+    await flushMicrotasks();
+    detachCtrl.abort();
+    await expect(detachDone).resolves.toBeUndefined();
+
+    // R2-H3: While ws-target has an active workspaceSessionsSub watcher, cleanup MUST be a no-op!
+    expect(
+      manager.closeDetachedWorkspaceSessions("ws-target", [excludedLaunch.sessionId]),
+    ).toBe(0);
+    expect(manager.getSession(orphanAlive.sessionId).exists).toBe(true);
+    expect(manager.getSession(orphanExited.sessionId).exists).toBe(true);
+    await flushMicrotasks();
+    expect(watchedUpdates[watchedUpdates.length - 1].sessions.map((s) => s.sessionId)).toEqual([
+      orphanAlive.sessionId,
+      orphanExited.sessionId,
+      activeViewed.sessionId,
       excludedLaunch.sessionId,
     ]);
-    expect(closedCount).toBe(2);
+
+    // Disconnect workspace watcher -> cleanup now reaps unreserved orphanAlive,
+    // while STILL protecting orphanExited (within its 15s initial reservation window)!
+    watcherCtrl.abort();
+    await expect(watcherDone).resolves.toBeUndefined();
+
+    expect(
+      manager.closeDetachedWorkspaceSessions("ws-target", [excludedLaunch.sessionId]),
+    ).toBe(1);
     expect(manager.getSession(orphanAlive.sessionId).exists).toBe(false);
-    expect(manager.getSession(orphanExited.sessionId).exists).toBe(false);
+    expect(manager.getSession(orphanExited.sessionId).exists).toBe(true);
     expect(manager.getSession(activeViewed.sessionId).exists).toBe(true);
     expect(manager.getSession(excludedLaunch.sessionId).exists).toBe(true);
     expect(manager.getSession(otherWorkspace.sessionId).exists).toBe(true);
 
-    // Workspace watcher received live update reflecting only surviving ws-target sessions
-    await flushMicrotasks();
-    expect(watchedUpdates[watchedUpdates.length - 1].sessions.map((s) => s.sessionId)).toEqual([
+    // Advance past the 15s reservation window -> orphanExited is now eligible and reaped,
+    // while activeViewed, excludedLaunch, and otherWorkspace survive!
+    vi.advanceTimersByTime(DEFAULT_SESSION_RESERVATION_MS + 1);
+    expect(
+      manager.closeDetachedWorkspaceSessions("ws-target", [excludedLaunch.sessionId]),
+    ).toBe(1);
+    expect(manager.getSession(orphanExited.sessionId).exists).toBe(false);
+    expect(manager.getSession(activeViewed.sessionId).exists).toBe(true);
+    expect(manager.getSession(excludedLaunch.sessionId).exists).toBe(true);
+    expect(manager.getSession(otherWorkspace.sessionId).exists).toBe(true);
+    expect(manager.listSessions("ws-target").map((s) => s.sessionId)).toEqual([
       activeViewed.sessionId,
       excludedLaunch.sessionId,
     ]);
 
     outCtrl.abort();
-    watcherCtrl.abort();
     await expect(outDone).resolves.toBeUndefined();
-    await expect(watcherDone).resolves.toBeUndefined();
     await manager.disposeAll();
   });
 });
@@ -4031,6 +4074,33 @@ describe("FontDiscoveryService", () => {
     const hostSymbols2Desc = hostOverrideList.find((f) => f.name === BUNDLED_SYMBOLS2_FONT_NAME);
     expect(hostSymbols2Desc).toBeDefined();
     expect(hostSymbols2Desc?.id).not.toBe(BUNDLED_SYMBOLS2_FONT_ID);
+
+    // 3b. R2-M9: Host-only NotoSansSymbols2-Regular.ttf (winning Slot 4 without AppleSymbols)
+    //     ALSO normalizes its descriptor name to "Noto Sans Symbols 2" and suppresses bundled Symbols 2!
+    const soloSymbols2Dir = path.join(tmpRoot, "solo-symbols2-fonts");
+    await fs.mkdir(soloSymbols2Dir, { recursive: true });
+    await fs.writeFile(
+      path.join(soloSymbols2Dir, "JetBrainsMono-Regular.ttf"),
+      makeFakeFontBytes("ttf", "solo-primary"),
+    );
+    await fs.writeFile(
+      path.join(soloSymbols2Dir, "NotoSansSymbols2-Regular.ttf"),
+      makeFakeFontBytes("ttf", "solo-symbols2-slot4"),
+    );
+    const soloService = new FontDiscoveryService({
+      fontDirs: [soloSymbols2Dir],
+      homeDir,
+    });
+    try {
+      const soloList = await soloService.listFonts({ preferredFamily: "JetBrains Mono" });
+      expect(soloList.some((f) => f.id === BUNDLED_SYMBOLS2_FONT_ID)).toBe(false);
+      const slot4Symbols2 = soloList.find((f) => f.name === BUNDLED_SYMBOLS2_FONT_NAME);
+      expect(slot4Symbols2).toBeDefined();
+      expect(slot4Symbols2?.kind).toBe("symbol");
+      expect(slot4Symbols2?.id).not.toBe(BUNDLED_SYMBOLS2_FONT_ID);
+    } finally {
+      await soloService.dispose();
+    }
 
     // 4. Post-dispose reads reject cleanly
     await service.dispose();
@@ -5483,6 +5553,34 @@ describe("index.server.ts contribute()", () => {
     expect(mergedEnv["BAD=KEY"]).toBeUndefined();
     expect(mergedEnv.BAD_VAL).toBeUndefined();
 
+    // R2-H2: buildPtyEnv with authoritativeEnv starts strictly from authoritativeEnv
+    // (never inheriting daemon baseEnv) and buildAuthoritativeTakeoverEnv strips SHLVL/OLDPWD/_
+    const authEnv = buildPtyEnv({
+      baseEnv: { DAEMON_SECRET: "must-not-leak", RESET_VAR: "daemon-value" },
+      authoritativeEnv: {
+        RESET_VAR: "policy-baseline",
+        POLICY_OK: "1",
+        "BAD=KEY": "drop-eq",
+        BAD_VAL: "has\0nul",
+      },
+    });
+    expect(authEnv.DAEMON_SECRET).toBeUndefined();
+    expect(authEnv.RESET_VAR).toBe("policy-baseline");
+    expect(authEnv.POLICY_OK).toBe("1");
+    expect(authEnv.TERM).toBe("xterm-256color");
+    expect(authEnv.COLORTERM).toBe("truecolor");
+    expect(authEnv.TERM_PROGRAM).toBe("ghostty");
+    expect(authEnv["BAD=KEY"]).toBeUndefined();
+    expect(authEnv.BAD_VAL).toBeUndefined();
+    expect(
+      buildAuthoritativeTakeoverEnv({
+        KEEP: "yes",
+        SHLVL: "2",
+        OLDPWD: "/old",
+        _: "/usr/bin/node",
+      }),
+    ).toEqual({ KEEP: "yes" });
+
     // 2. Setup plugin with custom profiles + mock PTY harness
     const wsDir = path.join(tmpDir, "ws-profiles");
     await fs.mkdir(wsDir, { recursive: true });
@@ -5601,15 +5699,24 @@ describe("index.server.ts contribute()", () => {
       command: string,
       args: readonly string[],
       env: NodeJS.ProcessEnv,
-    ): Promise<number> => {
+    ): Promise<{ code: number; stderr: string }> => {
       const [executable, ...wrapArgs] = wrap;
       const child = spawn(executable, [...wrapArgs, command, ...args], {
         env,
         stdio: ["ignore", "pipe", "pipe"],
       });
-      return await new Promise<number>((resolve, reject) => {
+      const stderrChunks: Buffer[] = [];
+      child.stderr?.on("data", (chunk: Buffer) => {
+        stderrChunks.push(chunk);
+      });
+      return await new Promise<{ code: number; stderr: string }>((resolve, reject) => {
         child.once("error", reject);
-        child.once("close", (code) => resolve(code ?? -1));
+        child.once("close", (code) =>
+          resolve({
+            code: code ?? -1,
+            stderr: Buffer.concat(stderrChunks).toString("utf8"),
+          }),
+        );
       });
     };
 
@@ -5667,22 +5774,23 @@ describe("index.server.ts contribute()", () => {
         minimalMode: false,
       });
 
-      // M6: Without context.settings.set (Paseo 0.18.2 read-only PluginSettings),
-      // revision-aware in-memory overlay preserves patched flags across reads until a new revision lands
+      // R2-M7: Without context.settings.set (Paseo 0.18.2 read-only PluginSettings),
+      // patchLauncherSettingsRpc MUST return honest `ok: false` and MUST NOT install a phantom in-memory overlay!
       expect(
         await patchLauncherHandler(
           { showHeaderLauncher: true, minimalMode: true },
           { paseo: paseoWithProfiles },
         ),
       ).toEqual({
-        ok: true,
+        ok: false,
         useGhosttyForPaseoTerminal: false,
-        showHeaderLauncher: true,
-        minimalMode: true,
+        showHeaderLauncher: false,
+        minimalMode: false,
       });
       expect(await profilesHandler({}, { paseo: paseoWithProfiles })).toMatchObject({
-        showHeaderLauncher: true,
-        minimalMode: true,
+        useGhosttyForPaseoTerminal: false,
+        showHeaderLauncher: false,
+        minimalMode: false,
       });
 
       // M4: Verify workspaceSessionsSub handler emits live session creation updates
@@ -5741,7 +5849,35 @@ describe("index.server.ts contribute()", () => {
         ),
       ).rejects.toThrow(/profile not found/i);
 
-      // 5. H2 eligibility unit checks for isEligibleInteractiveTakeoverRequest
+      // 5. H2 & R2-M1 eligibility unit checks (strict arg-template matching, NEVER command+title alone)
+      expect(
+        matchesProfileArgsTemplate(
+          ["--permission-mode", "plan", "{{{prompt}}}"],
+          ["--permission-mode", "plan"],
+        ),
+      ).toBe(true);
+      expect(
+        matchesProfileArgsTemplate(
+          ["--permission-mode", "plan", "{{{prompt}}}"],
+          ["--permission-mode", "plan", "fix failing tests"],
+        ),
+      ).toBe(true);
+      expect(
+        matchesProfileArgsTemplate(["--prompt={{{prompt}}}"], ["--prompt=review diff"]),
+      ).toBe(true);
+      expect(
+        matchesProfileArgsTemplate(
+          ["--permission-mode", "plan", "{{{prompt}}}"],
+          ["--dangerously-skip-permissions"],
+        ),
+      ).toBe(false);
+      expect(
+        matchesProfileArgsTemplate(
+          ["--permission-mode", "plan", "{{{prompt}}}"],
+          ["--permission-mode", "plan", "prompt-1", "extra"],
+        ),
+      ).toBe(false);
+
       expect(
         isEligibleInteractiveTakeoverRequest(
           { command: null, args: [], name: null },
@@ -5762,6 +5898,39 @@ describe("index.server.ts contribute()", () => {
       ).toBe(true);
       expect(
         isEligibleInteractiveTakeoverRequest(
+          {
+            command: "claude-limited",
+            args: ["--permission-mode", "plan", "audit repo"],
+            name: "Claude Limited",
+          },
+          customProfiles,
+        ),
+      ).toBe(true);
+      expect(
+        isEligibleInteractiveTakeoverRequest(
+          { command: "codex-limited", args: ["--prompt=check diff"], name: "Codex Limited" },
+          customProfiles,
+        ),
+      ).toBe(true);
+      // R2-M1: matching command + title with mismatched args MUST be rejected!
+      expect(
+        isEligibleInteractiveTakeoverRequest(
+          {
+            command: "claude-limited",
+            args: ["--dangerously-skip-permissions"],
+            name: "Claude Limited",
+          },
+          customProfiles,
+        ),
+      ).toBe(false);
+      expect(
+        isEligibleInteractiveTakeoverRequest(
+          { command: "claude-limited", args: ["--version"], name: "Claude Limited" },
+          customProfiles,
+        ),
+      ).toBe(false);
+      expect(
+        isEligibleInteractiveTakeoverRequest(
           { command: "npm", args: ["test"], name: null },
           customProfiles,
         ),
@@ -5773,7 +5942,7 @@ describe("index.server.ts contribute()", () => {
         ),
       ).toBe(false);
 
-      // 6. H2: terminal.create.before guards
+      // 6. H2 & R2-M2: terminal.create.before guards
       const baseReq: MockTerminalCreateRequest = {
         workspaceId: "ws-p",
         cwd: wsDir,
@@ -5782,7 +5951,11 @@ describe("index.server.ts contribute()", () => {
         command: "claude-limited",
         args: ["--permission-mode", "plan"],
         input: null,
-        env: { ANTHROPIC_TIER: "limited" },
+        env: {
+          ANTHROPIC_TIER: "limited",
+          STRIPPED_SECRET: "top-secret",
+          RESET_VAR: "overridden",
+        },
       };
 
       // Switch OFF -> no-op
@@ -5802,14 +5975,76 @@ describe("index.server.ts contribute()", () => {
         await beforeHook({ request: baseReq }, { paseo: paseoWithProfiles }),
       ).toBeUndefined();
 
-      // H2 guard: mobile/native client ONLY (`clientPlatform: "native", desktopRenderer: false`) -> NO takeover!
+      // H2 & R2-M2 guards: mobile/native, no-GPU, no-panel-opener, unscoped, or other-workspace-only -> NO takeover!
       const mobileCtrl = new AbortController();
       const mobileSub = launchSubHandler(
-        { clientPlatform: "native", desktopRenderer: false },
+        { clientPlatform: "native", desktopRenderer: false, gpuSupported: false, canOpenPanel: false },
         {
           paseo: paseoWithProfiles,
           push: async () => {},
           signal: mobileCtrl.signal,
+        },
+      );
+      const noGpuCtrl = new AbortController();
+      const noGpuSub = launchSubHandler(
+        {
+          workspaceIds: ["ws-p"],
+          clientPlatform: "web",
+          desktopRenderer: true,
+          gpuSupported: false,
+          canOpenPanel: true,
+        },
+        {
+          paseo: paseoWithProfiles,
+          push: async () => {},
+          signal: noGpuCtrl.signal,
+        },
+      );
+      const noOpenCtrl = new AbortController();
+      const noOpenSub = launchSubHandler(
+        {
+          workspaceIds: ["ws-p"],
+          clientPlatform: "web",
+          desktopRenderer: true,
+          gpuSupported: true,
+          canOpenPanel: false,
+        },
+        {
+          paseo: paseoWithProfiles,
+          push: async () => {},
+          signal: noOpenCtrl.signal,
+        },
+      );
+      const unscopedCtrl = new AbortController();
+      const unscopedSub = launchSubHandler(
+        {
+          clientPlatform: "web",
+          desktopRenderer: true,
+          gpuSupported: true,
+          canOpenPanel: true,
+        },
+        {
+          paseo: paseoWithProfiles,
+          push: async () => {},
+          signal: unscopedCtrl.signal,
+        },
+      );
+      const otherWsEvents: GhosttyLaunchEvent[] = [];
+      const ctrlOther = new AbortController();
+      const subOther = launchSubHandler(
+        {
+          workspaceId: "ws-other",
+          clientPlatform: "web",
+          desktopRenderer: true,
+          gpuSupported: true,
+          canOpenPanel: true,
+        },
+        {
+          paseo: paseoWithProfiles,
+          push: async (ev) => {
+            otherWsEvents.push(ev as GhosttyLaunchEvent);
+          },
+          signal: ctrlOther.signal,
         },
       );
       expect(
@@ -5817,16 +6052,20 @@ describe("index.server.ts contribute()", () => {
       ).toBeUndefined();
       expect(harness.spawned).toHaveLength(1);
 
-      // Subscribe live desktop/web renderers (global + ws-p + ws-other)
+      // Subscribe live GPU-capable desktop/web renderers explicitly covering ws-p
       const globalEvents: GhosttyLaunchEvent[] = [];
       const wsEvents: GhosttyLaunchEvent[] = [];
-      const otherWsEvents: GhosttyLaunchEvent[] = [];
       const ctrlGlobal = new AbortController();
       const ctrlWs = new AbortController();
-      const ctrlOther = new AbortController();
 
       const subGlobal = launchSubHandler(
-        { clientPlatform: "web", desktopRenderer: true },
+        {
+          workspaceIds: ["ws-p", "ws-other"],
+          clientPlatform: "web",
+          desktopRenderer: true,
+          gpuSupported: true,
+          canOpenPanel: true,
+        },
         {
           paseo: paseoWithProfiles,
           push: async (ev) => {
@@ -5836,7 +6075,13 @@ describe("index.server.ts contribute()", () => {
         },
       );
       const subWs = launchSubHandler(
-        { workspaceId: "ws-p", clientPlatform: "web", desktopRenderer: true },
+        {
+          workspaceId: "ws-p",
+          clientPlatform: "web",
+          desktopRenderer: true,
+          gpuSupported: true,
+          canOpenPanel: true,
+        },
         {
           paseo: paseoWithProfiles,
           push: async (ev) => {
@@ -5845,18 +6090,8 @@ describe("index.server.ts contribute()", () => {
           signal: ctrlWs.signal,
         },
       );
-      const subOther = launchSubHandler(
-        { workspaceId: "ws-other", clientPlatform: "web", desktopRenderer: true },
-        {
-          paseo: paseoWithProfiles,
-          push: async (ev) => {
-            otherWsEvents.push(ev as GhosttyLaunchEvent);
-          },
-          signal: ctrlOther.signal,
-        },
-      );
 
-      // Non-client sources MUST remain no-op even with live desktop renderer
+      // Non-client sources MUST remain no-op even with live eligible desktop renderer
       for (const source of ["agent", "script", "worktree"] as const) {
         expect(
           await beforeHook(
@@ -5886,6 +6121,13 @@ describe("index.server.ts contribute()", () => {
           { paseo: paseoWithProfiles },
         ),
       ).toBeUndefined();
+      // R2-M1 guard: matching command + title with mismatched args -> NO takeover!
+      expect(
+        await beforeHook(
+          { request: { ...baseReq, args: ["--dangerously-skip-permissions"] } },
+          { paseo: paseoWithProfiles },
+        ),
+      ).toBeUndefined();
       // H2 guard: arbitrary non-profile CLI/SDK command (`npm test`) -> NO takeover!
       expect(
         await beforeHook(
@@ -5902,7 +6144,7 @@ describe("index.server.ts contribute()", () => {
       ).toBeUndefined();
       expect(harness.spawned).toHaveLength(1);
 
-      // 7. H1 & M8: Multi-hook composition tests
+      // 7. H1, M8, R2-H1 & R2-H2: Multi-hook composition tests
       const ghosttyHook = (
         payload: { request: MockTerminalCreateRequest },
         ctx: { paseo: PluginHandlerContext["paseo"] },
@@ -5944,20 +6186,26 @@ describe("index.server.ts contribute()", () => {
       await flushMicrotasks();
       expect(globalEvents).toHaveLength(0);
 
-      // 7c. Later hook injects env `{ POLICY_INJECTED: "yes" }` -> executing the returned wrap
-      //     commits over the 0o600 private socket, spawns Ghostty PTY with POLICY_INJECTED="yes",
+      // 7c. R2-H2: Later policy hook injects POLICY_INJECTED="yes", resets RESET_VAR="baseline",
+      //     AND removes STRIPPED_SECRET -> executing the returned wrap commits over the 0o600
+      //     private socket with authoritativeEnv preserving removals & resets, gets 0x06 ACK,
       //     publishes launch event, and exits 0 cleanly!
       const composed = await runPaseoHookChain(
         [
           ghosttyHook,
-          async ({ request }) => ({
-            ...request,
-            wrap: undefined, // later hook omits wrap -> Paseo preserves Ghostty's wrap
-            env: {
+          async ({ request }) => {
+            const nextEnv: Record<string, string> = {
               ...request.env,
               POLICY_INJECTED: "yes",
-            },
-          }),
+              RESET_VAR: "baseline",
+            };
+            delete nextEnv.STRIPPED_SECRET;
+            return {
+              ...request,
+              wrap: undefined, // later hook omits wrap -> Paseo preserves Ghostty's wrap
+              env: nextEnv,
+            };
+          },
         ],
         baseReq,
         paseoWithProfiles,
@@ -5985,21 +6233,26 @@ describe("index.server.ts contribute()", () => {
         expect(dirStat.mode & 0o777).toBe(0o700);
       }
 
-      const wrapExitCode = await executeWrappedLaunch(
+      const childEnv: NodeJS.ProcessEnv = { ...process.env, ...composed.env };
+      delete childEnv.STRIPPED_SECRET;
+      const wrapResult = await executeWrappedLaunch(
         composed.wrap!,
         "/mock/bin/claude-limited",
         ["--permission-mode", "plan"],
-        { ...process.env, ...composed.env },
+        childEnv,
       );
-      expect(wrapExitCode).toBe(0);
+      expect(wrapResult.code).toBe(0);
+      expect(wrapResult.stderr).toBe("");
 
       expect(harness.spawned).toHaveLength(2);
       expect(harness.spawned[1].options.command).toBe("/mock/bin/claude-limited");
       expect(harness.spawned[1].options.args).toEqual(["--permission-mode", "plan"]);
-      expect(harness.spawned[1].options.extraEnv).toMatchObject({
+      expect(harness.spawned[1].options.authoritativeEnv).toMatchObject({
         ANTHROPIC_TIER: "limited",
         POLICY_INJECTED: "yes",
+        RESET_VAR: "baseline",
       });
+      expect(harness.spawned[1].options.authoritativeEnv?.STRIPPED_SECRET).toBeUndefined();
 
       await flushMicrotasks();
       expect(globalEvents).toHaveLength(1);
@@ -6011,14 +6264,28 @@ describe("index.server.ts contribute()", () => {
         source: "paseo-terminal",
       });
 
-      // Replaying the exact same single-use wrap/token MUST NOT spawn a second PTY!
-      const replayExitCode = await executeWrappedLaunch(
+      // R2-H1: Replaying the exact same single-use wrap/token MUST exit non-zero (NAK) and spawn 0 PTYs!
+      const replayResult = await executeWrappedLaunch(
         composed.wrap!,
         "/mock/bin/claude-limited",
         ["--permission-mode", "plan"],
-        { ...process.env, ...composed.env },
+        childEnv,
       );
-      expect(replayExitCode).toBe(0);
+      expect(replayResult.code).toBe(1);
+      expect(replayResult.stderr).toMatch(/NAK|rejected/i);
+      expect(harness.spawned).toHaveLength(2);
+
+      // R2-H2: Oversized wrapper environment (> 256 KiB) fails visibly (exit 1) without truncating!
+      const oversizeComposed = await runPaseoHookChain([ghosttyHook], baseReq, paseoWithProfiles);
+      expect(oversizeComposed.wrap).toBeDefined();
+      const oversizeResult = await executeWrappedLaunch(
+        oversizeComposed.wrap!,
+        "/mock/bin/claude-limited",
+        ["--permission-mode", "plan"],
+        { ...process.env, HUGE_POLICY_PAYLOAD: "a".repeat(270 * 1024) },
+      );
+      expect(oversizeResult.code).toBe(1);
+      expect(oversizeResult.stderr).toMatch(/256 KiB/i);
       expect(harness.spawned).toHaveLength(2);
 
       // 7d. Default interactive shell (`command: null, args: []`) also commits cleanly via 2-phase wrap!
@@ -6038,57 +6305,130 @@ describe("index.server.ts contribute()", () => {
       );
       expect(defaultShellComposed.wrap).toBeDefined();
       expect(harness.spawned).toHaveLength(2);
-      const defaultWrapExit = await executeWrappedLaunch(
+      const defaultWrapResult = await executeWrappedLaunch(
         defaultShellComposed.wrap!,
         "/bin/sh",
         [],
         { ...process.env },
       );
-      expect(defaultWrapExit).toBe(0);
+      expect(defaultWrapResult.code).toBe(0);
+      expect(defaultWrapResult.stderr).toBe("");
       expect(harness.spawned).toHaveLength(3);
       await flushMicrotasks();
       expect(globalEvents).toHaveLength(2);
 
-      // 8. H5: Non-destructive claim lease + explicit ack/release via RPCs
+      // 8. H5, R2-M4 & R2-M5: Non-destructive claimId-bound lease + explicit ack/release + release wake broadcast
       const firstRequestId = globalEvents[0].requestId;
       const claimed1 = (await claimHandler(
         { workspaceId: "ws-p", requestId: firstRequestId },
         { paseo: paseoWithProfiles },
-      )) as { launch: GhosttyLaunchEvent | null };
+      )) as { launch: GhosttyLaunchEvent | null; claimId: string | null };
       expect(claimed1.launch?.sessionId).toBe(globalEvents[0].sessionId);
+      expect(typeof claimed1.claimId).toBe("string");
+      expect((claimed1.claimId ?? "").length).toBeGreaterThan(0);
 
-      // Concurrent second claim while lease is active gets null!
+      // Concurrent second claim while lease is active gets null launch & null claimId!
       const claimedConcurrent = (await claimHandler(
         { workspaceId: "ws-p", requestId: firstRequestId },
         { paseo: paseoWithProfiles },
-      )) as { launch: GhosttyLaunchEvent | null };
-      expect(claimedConcurrent.launch).toBeNull();
+      )) as { launch: GhosttyLaunchEvent | null; claimId: string | null };
+      expect(claimedConcurrent).toEqual({ launch: null, claimId: null });
 
       // Wrong workspace ack is rejected without releasing or deleting
       expect(
         await ackLaunchHandler(
-          { workspaceId: "ws-other", requestId: firstRequestId, outcome: "release" },
+          {
+            workspaceId: "ws-other",
+            requestId: firstRequestId,
+            claimId: claimed1.claimId!,
+            outcome: "release",
+          },
           { paseo: paseoWithProfiles },
         ),
       ).toEqual({ ok: false });
 
-      // Explicit "release" clears lease immediately so a remounted panel can re-claim!
+      // R2-M4: Wrong claimId on the right workspace is rejected for both "release" and "attached"
       expect(
         await ackLaunchHandler(
-          { workspaceId: "ws-p", requestId: firstRequestId, outcome: "release" },
+          {
+            workspaceId: "ws-p",
+            requestId: firstRequestId,
+            claimId: "wrong-claim-id",
+            outcome: "release",
+          },
+          { paseo: paseoWithProfiles },
+        ),
+      ).toEqual({ ok: false });
+      expect(
+        await ackLaunchHandler(
+          {
+            workspaceId: "ws-p",
+            requestId: firstRequestId,
+            claimId: "wrong-claim-id",
+            outcome: "attached",
+          },
+          { paseo: paseoWithProfiles },
+        ),
+      ).toEqual({ ok: false });
+
+      // R2-M5: Explicit "release" with active claimId clears lease AND broadcasts a wake event to ws-p panels!
+      const wsEventsBeforeRelease = wsEvents.length;
+      expect(
+        await ackLaunchHandler(
+          {
+            workspaceId: "ws-p",
+            requestId: firstRequestId,
+            claimId: claimed1.claimId!,
+            outcome: "release",
+          },
           { paseo: paseoWithProfiles },
         ),
       ).toEqual({ ok: true });
+      await flushMicrotasks();
+      expect(wsEvents.length).toBe(wsEventsBeforeRelease + 1);
+      expect(wsEvents[wsEvents.length - 1].requestId).toBe(firstRequestId);
+
+      // Re-claim produces a fresh claimId; stale claimId1 can NEVER release or attach claimId2!
       const reclaimed = (await claimHandler(
         { workspaceId: "ws-p", requestId: firstRequestId },
         { paseo: paseoWithProfiles },
-      )) as { launch: GhosttyLaunchEvent | null };
+      )) as { launch: GhosttyLaunchEvent | null; claimId: string | null };
       expect(reclaimed.launch?.sessionId).toBe(globalEvents[0].sessionId);
+      expect(reclaimed.claimId).not.toBeNull();
+      expect(reclaimed.claimId).not.toBe(claimed1.claimId);
 
-      // Explicit "attached" removes pending launch permanently
       expect(
         await ackLaunchHandler(
-          { workspaceId: "ws-p", requestId: firstRequestId, outcome: "attached" },
+          {
+            workspaceId: "ws-p",
+            requestId: firstRequestId,
+            claimId: claimed1.claimId!,
+            outcome: "release",
+          },
+          { paseo: paseoWithProfiles },
+        ),
+      ).toEqual({ ok: false });
+      expect(
+        await ackLaunchHandler(
+          {
+            workspaceId: "ws-p",
+            requestId: firstRequestId,
+            claimId: claimed1.claimId!,
+            outcome: "attached",
+          },
+          { paseo: paseoWithProfiles },
+        ),
+      ).toEqual({ ok: false });
+
+      // Explicit "attached" with active claimId2 removes pending launch permanently
+      expect(
+        await ackLaunchHandler(
+          {
+            workspaceId: "ws-p",
+            requestId: firstRequestId,
+            claimId: reclaimed.claimId!,
+            outcome: "attached",
+          },
           { paseo: paseoWithProfiles },
         ),
       ).toEqual({ ok: true });
@@ -6097,15 +6437,22 @@ describe("index.server.ts contribute()", () => {
           { workspaceId: "ws-p", requestId: firstRequestId },
           { paseo: paseoWithProfiles },
         ),
-      ).toEqual({ launch: null });
+      ).toEqual({ launch: null, claimId: null });
       expect(
         await ackLaunchHandler(
-          { workspaceId: "ws-p", requestId: firstRequestId, outcome: "attached" },
+          {
+            workspaceId: "ws-p",
+            requestId: firstRequestId,
+            claimId: reclaimed.claimId!,
+            outcome: "attached",
+          },
           { paseo: paseoWithProfiles },
         ),
       ).toEqual({ ok: false });
 
-      // 9. Failed commit spawn exits wrap 0 cleanly without publishing a broken launch event
+      // 9. R2-H1: Failed commit spawn MUST return NAK and exit non-zero (1) with stderr diagnostic,
+      //    without publishing a broken launch event!
+      const globalEventsBeforeFail = globalEvents.length;
       spawnBehavior.failNext = true;
       const failingComposed = await runPaseoHookChain(
         [ghosttyHook],
@@ -6113,21 +6460,28 @@ describe("index.server.ts contribute()", () => {
         paseoWithProfiles,
       );
       expect(failingComposed.wrap).toBeDefined();
-      const failWrapExit = await executeWrappedLaunch(
+      const failWrapResult = await executeWrappedLaunch(
         failingComposed.wrap!,
         "/mock/bin/claude-limited",
         ["--permission-mode", "plan"],
         { ...process.env, ...failingComposed.env },
       );
-      expect(failWrapExit).toBe(0);
+      expect(failWrapResult.code).toBe(1);
+      expect(failWrapResult.stderr).toMatch(/NAK|rejected/i);
       await flushMicrotasks();
-      expect(globalEvents).toHaveLength(2);
+      expect(globalEvents).toHaveLength(globalEventsBeforeFail);
 
       mobileCtrl.abort();
+      noGpuCtrl.abort();
+      noOpenCtrl.abort();
+      unscopedCtrl.abort();
       ctrlGlobal.abort();
       ctrlWs.abort();
       ctrlOther.abort();
       await expect(mobileSub).resolves.toBeUndefined();
+      await expect(noGpuSub).resolves.toBeUndefined();
+      await expect(noOpenSub).resolves.toBeUndefined();
+      await expect(unscopedSub).resolves.toBeUndefined();
       await expect(subGlobal).resolves.toBeUndefined();
       await expect(subWs).resolves.toBeUndefined();
       await expect(subOther).resolves.toBeUndefined();
@@ -6141,7 +6495,12 @@ describe("index.server.ts contribute()", () => {
       await expect(fs.stat(path.dirname(capturedState.socketPath))).rejects.toThrow();
     }
 
-    // 10. Direct TakeoverCommitServer security tests: TTL expiry + >128 KiB payload rejection
+    // 10. R2-M3: Direct TakeoverCommitServer security tests:
+    //     TTL expiry, token-first validation, >256 KiB payload rejection, 16-socket cap, absolute deadline timer
+    expect(MAX_TAKEOVER_IPC_BYTES).toBe(256 * 1024);
+    expect(MAX_TAKEOVER_SOCKETS).toBe(16);
+    expect(TAKEOVER_COMMIT_DEADLINE_MS).toBe(6_500);
+
     const commitClockState = { now: 5_000 };
     const commitStats = { calls: 0 };
     const commitServer = new TakeoverCommitServer({
@@ -6186,7 +6545,24 @@ describe("index.server.ts contribute()", () => {
       expect(nakByte).toBe(0x15);
       expect(commitStats.calls).toBe(0);
 
-      // Oversized payload (> 128 KiB) closes socket without invoking onCommit
+      // R2-M3: Token-first check returns 0x15 NAK immediately even when env is malformed
+      const tokenFirstNak = await new Promise<number | null>((resolve, reject) => {
+        const client = net.createConnection(sock, () => {
+          client.write(`${JSON.stringify({ token: "f".repeat(64), env: "malformed-not-object" })}\n`);
+        });
+        const receivedState = { byte: null as number | null };
+        client.on("data", (buf) => {
+          if (buf.byteLength > 0 && receivedState.byte === null) {
+            receivedState.byte = buf[0];
+          }
+        });
+        client.once("error", reject);
+        client.once("close", () => resolve(receivedState.byte));
+      });
+      expect(tokenFirstNak).toBe(0x15);
+      expect(commitStats.calls).toBe(0);
+
+      // Oversized payload (> 256 KiB) closes socket without invoking onCommit
       const freshToken = commitServer.stage({
         workspaceId: "ws-t",
         cwd: wsDir,
@@ -6201,7 +6577,7 @@ describe("index.server.ts contribute()", () => {
       await new Promise<void>((resolve) => {
         const client = net.createConnection(sock, () => {
           client.write(
-            JSON.stringify({ token: freshToken, env: { BIG: "x".repeat(140 * 1024) } }),
+            JSON.stringify({ token: freshToken, env: { BIG: "x".repeat(270 * 1024) } }),
           );
         });
         client.on("error", () => {});
@@ -6213,7 +6589,95 @@ describe("index.server.ts contribute()", () => {
       await commitServer.dispose();
     }
 
-    // 11. H2 & H5: LaunchCoordinator desktop renderer counting, lease expiry, release, attach, TTL, dispose
+    // R2-M3: Concurrent socket cap + absolute deadline timer (slowloris defense)
+    const boundedCommitServer = new TakeoverCommitServer({
+      maxSockets: 2,
+      commitDeadlineMs: 80,
+      readTimeoutMs: 5_000,
+      onCommit: async () => true,
+    });
+    const heldSockets: net.Socket[] = [];
+    try {
+      const boundedSock = await boundedCommitServer.ensureListening();
+
+      // Open 2 idle sockets up to maxSockets = 2
+      for (let i = 0; i < 2; i++) {
+        const s = await new Promise<net.Socket>((resolve, reject) => {
+          const client = net.createConnection(boundedSock, () => resolve(client));
+          client.once("error", reject);
+        });
+        s.on("error", () => {});
+        heldSockets.push(s);
+      }
+      // Wait briefly for server accept callbacks to track both sockets
+      for (let attempt = 0; attempt < 20 && boundedCommitServer.activeSocketCount < 2; attempt++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(boundedCommitServer.activeSocketCount).toBe(2);
+
+      // 3rd concurrent socket MUST be rejected/closed immediately while cap holds!
+      const thirdClosed = await new Promise<boolean>((resolve) => {
+        const extra = net.createConnection(boundedSock);
+        extra.on("error", () => {});
+        extra.once("close", () => resolve(true));
+      });
+      expect(thirdClosed).toBe(true);
+      expect(boundedCommitServer.activeSocketCount).toBeLessThanOrEqual(2);
+
+      for (const s of heldSockets) {
+        s.destroy();
+      }
+      heldSockets.length = 0;
+      for (let attempt = 0; attempt < 20 && boundedCommitServer.activeSocketCount > 0; attempt++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+
+      // Slowloris client dribbling 1 byte every 30ms (never idle for readTimeoutMs=5000ms)
+      // MUST still be closed by the absolute deadline timer (80ms + 100ms grace)!
+      const slowlorisClosedAt = await new Promise<number>((resolve, reject) => {
+        const startedAt = Date.now();
+        const client = net.createConnection(boundedSock);
+        const trickleState = {
+          timer: null as ReturnType<typeof setInterval> | null,
+          failSafe: null as ReturnType<typeof setTimeout> | null,
+        };
+        const stopTimers = (): void => {
+          if (trickleState.timer !== null) {
+            clearInterval(trickleState.timer);
+            trickleState.timer = null;
+          }
+          if (trickleState.failSafe !== null) {
+            clearTimeout(trickleState.failSafe);
+            trickleState.failSafe = null;
+          }
+        };
+        client.once("connect", () => {
+          trickleState.timer = setInterval(() => {
+            if (!client.destroyed && client.writable) {
+              client.write(" ");
+            }
+          }, 30);
+        });
+        client.on("error", () => {});
+        client.once("close", () => {
+          stopTimers();
+          resolve(Date.now() - startedAt);
+        });
+        trickleState.failSafe = setTimeout(() => {
+          stopTimers();
+          client.destroy();
+          reject(new Error("Slowloris client was not closed by absolute deadline timer"));
+        }, 2_000);
+      });
+      expect(slowlorisClosedAt).toBeLessThan(1_500);
+    } finally {
+      for (const s of heldSockets) {
+        s.destroy();
+      }
+      await boundedCommitServer.dispose();
+    }
+
+    // 11. H2, H5, R2-M2, R2-M4 & R2-M5: LaunchCoordinator eligibility, claimId leases, stale acks, release wake, TTL, dispose
     let clock = 1000;
     const coord = new LaunchCoordinator({
       maxPending: 2,
@@ -6235,64 +6699,299 @@ describe("index.server.ts contribute()", () => {
 
     const nativeCtrl = new AbortController();
     const nativeSub = coord.subscribe({
+      workspaceId: "ws-a",
       clientPlatform: "native",
       desktopRenderer: false,
+      gpuSupported: false,
+      canOpenPanel: false,
       push: async () => {},
       signal: nativeCtrl.signal,
     });
-    const desktopCtrl = new AbortController();
-    const desktopSub = coord.subscribe({
+    const noGpuCoordCtrl = new AbortController();
+    const noGpuCoordSub = coord.subscribe({
+      workspaceIds: ["ws-a"],
       clientPlatform: "web",
       desktopRenderer: true,
+      gpuSupported: false,
+      canOpenPanel: true,
       push: async () => {},
+      signal: noGpuCoordCtrl.signal,
+    });
+    const desktopReceived: GhosttyLaunchEvent[] = [];
+    const desktopCtrl = new AbortController();
+    const desktopSub = coord.subscribe({
+      workspaceIds: ["ws-a"],
+      clientPlatform: "web",
+      desktopRenderer: true,
+      gpuSupported: true,
+      canOpenPanel: true,
+      push: async (ev) => {
+        desktopReceived.push(ev);
+      },
       signal: desktopCtrl.signal,
     });
-    expect(coord.subscriberCount).toBe(2);
+    expect(coord.subscriberCount).toBe(3);
     expect(coord.activeDesktopWebRendererCount).toBe(1);
-    expect(coord.hasDesktopWebRendererForWorkspace("ws-a")).toBe(true);
-
-    desktopCtrl.abort();
-    await expect(desktopSub).resolves.toBeUndefined();
-    expect(coord.activeDesktopWebRendererCount).toBe(0);
-    expect(coord.hasDesktopWebRendererForWorkspace("ws-a")).toBe(false);
+    expect(coord.hasEligibleDesktopRendererForWorkspace("ws-a")).toBe(true);
+    expect(coord.hasEligibleDesktopRendererForWorkspace("ws-b")).toBe(false);
 
     coord.publishLaunch(makeEv("r1"));
     coord.publishLaunch(makeEv("r2"));
     coord.publishLaunch(makeEv("r3")); // evicts oldest "r1"
     expect(coord.pendingCount).toBe(2);
-    expect(coord.claimLaunch("ws-a", "r1")).toBeNull();
+    expect(coord.claimLaunch("ws-a", "r1")).toEqual({ launch: null, claimId: null });
 
-    // First claim leases "r2" (does NOT delete it); second claim for "r2" returns null while leased
-    expect(coord.claimLaunch("ws-a")?.requestId).toBe("r2");
-    expect(coord.claimLaunch("ws-a", "r2")).toBeNull();
+    // First claim leases "r2" with unique claimId (does NOT delete it); second claim returns null while leased
+    const claimA = coord.claimLaunch("ws-a");
+    expect(claimA.launch?.requestId).toBe("r2");
+    expect(claimA.claimId).not.toBeNull();
+    expect(coord.claimLaunch("ws-a", "r2")).toEqual({ launch: null, claimId: null });
     expect(coord.pendingCount).toBe(2);
 
-    // Release makes "r2" immediately re-claimable
-    expect(coord.ackLaunch("ws-a", "r2", "release")).toBe(true);
-    expect(coord.claimLaunch("ws-a", "r2")?.requestId).toBe("r2");
+    // R2-M5: Release with active claimId clears lease immediately AND wakes subscribed ws-a panel!
+    await flushMicrotasks();
+    const receivedBeforeRelease = desktopReceived.length;
+    expect(coord.ackLaunch("ws-a", "r2", claimA.claimId!, "release")).toBe(true);
+    await flushMicrotasks();
+    expect(desktopReceived.length).toBe(receivedBeforeRelease + 1);
+    expect(desktopReceived[desktopReceived.length - 1].requestId).toBe("r2");
 
-    // Advancing past leaseMs (250ms) without ack expires the lease so another panel can claim "r2"!
+    const claimB = coord.claimLaunch("ws-a", "r2");
+    expect(claimB.launch?.requestId).toBe("r2");
+    expect(claimB.claimId).not.toBeNull();
+    expect(claimB.claimId).not.toBe(claimA.claimId);
+
+    // Advancing past leaseMs (250ms) without ack expires claimB's lease so claimC can claim "r2"!
     clock += 300;
-    expect(coord.claimLaunch("ws-a", "r2")?.requestId).toBe("r2");
+    const claimC = coord.claimLaunch("ws-a", "r2");
+    expect(claimC.launch?.requestId).toBe("r2");
+    expect(claimC.claimId).not.toBeNull();
+    expect(claimC.claimId).not.toBe(claimB.claimId);
 
-    // Attached permanently deletes "r2"
-    expect(coord.ackLaunch("ws-a", "r2", "attached")).toBe(true);
-    expect(coord.claimLaunch("ws-a", "r2")).toBeNull();
+    // R2-M4: Stale claimB CANNOT release or attach claimC's active lease!
+    expect(coord.ackLaunch("ws-a", "r2", claimB.claimId!, "release")).toBe(false);
+    expect(coord.ackLaunch("ws-a", "r2", claimB.claimId!, "attached")).toBe(false);
+    expect(coord.claimLaunch("ws-a", "r2")).toEqual({ launch: null, claimId: null });
+
+    // Active claimC permanently deletes "r2" on "attached"
+    expect(coord.ackLaunch("ws-a", "r2", claimC.claimId!, "attached")).toBe(true);
+    expect(coord.claimLaunch("ws-a", "r2")).toEqual({ launch: null, claimId: null });
     expect(coord.pendingCount).toBe(1);
+
+    // Aborting desktopSub drops eligible renderer count back to 0
+    desktopCtrl.abort();
+    await expect(desktopSub).resolves.toBeUndefined();
+    expect(coord.activeDesktopWebRendererCount).toBe(0);
+    expect(coord.hasEligibleDesktopRendererForWorkspace("ws-a")).toBe(false);
 
     // TTL expires "r3"
     clock += 800;
-    expect(coord.claimLaunch("ws-a", "r3")).toBeNull();
+    expect(coord.claimLaunch("ws-a", "r3")).toEqual({ launch: null, claimId: null });
     expect(coord.pendingCount).toBe(0);
 
     // dispose() resolves remaining active subscribers cleanly
     coord.dispose();
     await expect(nativeSub).resolves.toBeUndefined();
+    await expect(noGpuCoordSub).resolves.toBeUndefined();
     expect(coord.subscriberCount).toBe(0);
     expect(coord.activeDesktopWebRendererCount).toBe(0);
   });
 
-  it("reaps 0-viewer workspace PTYs via ghostty.sessions.cleanup-detached while protecting active viewers, excludeSessionIds, pending LaunchCoordinator launches, and other workspaces (Bug #230)", async () => {
+  it("atomically cancels takeover PTY with NAK exit 1 when renderer disconnects or server commit deadline expires mid-spawn (R2-H1, R2-M2)", async () => {
+    const wsDir = path.join(tmpDir, "ws-takeover-race");
+    await fs.mkdir(wsDir, { recursive: true });
+    const paseo = createMockPaseo({
+      "ws-race": { workspaceDirectory: wsDir, projectRootPath: wsDir },
+    });
+
+    const runWrap = async (
+      wrap: readonly string[],
+      env: NodeJS.ProcessEnv,
+    ): Promise<{ code: number; stderr: string }> => {
+      const [executable, ...wrapArgs] = wrap;
+      const child = spawn(executable, [...wrapArgs, "/bin/sh"], {
+        env,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      const stderrChunks: Buffer[] = [];
+      child.stderr?.on("data", (chunk: Buffer) => {
+        stderrChunks.push(chunk);
+      });
+      return await new Promise<{ code: number; stderr: string }>((resolve, reject) => {
+        child.once("error", reject);
+        child.once("close", (code) =>
+          resolve({
+            code: code ?? -1,
+            stderr: Buffer.concat(stderrChunks).toString("utf8"),
+          }),
+        );
+      });
+    };
+
+    // Case A: Sole eligible desktop renderer disconnects while createSessionReady awaits waitReady()
+    const readyGate = {
+      startedResolve: null as (() => void) | null,
+      releaseResolve: null as (() => void) | null,
+    };
+    const waitReadyStarted = new Promise<void>((resolve) => {
+      readyGate.startedResolve = resolve;
+    });
+    const waitReadyRelease = new Promise<void>((resolve) => {
+      readyGate.releaseResolve = resolve;
+    });
+
+    const harnessA = createMockPtyHarness({
+      autoExitOnKill: true,
+      waitReadyImpl: async () => {
+        readyGate.startedResolve?.();
+        await waitReadyRelease;
+      },
+    });
+    const managerA = new SessionManager({
+      spawner: harnessA.spawner,
+      detachedSessionTtlMs: Number.POSITIVE_INFINITY,
+    });
+    const mockA = createMockServerHarness({
+      ...DEFAULT_GHOSTTY_SETTINGS,
+      defaultShell: "/bin/sh",
+      useGhosttyForPaseoTerminal: true,
+    });
+    const cleanupA = createServerPlugin(mockA.server, {
+      sessionManager: managerA,
+    });
+    const launchSubA = mockA.subHandlers.get(launchEventsSub.name)!;
+    const beforeHookA = mockA.hookHandlers.get("terminal.create.before")!;
+    const receivedA: GhosttyLaunchEvent[] = [];
+    const rendererCtrlA = new AbortController();
+    const rendererDoneA = launchSubA(
+      {
+        workspaceIds: ["ws-race"],
+        clientPlatform: "web",
+        desktopRenderer: true,
+        gpuSupported: true,
+        canOpenPanel: true,
+      },
+      {
+        paseo,
+        push: async (ev) => {
+          receivedA.push(ev as GhosttyLaunchEvent);
+        },
+        signal: rendererCtrlA.signal,
+      },
+    );
+    try {
+      const stagedA = (await beforeHookA(
+        {
+          request: {
+            workspaceId: "ws-race",
+            cwd: wsDir,
+            source: "client",
+            name: "Terminal",
+            command: null,
+            args: [],
+            input: null,
+            env: {},
+          },
+        },
+        { paseo },
+      )) as { wrap?: readonly string[] } | undefined;
+      expect(stagedA?.wrap).toBeDefined();
+
+      const wrapPromiseA = runWrap(stagedA!.wrap!, { ...process.env });
+      await waitReadyStarted;
+      // Disconnect sole eligible renderer mid-spawn before releasing waitReady!
+      rendererCtrlA.abort();
+      await expect(rendererDoneA).resolves.toBeUndefined();
+      readyGate.releaseResolve?.();
+
+      const resultA = await wrapPromiseA;
+      expect(resultA.code).toBe(1);
+      expect(resultA.stderr).toMatch(/NAK|rejected/i);
+      expect(harnessA.spawned).toHaveLength(1);
+      expect(harnessA.spawned[0].kills.length).toBeGreaterThan(0);
+      expect(managerA.listSessions("ws-race")).toEqual([]);
+      expect(receivedA).toHaveLength(0);
+    } finally {
+      rendererCtrlA.abort();
+      readyGate.releaseResolve?.();
+      await cleanupA();
+    }
+
+    // Case B: Server commit deadline expires while createSessionReady awaits slow waitReady()
+    const harnessB = createMockPtyHarness({
+      autoExitOnKill: true,
+      waitReadyImpl: async () => {
+        await new Promise((r) => setTimeout(r, 140));
+      },
+    });
+    const managerB = new SessionManager({
+      spawner: harnessB.spawner,
+      detachedSessionTtlMs: Number.POSITIVE_INFINITY,
+    });
+    const mockB = createMockServerHarness({
+      ...DEFAULT_GHOSTTY_SETTINGS,
+      defaultShell: "/bin/sh",
+      useGhosttyForPaseoTerminal: true,
+    });
+    const cleanupB = createServerPlugin(mockB.server, {
+      sessionManager: managerB,
+      takeoverCommitDeadlineMs: 80,
+    });
+    const launchSubB = mockB.subHandlers.get(launchEventsSub.name)!;
+    const beforeHookB = mockB.hookHandlers.get("terminal.create.before")!;
+    const receivedB: GhosttyLaunchEvent[] = [];
+    const rendererCtrlB = new AbortController();
+    const rendererDoneB = launchSubB(
+      {
+        workspaceIds: ["ws-race"],
+        clientPlatform: "web",
+        desktopRenderer: true,
+        gpuSupported: true,
+        canOpenPanel: true,
+      },
+      {
+        paseo,
+        push: async (ev) => {
+          receivedB.push(ev as GhosttyLaunchEvent);
+        },
+        signal: rendererCtrlB.signal,
+      },
+    );
+    try {
+      const stagedB = (await beforeHookB(
+        {
+          request: {
+            workspaceId: "ws-race",
+            cwd: wsDir,
+            source: "client",
+            name: "Terminal",
+            command: null,
+            args: [],
+            input: null,
+            env: {},
+          },
+        },
+        { paseo },
+      )) as { wrap?: readonly string[] } | undefined;
+      expect(stagedB?.wrap).toBeDefined();
+
+      const resultB = await runWrap(stagedB!.wrap!, { ...process.env });
+      expect(resultB.code).toBe(1);
+      expect(resultB.stderr).toMatch(/NAK|rejected|closed|timed out/i);
+      expect(harnessB.spawned).toHaveLength(1);
+      expect(harnessB.spawned[0].kills.length).toBeGreaterThan(0);
+      expect(managerB.listSessions("ws-race")).toEqual([]);
+      expect(receivedB).toHaveLength(0);
+
+      rendererCtrlB.abort();
+      await expect(rendererDoneB).resolves.toBeUndefined();
+    } finally {
+      rendererCtrlB.abort();
+      await cleanupB();
+    }
+  });
+
+  it("reaps only unreserved 0-viewer unwatched workspace PTYs via ghostty.sessions.cleanup-detached while protecting watchers, 15s reservations, active viewers, excludeSessionIds, pending launches, and other workspaces (Bug #230, R2-H3)", async () => {
     const wsDirA = path.join(tmpDir, "ws-clean-a");
     const wsDirB = path.join(tmpDir, "ws-clean-b");
     await Promise.all([
@@ -6325,6 +7024,18 @@ describe("index.server.ts contribute()", () => {
     const getHandler = mock.rpcHandlers.get(getSessionRpc.name)!;
     const cleanupDetachedHandler = mock.rpcHandlers.get(cleanupDetachedSessionsRpc.name)!;
     const outputSubHandler = mock.subHandlers.get(sessionOutputSub.name)!;
+    const wsSessionsSubHandler = mock.subHandlers.get(workspaceSessionsSub.name)!;
+
+    const attachAndDetachOnce = async (sessionId: string): Promise<void> => {
+      const ctrl = new AbortController();
+      const done = outputSubHandler(
+        { sessionId, fromOffset: 0 },
+        { paseo, push: async () => {}, signal: ctrl.signal },
+      );
+      await flushMicrotasks();
+      ctrl.abort();
+      await expect(done).resolves.toBeUndefined();
+    };
 
     try {
       const orphan1 = (await createHandler(
@@ -6332,6 +7043,10 @@ describe("index.server.ts contribute()", () => {
         { paseo },
       )) as { sessionId: string; cwd: string; shell: string; backend: "node-pty" | "python-pty"; createdAt: number };
       const orphan2 = (await createHandler(
+        { workspaceId: "ws-clean-a", cols: 80, rows: 24 },
+        { paseo },
+      )) as { sessionId: string };
+      const newlyReserved = (await createHandler(
         { workspaceId: "ws-clean-a", cols: 80, rows: 24 },
         { paseo },
       )) as { sessionId: string };
@@ -6368,6 +7083,21 @@ describe("index.server.ts contribute()", () => {
         pendingIntercepted.sessionId,
       ]);
 
+      // R2-H3: Brand-new unattached sessions are all within their 15s reservation window -> closedCount: 0!
+      expect(
+        await cleanupDetachedHandler(
+          { workspaceId: "ws-clean-a", excludeSessionIds: [], ownerPanelId: "panel-fresh" },
+          { paseo },
+        ),
+      ).toEqual({ ok: true, closedCount: 0 });
+
+      // Clear initial 15s reservation on orphan1, orphan2, explicitlyExcluded, and pendingIntercepted
+      // (leaving newlyReserved unattached to prove reservation protection independently!)
+      await attachAndDetachOnce(orphan1.sessionId);
+      await attachAndDetachOnce(orphan2.sessionId);
+      await attachAndDetachOnce(explicitlyExcluded.sessionId);
+      await attachAndDetachOnce(pendingIntercepted.sessionId);
+
       // Attach an active viewer to `activeViewed`
       const viewerCtrl = new AbortController();
       const viewerDone = outputSubHandler(
@@ -6376,11 +7106,33 @@ describe("index.server.ts contribute()", () => {
       );
       await flushMicrotasks();
 
-      // Call ghostty.sessions.cleanup-detached on ws-clean-a
+      // R2-H3: While an active workspaceSessionsSub watcher exists for ws-clean-a, cleanup MUST return 0!
+      const wsWatcherCtrl = new AbortController();
+      const wsWatcherDone = wsSessionsSubHandler(
+        { workspaceId: "ws-clean-a" },
+        { paseo, push: async () => {}, signal: wsWatcherCtrl.signal },
+      );
+      await flushMicrotasks();
+      expect(
+        await cleanupDetachedHandler(
+          {
+            workspaceId: "ws-clean-a",
+            excludeSessionIds: [explicitlyExcluded.sessionId],
+            ownerPanelId: "panel-fresh",
+          },
+          { paseo },
+        ),
+      ).toEqual({ ok: true, closedCount: 0 });
+
+      // Abort the workspace watcher -> now unwatched, cleanup reaps ONLY orphan1 & orphan2!
+      wsWatcherCtrl.abort();
+      await expect(wsWatcherDone).resolves.toBeUndefined();
+
       const cleanupResult = (await cleanupDetachedHandler(
         {
           workspaceId: "ws-clean-a",
           excludeSessionIds: [explicitlyExcluded.sessionId],
+          ownerPanelId: "panel-fresh",
         },
         { paseo },
       )) as { ok: boolean; closedCount: number };
@@ -6395,7 +7147,11 @@ describe("index.server.ts contribute()", () => {
         exists: false,
       });
 
-      // activeViewed, explicitlyExcluded, pendingIntercepted, and otherWorkspaceSession ALL survived!
+      // newlyReserved, activeViewed, explicitlyExcluded, pendingIntercepted, and otherWorkspaceSession ALL survived!
+      expect(await getHandler({ sessionId: newlyReserved.sessionId }, { paseo })).toMatchObject({
+        exists: true,
+        alive: true,
+      });
       expect(await getHandler({ sessionId: activeViewed.sessionId }, { paseo })).toMatchObject({
         exists: true,
         alive: true,

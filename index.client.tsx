@@ -18,7 +18,7 @@ import {
   subscribeGhosttyLauncherSettings,
 } from "./client/settings-screen";
 import { GhosttyTerminalPanel } from "./client/terminal-panel";
-import { isWebHost } from "./client/web";
+import { isWebHost, probeWebGpuOrWebGl2Support } from "./client/web";
 import {
   GhosttySettingsSchema,
   createSessionRpc,
@@ -239,54 +239,76 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
     }
   };
 
+  type StorePersistResult = "saved" | "failed" | "unavailable";
+  const MAX_SETTINGS_CONFLICT_RETRIES = 3;
+
+  /**
+   * R2-M7: Authoritative revisioned write to Paseo's disk-backed settings store
+   * (`settingsRpc(ghosttySettings.id)`), retrying up to 3 times on revision
+   * conflict by re-reading fresh `revision` + `values`. Returns `"unavailable"`
+   * only when the host does not expose `settingsRpc` (e.g. unit mocks).
+   */
   const persistSettingsViaStoreRpc = async (
     patch: PatchLauncherSettingsInput,
-  ): Promise<boolean> => {
+  ): Promise<StorePersistResult> => {
     if (
       disposed ||
       typeof client.rpc !== "function" ||
       typeof settingsRpc !== "function"
     ) {
-      return false;
+      return "unavailable";
     }
-    try {
-      const storeRpc = settingsRpc(ghosttySettings.id);
-      const current = await client.rpc(storeRpc.read, {});
-      if (disposed || current?.status !== "ready") {
-        return false;
-      }
-      const existing = GhosttySettingsSchema.safeParse(current.values);
-      if (!existing.success) {
-        return false;
-      }
-      const next = GhosttySettingsSchema.safeParse({
-        ...existing.data,
-        ...patch,
-      });
-      if (!next.success) {
-        return false;
-      }
-      const saved = await client.rpc(storeRpc.write, {
-        revision: current.revision,
-        values: { ...next.data },
-      });
-      if (!disposed && saved?.status === "saved") {
-        useGhosttyForPaseoTerminal = next.data.useGhosttyForPaseoTerminal;
-        showHeaderLauncher = next.data.showHeaderLauncher;
-        minimalMode = next.data.minimalMode;
-        settingsHydrated = true;
-        publishGhosttyLauncherSettings({
-          useGhosttyForPaseoTerminal,
-          showHeaderLauncher,
-          minimalMode,
+    const storeRpc = settingsRpc(ghosttySettings.id);
+    for (
+      let attempt = 0;
+      attempt < MAX_SETTINGS_CONFLICT_RETRIES;
+      attempt += 1
+    ) {
+      try {
+        const current = await client.rpc(storeRpc.read, {});
+        if (disposed || current?.status !== "ready") {
+          return "failed";
+        }
+        const existing = GhosttySettingsSchema.safeParse(current.values);
+        if (!existing.success) {
+          return "failed";
+        }
+        const next = GhosttySettingsSchema.safeParse({
+          ...existing.data,
+          ...patch,
         });
-        updateAllHeaderButtons();
-        return true;
+        if (!next.success) {
+          return "failed";
+        }
+        const saved = await client.rpc(storeRpc.write, {
+          revision: current.revision,
+          values: { ...next.data },
+        });
+        if (disposed) {
+          return "failed";
+        }
+        if (saved?.status === "saved") {
+          useGhosttyForPaseoTerminal = next.data.useGhosttyForPaseoTerminal;
+          showHeaderLauncher = next.data.showHeaderLauncher;
+          minimalMode = next.data.minimalMode;
+          settingsHydrated = true;
+          publishGhosttyLauncherSettings({
+            useGhosttyForPaseoTerminal,
+            showHeaderLauncher,
+            minimalMode,
+          });
+          updateAllHeaderButtons();
+          return "saved";
+        }
+        if (saved?.status === "conflict") {
+          continue;
+        }
+        return "failed";
+      } catch {
+        return attempt === 0 ? "unavailable" : "failed";
       }
-    } catch {
-      // Headless mocks may not register Paseo's internal settings RPCs.
     }
-    return false;
+    return "failed";
   };
 
   const applyLauncherSettingsPatch = async (
@@ -296,15 +318,22 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
     if (disposed) {
       return false;
     }
-    let patchedDaemon = false;
     if (typeof client.rpc === "function") {
+      // R2-M7: Authoritative disk-backed settingsRpc write is primary; only
+      // fall back to patchLauncherSettingsRpc when settingsRpc is unavailable.
+      const storeOutcome = await persistSettingsViaStoreRpc(patch);
+      if (storeOutcome === "saved") {
+        return true;
+      }
+      if (storeOutcome === "failed") {
+        return false;
+      }
       try {
         const result = await client.rpc(patchLauncherSettingsRpc, patch);
         if (disposed) {
           return false;
         }
         if (result?.ok) {
-          patchedDaemon = true;
           useGhosttyForPaseoTerminal = result.useGhosttyForPaseoTerminal;
           showHeaderLauncher = result.showHeaderLauncher;
           minimalMode = result.minimalMode;
@@ -315,13 +344,10 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
             minimalMode,
           });
           updateAllHeaderButtons();
+          return true;
         }
       } catch {
-        // Fall through to Paseo settings store RPC / mounted toggle fallback.
-      }
-      const persistedToStore = await persistSettingsViaStoreRpc(patch);
-      if (patchedDaemon || persistedToStore) {
-        return true;
+        // Fall through to mounted panel/settings toggle below.
       }
     }
     const handled = await fallbackToggle();
@@ -478,34 +504,66 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
     },
   );
 
+  const knownWorkspaceIds = new Set<string>();
   let launchSubHandle: PluginSubscriptionHandle | null = null;
-  if (typeof client.subscribe === "function") {
+  let launchSubKey = "";
+
+  const syncLaunchSubscription = () => {
+    if (disposed || typeof client.subscribe !== "function") {
+      return;
+    }
     const desktopWeb = isWebHost();
+    const gpuSupported = desktopWeb ? probeWebGpuOrWebGl2Support() : false;
+    const canOpenPanel = typeof client.openPanel === "function";
+    const workspaceIds = [...knownWorkspaceIds].sort();
+    const nextKey = `${desktopWeb ? "web" : "native"}|${gpuSupported ? "1" : "0"}|${canOpenPanel ? "1" : "0"}|${workspaceIds.join(",")}`;
+    if (launchSubHandle && nextKey === launchSubKey) {
+      return;
+    }
+    const prevHandle = launchSubHandle;
+    launchSubHandle = null;
+    if (prevHandle) {
+      try {
+        prevHandle();
+      } catch {
+        // Ignore teardown errors when re-subscribing with updated workspaces.
+      }
+    }
+    launchSubKey = nextKey;
     try {
       launchSubHandle = client.subscribe(
         launchEventsSub,
         {
           clientPlatform: desktopWeb ? "web" : "native",
           desktopRenderer: desktopWeb,
+          gpuSupported,
+          canOpenPanel,
+          workspaceIds,
         },
         (event) => {
           if (disposed || !event?.workspaceId) {
             return;
           }
-          ensureHeaderButton(event.workspaceId);
+          if (!knownWorkspaceIds.has(event.workspaceId)) {
+            knownWorkspaceIds.add(event.workspaceId);
+            ensureHeaderButton(event.workspaceId);
+            syncLaunchSubscription();
+          } else {
+            ensureHeaderButton(event.workspaceId);
+          }
           openWorkspaceGhosttyPanel(event.workspaceId);
         },
       );
     } catch {
       launchSubHandle = null;
+      launchSubKey = "";
     }
-  }
+  };
+
+  syncLaunchSubscription();
 
   let unsubscribeWorkspaces: (() => void) | null = null;
-  if (
-    typeof client.addHeaderButton === "function" &&
-    client.paseo?.workspaces
-  ) {
+  if (client.paseo?.workspaces) {
     if (typeof client.paseo.workspaces.list === "function") {
       void client.paseo.workspaces
         .list()
@@ -513,11 +571,19 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
           if (disposed || !Array.isArray(res?.entries)) {
             return;
           }
+          let changed = false;
           for (const entry of res.entries) {
             const ws = entry as unknown as WorkspaceDescriptorLike;
             if (ws?.id && !ws.archivedAt) {
+              if (!knownWorkspaceIds.has(ws.id)) {
+                knownWorkspaceIds.add(ws.id);
+                changed = true;
+              }
               ensureHeaderButton(ws.id);
             }
+          }
+          if (changed) {
+            syncLaunchSubscription();
           }
         })
         .catch(() => undefined);
@@ -535,9 +601,20 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
             return;
           }
           if (payload?.kind === "remove" || ws?.archivedAt) {
+            const removed = knownWorkspaceIds.delete(workspaceId);
             removeHeaderButton(workspaceId);
+            if (removed) {
+              syncLaunchSubscription();
+            }
           } else {
+            const added = !knownWorkspaceIds.has(workspaceId);
+            if (added) {
+              knownWorkspaceIds.add(workspaceId);
+            }
             ensureHeaderButton(workspaceId);
+            if (added) {
+              syncLaunchSubscription();
+            }
           }
         });
       } catch {

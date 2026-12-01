@@ -431,6 +431,7 @@ export const claimLaunchRequestRpc = defineRpc({
   }),
   output: z.object({
     launch: GhosttyLaunchEventSchema.nullable(),
+    claimId: z.string().min(1).nullable().default(null),
   }),
 });
 
@@ -439,6 +440,7 @@ export const ackLaunchRequestRpc = defineRpc({
   input: z.object({
     workspaceId: z.string().min(1),
     requestId: z.string().min(1),
+    claimId: z.string().min(1),
     outcome: z.enum(["attached", "release"]),
   }),
   output: z.object({
@@ -450,8 +452,11 @@ export const launchEventsSub = defineSubscription({
   name: "ghostty.launch.events",
   input: z.object({
     workspaceId: z.string().min(1).optional(),
+    workspaceIds: z.array(z.string().min(1)).max(128).optional(),
     clientPlatform: z.enum(["web", "native", "unknown"]).default("unknown"),
     desktopRenderer: z.boolean().default(false),
+    gpuSupported: z.boolean().default(false),
+    canOpenPanel: z.boolean().default(false),
   }),
   event: GhosttyLaunchEventSchema,
 });
@@ -471,6 +476,7 @@ export const cleanupDetachedSessionsRpc = defineRpc({
   input: z.object({
     workspaceId: z.string().min(1),
     excludeSessionIds: z.array(z.string().min(1)).max(32).default([]),
+    ownerPanelId: z.string().min(1).max(64).optional(),
   }),
   output: z.object({
     ok: z.boolean(),

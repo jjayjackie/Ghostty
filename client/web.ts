@@ -109,6 +109,7 @@ interface WebGpuCanvasContextLike {
 
 interface WebGlCanvasContextLike {
   isContextLost?(): boolean;
+  getExtension?(name: string): { loseContext?(): void } | null;
   clear?: (...args: unknown[]) => unknown;
   drawArrays?: (...args: unknown[]) => unknown;
   drawElements?: (...args: unknown[]) => unknown;
@@ -182,11 +183,13 @@ interface ResttyPaneDomLike {
 interface WebNavigatorLike {
   readonly platform?: string;
   readonly userAgent?: string;
+  readonly gpu?: unknown;
 }
 
 interface WebDocumentLike {
   readonly activeElement?: WebEventTargetLike | null;
   readonly visibilityState?: string;
+  createElement?(tagName: string): WebCanvasLike | null;
   addEventListener?(type: string, listener: () => void): void;
   removeEventListener?(type: string, listener: () => void): void;
 }
@@ -376,6 +379,57 @@ export function isWebHost(): boolean {
     return false;
   }
   return typeof getWebGlobals().document !== "undefined";
+}
+
+let cachedGpuSupportResult: boolean | null = null;
+
+export function resetGpuSupportProbeCache(): void {
+  cachedGpuSupportResult = null;
+}
+
+/**
+ * R2-M2: Verifies real browser GPU capability (WebGPU `navigator.gpu` or a
+ * creatable `webgl2` canvas context) before advertising desktop Ghostty
+ * takeover eligibility to the daemon.
+ */
+export function probeWebGpuOrWebGl2Support(): boolean {
+  if (!isWebHost()) {
+    return false;
+  }
+  if (cachedGpuSupportResult !== null) {
+    return cachedGpuSupportResult;
+  }
+  const globals = getWebGlobals();
+  if (
+    typeof globals.navigator?.gpu !== "undefined" &&
+    globals.navigator.gpu !== null
+  ) {
+    cachedGpuSupportResult = true;
+    return true;
+  }
+  let supported = false;
+  try {
+    const canvas = globals.document?.createElement?.("canvas") as
+      | WebCanvasLike
+      | null
+      | undefined;
+    const gl2 = canvas?.getContext?.("webgl2") as
+      | WebGlCanvasContextLike
+      | null
+      | undefined;
+    if (gl2) {
+      supported = true;
+      try {
+        gl2.getExtension?.("WEBGL_lose_context")?.loseContext?.();
+      } catch {
+        // Ignore WEBGL_lose_context cleanup errors.
+      }
+    }
+  } catch {
+    supported = false;
+  }
+  cachedGpuSupportResult = supported;
+  return supported;
 }
 
 /**
@@ -2039,7 +2093,11 @@ export const GhosttyWebTerminalCanvas = forwardRef<
      * bounded 3-rAF / 350ms window; if the render loop died silently, triggers
      * pane-scoped auto-recovery on the same PTY.
      */
-    const probeFrameProgress = (reason: string) => {
+    const probeFrameProgress = (
+      reason: string,
+      preservedBaselineSeq?: number,
+      nudgedAfterHold: boolean = false,
+    ) => {
       if (
         disposed ||
         !mountInitialized ||
@@ -2053,7 +2111,38 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         return;
       }
 
-      const seqBefore = paneHealth.drawFrameSeq;
+      const baselineSeq = preservedBaselineSeq ?? paneHealth.drawFrameSeq;
+      // R2-M8: If a release/redraw frame already painted during the DEC 2026
+      // deferral window, resolve healthy immediately without false reload.
+      if (
+        preservedBaselineSeq !== undefined &&
+        paneHealth.drawFrameSeq > baselineSeq
+      ) {
+        return;
+      }
+
+      // R2-M8: Once a DEC 2026 deferral timer fires after synchronized hold
+      // ended and no frame has painted since baseline (idle pane), issue a
+      // fresh buffer-preserving redraw nudge BEFORE counting check frames.
+      let hasNudged = nudgedAfterHold;
+      if (
+        preservedBaselineSeq !== undefined &&
+        !hasNudged &&
+        resttyRef.current
+      ) {
+        const syncState = syncOutputStateRef.current;
+        const now = Date.now();
+        const holdStillActive =
+          syncState.active && now - syncState.sinceMs < SYNC_OUTPUT_HOLD_MAX_MS;
+        if (!holdStillActive) {
+          applyCurrentTheme(resttyRef.current);
+          hasNudged = true;
+          if (paneHealth.drawFrameSeq > baselineSeq) {
+            return;
+          }
+        }
+      }
+
       let finished = false;
       let rafId: number | null = null;
       let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
@@ -2092,27 +2181,29 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         if (!evaluateCurrentVisibility().result.visible) {
           return;
         }
-        if (paneHealth.drawFrameSeq === seqBefore) {
-          // M1: Do not false-trigger stall recovery while DEC mode 2026
-          // synchronized output (`\x1b[?2026h`) is legitimately holding draws.
-          const syncState = syncOutputStateRef.current;
-          const now = Date.now();
-          if (
-            syncState.active &&
-            now - syncState.sinceMs < SYNC_OUTPUT_HOLD_MAX_MS
-          ) {
-            const remainingMs = Math.max(
-              50,
-              SYNC_OUTPUT_HOLD_MAX_MS - (now - syncState.sinceMs) + 25,
-            );
-            scheduleTrackedTimer(remainingMs, () => {
-              probeFrameProgress(reason);
-            });
-            return;
-          }
-          invalidateAcquiredCore();
-          triggerAutoRecovery(`Terminal render loop stalled after ${reason}`);
+        if (paneHealth.drawFrameSeq > baselineSeq) {
+          return;
         }
+        // M1 + R2-M8: Do not false-trigger stall recovery while DEC mode 2026
+        // synchronized output (`\x1b[?2026h`) is legitimately holding draws;
+        // preserve original baselineSeq across deferrals.
+        const syncState = syncOutputStateRef.current;
+        const now = Date.now();
+        if (
+          syncState.active &&
+          now - syncState.sinceMs < SYNC_OUTPUT_HOLD_MAX_MS
+        ) {
+          const remainingMs = Math.max(
+            50,
+            SYNC_OUTPUT_HOLD_MAX_MS - (now - syncState.sinceMs) + 25,
+          );
+          scheduleTrackedTimer(remainingMs, () => {
+            probeFrameProgress(reason, baselineSeq, hasNudged);
+          });
+          return;
+        }
+        invalidateAcquiredCore();
+        triggerAutoRecovery(`Terminal render loop stalled after ${reason}`);
       };
 
       cancelFrameProbe = cleanupProbe;
@@ -2133,7 +2224,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
           if (finished || disposed) {
             return;
           }
-          if (paneHealth.drawFrameSeq > seqBefore) {
+          if (paneHealth.drawFrameSeq > baselineSeq) {
             cleanupProbe();
             return;
           }

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { fork } from "node:child_process";
+import { fork, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
@@ -922,9 +922,15 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
         throw new Error(`plugin-process ready missing expected subscription "${sub}"`);
       }
     }
+    if (Array.isArray(readyMsg.hooks) && !readyMsg.hooks.includes("terminal.create.before")) {
+      throw new Error(
+        `plugin-process ready hooks missing "terminal.create.before" (got ${JSON.stringify(readyMsg.hooks)})`,
+      );
+    }
 
-    // 0a. Verify Paseo Terminal profiles RPC (ghostty.profiles.list), launcher settings patch,
-    //     empty launch claim (ghostty.launch.claim), and launch ack (ghostty.launch.ack).
+    // 0a. Verify Paseo Terminal profiles RPC (ghostty.profiles.list), honest non-persistent
+    //     launcher patch on Paseo 0.18.2 read-only server PluginSettings (R2-M7), empty launch
+    //     claim returning { launch: null, claimId: null } (R2-M4), and claimId-checked launch ack.
     const profilesRes = await invokeRpc("ghostty.profiles.list", {});
     if (
       !profilesRes ||
@@ -947,35 +953,40 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
       );
     }
 
+    // R2-M7: Paseo 0.18.2 worker exposes read-only server PluginSettings (no .set()), so
+    // ghostty.launcher.patch-settings MUST honestly return ok: false without creating a phantom overlay.
     const patchOff = await invokeRpc("ghostty.launcher.patch-settings", { minimalMode: false });
-    if (!patchOff?.ok || patchOff.minimalMode !== false) {
-      throw new Error(`Expected ghostty.launcher.patch-settings minimalMode=false to succeed, got ${JSON.stringify(patchOff)}`);
-    }
-    const profilesAfterPatch = await invokeRpc("ghostty.profiles.list", {});
-    if (profilesAfterPatch?.minimalMode !== false) {
+    if (!patchOff || patchOff.ok !== false || patchOff.minimalMode !== true) {
       throw new Error(
-        `Expected ghostty.profiles.list to reflect patched minimalMode=false, got ${JSON.stringify(profilesAfterPatch)}`,
+        `Expected read-only worker ghostty.launcher.patch-settings to return { ok: false, minimalMode: true } (R2-M7), got ${JSON.stringify(patchOff)}`,
       );
     }
-    const patchRestore = await invokeRpc("ghostty.launcher.patch-settings", { minimalMode: true });
-    if (!patchRestore?.ok || patchRestore.minimalMode !== true) {
-      throw new Error(`Expected ghostty.launcher.patch-settings restore minimalMode=true to succeed, got ${JSON.stringify(patchRestore)}`);
+    const profilesAfterPatch = await invokeRpc("ghostty.profiles.list", {});
+    if (profilesAfterPatch?.minimalMode !== true) {
+      throw new Error(
+        `Expected ghostty.profiles.list to preserve persistent minimalMode=true with no phantom overlay (R2-M7), got ${JSON.stringify(profilesAfterPatch)}`,
+      );
     }
 
     const emptyClaim = await invokeRpc("ghostty.launch.claim", { workspaceId: "ws-ipc-smoke" });
-    if (!emptyClaim || emptyClaim.launch !== null) {
-      throw new Error(`Expected empty worker ghostty.launch.claim to return { launch: null }, got ${JSON.stringify(emptyClaim)}`);
+    if (!emptyClaim || emptyClaim.launch !== null || emptyClaim.claimId !== null) {
+      throw new Error(
+        `Expected empty worker ghostty.launch.claim to return { launch: null, claimId: null } (R2-M4), got ${JSON.stringify(emptyClaim)}`,
+      );
     }
     const missingAck = await invokeRpc("ghostty.launch.ack", {
       workspaceId: "ws-ipc-smoke",
       requestId: "nonexistent-launch-req",
+      claimId: "stale-claim-id",
       outcome: "release",
     });
     if (!missingAck || missingAck.ok !== false) {
       throw new Error(`Expected unknown worker ghostty.launch.ack to return { ok: false }, got ${JSON.stringify(missingAck)}`);
     }
 
-    // 0a-2 (Bug #230): Verify ghostty.sessions.cleanup-detached reaps 0-viewer orphans while honoring excludeSessionIds.
+    // 0a-2 (Bug #230 + R2-H3): Verify ghostty.sessions.cleanup-detached protects watcher-pinned
+    //       workspaces and newly created (15s reserved) sessions, while reaping truly detached
+    //       (previously attached, 0-viewer) orphans and honoring excludeSessionIds.
     const emptyCleanup = await invokeRpc("ghostty.sessions.cleanup-detached", {
       workspaceId: "ws-ipc-smoke",
     });
@@ -994,31 +1005,89 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
       cols: 80,
       rows: 24,
     });
-    if (!orphanToReap?.ready || !orphanExcluded?.ready) {
-      throw new Error("Failed to spawn detached orphan test sessions for cleanup-detached smoke");
+    const reservedNew = await invokeRpc("ghostty.session.create", {
+      workspaceId: "ws-ipc-smoke",
+      cols: 80,
+      rows: 24,
+    });
+    if (!orphanToReap?.ready || !orphanExcluded?.ready || !reservedNew?.ready) {
+      throw new Error("Failed to spawn test sessions for cleanup-detached smoke");
     }
+
+    // Attach + detach once on orphanToReap and orphanExcluded to clear their 15s initial reservation,
+    // leaving reservedNew untouched (never attached -> protected by R2-H3 reservation!).
+    const attachThenDetach = async (sessionId) => {
+      let resolveFirstFrame;
+      const firstFrame = new Promise((resolve) => {
+        resolveFirstFrame = resolve;
+      });
+      const tmpSub = await openSubscription(
+        "ghostty.session.output",
+        { sessionId, fromOffset: 0, mode: "initial" },
+        {
+          onEvent() {
+            resolveFirstFrame();
+          },
+          onClosed() {
+            resolveFirstFrame();
+          },
+        },
+      );
+      await withTimeout(firstFrame, RUNTIME_SMOKE_TIMEOUT_MS, `initial attach clear-reservation for ${sessionId}`);
+      tmpSub.unsubscribe();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    };
+    await attachThenDetach(orphanToReap.sessionId);
+    await attachThenDetach(orphanExcluded.sessionId);
+
+    // R2-H3: Active workspaceSessionsSub watcher MUST prevent cleanup-detached from closing inactive tabs.
+    const guardWatchSub = await openSubscription(
+      "ghostty.sessions.watch",
+      { workspaceId: "ws-ipc-smoke" },
+      { onEvent() {}, onClosed() {} },
+    );
+    const watcherProtectedCleanup = await invokeRpc("ghostty.sessions.cleanup-detached", {
+      workspaceId: "ws-ipc-smoke",
+    });
+    guardWatchSub.unsubscribe();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    if (!watcherProtectedCleanup || watcherProtectedCleanup.ok !== true || watcherProtectedCleanup.closedCount !== 0) {
+      throw new Error(
+        `Expected watcher-pinned workspace cleanup-detached to return closedCount=0 (R2-H3), got ${JSON.stringify(watcherProtectedCleanup)}`,
+      );
+    }
+
+    // With 0 watchers: orphanToReap is reaped (1), while orphanExcluded (excluded) and reservedNew (15s reserved) survive!
     const selectiveCleanup = await invokeRpc("ghostty.sessions.cleanup-detached", {
       workspaceId: "ws-ipc-smoke",
       excludeSessionIds: [orphanExcluded.sessionId],
     });
     if (!selectiveCleanup || selectiveCleanup.ok !== true || selectiveCleanup.closedCount !== 1) {
       throw new Error(
-        `Expected selective worker ghostty.sessions.cleanup-detached to close 1 orphan, got ${JSON.stringify(selectiveCleanup)}`,
+        `Expected selective worker ghostty.sessions.cleanup-detached to close exactly 1 unreserved orphan (R2-H3), got ${JSON.stringify(selectiveCleanup)}`,
       );
     }
     const reapedCheck = await invokeRpc("ghostty.session.get", { sessionId: orphanToReap.sessionId });
     const excludedCheck = await invokeRpc("ghostty.session.get", { sessionId: orphanExcluded.sessionId });
-    if (reapedCheck?.alive !== false || !excludedCheck?.exists || excludedCheck?.alive !== true) {
+    const reservedCheck = await invokeRpc("ghostty.session.get", { sessionId: reservedNew.sessionId });
+    if (
+      reapedCheck?.alive !== false ||
+      !excludedCheck?.exists ||
+      excludedCheck?.alive !== true ||
+      !reservedCheck?.exists ||
+      reservedCheck?.alive !== true
+    ) {
       throw new Error(
-        `Worker cleanup-detached state mismatch (reaped=${JSON.stringify(reapedCheck)}, excluded=${JSON.stringify(excludedCheck)})`,
+        `Worker cleanup-detached R2-H3 state mismatch (reaped=${JSON.stringify(reapedCheck)}, excluded=${JSON.stringify(excludedCheck)}, reserved=${JSON.stringify(reservedCheck)})`,
       );
     }
+    const closeReserved = await invokeRpc("ghostty.session.close", { sessionId: reservedNew.sessionId });
     const finalOrphanCleanup = await invokeRpc("ghostty.sessions.cleanup-detached", {
       workspaceId: "ws-ipc-smoke",
     });
-    if (!finalOrphanCleanup || finalOrphanCleanup.ok !== true || finalOrphanCleanup.closedCount !== 1) {
+    if (!closeReserved?.ok || !finalOrphanCleanup || finalOrphanCleanup.ok !== true || finalOrphanCleanup.closedCount !== 1) {
       throw new Error(
-        `Expected final worker ghostty.sessions.cleanup-detached to close remaining orphan, got ${JSON.stringify(finalOrphanCleanup)}`,
+        `Expected final cleanup of reservedNew + orphanExcluded to succeed, got closeReserved=${JSON.stringify(closeReserved)}, finalCleanup=${JSON.stringify(finalOrphanCleanup)}`,
       );
     }
 
@@ -2213,7 +2282,7 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
     }
 
     pass(
-      `Real Paseo plugin-process.js worker IPC smoke passed (${created.backend}, profiles.list ${profilesRes.profiles.length} ok, launcher.patch-settings ok, launch.claim/ack ok, sessions.cleanup-detached ok, sessions.watch ok, getSession.initialAttachCompleted false->true ok, ${nerdFontSummary}, ${emojiSymbolsSummary}, ${ipcFrames} frames, replyId dedup ok, resize ok/error ok, unacked startup-probe promotion ok, pre-ack initial retry + confirm-handover + ack-initial + post-ack downgrade ok, ${droppedOverlapBytes}/${postAckBaseOffset} reconnect bytes deduplicated, split UTF-8 "中文🚀-utf8-ok" STREAM_FLAG_CATCHUP ok, natural & shared-PTY explicit close STREAM_FLAG_SESSION_EXITED + status exit/auto-closed ok, idempotent close ok, exit code 0)`,
+      `Real Paseo plugin-process.js worker IPC smoke passed (${created.backend}, profiles.list ${profilesRes.profiles.length} ok, R2-M7 read-only launcher.patch-settings honest ok=false ok, R2-M4 launch.claim/ack claimId ok, R2-H3 sessions.cleanup-detached watcher+reserved protection ok, sessions.watch ok, getSession.initialAttachCompleted false->true ok, ${nerdFontSummary}, ${emojiSymbolsSummary}, ${ipcFrames} frames, replyId dedup ok, resize ok/error ok, unacked startup-probe promotion ok, pre-ack initial retry + confirm-handover + ack-initial + post-ack downgrade ok, ${droppedOverlapBytes}/${postAckBaseOffset} reconnect bytes deduplicated, split UTF-8 "中文🚀-utf8-ok" STREAM_FLAG_CATCHUP ok, natural & shared-PTY explicit close STREAM_FLAG_SESSION_EXITED + status exit/auto-closed ok, idempotent close ok, exit code 0)`,
     );
   } finally {
     if (child.exitCode === null && child.signalCode === null) {
@@ -2260,6 +2329,7 @@ async function runLiveBinaryPtySmoke(serverEntryFn, protocolBinary) {
   fs.writeFileSync(tmpFontPath, fakeOtf);
 
   const handlers = new Map();
+  const hooks = new Map();
   let registeredSettingsId = null;
 
   const mockSettings = {
@@ -2325,8 +2395,11 @@ async function runLiveBinaryPtySmoke(serverEntryFn, protocolBinary) {
     handle(contract, handler) {
       handlers.set(contract.name, { contract, handler });
     },
-    addHook() {
-      return () => {};
+    addHook(hookName, handler) {
+      hooks.set(hookName, handler);
+      return () => {
+        if (hooks.get(hookName) === handler) hooks.delete(hookName);
+      };
     },
   };
 
@@ -2727,6 +2800,167 @@ async function runLiveBinaryPtySmoke(serverEntryFn, protocolBinary) {
       throw new Error("closeSessionRpc returned ok=false");
     }
     openSessionIds.delete(created.sessionId);
+
+    // 4. R2-H1 / R2-H2 / R2-M2 / R2-M4: Verify compiled serverBundle's real terminal.create.before
+    //    2-phase IPC takeover hook -> wrapper exit 0 (0x06 ACK) -> launchEventsSub delivery ->
+    //    claimLaunchRequestRpc { launch, claimId } -> stale claimId rejected -> active claimId settled!
+    const terminalHook = hooks.get("terminal.create.before");
+    const launchEventsEntry = handlers.get("ghostty.launch.events");
+    const claimLaunchEntry = handlers.get("ghostty.launch.claim");
+    const ackLaunchEntry = handlers.get("ghostty.launch.ack");
+    if (!terminalHook || !launchEventsEntry || !claimLaunchEntry || !ackLaunchEntry) {
+      throw new Error("Compiled serverBundle is missing terminal.create.before hook or launch RPC/subscription handlers");
+    }
+
+    const prevTakeoverSetting = mockSettings.useGhosttyForPaseoTerminal;
+    const launchSubAbort = trackAbort();
+    let resolveHookLaunchEvent;
+    let rejectHookLaunchEvent;
+    const hookLaunchEventPromise = new Promise((resolve, reject) => {
+      resolveHookLaunchEvent = resolve;
+      rejectHookLaunchEvent = reject;
+    });
+    try {
+      mockSettings.useGhosttyForPaseoTerminal = true;
+      const launchSubResult = launchEventsEntry.handler(
+        launchEventsEntry.contract.input.parse({
+          clientPlatform: "web",
+          desktopRenderer: true,
+          gpuSupported: true,
+          canOpenPanel: true,
+          workspaceIds: ["ws-ci-smoke"],
+        }),
+        {
+          paseo: mockPaseo,
+          signal: launchSubAbort.signal,
+          async push(evt) {
+            const parsed = launchEventsEntry.contract.event.parse(evt);
+            resolveHookLaunchEvent(parsed);
+          },
+        },
+      );
+      if (launchSubResult && typeof launchSubResult.then === "function") {
+        launchSubResult.catch((err) => {
+          if (!launchSubAbort.signal.aborted) rejectHookLaunchEvent(err);
+        });
+      }
+
+      const hookResult = await terminalHook(
+        {
+          request: {
+            source: "client",
+            workspaceId: "ws-ci-smoke",
+            command: "",
+            args: [],
+            input: "",
+            env: {},
+            wrap: [],
+            cols: 80,
+            rows: 24,
+          },
+        },
+        { paseo: mockPaseo },
+      );
+      if (!hookResult || !Array.isArray(hookResult.wrap) || hookResult.wrap.length < 4) {
+        throw new Error(`Expected terminal.create.before to return 2-phase wrap command, got ${JSON.stringify(hookResult)}`);
+      }
+
+      const wrapOutcome = await withTimeout(
+        new Promise((resolve, reject) => {
+          const wrapProc = spawn(hookResult.wrap[0], hookResult.wrap.slice(1), {
+            stdio: ["ignore", "pipe", "pipe"],
+            env: { ...process.env, PASEO_SMOKE_LATER_HOOK_VAR: "verified-authoritative" },
+          });
+          let wrapStderr = "";
+          wrapProc.stderr?.on("data", (d) => {
+            wrapStderr += d.toString("utf8");
+          });
+          wrapProc.once("error", reject);
+          wrapProc.once("close", (code, signal) => resolve({ code, signal, stderr: wrapStderr }));
+        }),
+        RUNTIME_SMOKE_TIMEOUT_MS,
+        "2-phase takeover commit wrapper exit",
+      );
+      if (wrapOutcome.code !== 0) {
+        throw new Error(
+          `Expected 2-phase takeover wrapper to receive 0x06 ACK and exit 0, got ${JSON.stringify(wrapOutcome)}`,
+        );
+      }
+
+      const launchEvt = await withTimeout(
+        hookLaunchEventPromise,
+        RUNTIME_SMOKE_TIMEOUT_MS,
+        "GhosttyLaunchEvent after 2-phase takeover commit",
+      );
+      openSessionIds.add(launchEvt.sessionId);
+
+      const claimed = claimLaunchEntry.contract.output.parse(
+        await claimLaunchEntry.handler(
+          claimLaunchEntry.contract.input.parse({ workspaceId: "ws-ci-smoke" }),
+          { paseo: mockPaseo },
+        ),
+      );
+      if (
+        !claimed.launch ||
+        claimed.launch.sessionId !== launchEvt.sessionId ||
+        typeof claimed.claimId !== "string" ||
+        claimed.claimId.length === 0
+      ) {
+        throw new Error(`Expected claimLaunchRequestRpc to return { launch, claimId }, got ${JSON.stringify(claimed)}`);
+      }
+
+      const staleAck = ackLaunchEntry.contract.output.parse(
+        await ackLaunchEntry.handler(
+          ackLaunchEntry.contract.input.parse({
+            workspaceId: "ws-ci-smoke",
+            requestId: claimed.launch.requestId,
+            claimId: "stale-claim-id-mismatch",
+            outcome: "attached",
+          }),
+          { paseo: mockPaseo },
+        ),
+      );
+      if (staleAck.ok !== false) {
+        throw new Error(`Expected stale claimId ack to return { ok: false } (R2-M4), got ${JSON.stringify(staleAck)}`);
+      }
+
+      const validAck = ackLaunchEntry.contract.output.parse(
+        await ackLaunchEntry.handler(
+          ackLaunchEntry.contract.input.parse({
+            workspaceId: "ws-ci-smoke",
+            requestId: claimed.launch.requestId,
+            claimId: claimed.claimId,
+            outcome: "attached",
+          }),
+          { paseo: mockPaseo },
+        ),
+      );
+      if (validAck.ok !== true) {
+        throw new Error(`Expected active claimId ack to return { ok: true } (R2-M4), got ${JSON.stringify(validAck)}`);
+      }
+
+      const emptyAfterAck = claimLaunchEntry.contract.output.parse(
+        await claimLaunchEntry.handler(
+          claimLaunchEntry.contract.input.parse({ workspaceId: "ws-ci-smoke" }),
+          { paseo: mockPaseo },
+        ),
+      );
+      if (emptyAfterAck.launch !== null || emptyAfterAck.claimId !== null) {
+        throw new Error(`Expected empty launch queue after ack, got ${JSON.stringify(emptyAfterAck)}`);
+      }
+
+      await closeEntry.handler(
+        closeEntry.contract.input.parse({ sessionId: launchEvt.sessionId }),
+        { paseo: mockPaseo },
+      );
+      openSessionIds.delete(launchEvt.sessionId);
+      pass(
+        `Compiled serverBundle 2-phase terminal.create.before takeover + 0x06 ACK + claimId settlement verified (stale claimId rejected, active claimId="${claimed.claimId.slice(0, 8)}..." settled)`,
+      );
+    } finally {
+      mockSettings.useGhosttyForPaseoTerminal = prevTakeoverSetting;
+      launchSubAbort.abort();
+    }
   } finally {
     for (const controller of activeAbortControllers) {
       controller.abort();
@@ -2746,6 +2980,117 @@ async function runLiveBinaryPtySmoke(serverEntryFn, protocolBinary) {
     } finally {
       fs.rmSync(rawTmpDir, { recursive: true, force: true });
     }
+  }
+}
+
+/**
+ * R2-L2 + R2-M9: Verifies FontDiscoveryService with an EMPTY host font directory serves
+ * ALL 3 exact bundled server fonts (000000000000000000000001 Symbols Nerd Font 2,440,316 B,
+ * 000000000000000000000002 Noto Color Emoji 1,982,596 B, 000000000000000000000003 Noto Sans Symbols 2 656,828 B)
+ * on EVERY runner (including Ubuntu where host NotoColorEmoji.ttf normally overrides slot 3),
+ * and verifies host-only NotoSansSymbols2-Regular.ttf normalizes to exact "Noto Sans Symbols 2" (R2-M9).
+ */
+async function runEmptyHostBundledFontsSmoke(pluginsDir, req, serverReq) {
+  if (process.platform === "win32") {
+    pass("Empty-host bundled font discovery smoke skipped on win32");
+    return;
+  }
+
+  const nerdBundled = isBundledNerdSymbolsFontEnabled(TARGET_DIR);
+  const emojiSymbolsBundled = isBundledEmojiSymbolsEnabled(TARGET_DIR);
+  if (!nerdBundled || !emojiSymbolsBundled) {
+    pass("Empty-host bundled font discovery smoke skipped (bundled fonts not yet synced)");
+    return;
+  }
+
+  const { loadEsbuild } = await import(
+    pathToFileURL(path.join(pluginsDir, "compiler-esbuild.js")).href
+  );
+  const esbuild = loadEsbuild();
+  const buildRes = await esbuild.build({
+    entryPoints: [path.join(TARGET_DIR, "server", "font-discovery.ts")],
+    bundle: true,
+    format: "cjs",
+    platform: "node",
+    target: "node20",
+    external: ["@getpaseo/plugin", "zod"],
+    write: false,
+  });
+  const cjsCode = buildRes.outputFiles[0].text;
+  const modObj = { exports: {} };
+  const combinedReq = (specifier) => {
+    try {
+      return serverReq(specifier);
+    } catch {
+      return req(specifier);
+    }
+  };
+  const fn = new Function("require", "exports", "module", cjsCode);
+  fn(combinedReq, modObj.exports, modObj);
+  const { FontDiscoveryService } = modObj.exports;
+  if (typeof FontDiscoveryService !== "function") {
+    throw new Error("Could not load FontDiscoveryService for empty-host bundled font check");
+  }
+
+  const emptyDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "paseo-empty-fonts-")));
+  const hostSym2Dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "paseo-host-sym2-")));
+  const emptySvc = new FontDiscoveryService({ fontDirs: [emptyDir] });
+  const hostSym2Svc = new FontDiscoveryService({ fontDirs: [hostSym2Dir] });
+
+  try {
+    const emptyListed = await emptySvc.listFonts({ preferredFamily: "JetBrains Mono" });
+    const expectedBundled = [
+      { id: BUNDLED_NERD_SYMBOLS_FONT_ID, name: BUNDLED_NERD_SYMBOLS_FONT_NAME, kind: "symbol", bytes: BUNDLED_NERD_SYMBOLS_FONT_BYTES },
+      { id: BUNDLED_EMOJI_FONT_ID, name: BUNDLED_EMOJI_FONT_NAME, kind: "emoji", bytes: BUNDLED_EMOJI_FONT_BYTES },
+      { id: BUNDLED_SYMBOLS2_FONT_ID, name: BUNDLED_SYMBOLS2_FONT_NAME, kind: "symbol", bytes: BUNDLED_SYMBOLS2_FONT_BYTES },
+    ];
+    for (const exp of expectedBundled) {
+      const desc = emptyListed.find((f) => f.id === exp.id);
+      if (!desc || desc.name !== exp.name || desc.kind !== exp.kind || desc.bytes !== exp.bytes) {
+        throw new Error(
+          `Empty-host FontDiscoveryService missing expected bundled font ${JSON.stringify(exp)} (listed=${JSON.stringify(emptyListed)})`,
+        );
+      }
+      const bytes = await emptySvc.readFontById(desc.id, desc.revision);
+      if (
+        !(bytes instanceof Uint8Array) ||
+        bytes.byteLength !== exp.bytes ||
+        bytes[0] !== 0x00 ||
+        bytes[1] !== 0x01 ||
+        bytes[2] !== 0x00 ||
+        bytes[3] !== 0x00
+      ) {
+        throw new Error(
+          `Empty-host readFontById failed for ${exp.name} (id=${exp.id}, len=${bytes?.byteLength}, magic=${bytes ? Buffer.from(bytes.subarray(0, 4)).toString("hex") : "none"})`,
+        );
+      }
+    }
+
+    // R2-M9: Host-only NotoSansSymbols2-Regular.ttf (without AppleSymbols) MUST normalize to "Noto Sans Symbols 2".
+    const fakeTtf = Buffer.alloc(64);
+    fakeTtf[0] = 0x00;
+    fakeTtf[1] = 0x01;
+    fakeTtf[2] = 0x00;
+    fakeTtf[3] = 0x00;
+    fs.writeFileSync(path.join(hostSym2Dir, "NotoSansSymbols2-Regular.ttf"), fakeTtf);
+    const hostSym2Listed = await hostSym2Svc.listFonts({ preferredFamily: "JetBrains Mono" });
+    const hostSym2Desc = hostSym2Listed.find(
+      (f) => f.kind === "symbol" && f.name === BUNDLED_SYMBOLS2_FONT_NAME,
+    );
+    if (!hostSym2Desc || hostSym2Desc.id === BUNDLED_SYMBOLS2_FONT_ID) {
+      throw new Error(
+        `R2-M9: Expected host-only NotoSansSymbols2-Regular.ttf to register as non-bundled "${BUNDLED_SYMBOLS2_FONT_NAME}", got ${JSON.stringify(hostSym2Listed)}`,
+      );
+    }
+
+    pass(
+      `Empty-host FontDiscoveryService verified ALL 3 exact bundled server font IDs (0000...0001 2440316 B, 0000...0002 1982596 B, 0000...0003 656828 B, TrueType 00010000) + R2-M9 host-only NotoSansSymbols2 normalization ok`,
+    );
+  } finally {
+    await emptySvc.dispose().catch(() => {});
+    await hostSym2Svc.dispose().catch(() => {});
+    fs.rmSync(emptyDir, { recursive: true, force: true });
+    fs.rmSync(hostSym2Dir, { recursive: true, force: true });
   }
 }
 
@@ -2954,7 +3299,55 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
   };
   const activeCommandIds = new Set();
   const sandboxCreateCalls = [];
+  let activeLaunchSubs = 0;
+  const launchSubHistory = [];
 
+  // R2-M7: Real Paseo settingsRpc read/write contracts for authoritative conflict-retry test!
+  const storeRpc =
+    typeof pluginSharedNs.settingsRpc === "function"
+      ? pluginSharedNs.settingsRpc("ghostty_terminal_settings")
+      : null;
+  let storeRevisionCounter = 1;
+  let storeReadCount = 0;
+  let storeWriteAttempts = 0;
+  let patchRpcFallbackCalls = 0;
+
+  // R2-M2: Provide temporary mock document.createElement("canvas").getContext("webgl2") so
+  // probeWebGpuOrWebGl2Support() detects WebGL2 capability inside Node sandbox cleanly.
+  const prevDocumentDesc = Object.getOwnPropertyDescriptor(globalThis, "document");
+  let webglLoseContextCalled = false;
+  Object.defineProperty(globalThis, "document", {
+    configurable: true,
+    writable: true,
+    value: {
+      createElement(tag) {
+        if (String(tag).toLowerCase() === "canvas") {
+          return {
+            getContext(type) {
+              if (type === "webgl2") {
+                return {
+                  getExtension(ext) {
+                    if (ext === "WEBGL_lose_context") {
+                      return {
+                        loseContext() {
+                          webglLoseContextCalled = true;
+                        },
+                      };
+                    }
+                    return null;
+                  },
+                };
+              }
+              return null;
+            },
+          };
+        }
+        return {};
+      },
+    },
+  });
+
+  try {
   const mockClient = {
     addWorkspacePanel(def) {
       panels.set(def.id, def);
@@ -3014,6 +3407,57 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
       openedSettingsByClient.push(settingsId);
     },
     async rpc(contract, input) {
+      if (storeRpc && contract?.name === storeRpc.read.name) {
+        storeReadCount += 1;
+        return {
+          status: "ready",
+          revision: `sandbox-rev-${storeRevisionCounter}`,
+          values: {
+            renderer: "auto",
+            themeMode: "paseo",
+            builtinTheme: "TokyoNight",
+            customThemeText: "",
+            fontFamily: "JetBrains Mono",
+            fontSize: 14,
+            customFontPath: "",
+            ligatures: true,
+            fontHinting: false,
+            scrollbackMb: 10,
+            defaultShell: "",
+            tmuxAutoAttach: false,
+            tmuxSessionPrefix: "paseo",
+            macOptionIsMeta: true,
+            showResizeOverlay: true,
+            ...mockLauncherState,
+          },
+        };
+      }
+      if (storeRpc && contract?.name === storeRpc.write.name) {
+        storeWriteAttempts += 1;
+        if (storeWriteAttempts === 1) {
+          // Simulate optimistic-concurrency conflict on attempt 1 so R2-M7 conflict-retry loop is verified!
+          storeRevisionCounter += 1;
+          return { status: "conflict", revision: `sandbox-rev-${storeRevisionCounter}` };
+        }
+        const expectedRev = `sandbox-rev-${storeRevisionCounter}`;
+        if (input?.revision !== expectedRev) {
+          return { status: "conflict", revision: expectedRev };
+        }
+        if (input?.values && typeof input.values === "object") {
+          mockLauncherState = {
+            ...mockLauncherState,
+            useGhosttyForPaseoTerminal: Boolean(input.values.useGhosttyForPaseoTerminal),
+            showHeaderLauncher: Boolean(input.values.showHeaderLauncher),
+            minimalMode: Boolean(input.values.minimalMode),
+          };
+        }
+        storeRevisionCounter += 1;
+        return {
+          status: "saved",
+          revision: `sandbox-rev-${storeRevisionCounter}`,
+          values: input?.values,
+        };
+      }
       if (contract?.name === "ghostty.profiles.list") {
         return {
           profiles: [
@@ -3040,29 +3484,28 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
         };
       }
       if (contract?.name === "ghostty.launcher.patch-settings") {
-        mockLauncherState = {
-          ...mockLauncherState,
-          ...(typeof input?.useGhosttyForPaseoTerminal === "boolean"
-            ? { useGhosttyForPaseoTerminal: input.useGhosttyForPaseoTerminal }
-            : {}),
-          ...(typeof input?.showHeaderLauncher === "boolean"
-            ? { showHeaderLauncher: input.showHeaderLauncher }
-            : {}),
-          ...(typeof input?.minimalMode === "boolean" ? { minimalMode: input.minimalMode } : {}),
-        };
-        return { ok: true, ...mockLauncherState };
+        patchRpcFallbackCalls += 1;
+        return { ok: false, ...mockLauncherState };
       }
       throw new Error(`Unexpected clientBundle sandbox RPC call: ${String(contract?.name)}`);
     },
     subscribe(contract, input, onEvent) {
+      let cleaned = false;
       if (contract?.name === "ghostty.launch.events") {
+        activeLaunchSubs += 1;
         launchSubInput = input;
+        launchSubHistory.push(input);
         launchSubCallback = onEvent;
       }
       return () => {
+        if (cleaned) return;
+        cleaned = true;
         if (contract?.name === "ghostty.launch.events") {
-          launchSubRemoved = true;
-          launchSubCallback = null;
+          activeLaunchSubs = Math.max(0, activeLaunchSubs - 1);
+          launchSubRemoved = activeLaunchSubs === 0;
+          if (launchSubCallback === onEvent) {
+            launchSubCallback = null;
+          }
         }
       };
     },
@@ -3092,7 +3535,7 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
     throw new Error(`Compiled clientBundle contribute(client) returned ${typeof cleanup}, expected cleanup function`);
   }
 
-  // Wait for cold-start async hydration (listTerminalProfilesRpc + paseo.workspaces.list).
+  // Wait for cold-start async hydration (listTerminalProfilesRpc + paseo.workspaces.list + R2-M2 launchEventsSub).
   const expectedProfileCmdIds = [
     "launch-profile-claude-limited",
     "launch-profile-codex-limited",
@@ -3104,12 +3547,32 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
       headerButtons.size === 2 &&
       [...headerButtons.values()].every((entry) => entry.button.visible === true);
     const allProfileCmdsPresent = expectedProfileCmdIds.every((id) => commands.has(id));
-    if (allButtonsVisible && allProfileCmdsPresent) break;
+    const hasWorkspaceScopedSub =
+      Array.isArray(launchSubInput?.workspaceIds) &&
+      launchSubInput.workspaceIds.includes("ws-sandbox-1") &&
+      launchSubInput.workspaceIds.includes("ws-sandbox-2");
+    if (allButtonsVisible && allProfileCmdsPresent && hasWorkspaceScopedSub) break;
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
   if (headerButtons.size !== 2) {
     throw new Error(
       `Expected compiled clientBundle to register 2 validated workspace header buttons, got ${headerButtons.size} (${JSON.stringify([...headerButtons.keys()])})`,
+    );
+  }
+  // R2-M2: Verify launchEventsSub negotiates per-workspace desktop GPU & panel-open capability!
+  if (
+    !launchSubInput ||
+    launchSubInput.clientPlatform !== "web" ||
+    launchSubInput.desktopRenderer !== true ||
+    launchSubInput.gpuSupported !== true ||
+    launchSubInput.canOpenPanel !== true ||
+    !Array.isArray(launchSubInput.workspaceIds) ||
+    !launchSubInput.workspaceIds.includes("ws-sandbox-1") ||
+    !launchSubInput.workspaceIds.includes("ws-sandbox-2") ||
+    activeLaunchSubs !== 1
+  ) {
+    throw new Error(
+      `R2-M2: Compiled clientBundle launchEventsSub capability input mismatch (latest=${JSON.stringify(launchSubInput)}, activeLaunchSubs=${activeLaunchSubs}, history=${JSON.stringify(launchSubHistory)})`,
     );
   }
   // Bug #229: Every header button MUST use direct behavior.kind === "action" (NOT "menu") so Paseo 0.18.2
@@ -3133,6 +3596,21 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
         `Compiled clientBundle missing sanitized Command Center profile launcher "${cmdId}" (registered=${JSON.stringify([...commands.keys()])})`,
       );
     }
+  }
+
+  // R2-M7: Command Center minimalMode toggle MUST use authoritative settingsRpc write and retry on conflict!
+  const toggleMinimalCmd = commands.get("toggle-ghostty-minimal-mode");
+  if (!toggleMinimalCmd || typeof toggleMinimalCmd.onSelect !== "function") {
+    throw new Error('Compiled clientBundle missing "toggle-ghostty-minimal-mode" command');
+  }
+  await toggleMinimalCmd.onSelect({});
+  if (
+    storeRpc &&
+    (storeReadCount < 2 || storeWriteAttempts !== 2 || mockLauncherState.minimalMode !== false || patchRpcFallbackCalls !== 0)
+  ) {
+    throw new Error(
+      `R2-M7: settingsRpc conflict-retry failed on toggle-ghostty-minimal-mode (reads=${storeReadCount}, writes=${storeWriteAttempts}, minimalMode=${mockLauncherState.minimalMode}, patchFallback=${patchRpcFallbackCalls})`,
+    );
   }
 
   // Pressing ws-sandbox-2's header action button opens "terminal" directly for ws-sandbox-2.
@@ -3168,7 +3646,7 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
     );
   }
 
-  // Workspace removal must remove ws-sandbox-1's button while keeping ws-sandbox-2 intact.
+  // Workspace removal must remove ws-sandbox-1's button AND update launchEventsSub workspaceIds to ["ws-sandbox-2"].
   if (typeof workspaceSubCallback !== "function") {
     throw new Error("Compiled clientBundle did not subscribe to paseo.workspaces");
   }
@@ -3176,6 +3654,16 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
   if (headerButtons.size !== 1 || !headerButtons.has("ghostty-terminal-launcher:ws-sandbox-2")) {
     throw new Error(
       `Workspace removal did not update header buttons cleanly (remaining=${JSON.stringify([...headerButtons.keys()])})`,
+    );
+  }
+  if (
+    !Array.isArray(launchSubInput?.workspaceIds) ||
+    launchSubInput.workspaceIds.includes("ws-sandbox-1") ||
+    !launchSubInput.workspaceIds.includes("ws-sandbox-2") ||
+    activeLaunchSubs !== 1
+  ) {
+    throw new Error(
+      `R2-M2: Workspace removal did not re-scope launchEventsSub workspaceIds (input=${JSON.stringify(launchSubInput)}, activeLaunchSubs=${activeLaunchSubs})`,
     );
   }
 
@@ -3248,16 +3736,24 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
     !removedSettings.includes("settings") ||
     headerButtons.size !== 0 ||
     !workspaceSubRemoved ||
+    activeLaunchSubs !== 0 ||
     !launchSubRemoved
   ) {
     throw new Error(
-      `Compiled clientBundle cleanup did not dispose all contributions (panels=${JSON.stringify(removedPanels)}, commands=${JSON.stringify(removedCommands)}, activeCommands=${JSON.stringify([...activeCommandIds])}, settings=${JSON.stringify(removedSettings)}, remainingHeaderButtons=${headerButtons.size}, wsSubRemoved=${workspaceSubRemoved}, launchSubRemoved=${launchSubRemoved})`,
+      `Compiled clientBundle cleanup did not dispose all contributions (panels=${JSON.stringify(removedPanels)}, commands=${JSON.stringify(removedCommands)}, activeCommands=${JSON.stringify([...activeCommandIds])}, settings=${JSON.stringify(removedSettings)}, remainingHeaderButtons=${headerButtons.size}, wsSubRemoved=${workspaceSubRemoved}, activeLaunchSubs=${activeLaunchSubs}, launchSubRemoved=${launchSubRemoved})`,
     );
   }
 
   pass(
-    `Compiled clientBundle evaluated cleanly in 9-module Paseo sandbox (${requiredSpecifiers.size} allowlisted modules required, registered "terminal", ${commands.size} command(s) incl. 4 sanitized profile launchers ^[a-z][a-z0-9-]*$, "settings", Bug #229 direct action header buttons across 2 workspaces + removal, launchEventsSub auto-open ok, cleanup ok)`,
+    `Compiled clientBundle evaluated cleanly in 9-module Paseo sandbox (${requiredSpecifiers.size} allowlisted modules required, registered "terminal", ${commands.size} command(s) incl. 4 sanitized profile launchers ^[a-z][a-z0-9-]*$, "settings", Bug #229 direct action header buttons, R2-M2 GPU probe [loseContext=${webglLoseContextCalled}] & per-workspace launchEventsSub ok, R2-M7 settingsRpc conflict-retry [2 attempts] ok, launchEventsSub auto-open ok, cleanup ok)`,
   );
+  } finally {
+    if (prevDocumentDesc) {
+      Object.defineProperty(globalThis, "document", prevDocumentDesc);
+    } else {
+      delete globalThis.document;
+    }
+  }
 }
 
 async function verifyPaseoCompiler() {
@@ -3312,6 +3808,7 @@ async function verifyPaseoCompiler() {
       if (RUN_RUNTIME_SMOKE) {
         const protocolBinaryPath = serverReq.resolve("@getpaseo/protocol/binary-frames/plugin");
         const protocolBinary = await import(pathToFileURL(protocolBinaryPath).href);
+        await runEmptyHostBundledFontsSmoke(pluginsDir, req, serverReq);
         await runLiveBinaryPtySmoke(serverEntryFn, protocolBinary);
         await runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBinary);
       }

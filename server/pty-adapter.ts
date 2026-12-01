@@ -49,6 +49,13 @@ export interface SpawnPtyOptions {
   rows: number;
   env?: NodeJS.ProcessEnv;
   extraEnv?: Readonly<Record<string, string>>;
+  /**
+   * R2-H2: Authoritative complete process environment (e.g. captured after all
+   * Paseo `terminal.create.before` hooks have executed). When provided, `buildPtyEnv`
+   * starts strictly from this map rather than inheriting daemon `process.env`,
+   * preserving variable removals and resets made by later policy hooks.
+   */
+  authoritativeEnv?: Readonly<Record<string, string>>;
   preferredBackend?: PtyBackend | "auto";
   pythonBinary?: string;
 }
@@ -58,6 +65,7 @@ export type PtySpawner = (options: SpawnPtyOptions) => PtyProcess;
 export interface BuildPtyEnvOptions {
   baseEnv?: NodeJS.ProcessEnv;
   extraEnv?: Readonly<Record<string, string>>;
+  authoritativeEnv?: Readonly<Record<string, string>>;
   stripTmux?: boolean;
 }
 
@@ -716,17 +724,12 @@ export function resolveCommandExecutable(
  * Builds a clean terminal environment for spawned PTY children.
  */
 export function buildPtyEnv(options?: BuildPtyEnvOptions): Record<string, string> {
-  const source = options?.baseEnv ?? process.env;
   const env: Record<string, string> = {};
 
-  for (const [key, value] of Object.entries(source)) {
-    if (typeof value === "string") {
-      env[key] = value;
-    }
-  }
-
-  if (options?.extraEnv) {
-    for (const [key, value] of Object.entries(options.extraEnv)) {
+  if (options?.authoritativeEnv !== undefined) {
+    // R2-H2: Authoritative post-hook environment — NEVER inherit daemon `process.env`
+    // or `baseEnv`, so removals and baseline resets by policy hooks are preserved 100%.
+    for (const [key, value] of Object.entries(options.authoritativeEnv)) {
       if (
         typeof key === "string" &&
         key.length > 0 &&
@@ -738,11 +741,34 @@ export function buildPtyEnv(options?: BuildPtyEnvOptions): Record<string, string
         env[key] = value;
       }
     }
+  } else {
+    const source = options?.baseEnv ?? process.env;
+    for (const [key, value] of Object.entries(source)) {
+      if (typeof value === "string") {
+        env[key] = value;
+      }
+    }
+
+    if (options?.extraEnv) {
+      for (const [key, value] of Object.entries(options.extraEnv)) {
+        if (
+          typeof key === "string" &&
+          key.length > 0 &&
+          !key.includes("=") &&
+          !FORBIDDEN_PATH_CHAR_PATTERN.test(key) &&
+          typeof value === "string" &&
+          !value.includes("\0")
+        ) {
+          env[key] = value;
+        }
+      }
+    }
   }
 
   env.TERM = "xterm-256color";
   env.COLORTERM = "truecolor";
   env.TERM_PROGRAM = "ghostty";
+  delete env.TERM_PROGRAM_VERSION;
 
   if (!env.LANG || env.LANG.trim().length === 0) {
     env.LANG = "en_US.UTF-8";
@@ -1391,7 +1417,11 @@ export function loadNodePty(): NodePtyModule | null {
 function spawnWithNodePty(nodePty: NodePtyModule, options: SpawnPtyOptions): PtyProcess {
   const cols = clampDimension(options.cols, 10, 500, 120);
   const rows = clampDimension(options.rows, 4, 200, 36);
-  const env = buildPtyEnv({ baseEnv: options.env, extraEnv: options.extraEnv });
+  const env = buildPtyEnv({
+    baseEnv: options.env,
+    extraEnv: options.extraEnv,
+    authoritativeEnv: options.authoritativeEnv,
+  });
   const args = options.args ? [...options.args] : [];
   const executable = options.command ?? options.shell;
 
@@ -1533,7 +1563,11 @@ function spawnWithNodePty(nodePty: NodePtyModule, options: SpawnPtyOptions): Pty
 export function spawnPythonPty(options: SpawnPtyOptions): PtyProcess {
   const cols = clampDimension(options.cols, 10, 500, 120);
   const rows = clampDimension(options.rows, 4, 200, 36);
-  const env = buildPtyEnv({ baseEnv: options.env, extraEnv: options.extraEnv });
+  const env = buildPtyEnv({
+    baseEnv: options.env,
+    extraEnv: options.extraEnv,
+    authoritativeEnv: options.authoritativeEnv,
+  });
   const args = options.args ? [...options.args] : [];
   const executable = options.command ?? options.shell;
   const pythonBinary = resolveTrustedPythonBinary({

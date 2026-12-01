@@ -358,6 +358,96 @@ function computeBitmapXorRatio(bandA, bandB) {
 }
 
 /**
+ * R2-L3: Extracts the tight foreground glyph bitmap & RGB pixels strictly inside
+ * a specific 1-based terminal row's expected vertical window `[(row - 1.35) * cellH, (row + 0.35) * cellH]`.
+ * Adjacent even rows (2, 4, 6, ..., 26, 28) are strictly disjoint by 0.30 * cellH, so a missing
+ * or shifted glyph on row `k` ALWAYS fails immediately at row `k`.
+ */
+function extractExpectedRowGlyphBand(
+  decodedPng,
+  expectedRow1Based,
+  cellHeightPng,
+  bgRgb = { r: 17, g: 19, b: 24 },
+) {
+  const { width, height, bpp, pixels } = decodedPng;
+  const winTop = Math.max(0, Math.floor((expectedRow1Based - 1.35) * cellHeightPng));
+  const winBottom = Math.min(height - 1, Math.ceil((expectedRow1Based + 0.35) * cellHeightPng));
+  let minX = width;
+  let maxX = -1;
+  let minY = height;
+  let maxY = -1;
+  let litPixels = 0;
+
+  for (let y = winTop; y <= winBottom; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const idx = (y * width + x) * bpp;
+      const dr = Math.abs(pixels[idx] - bgRgb.r);
+      const dg = Math.abs(pixels[idx + 1] - bgRgb.g);
+      const db = Math.abs(pixels[idx + 2] - bgRgb.b);
+      if (Math.max(dr, dg, db) > 25) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+        litPixels += 1;
+      }
+    }
+  }
+
+  if (litPixels === 0 || maxX < minX || maxY < minY) {
+    return {
+      row: expectedRow1Based,
+      winTop,
+      winBottom,
+      y0: winTop,
+      y1: winBottom,
+      minX: 0,
+      maxX: -1,
+      width: 0,
+      height: 0,
+      litPixels: 0,
+      bitmap: new Uint8Array(0),
+      rgb: new Uint8Array(0),
+    };
+  }
+
+  const bandWidth = maxX - minX + 1;
+  const bandHeight = maxY - minY + 1;
+  const bitmap = new Uint8Array(bandWidth * bandHeight);
+  const rgb = new Uint8Array(bandWidth * bandHeight * 3);
+  for (let y = 0; y < bandHeight; y += 1) {
+    for (let x = 0; x < bandWidth; x += 1) {
+      const srcY = minY + y;
+      const srcX = minX + x;
+      const pxIdx = (srcY * width + srcX) * bpp;
+      const dr = Math.abs(pixels[pxIdx] - bgRgb.r);
+      const dg = Math.abs(pixels[pxIdx + 1] - bgRgb.g);
+      const db = Math.abs(pixels[pxIdx + 2] - bgRgb.b);
+      const dstIdx = y * bandWidth + x;
+      bitmap[dstIdx] = Math.max(dr, dg, db) > 25 ? 1 : 0;
+      rgb[dstIdx * 3] = pixels[pxIdx];
+      rgb[dstIdx * 3 + 1] = pixels[pxIdx + 1];
+      rgb[dstIdx * 3 + 2] = pixels[pxIdx + 2];
+    }
+  }
+
+  return {
+    row: expectedRow1Based,
+    winTop,
+    winBottom,
+    y0: minY,
+    y1: maxY,
+    minX,
+    maxX,
+    width: bandWidth,
+    height: bandHeight,
+    litPixels,
+    bitmap,
+    rgb,
+  };
+}
+
+/**
  * Browser harness mounting the compiled production `clientBundle` inside Paseo 0.18.2's
  * REAL production client providers:
  * - `@getpaseo/client/internal/daemon-client` (`DaemonClient` + `OwnedSubscriptions` + binary WS)
@@ -2978,8 +3068,9 @@ async function main() {
           const foundNerd = loadedFonts.find(
             (f) =>
               f.name === BUNDLED_NERD_SYMBOLS_FONT_NAME &&
-              (f.id !== BUNDLED_NERD_SYMBOLS_FONT_ID ||
-                (f.bytes === BUNDLED_NERD_SYMBOLS_FONT_BYTES && f.magicHex === "00010000")),
+              f.id === BUNDLED_NERD_SYMBOLS_FONT_ID &&
+              f.bytes === BUNDLED_NERD_SYMBOLS_FONT_BYTES &&
+              f.magicHex === "00010000",
           );
           const nerdFrame = findCorrelatedBinaryFrame(foundNerd);
           if (nerdBundled && (!foundNerd || !nerdFrame)) return null;
@@ -2996,8 +3087,9 @@ async function main() {
           const foundSymbols2 = loadedFonts.find(
             (f) =>
               f.name === BUNDLED_SYMBOLS2_FONT_NAME &&
-              (f.id !== BUNDLED_SYMBOLS2_FONT_ID ||
-                (f.bytes === BUNDLED_SYMBOLS2_FONT_BYTES && f.magicHex === "00010000")),
+              f.id === BUNDLED_SYMBOLS2_FONT_ID &&
+              f.bytes === BUNDLED_SYMBOLS2_FONT_BYTES &&
+              f.magicHex === "00010000",
           );
           const symbols2Frame = findCorrelatedBinaryFrame(foundSymbols2);
           if (emojiSymbolsBundled && (!foundSymbols2 || !symbols2Frame)) return null;
@@ -3104,46 +3196,60 @@ async function main() {
     }
 
     if (nerdBundled || nerdLoaded) {
-      const bandReport = analyzeGlyphRowBands(glyphClipBuf);
+      const decodedGlyphClip = decodePngPixels(glyphClipBuf);
+      const pngScaleY = decodedGlyphClip.height / Math.max(1, clipHeightCss);
+      const cellHeightPng = cellHeightCss * pngScaleY;
       const checkAll13 = Boolean(emojiSymbolsBundled && emojiLoaded && symbols2Loaded);
-      const requiredBands = checkAll13 ? 14 : 8;
-      if (bandReport.bands.length < requiredBands) {
-        throw new Error(
-          `Step A2 (L3 + Bug #231): expected >= ${requiredBands} rendered glyph bands (${checkAll13 ? "13 individual target codepoints + combined statusline" : "7 Powerline/Nerd codepoints + combined statusline"}), found ${bandReport.bands.length} (ptyRows=${stepA2PtyRows}, clipHeight=${clipHeightCss}, bands=${JSON.stringify(bandReport.bands.map((b) => ({ y0: b.y0, y1: b.y1, w: b.width, h: b.height, lit: b.litPixels })))})`,
-        );
-      }
-      const individualGlyphBands = [
-        { name: "U+E0B6-left-pill", band: bandReport.bands[0] },
-        { name: "U+E0B4-right-pill", band: bandReport.bands[1] },
-        { name: "U+E0B0-right-tri", band: bandReport.bands[2] },
-        { name: "U+E0B2-left-tri", band: bandReport.bands[3] },
-        { name: "U+F09B-github", band: bandReport.bands[4] },
-        { name: "U+E725-branch", band: bandReport.bands[5] },
-        { name: "U+F024B-folder", band: bandReport.bands[6] },
+
+      // R2-L3: Verify ink & pairwise distinctness strictly inside EACH codepoint's expected
+      // cell-row vertical window (rows 2, 4, ..., 26 + combined row 28) — never relying on
+      // arbitrary band array order so a missing or shifted glyph on row k fails at row k!
+      const targetRowSpecs = [
+        { row: 2, name: "U+E0B6-left-pill" },
+        { row: 4, name: "U+E0B4-right-pill" },
+        { row: 6, name: "U+E0B0-right-tri" },
+        { row: 8, name: "U+E0B2-left-tri" },
+        { row: 10, name: "U+F09B-github" },
+        { row: 12, name: "U+E725-branch" },
+        { row: 14, name: "U+F024B-folder" },
         ...(checkAll13
           ? [
-              { name: "U+1F916-robot", band: bandReport.bands[7] },
-              { name: "U+1F525-fire", band: bandReport.bands[8] },
-              { name: "U+1F4CA-chart", band: bandReport.bands[9] },
-              { name: "U+23F3-hourglass", band: bandReport.bands[10] },
-              { name: "U+2728-sparkles", band: bandReport.bands[11] },
-              { name: "U+23F1-stopwatch", band: bandReport.bands[12] },
+              { row: 16, name: "U+1F916-robot" },
+              { row: 18, name: "U+1F525-fire" },
+              { row: 20, name: "U+1F4CA-chart" },
+              { row: 22, name: "U+23F3-hourglass" },
+              { row: 24, name: "U+2728-sparkles" },
+              { row: 26, name: "U+23F1-stopwatch" },
             ]
           : []),
       ];
+
+      const individualGlyphBands = targetRowSpecs.map((spec) => ({
+        row: spec.row,
+        name: spec.name,
+        band: extractExpectedRowGlyphBand(decodedGlyphClip, spec.row, cellHeightPng),
+      }));
+      const combinedRowBand = extractExpectedRowGlyphBand(decodedGlyphClip, 28, cellHeightPng);
+      if (combinedRowBand.litPixels < 40) {
+        throw new Error(
+          `Step A2 (R2-L3): combined statusline expected on row 28 (window y=${combinedRowBand.winTop}..${combinedRowBand.winBottom}) rendered too few foreground pixels (${combinedRowBand.litPixels} < 40, cellHeightPng=${cellHeightPng.toFixed(2)})`,
+        );
+      }
+
       for (let idx = 0; idx < individualGlyphBands.length; idx += 1) {
         const entry = individualGlyphBands[idx];
         if (entry.band.litPixels < 40) {
           throw new Error(
-            `Step A2 (L3 + Bug #231): individual codepoint row ${entry.name} rendered too few foreground pixels (${entry.band.litPixels} < 40, band=${JSON.stringify({ y0: entry.band.y0, y1: entry.band.y1, w: entry.band.width, h: entry.band.height })})`,
+            `Step A2 (R2-L3): expected codepoint ${entry.name} at exact row ${entry.row} (window y=${entry.band.winTop}..${entry.band.winBottom}) rendered too few foreground pixels (${entry.band.litPixels} < 40, cellHeightPng=${cellHeightPng.toFixed(2)})`,
           );
         }
         if (idx > 0 && entry.band.y0 <= individualGlyphBands[idx - 1].band.y1) {
           throw new Error(
-            `Step A2 (L3 + Bug #231): individual glyph band ${entry.name} overlapped previous band vertically`,
+            `Step A2 (R2-L3): glyph ${entry.name} (row ${entry.row}) overlapped previous row band vertically`,
           );
         }
       }
+
       let minXorDiff = 1;
       const xorPairs = [];
       for (let i = 0; i < individualGlyphBands.length; i += 1) {
@@ -3159,14 +3265,14 @@ async function main() {
       const totalPairs = (individualGlyphBands.length * (individualGlyphBands.length - 1)) / 2;
       if (minXorDiff < 0.12) {
         throw new Error(
-          `Step A2 (L3 + Bug #231): individual glyph rows appear visually identical across ${totalPairs} pairs (possible .notdef tofu fallback! minXorDiff=${minXorDiff.toFixed(3)}, pairs=[${xorPairs.join(", ")}])`,
+          `Step A2 (R2-L3): individual glyph rows appear visually identical across ${totalPairs} pairs (possible .notdef tofu fallback! minXorDiff=${minXorDiff.toFixed(3)}, pairs=[${xorPairs.join(", ")}])`,
         );
       }
       const emojiSymbolsDetail = checkAll13
-        ? ` + emoji("${emojiLoaded.name}" ${emojiLoaded.bytes} B req=${emojiBinaryFrame?.requestId ?? "n/a"}) + "${symbols2Loaded.name}" (${symbols2Loaded.bytes} B req=${symbols2BinaryFrame?.requestId ?? "n/a"}); ALL 13 individual codepoints (7 Powerline/Nerd + U+1F916/U+1F525/U+1F4CA/U+23F3/U+2728/U+23F1)`
-        : " (Emoji+Symbols2 pre-sync; ALL 7 Powerline/Nerd codepoints U+E0B6/U+E0B4/U+E0B0/U+E0B2/U+F09B/U+E725/U+F024B)";
+        ? ` + emoji("${emojiLoaded.name}" id=${emojiLoaded.id} ${emojiLoaded.bytes} B req=${emojiBinaryFrame?.requestId ?? "n/a"}) + "${symbols2Loaded.name}" (id=${symbols2Loaded.id} ${symbols2Loaded.bytes} B req=${symbols2BinaryFrame?.requestId ?? "n/a"}); ALL 13 individual codepoints verified at exact rows 2..26 (+ combined row 28)`
+        : " (Emoji+Symbols2 pre-sync; ALL 7 Powerline/Nerd codepoints verified at exact rows 2..14 + combined row 28)";
       pass(
-        `Browser E2E Step A2 passed (L3 + Bug #231: exact requestId=${nerdBinaryFrame?.requestId ?? "n/a"} -> binary 0x21 WS frame for "${nerdLoaded.name}" ${nerdLoaded.bytes} B zero-CDN${emojiSymbolsDetail} rendered on separate rows [${bandReport.bands.length} bands], minPairwiseDiff=${minXorDiff.toFixed(2)} across all ${totalPairs} pairs proving every glyph is non-blank & distinct, ${glyphColorStats.distinctColors}+ RGB colors, WASM Find "pl-nerd-ok" 1/1)`,
+        `Browser E2E Step A2 passed (R2-L3 + Bug #231: exact requestId=${nerdBinaryFrame?.requestId ?? "n/a"} -> binary 0x21 WS frame for "${nerdLoaded.name}" id=${nerdLoaded.id} ${nerdLoaded.bytes} B zero-CDN${emojiSymbolsDetail}, minPairwiseDiff=${minXorDiff.toFixed(2)} across all ${totalPairs} pairs proving every glyph is non-blank & distinct in its exact row window, ${glyphColorStats.distinctColors}+ RGB colors, WASM Find "pl-nerd-ok" 1/1)`,
       );
     } else {
       pass(

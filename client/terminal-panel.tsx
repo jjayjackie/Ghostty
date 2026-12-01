@@ -69,6 +69,7 @@ import {
 import {
   GhosttyWebTerminalCanvas,
   isWebHost,
+  probeWebGpuOrWebGl2Support,
   subscribeWebOfflineEvent,
   type GhosttyWebTerminalHandle,
   type LocalFontBuffer,
@@ -1093,28 +1094,42 @@ function SlotSessionSubscriber({
 
 interface PendingLaunchLease {
   readonly requestId: string;
+  readonly claimId: string;
   readonly sessionId: string;
   readonly sessionGen: number;
   readonly source: "server" | "client";
 }
 
+interface PendingTabCloseState {
+  readonly sessionId: string;
+  readonly sessionGen: number;
+  readonly baselineUserSelectionSeq: number;
+}
+
 interface WorkspaceLaunchSubscriberProps {
   readonly workspaceId: string;
   readonly onLaunchEvent: (event: GhosttyLaunchEvent) => void;
+  readonly onLive: () => void;
 }
 
 function WorkspaceLaunchSubscriber({
   workspaceId,
   onLaunchEvent,
+  onLive,
 }: WorkspaceLaunchSubscriberProps) {
   const onLaunchEventRef = useRef(onLaunchEvent);
   onLaunchEventRef.current = onLaunchEvent;
+  const onLiveRef = useRef(onLive);
+  onLiveRef.current = onLive;
+  const prevStatusRef = useRef<string>("");
 
   const launchInput = useMemo(
     () => ({
       workspaceId,
       clientPlatform: "web" as const,
       desktopRenderer: true,
+      gpuSupported: probeWebGpuOrWebGl2Support(),
+      canOpenPanel: true,
     }),
     [workspaceId],
   );
@@ -1123,7 +1138,16 @@ function WorkspaceLaunchSubscriber({
     onLaunchEventRef.current(event);
   }, []);
 
-  useSubscription(launchEventsSub, launchInput, handleEvent);
+  const subState = useSubscription(launchEventsSub, launchInput, handleEvent);
+
+  useEffect(() => {
+    const prev = prevStatusRef.current;
+    prevStatusRef.current = subState.status;
+    if (subState.status === "live" && prev !== "live") {
+      onLiveRef.current();
+    }
+  }, [subState.status]);
+
   return null;
 }
 
@@ -1396,8 +1420,13 @@ export function GhosttyTerminalPanel({
   const workspaceSessionsRef =
     useRef<readonly SessionSummary[]>(workspaceSessions);
   workspaceSessionsRef.current = workspaceSessions;
-  const sessionSelectionSeqRef = useRef<number>(0);
+  const userSelectionSeqRef = useRef<number>(0);
+  const pendingTabCloseRef = useRef<PendingTabCloseState | null>(null);
   const pendingLaunchLeaseRef = useRef<PendingLaunchLease | null>(null);
+  const bootstrapInFlightRef = useRef<boolean>(false);
+  const launchDrainInFlightRef = useRef<boolean>(false);
+  const launchDrainQueuedRef = useRef<boolean>(false);
+  const launchDrainHintRequestIdRef = useRef<string | undefined>(undefined);
   const freshTabCleanedRef = useRef<boolean>(false);
   const [initialBootstrapCleanupDone, setInitialBootstrapCleanupDone] =
     useState<boolean>(
@@ -1754,6 +1783,7 @@ export function GhosttyTerminalPanel({
     (
       lease: {
         readonly requestId: string;
+        readonly claimId: string;
         readonly source: "server" | "client";
       },
       outcome: "attached" | "release",
@@ -1762,10 +1792,16 @@ export function GhosttyTerminalPanel({
         void ackLaunchRequest({
           workspaceId,
           requestId: lease.requestId,
+          claimId: lease.claimId,
           outcome,
         }).catch(() => undefined);
       } else {
-        ackPendingClientLaunch(workspaceId, lease.requestId, outcome);
+        ackPendingClientLaunch(
+          workspaceId,
+          lease.requestId,
+          lease.claimId,
+          outcome,
+        );
       }
     },
     [ackLaunchRequest, workspaceId],
@@ -1838,8 +1874,10 @@ export function GhosttyTerminalPanel({
         readonly titleHint?: string | null;
         readonly toastMessage?: string;
         readonly outerBootstrapAttempt?: number;
+        readonly userInitiated?: boolean;
         readonly launchLease?: {
           readonly requestId: string;
+          readonly claimId: string;
           readonly source: "server" | "client";
         };
       },
@@ -1859,8 +1897,12 @@ export function GhosttyTerminalPanel({
         opts.outerBootstrapAttempt !== undefined
           ? opts.outerBootstrapAttempt
           : ++bootstrapAttemptRef.current;
-      if (opts.outerBootstrapAttempt === undefined) {
-        sessionSelectionSeqRef.current += 1;
+      if (
+        opts.outerBootstrapAttempt === undefined &&
+        opts.userInitiated !== false
+      ) {
+        userSelectionSeqRef.current += 1;
+        pendingTabCloseRef.current = null;
       }
       const cols = clampInt(gridSizeRef.current.cols, 10, 500);
       const rows = clampInt(gridSizeRef.current.rows, 4, 200);
@@ -1877,20 +1919,22 @@ export function GhosttyTerminalPanel({
           return false;
         }
 
-        // M3: Honor daemon initialAttachCompleted on every attach (including
-        // Session Tab switches) so un-acknowledged sessions answer startup queries.
+        // M3 + R2-L1: Honor daemon initialAttachCompleted on every attach and
+        // always start from the daemon's reported replayStartOffset so wrapped
+        // initial attaches never trigger ERR_OFFSET_GAP on fromOffset=0.
         const needsInitialAttach = existing.initialAttachCompleted === false;
         const effectiveMode: StreamSubscribeMode = needsInitialAttach
           ? "initial"
           : opts.mode;
         const isInitial = effectiveMode === "initial";
-        const startOffset = isInitial ? 0 : (existing.replayStartOffset ?? 0);
+        const startOffset = existing.replayStartOffset ?? 0;
         const nextGen = ++nextSessionGenRef.current;
 
         releasePendingLaunchLease();
         if (opts.launchLease) {
           pendingLaunchLeaseRef.current = {
             requestId: opts.launchLease.requestId,
+            claimId: opts.launchLease.claimId,
             sessionId: targetSessionId,
             sessionGen: nextGen,
             source: opts.launchLease.source,
@@ -2329,10 +2373,255 @@ export function GhosttyTerminalPanel({
     ],
   );
 
+  /**
+   * R2-M4 & R2-M5: Single serialized launch drainer checking both the client
+   * FIFO queue and the daemon server claim queue in order. If attaching a
+   * claimed launch fails, releases its exact `claimId` and continues draining
+   * the next eligible launch (including falling through from client -> server)
+   * before returning false.
+   */
+  const drainPendingLaunchesOnce = useCallback(
+    async (opts?: {
+      readonly outerBootstrapAttempt?: number;
+      readonly preferredRequestId?: string;
+      readonly cleanupFreshOrphans?: boolean;
+    }): Promise<boolean> => {
+      if (unmountedRef.current) {
+        return false;
+      }
+      const isBootstrap = opts?.outerBootstrapAttempt !== undefined;
+      const checkAttemptValid = (): boolean =>
+        !unmountedRef.current &&
+        (!isBootstrap ||
+          opts?.outerBootstrapAttempt === bootstrapAttemptRef.current);
+
+      let orphansCleaned = !opts?.cleanupFreshOrphans;
+      const runFreshOrphanCleanupOnce = async (
+        excludeSessionIds: string[],
+      ): Promise<boolean> => {
+        if (orphansCleaned) {
+          return checkAttemptValid();
+        }
+        orphansCleaned = true;
+        freshTabCleanedRef.current = true;
+        await cleanupDetachedSessions({
+          workspaceId,
+          excludeSessionIds,
+        }).catch(() => undefined);
+        if (!checkAttemptValid()) {
+          return false;
+        }
+        setInitialBootstrapCleanupDone(true);
+        return true;
+      };
+
+      const attemptedClientIds = new Set<string>();
+      const attemptedServerIds = new Set<string>();
+      let nextPreferredRequestId = opts?.preferredRequestId;
+      const MAX_DRAIN_ITERATIONS = 16;
+
+      // 1. Drain client-bridge FIFO queue first; if a claimed launch fails to
+      // attach, release its exact claimId and continue to next launch & server queue.
+      for (let i = 0; i < MAX_DRAIN_ITERATIONS; i += 1) {
+        if (!checkAttemptValid()) {
+          return false;
+        }
+        const claimedClient = claimPendingClientLaunch(workspaceId);
+        if (!claimedClient) {
+          break;
+        }
+        if (attemptedClientIds.has(claimedClient.launch.id)) {
+          settleLaunchLease(
+            {
+              requestId: claimedClient.launch.id,
+              claimId: claimedClient.claimId,
+              source: "client",
+            },
+            "release",
+          );
+          break;
+        }
+        attemptedClientIds.add(claimedClient.launch.id);
+
+        const stillValidAfterCleanup = await runFreshOrphanCleanupOnce([
+          claimedClient.launch.sessionId,
+        ]);
+        if (!stillValidAfterCleanup) {
+          settleLaunchLease(
+            {
+              requestId: claimedClient.launch.id,
+              claimId: claimedClient.claimId,
+              source: "client",
+            },
+            "release",
+          );
+          return false;
+        }
+
+        const attached = await attachExistingSession(
+          claimedClient.launch.sessionId,
+          {
+            mode: "initial",
+            titleHint: claimedClient.launch.title,
+            toastMessage: claimedClient.launch.title
+              ? t("status.profileLaunched", {
+                  name: claimedClient.launch.title,
+                })
+              : undefined,
+            outerBootstrapAttempt: opts?.outerBootstrapAttempt,
+            launchLease: {
+              requestId: claimedClient.launch.id,
+              claimId: claimedClient.claimId,
+              source: "client",
+            },
+          },
+        );
+        if (attached) {
+          return true;
+        }
+        if (!checkAttemptValid()) {
+          return false;
+        }
+      }
+
+      // 2. Drain daemon server claim queue (including fallthrough from failed client claim).
+      for (let i = 0; i < MAX_DRAIN_ITERATIONS; i += 1) {
+        if (!checkAttemptValid()) {
+          return false;
+        }
+        const reqId = nextPreferredRequestId;
+        nextPreferredRequestId = undefined;
+        const claimedServer = await claimLaunchRequest(
+          reqId ? { workspaceId, requestId: reqId } : { workspaceId },
+        ).catch(() => null);
+        if (!checkAttemptValid()) {
+          if (claimedServer?.launch && claimedServer.claimId) {
+            settleLaunchLease(
+              {
+                requestId: claimedServer.launch.requestId,
+                claimId: claimedServer.claimId,
+                source: "server",
+              },
+              "release",
+            );
+          }
+          return false;
+        }
+        if (!claimedServer?.launch) {
+          if (reqId) {
+            // Preferred requestId already claimed or expired; do one generic pass.
+            continue;
+          }
+          break;
+        }
+        const serverClaimId =
+          claimedServer.claimId ?? claimedServer.launch.requestId;
+        if (attemptedServerIds.has(claimedServer.launch.requestId)) {
+          settleLaunchLease(
+            {
+              requestId: claimedServer.launch.requestId,
+              claimId: serverClaimId,
+              source: "server",
+            },
+            "release",
+          );
+          break;
+        }
+        attemptedServerIds.add(claimedServer.launch.requestId);
+
+        const stillValidAfterCleanup = await runFreshOrphanCleanupOnce([
+          claimedServer.launch.sessionId,
+        ]);
+        if (!stillValidAfterCleanup) {
+          settleLaunchLease(
+            {
+              requestId: claimedServer.launch.requestId,
+              claimId: serverClaimId,
+              source: "server",
+            },
+            "release",
+          );
+          return false;
+        }
+
+        const attached = await attachExistingSession(
+          claimedServer.launch.sessionId,
+          {
+            mode: "initial",
+            titleHint: claimedServer.launch.title,
+            toastMessage: t("status.launchedFromPaseo", {
+              name: claimedServer.launch.title,
+            }),
+            outerBootstrapAttempt: opts?.outerBootstrapAttempt,
+            launchLease: {
+              requestId: claimedServer.launch.requestId,
+              claimId: serverClaimId,
+              source: "server",
+            },
+          },
+        );
+        if (attached) {
+          return true;
+        }
+        if (!checkAttemptValid()) {
+          return false;
+        }
+      }
+
+      if (!orphansCleaned) {
+        await runFreshOrphanCleanupOnce([]);
+      } else if (isBootstrap) {
+        setInitialBootstrapCleanupDone(true);
+      }
+      return false;
+    },
+    [
+      attachExistingSession,
+      claimLaunchRequest,
+      cleanupDetachedSessions,
+      settleLaunchLease,
+      t,
+      workspaceId,
+    ],
+  );
+
+  const scheduleLaunchDrain = useCallback(
+    (preferredRequestId?: string) => {
+      if (unmountedRef.current) {
+        return;
+      }
+      if (preferredRequestId) {
+        launchDrainHintRequestIdRef.current = preferredRequestId;
+      }
+      if (bootstrapInFlightRef.current || launchDrainInFlightRef.current) {
+        launchDrainQueuedRef.current = true;
+        return;
+      }
+      launchDrainInFlightRef.current = true;
+      void (async () => {
+        try {
+          do {
+            launchDrainQueuedRef.current = false;
+            const hint = launchDrainHintRequestIdRef.current;
+            launchDrainHintRequestIdRef.current = undefined;
+            await drainPendingLaunchesOnce(
+              hint ? { preferredRequestId: hint } : undefined,
+            );
+          } while (!unmountedRef.current && launchDrainQueuedRef.current);
+        } finally {
+          launchDrainInFlightRef.current = false;
+        }
+      })();
+    },
+    [drainPendingLaunchesOnce],
+  );
+
   const bootstrapSession = useCallback(
     async (initialSize: GridDimensions) => {
       const attempt = ++bootstrapAttemptRef.current;
-      sessionSelectionSeqRef.current += 1;
+      userSelectionSeqRef.current += 1;
+      pendingTabCloseRef.current = null;
+      bootstrapInFlightRef.current = true;
       const cols = clampInt(initialSize.cols, 10, 500);
       const rows = clampInt(initialSize.rows, 4, 200);
       gridSizeRef.current = { cols, rows };
@@ -2353,109 +2642,15 @@ export function GhosttyTerminalPanel({
           !tabStateRef.current.initialized &&
           tabStateRef.current.sessionId === null;
 
-        // 1. Claim any queued client launch created by the Workspace Header / Command Center.
-        const pendingClientLaunch = claimPendingClientLaunch(workspaceId);
-
-        // 2. If no client launch, claim any pending daemon launch redirected from Paseo Terminal.
-        const claimed = !pendingClientLaunch
-          ? await claimLaunchRequest({ workspaceId }).catch(() => null)
-          : null;
-        if (attempt !== bootstrapAttemptRef.current) {
-          if (pendingClientLaunch) {
-            settleLaunchLease(
-              { requestId: pendingClientLaunch.id, source: "client" },
-              "release",
-            );
-          }
-          if (claimed?.launch) {
-            settleLaunchLease(
-              { requestId: claimed.launch.requestId, source: "server" },
-              "release",
-            );
-          }
+        // 1 & 2 (R2-M4, R2-M5, Bug #230): Drain client & server launch queues
+        // cleanly (falling through from failed client claim -> server queue)
+        // and clean up detached workspace orphans on fresh-tab reopen.
+        const attachedFromLaunch = await drainPendingLaunchesOnce({
+          outerBootstrapAttempt: attempt,
+          cleanupFreshOrphans: isFreshTabAfterClose,
+        });
+        if (attachedFromLaunch || attempt !== bootstrapAttemptRef.current) {
           return;
-        }
-
-        // Bug #230: When reopening a closed top-level Ghostty tab, Paseo resets
-        // tab.state to undefined (`initialized: false, sessionId: null`). Clean up
-        // orphaned 0-viewer PTYs in this workspace BEFORE mounting the watcher or
-        // spawning a fresh shell, excluding any freshly claimed launch session!
-        if (isFreshTabAfterClose) {
-          freshTabCleanedRef.current = true;
-          const excludeSessionIds: string[] = [];
-          if (pendingClientLaunch?.sessionId) {
-            excludeSessionIds.push(pendingClientLaunch.sessionId);
-          }
-          if (
-            claimed?.launch?.sessionId &&
-            !excludeSessionIds.includes(claimed.launch.sessionId)
-          ) {
-            excludeSessionIds.push(claimed.launch.sessionId);
-          }
-          await cleanupDetachedSessions({
-            workspaceId,
-            excludeSessionIds,
-          }).catch(() => undefined);
-          if (attempt !== bootstrapAttemptRef.current) {
-            if (pendingClientLaunch) {
-              settleLaunchLease(
-                { requestId: pendingClientLaunch.id, source: "client" },
-                "release",
-              );
-            }
-            if (claimed?.launch) {
-              settleLaunchLease(
-                { requestId: claimed.launch.requestId, source: "server" },
-                "release",
-              );
-            }
-            return;
-          }
-        }
-        setInitialBootstrapCleanupDone(true);
-
-        if (pendingClientLaunch) {
-          const attachedClientLaunch = await attachExistingSession(
-            pendingClientLaunch.sessionId,
-            {
-              mode: "initial",
-              titleHint: pendingClientLaunch.title,
-              toastMessage: pendingClientLaunch.title
-                ? t("status.profileLaunched", {
-                    name: pendingClientLaunch.title,
-                  })
-                : undefined,
-              outerBootstrapAttempt: attempt,
-              launchLease: {
-                requestId: pendingClientLaunch.id,
-                source: "client",
-              },
-            },
-          );
-          if (attachedClientLaunch || attempt !== bootstrapAttemptRef.current) {
-            return;
-          }
-        }
-
-        if (claimed?.launch) {
-          const attachedClaimed = await attachExistingSession(
-            claimed.launch.sessionId,
-            {
-              mode: "initial",
-              titleHint: claimed.launch.title,
-              toastMessage: t("status.launchedFromPaseo", {
-                name: claimed.launch.title,
-              }),
-              outerBootstrapAttempt: attempt,
-              launchLease: {
-                requestId: claimed.launch.requestId,
-                source: "server",
-              },
-            },
-          );
-          if (attachedClaimed || attempt !== bootstrapAttemptRef.current) {
-            return;
-          }
         }
 
         const savedSessionId = tabStateRef.current.sessionId;
@@ -2471,9 +2666,9 @@ export function GhosttyTerminalPanel({
               const restoreMode: StreamSubscribeMode = needsInitialAttach
                 ? "initial"
                 : "reconstruct";
-              const startOffset = needsInitialAttach
-                ? 0
-                : (existing.replayStartOffset ?? 0);
+              // R2-L1: Always start from daemon's reported replayStartOffset
+              // even on initial attach so wrapped rings never trigger ERR_OFFSET_GAP.
+              const startOffset = existing.replayStartOffset ?? 0;
               const nextGen = ++nextSessionGenRef.current;
 
               releasePendingLaunchLease();
@@ -2618,25 +2813,29 @@ export function GhosttyTerminalPanel({
         setConnectionStatus("error");
         setStatusMessage(message);
         terminalRef.current?.notifyError(message);
+      } finally {
+        if (attempt === bootstrapAttemptRef.current) {
+          bootstrapInFlightRef.current = false;
+          if (launchDrainQueuedRef.current && !unmountedRef.current) {
+            scheduleLaunchDrain();
+          }
+        }
       }
     },
     [
-      attachExistingSession,
       bumpStatusSubNonce,
       bumpSubNonce,
-      claimLaunchRequest,
-      cleanupDetachedSessions,
       closeSession,
       createSession,
+      drainPendingLaunchesOnce,
       flushDesiredResize,
       getSession,
       refreshWorkspaceSessions,
       releasePendingLaunchLease,
       resetActiveStartupDelivery,
       resetResizeSync,
+      scheduleLaunchDrain,
       setTabState,
-      settleLaunchLease,
-      t,
       tab,
       workspaceId,
     ],
@@ -3372,14 +3571,12 @@ export function GhosttyTerminalPanel({
   );
 
   /**
-   * R5-M3: Marks the current active session terminally ended (e.g. when
-   * another viewer closed a shared PTY and getSession reports !exists),
-   * clearing tabState.sessionId, disabling input routing, and surfacing
-   * status.sessionEnded cleanly.
+   * R5-M3 + R2-M6: Marks the current active session terminally ended without
+   * incrementing `userSelectionSeqRef` (reserved strictly for user actions so
+   * automatic stream termination never blocks convergent active-tab-close fallback).
    */
   const markSessionTerminallyEnded = useCallback(() => {
     bootstrapAttemptRef.current += 1;
-    sessionSelectionSeqRef.current += 1;
     releasePendingLaunchLease();
     activeSessionGenRef.current = ++nextSessionGenRef.current;
     activeSessionIdRef.current = null;
@@ -3420,6 +3617,49 @@ export function GhosttyTerminalPanel({
     tab,
     toast,
   ]);
+
+  /**
+   * R2-M6: Convergent active-tab-close fallback shared by both stream-first
+   * close notifications (output SESSION_EXITED, status exit, stream closed !exists)
+   * and closeSession RPC confirmation. Selects a surviving live tab unless a
+   * real newer user action already switched tabs (`userSelectionSeqRef`).
+   */
+  const tryConvergePendingTabClose = useCallback(
+    (closedSessionId: string, sessionGen?: number): boolean => {
+      const pending = pendingTabCloseRef.current;
+      if (
+        !pending ||
+        pending.sessionId !== closedSessionId ||
+        (sessionGen !== undefined && pending.sessionGen !== sessionGen)
+      ) {
+        return false;
+      }
+      pendingTabCloseRef.current = null;
+      setWorkspaceSessions((prev) =>
+        prev.filter((session) => session.sessionId !== closedSessionId),
+      );
+      if (unmountedRef.current) {
+        return true;
+      }
+      if (userSelectionSeqRef.current !== pending.baselineUserSelectionSeq) {
+        return true;
+      }
+      const liveFallback = workspaceSessionsRef.current.find(
+        (session) => session.alive && session.sessionId !== closedSessionId,
+      );
+      if (liveFallback) {
+        void attachExistingSession(liveFallback.sessionId, {
+          mode: "reconstruct",
+          titleHint: liveFallback.title,
+          userInitiated: false,
+        });
+      } else {
+        markSessionTerminallyEnded();
+      }
+      return true;
+    },
+    [attachExistingSession, markSessionTerminallyEnded],
+  );
 
   /**
    * R8-H1 + R8-M1: Waits for ALL tracked active startup replies to resolve
@@ -3663,6 +3903,9 @@ export function GhosttyTerminalPanel({
         connectionStatusRef.current !== "exited" &&
         connectionStatusRef.current !== "ended"
       ) {
+        if (tryConvergePendingTabClose(sessionId, sessionGen)) {
+          return;
+        }
         isResyncingRef.current = false;
         clearResizeRetryTimer();
         connectionStatusRef.current = "exited";
@@ -3688,6 +3931,7 @@ export function GhosttyTerminalPanel({
       setTabState,
       tab,
       triggerStreamRecovery,
+      tryConvergePendingTabClose,
       writeStartupReplyWithRetry,
     ],
   );
@@ -3716,6 +3960,9 @@ export function GhosttyTerminalPanel({
       }
 
       if (event.type === "exit") {
+        if (tryConvergePendingTabClose(sessionId, sessionGen)) {
+          return;
+        }
         isResyncingRef.current = false;
         clearResizeRetryTimer();
         connectionStatusRef.current = "exited";
@@ -3752,7 +3999,13 @@ export function GhosttyTerminalPanel({
       setStatusMessage(event.message);
       terminalRef.current?.notifyError(event.message);
     },
-    [clearResizeRetryTimer, setTabState, tab, triggerStreamRecovery],
+    [
+      clearResizeRetryTimer,
+      setTabState,
+      tab,
+      triggerStreamRecovery,
+      tryConvergePendingTabClose,
+    ],
   );
 
   const handleOutputSubscriptionError = useCallback(
@@ -3817,7 +4070,9 @@ export function GhosttyTerminalPanel({
             return;
           }
           if (!info.exists) {
-            markSessionTerminallyEnded();
+            if (!tryConvergePendingTabClose(sessionId, sessionGen)) {
+              markSessionTerminallyEnded();
+            }
             return;
           }
           if (info.alive && connectionStatusRef.current === "connected") {
@@ -3860,6 +4115,7 @@ export function GhosttyTerminalPanel({
       markSessionTerminallyEnded,
       setTabState,
       tab,
+      tryConvergePendingTabClose,
     ],
   );
 
@@ -4977,7 +5233,8 @@ export function GhosttyTerminalPanel({
 
         cancelActiveProvisionalHandover();
         releasePendingLaunchLease();
-        sessionSelectionSeqRef.current += 1;
+        userSelectionSeqRef.current += 1;
+        pendingTabCloseRef.current = null;
         const nextGen = ++nextSessionGenRef.current;
         terminalRef.current?.setAllowAutoReplies(false);
         terminalRef.current?.resetForReplay();
@@ -5068,6 +5325,9 @@ export function GhosttyTerminalPanel({
         return;
       }
       const isClosingActive = targetSessionId === activeSessionIdRef.current;
+      const activeGenAtStart = activeSessionGenRef.current;
+      const baselineUserSelectionSeq = userSelectionSeqRef.current;
+
       if (isClosingActive) {
         const currentFallback = workspaceSessionsRef.current.find(
           (session) => session.alive && session.sessionId !== targetSessionId,
@@ -5076,16 +5336,18 @@ export function GhosttyTerminalPanel({
           await handleEndSession();
           return;
         }
-      }
-
-      const selectionSeqAtStart = sessionSelectionSeqRef.current;
-      if (isClosingActive) {
+        pendingTabCloseRef.current = {
+          sessionId: targetSessionId,
+          sessionGen: activeGenAtStart,
+          baselineUserSelectionSeq,
+        };
         setEndingSession(true);
       }
 
-      // M5: Acknowledged & convergent close-and-confirm pattern (matches
-      // handleEndSession): never switch away or drop a tab if close fails and
-      // the session still exists on the daemon.
+      // M5 + R2-M6: Acknowledged & convergent close-and-confirm pattern.
+      // Never switch away or drop a tab if close fails and the session still
+      // exists on the daemon; if stream-first termination already converged
+      // fallback, do not double-switch or strand the panel.
       let confirmedClosed = false;
       let failureMessage = "";
       try {
@@ -5119,6 +5381,9 @@ export function GhosttyTerminalPanel({
         }
 
         if (!confirmedClosed) {
+          if (pendingTabCloseRef.current?.sessionId === targetSessionId) {
+            pendingTabCloseRef.current = null;
+          }
           toast.error(
             t("status.endFailed", {
               message: failureMessage || "Session is still active",
@@ -5132,45 +5397,33 @@ export function GhosttyTerminalPanel({
         );
 
         if (isClosingActive) {
-          // Only auto-select a fallback tab if no newer user/event action
-          // already switched away while closeSession was in flight.
-          if (
-            sessionSelectionSeqRef.current === selectionSeqAtStart &&
-            activeSessionIdRef.current === targetSessionId
-          ) {
-            const liveFallback = workspaceSessionsRef.current.find(
-              (session) =>
-                session.alive && session.sessionId !== targetSessionId,
-            );
-            if (liveFallback) {
-              await attachExistingSession(liveFallback.sessionId, {
-                mode: "reconstruct",
-                titleHint: liveFallback.title,
-              });
-            } else {
-              markSessionTerminallyEnded();
-            }
-          }
+          // Converge via pendingTabCloseRef if stream-first close has not
+          // already selected the surviving live tab.
+          tryConvergePendingTabClose(targetSessionId, activeGenAtStart);
         }
 
         void refreshWorkspaceSessions();
       } finally {
-        if (isClosingActive && !unmountedRef.current) {
-          setEndingSession(false);
+        if (isClosingActive) {
+          if (pendingTabCloseRef.current?.sessionId === targetSessionId) {
+            pendingTabCloseRef.current = null;
+          }
+          if (!unmountedRef.current) {
+            setEndingSession(false);
+          }
         }
       }
     },
     [
-      attachExistingSession,
       closeSession,
       endingSession,
       getSession,
       handleEndSession,
       isSwitchingSession,
-      markSessionTerminallyEnded,
       refreshWorkspaceSessions,
       t,
       toast,
+      tryConvergePendingTabClose,
     ],
   );
 
@@ -5179,43 +5432,17 @@ export function GhosttyTerminalPanel({
       if (unmountedRef.current || event.workspaceId !== workspaceId) {
         return;
       }
-      void claimLaunchRequest({
-        workspaceId,
-        requestId: event.requestId,
-      })
-        .then((res) => {
-          if (!res.launch) {
-            return;
-          }
-          if (unmountedRef.current) {
-            settleLaunchLease(
-              { requestId: res.launch.requestId, source: "server" },
-              "release",
-            );
-            return;
-          }
-          void attachExistingSession(res.launch.sessionId, {
-            mode: "initial",
-            titleHint: res.launch.title,
-            toastMessage: t("status.launchedFromPaseo", {
-              name: res.launch.title,
-            }),
-            launchLease: {
-              requestId: res.launch.requestId,
-              source: "server",
-            },
-          });
-        })
-        .catch(() => undefined);
+      scheduleLaunchDrain(event.requestId);
     },
-    [
-      attachExistingSession,
-      claimLaunchRequest,
-      settleLaunchLease,
-      t,
-      workspaceId,
-    ],
+    [scheduleLaunchDrain, workspaceId],
   );
+
+  const handleLaunchSubLive = useCallback(() => {
+    if (unmountedRef.current) {
+      return;
+    }
+    scheduleLaunchDrain();
+  }, [scheduleLaunchDrain]);
 
   useEffect(() => {
     if (!webSupported) {
@@ -5223,28 +5450,14 @@ export function GhosttyTerminalPanel({
     }
     return subscribePendingClientLaunch(
       workspaceId,
-      (launch: LeasedPendingClientLaunch) => {
+      (_launch: LeasedPendingClientLaunch) => {
         if (unmountedRef.current) {
           return;
         }
-        const leased = claimPendingClientLaunch(workspaceId, launch.id);
-        if (!leased) {
-          return;
-        }
-        void attachExistingSession(leased.sessionId, {
-          mode: "initial",
-          titleHint: leased.title,
-          toastMessage: leased.title
-            ? t("status.profileLaunched", { name: leased.title })
-            : undefined,
-          launchLease: {
-            requestId: leased.id,
-            source: "client",
-          },
-        });
+        scheduleLaunchDrain();
       },
     );
-  }, [attachExistingSession, t, webSupported, workspaceId]);
+  }, [scheduleLaunchDrain, webSupported, workspaceId]);
 
   useEffect(() => {
     if (
@@ -5482,6 +5695,7 @@ export function GhosttyTerminalPanel({
       <WorkspaceLaunchSubscriber
         workspaceId={workspaceId}
         onLaunchEvent={handleLaunchEvent}
+        onLive={handleLaunchSubLive}
       />
 
       {initialBootstrapCleanupDone ? (

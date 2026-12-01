@@ -37,6 +37,7 @@ export const MAX_CONFIGURED_REPLAY_BYTES = 2 * 1024 * 1024; // 2 MiB
 export const DEFAULT_EXITED_SESSION_TTL_MS = 5 * 60 * 1000; // 5 minutes
 export const DEFAULT_DETACHED_SESSION_TTL_MS = 15 * 60 * 1000; // 15 minutes (legacy exported constant)
 export const DEFAULT_UNWATCHED_DETACHED_SESSION_TTL_MS = 60 * 1000; // 60 seconds when no workspace watcher is connected (Bug #230)
+export const DEFAULT_SESSION_RESERVATION_MS = 15 * 1000; // 15 seconds newly-created attach grace before orphan cleanup (R2-H3)
 export const DEFAULT_MIN_DETACHED_EVICTION_AGE_MS = 30 * 1000; // 30 seconds
 export const DEFAULT_EVICTION_WAIT_TIMEOUT_MS = 2500; // 2.5 seconds
 export const DEFAULT_MAX_SUBSCRIBER_QUEUE_CHUNKS = 512;
@@ -66,6 +67,7 @@ export interface SessionManagerOptions {
   exitedSessionTtlMs?: number;
   detachedSessionTtlMs?: number;
   unwatchedDetachedSessionTtlMs?: number;
+  sessionReservationMs?: number;
   minDetachedEvictionAgeMs?: number;
   evictionWaitTimeoutMs?: number;
   maxSubscriberQueueChunks?: number;
@@ -86,6 +88,7 @@ export interface CreateSessionParams {
   rows: number;
   env?: NodeJS.ProcessEnv;
   extraEnv?: Readonly<Record<string, string>>;
+  authoritativeEnv?: Readonly<Record<string, string>>;
   initialInput?: string | null;
   title?: string | null;
   maxReplayBytes?: number;
@@ -217,6 +220,7 @@ interface ManagedSession {
   exitCode: number | null;
   exitedAt: number | null;
   detachedAt: number | null;
+  reservedUntil: number;
   gcTimer: ReturnType<typeof setTimeout> | null;
   detachTimer: ReturnType<typeof setTimeout> | null;
   disposeDataListener: () => void;
@@ -393,6 +397,7 @@ export class SessionManager {
   private readonly defaultMaxReplayBytes: number;
   private readonly exitedSessionTtlMs: number;
   private readonly detachedSessionTtlMs: number;
+  private readonly sessionReservationMs: number;
   private readonly minDetachedEvictionAgeMs: number;
   private readonly evictionWaitTimeoutMs: number;
   private readonly maxSubscriberQueueChunks: number;
@@ -429,6 +434,10 @@ export class SessionManager {
       resolvedDetachedTtl === Number.POSITIVE_INFINITY
         ? Number.POSITIVE_INFINITY
         : Math.max(0, Math.floor(resolvedDetachedTtl));
+    this.sessionReservationMs = Math.max(
+      0,
+      Math.floor(options?.sessionReservationMs ?? DEFAULT_SESSION_RESERVATION_MS),
+    );
     this.minDetachedEvictionAgeMs = Math.max(
       0,
       Math.floor(options?.minDetachedEvictionAgeMs ?? DEFAULT_MIN_DETACHED_EVICTION_AGE_MS),
@@ -691,6 +700,7 @@ export class SessionManager {
       rows,
       env: params.env,
       extraEnv: params.extraEnv,
+      authoritativeEnv: params.authoritativeEnv,
       preferredBackend: params.preferredBackend,
     });
 
@@ -727,6 +737,7 @@ export class SessionManager {
       exitCode: null,
       exitedAt: null,
       detachedAt: this.isWorkspaceWatched(params.workspaceId) ? null : createdAt,
+      reservedUntil: createdAt + this.sessionReservationMs,
       gcTimer: null,
       detachTimer: null,
       disposeDataListener: () => {},
@@ -933,10 +944,10 @@ export class SessionManager {
   }
 
   /**
-   * Bug #230: Closes all detached (0 active output subscribers) non-provisional
-   * sessions in `workspaceId` except any listed in `excludeSessionIds`.
-   * Notifies `workspaceSessionsSub` watchers cleanly and returns the exact
-   * number of closed sessions.
+   * Bug #230 & R2-H3: Closes unowned, unreserved detached (0 active output
+   * subscribers) non-provisional sessions in `workspaceId` except any listed in
+   * `excludeSessionIds`. If another panel is actively watching `workspaceId`,
+   * immediately returns `0` without killing watcher-pinned Session Tabs.
    */
   closeDetachedWorkspaceSessions(
     workspaceId: string,
@@ -944,6 +955,10 @@ export class SessionManager {
   ): number {
     const targetWorkspace = workspaceId.trim();
     if (!targetWorkspace) {
+      return 0;
+    }
+    // R2-H3: Never reap inactive tabs while another panel is watching this workspace.
+    if (this.isWorkspaceWatched(targetWorkspace)) {
       return 0;
     }
     const excluded = new Set<string>();
@@ -956,12 +971,14 @@ export class SessionManager {
       }
     }
 
+    const currentNow = this.now();
     const toClose: string[] = [];
     for (const session of this.sessions.values()) {
       if (session.workspaceId.trim() !== targetWorkspace) continue;
       if (excluded.has(session.sessionId)) continue;
       if (session.provisional) continue;
       if (session.outputSubscribers.size > 0) continue;
+      if (currentNow < session.reservedUntil) continue;
       toClose.push(session.sessionId);
     }
 
@@ -1091,6 +1108,7 @@ export class SessionManager {
     }
 
     session.detachedAt = null;
+    session.reservedUntil = 0;
     this.clearDetachTimer(session);
 
     const subscriberId = ++this.nextSubscriberId;

@@ -2198,7 +2198,13 @@ export class FontDiscoveryService {
       scorePriorityMatch(candidate, SYSTEM_SYMBOL_FAMILY_PRIORITIES),
     );
     if (systemSymbol) {
-      register(systemSymbol, "symbol");
+      register(
+        systemSymbol,
+        "symbol",
+        systemSymbol.normalizedName.includes("notosanssymbols2")
+          ? BUNDLED_SYMBOLS2_FONT_NAME
+          : undefined,
+      );
     }
 
     // 5. Noto Sans Symbols 2 fallback (covers technical, clock, dingbat, and geometric

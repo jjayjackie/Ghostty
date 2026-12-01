@@ -421,7 +421,7 @@ const { harness } = vi.hoisted(() => {
               };
             }
             case "ghostty.launch.claim":
-              return { launch: null };
+              return { launch: null, claimId: null };
             case "ghostty.launch.ack":
               return { ok: true };
             case "ghostty.sessions.cleanup-detached":
@@ -1059,7 +1059,12 @@ vi.mock("restty", async (importOriginal) => {
   };
 });
 
-import { GhosttySettingsScreen } from "../client/settings-screen";
+import {
+  ackPendingClientLaunch,
+  claimPendingClientLaunch,
+  GhosttySettingsScreen,
+  publishPendingClientLaunch,
+} from "../client/settings-screen";
 import { GhosttyTerminalPanel } from "../client/terminal-panel";
 import { invalidateManagedWebGpuSession } from "../client/web";
 
@@ -5180,9 +5185,9 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
 
     harness.customRpcHandlers.set("ghostty.launch.claim", (input) => {
       if (input.workspaceId === "ws-1" && input.requestId === "req-paseo-1") {
-        return { launch: launchEvent };
+        return { launch: launchEvent, claimId: "claim-paseo-1" };
       }
-      return { launch: null };
+      return { launch: null, claimId: null };
     });
 
     harness.customRpcHandlers.set("ghostty.session.get", (input) => {
@@ -5557,9 +5562,9 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     harness.customRpcHandlers.set("ghostty.launch.claim", () => {
       if (!returnedDeadOnce) {
         returnedDeadOnce = true;
-        return { launch: deadLaunch };
+        return { launch: deadLaunch, claimId: "claim-dead-1" };
       }
-      return { launch: null };
+      return { launch: null, claimId: null };
     });
     harness.customRpcHandlers.set("ghostty.session.get", (input) => {
       if (input.sessionId === "sess-dead-1") {
@@ -5603,13 +5608,14 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
           c.method === "ghostty.launch.ack" &&
           c.input.workspaceId === "ws-1" &&
           c.input.requestId === "req-dead-1" &&
+          c.input.claimId === "claim-dead-1" &&
           c.input.outcome === "release",
       ),
     ).toBe(true);
     // bootstrapSession retained its outer attempt and fell back to creating sess-1 cleanly
     expect(requireActiveOutputSub("sess-1").input.sessionId).toBe("sess-1");
 
-    // Part B: Live claimed launch event acks "attached" strictly AFTER REPLAY_END arrives (not before)
+    // Part B: Live claimed launch event acks "attached" with exact claimId strictly AFTER REPLAY_END arrives
     const liveLaunch: GhosttyLaunchEvent = {
       requestId: "req-live-1",
       workspaceId: "ws-1",
@@ -5623,8 +5629,8 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     };
     harness.customRpcHandlers.set("ghostty.launch.claim", (input) =>
       input.requestId === "req-live-1"
-        ? { launch: liveLaunch }
-        : { launch: null },
+        ? { launch: liveLaunch, claimId: "claim-live-1" }
+        : { launch: null, claimId: null },
     );
 
     const launchSub = getActiveLaunchSubs("ws-1")[0];
@@ -5670,6 +5676,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
           c.method === "ghostty.launch.ack" &&
           c.input.workspaceId === "ws-1" &&
           c.input.requestId === "req-live-1" &&
+          c.input.claimId === "claim-live-1" &&
           c.input.outcome === "attached",
       ),
     ).toBe(true);
@@ -5804,7 +5811,8 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     expect(requireActiveOutputSub("sess-1").input.sessionId).toBe("sess-1");
     expect(findButton(panel.container, "zsh")).toBeTruthy();
 
-    // M3: Clicking "Claude Unacked" (initialAttachCompleted: false) MUST subscribe in mode="initial" fromOffset=0
+    // M3 + R2-L1: Clicking "Claude Unacked" (initialAttachCompleted: false, replayStartOffset: 32)
+    // MUST subscribe in mode="initial" starting at reported replayStartOffset=32 (not 0)
     await act(async () => {
       findButton(panel.container, "Claude Unacked").click();
     });
@@ -5813,7 +5821,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     const unackedSub = requireActiveOutputSub("sess-unacked");
     expect(unackedSub.input).toEqual({
       sessionId: "sess-unacked",
-      fromOffset: 0,
+      fromOffset: 32,
       mode: "initial",
       viewerId: expect.any(String),
     });
@@ -5885,9 +5893,9 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     harness.customRpcHandlers.set("ghostty.launch.claim", () => {
       if (!claimedOnce) {
         claimedOnce = true;
-        return { launch: freshLaunch };
+        return { launch: freshLaunch, claimId: "claim-fresh-1" };
       }
-      return { launch: null };
+      return { launch: null, claimId: null };
     });
 
     const launchPanel = createPanelHarness(null, { initialized: false });
@@ -5925,5 +5933,414 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     expect(requireActiveOutputSub("sess-retained").input.sessionId).toBe(
       "sess-retained",
     );
+  });
+
+  it("R2-M5 & R2-M4: falls through from a failed client launch claim to the server claim queue and drains queued launches on launchEventsSub live reconnect", async () => {
+    // Queue a dead client-bridge launch on ws-1 BEFORE mount
+    const deadClientLaunch = publishPendingClientLaunch({
+      workspaceId: "ws-1",
+      sessionId: "sess-client-dead",
+      title: "Dead Client Launch",
+      shell: "/bin/zsh",
+      cwd: "/workspace/demo",
+      backend: "node-pty",
+      streamOffset: 0,
+    });
+
+    const serverLaunch: GhosttyLaunchEvent = {
+      requestId: "req-server-fallback-1",
+      workspaceId: "ws-1",
+      sessionId: "sess-server-live",
+      title: "Server Fallback Profile",
+      shell: "/usr/local/bin/claude",
+      cwd: "/workspace/demo",
+      backend: "node-pty",
+      createdAt: Date.now(),
+      source: "paseo-terminal",
+    };
+
+    const reconnectLaunch: GhosttyLaunchEvent = {
+      requestId: "req-server-reconnect-2",
+      workspaceId: "ws-1",
+      sessionId: "sess-server-reconnect",
+      title: "Reconnected Launch",
+      shell: "/usr/local/bin/codex",
+      cwd: "/workspace/demo",
+      backend: "node-pty",
+      createdAt: Date.now(),
+      source: "paseo-terminal",
+    };
+
+    let serverQueue: Array<{
+      readonly launch: GhosttyLaunchEvent;
+      readonly claimId: string;
+    }> = [{ launch: serverLaunch, claimId: "srv-claim-fallback-1" }];
+
+    harness.customRpcHandlers.set("ghostty.launch.claim", () => {
+      const next = serverQueue.shift();
+      return next ?? { launch: null, claimId: null };
+    });
+
+    harness.customRpcHandlers.set("ghostty.session.get", (input) => {
+      if (input.sessionId === deadClientLaunch.sessionId) {
+        return {
+          exists: false,
+          alive: false,
+          exitCode: null,
+          cwd: null,
+          shell: null,
+          cols: null,
+          rows: null,
+          backend: null,
+          title: null,
+          streamOffset: null,
+          replayStartOffset: null,
+          initialAttachCompleted: true,
+        };
+      }
+      return {
+        exists: true,
+        alive: true,
+        exitCode: null,
+        cwd: "/workspace/demo",
+        shell: "/usr/local/bin/claude",
+        cols: 120,
+        rows: 36,
+        backend: "node-pty",
+        title:
+          input.sessionId === "sess-server-reconnect"
+            ? "Reconnected Launch"
+            : "Server Fallback Profile",
+        streamOffset: 0,
+        replayStartOffset: 0,
+        initialAttachCompleted: false,
+      };
+    });
+
+    try {
+      const panel = createPanelHarness(null, { initialized: false });
+      await panel.mount();
+
+      // Failed client launch fell through cleanly to server queue without calling createSession!
+      expect(
+        harness.rpcCalls.filter((c) => c.method === "ghostty.session.create"),
+      ).toEqual([]);
+      expect(requireActiveOutputSub("sess-server-live").input.sessionId).toBe(
+        "sess-server-live",
+      );
+      expect(panel.getTabState().sessionId).toBe("sess-server-live");
+
+      // Reconnecting launchEventsSub ("connecting" -> "live") wakes the single serialized drainer
+      serverQueue = [
+        { launch: reconnectLaunch, claimId: "srv-claim-reconnect-2" },
+      ];
+      const launchSub = getActiveLaunchSubs("ws-1")[0];
+      await act(async () => {
+        launchSub.setState({ status: "live" });
+      });
+      await flushAsync(20);
+
+      expect(
+        requireActiveOutputSub("sess-server-reconnect").input.sessionId,
+      ).toBe("sess-server-reconnect");
+      expect(panel.getTabState().sessionId).toBe("sess-server-reconnect");
+    } finally {
+      // Confirm dead client launch was released back to queue and clear it for test isolation
+      const releasedDead = claimPendingClientLaunch(
+        "ws-1",
+        deadClientLaunch.id,
+      );
+      expect(releasedDead?.launch.id).toBe(deadClientLaunch.id);
+      if (releasedDead) {
+        ackPendingClientLaunch(
+          "ws-1",
+          releasedDead.launch.id,
+          releasedDead.claimId,
+          "attached",
+        );
+      }
+    }
+  });
+
+  it("R2-M6: converges active Session Tab close onto surviving live tab even when stream termination arrives before closeSession RPC resolves", async () => {
+    const now = Date.now();
+    let resolveCloseRpc!: (value: { ok: boolean }) => void;
+    let sess1Closed = false;
+
+    harness.customRpcHandlers.set("ghostty.session.list", () => ({
+      sessions: [
+        ...(sess1Closed
+          ? []
+          : [
+              {
+                sessionId: "sess-1",
+                workspaceId: "ws-1",
+                cwd: "/workspace/demo",
+                shell: "/bin/zsh",
+                alive: true,
+                exitCode: null,
+                createdAt: now - 5000,
+                title: null,
+              },
+            ]),
+        {
+          sessionId: "sess-2",
+          workspaceId: "ws-1",
+          cwd: "/workspace/demo",
+          shell: "/usr/local/bin/claude",
+          alive: true,
+          exitCode: null,
+          createdAt: now,
+          title: "Claude Live",
+        },
+      ],
+    }));
+
+    harness.customRpcHandlers.set("ghostty.session.get", (input) => {
+      if (input.sessionId === "sess-1" && sess1Closed) {
+        return {
+          exists: false,
+          alive: false,
+          exitCode: 0,
+          cwd: null,
+          shell: null,
+          cols: null,
+          rows: null,
+          backend: null,
+          title: null,
+          streamOffset: null,
+          replayStartOffset: null,
+          initialAttachCompleted: true,
+        };
+      }
+      return {
+        exists: true,
+        alive: true,
+        exitCode: null,
+        cwd: "/workspace/demo",
+        shell:
+          input.sessionId === "sess-2" ? "/usr/local/bin/claude" : "/bin/zsh",
+        cols: 120,
+        rows: 36,
+        backend: "node-pty",
+        title: input.sessionId === "sess-2" ? "Claude Live" : null,
+        streamOffset: 10,
+        replayStartOffset: 0,
+        initialAttachCompleted: true,
+      };
+    });
+
+    harness.customRpcHandlers.set("ghostty.session.close", () => {
+      sess1Closed = true;
+      return new Promise<{ ok: boolean }>((resolve) => {
+        resolveCloseRpc = resolve;
+      });
+    });
+
+    const panel = createPanelHarness();
+    await panel.mount();
+
+    const sub1 = requireActiveOutputSub("sess-1");
+    expect(findButton(panel.container, "Close zsh")).toBeTruthy();
+    expect(findButton(panel.container, "Claude Live")).toBeTruthy();
+
+    // User clicks Close on active "zsh" tab -> closeSession RPC is in flight
+    await act(async () => {
+      findButton(panel.container, "Close zsh").click();
+    });
+    await flushAsync(4);
+
+    // Output stream delivers SESSION_EXITED BEFORE closeSession RPC resolves!
+    await act(async () => {
+      sub1.setState({ status: "live" });
+      sub1.onEventRef.current(
+        makeFrame(0, "", STREAM_FLAG_SESSION_EXITED, 1),
+      );
+    });
+    await flushAsync(16);
+
+    // Must already converge onto surviving "sess-2" (NOT stranded in "Session ended.")!
+    expect(requireActiveOutputSub("sess-2").input.sessionId).toBe("sess-2");
+    expect(panel.getTabState().sessionId).toBe("sess-2");
+    expect(panel.container.textContent ?? "").not.toContain("Session ended.");
+
+    // Now closeSession RPC resolves -> stays cleanly on "sess-2" without double-attaching
+    const sub2IdBeforeRpcResolve = requireActiveOutputSub("sess-2").id;
+    await act(async () => {
+      resolveCloseRpc({ ok: true });
+    });
+    await flushAsync(12);
+
+    expect(requireActiveOutputSub("sess-2").id).toBe(sub2IdBeforeRpcResolve);
+    expect(panel.getTabState().sessionId).toBe("sess-2");
+  });
+
+  it("R2-M8 (Part A): preserves original draw baseline when DEC mode 2026 ends and paints before deferral timer fires", async () => {
+    harness.nextCanvasContextFactory = (id) =>
+      id === "webgpu"
+        ? {
+            configure() {},
+            getCurrentTexture() {
+              return {};
+            },
+          }
+        : null;
+
+    const panelA = createPanelHarness();
+    await panelA.mount();
+    const instA = harness.resttyInstances[0];
+    const subA = requireActiveOutputSub("sess-1");
+
+    await act(async () => {
+      subA.setState({ status: "live" });
+      subA.onEventRef.current(
+        makeFrame(
+          0,
+          "\x1b[?2026h",
+          STREAM_FLAG_REPLAY |
+            STREAM_FLAG_INITIAL |
+            STREAM_FLAG_REPLAY_END |
+            STREAM_FLAG_SESSION_ALIVE |
+            STREAM_FLAG_PRIMARY_VIEWER,
+          1,
+        ),
+      );
+    });
+    await flushAsync(4);
+
+    const globals = getTestGlobals();
+    await act(async () => {
+      globals.dispatchEvent!(new globals.Event!("focus"));
+    });
+    await act(async () => {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 420);
+      });
+    });
+
+    // End DEC 2026 and paint release frame BEFORE deferral timer fires
+    await act(async () => {
+      subA.onEventRef.current(makeFrame(8, "\x1b[?2026l", 0, 1));
+      (
+        instA.acquiredGpuContext as { getCurrentTexture(): unknown }
+      ).getCurrentTexture();
+    });
+    await act(async () => {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 1050);
+      });
+    });
+    await flushAsync(6);
+
+    expect(instA.destroyed).toBe(false);
+    expect(harness.resttyInstances.length).toBe(1);
+  });
+
+  it("R2-M8 (Part B): issues buffer-preserving redraw nudge when pane is idle after DEC mode 2026 ends without false reload", async () => {
+    harness.nextCanvasContextFactory = (id) =>
+      id === "webgpu"
+        ? {
+            configure() {},
+            getCurrentTexture() {
+              return {};
+            },
+          }
+        : null;
+
+    const panelB = createPanelHarness();
+    await panelB.mount();
+    const instB = harness.resttyInstances[0];
+    const subB = requireActiveOutputSub("sess-1");
+
+    // Simulate a healthy GPU redraw occurring whenever applyTheme redraw nudge runs
+    const origApplyTheme = (
+      instB as unknown as {
+        applyTheme: (theme: unknown, label?: string) => void;
+      }
+    ).applyTheme.bind(instB);
+    let nudgedCount = 0;
+    (
+      instB as unknown as {
+        applyTheme: (theme: unknown, label?: string) => void;
+      }
+    ).applyTheme = (theme: unknown, label?: string) => {
+      origApplyTheme(theme, label);
+      nudgedCount += 1;
+      (
+        instB.acquiredGpuContext as { getCurrentTexture(): unknown }
+      ).getCurrentTexture();
+    };
+
+    await act(async () => {
+      subB.setState({ status: "live" });
+      subB.onEventRef.current(
+        makeFrame(
+          0,
+          "\x1b[?2026h",
+          STREAM_FLAG_REPLAY |
+            STREAM_FLAG_INITIAL |
+            STREAM_FLAG_REPLAY_END |
+            STREAM_FLAG_SESSION_ALIVE |
+            STREAM_FLAG_PRIMARY_VIEWER,
+          1,
+        ),
+      );
+    });
+    await flushAsync(4);
+
+    const globals = getTestGlobals();
+    await act(async () => {
+      globals.dispatchEvent!(new globals.Event!("focus"));
+    });
+    await act(async () => {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 420);
+      });
+    });
+    // End DEC 2026 WITHOUT painting a frame yet (idle pane!)
+    nudgedCount = 0;
+    await act(async () => {
+      subB.onEventRef.current(makeFrame(8, "\x1b[?2026l", 0, 1));
+    });
+    await act(async () => {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 1100);
+      });
+    });
+    await flushAsync(6);
+
+    expect(nudgedCount).toBeGreaterThanOrEqual(1);
+    expect(instB.destroyed).toBe(false);
+    expect(harness.resttyInstances.length).toBe(1);
+  });
+
+  it("R2-L1: restores a saved un-acknowledged session with wrapped replayStartOffset > 0 at replayStartOffset in mode='initial'", async () => {
+    harness.customRpcHandlers.set("ghostty.session.get", () => ({
+      exists: true,
+      alive: true,
+      exitCode: null,
+      cwd: "/workspace/demo",
+      shell: "/bin/zsh",
+      cols: 120,
+      rows: 36,
+      backend: "node-pty",
+      title: "Wrapped Startup",
+      streamOffset: 1024,
+      replayStartOffset: 256,
+      initialAttachCompleted: false,
+    }));
+
+    const panel = createPanelHarness("sess-wrapped-unacked", {
+      initialized: true,
+    });
+    await panel.mount();
+
+    const sub = requireActiveOutputSub("sess-wrapped-unacked");
+    expect(sub.input).toEqual({
+      sessionId: "sess-wrapped-unacked",
+      fromOffset: 256,
+      mode: "initial",
+      viewerId: expect.any(String),
+    });
   });
 });

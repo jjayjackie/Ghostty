@@ -50,9 +50,14 @@ export interface LeasedPendingClientLaunch extends GhosttyPendingClientLaunch {
   readonly id: string;
 }
 
+export interface ClaimedPendingClientLaunch {
+  readonly launch: LeasedPendingClientLaunch;
+  readonly claimId: string;
+}
+
 interface PendingClientLaunchQueueEntry {
   readonly launch: LeasedPendingClientLaunch;
-  leased: boolean;
+  activeClaimId: string | null;
   leasedAt: number;
 }
 
@@ -60,6 +65,7 @@ const MAX_PENDING_CLIENT_LAUNCHES_PER_WORKSPACE = 32;
 const CLIENT_LAUNCH_LEASE_TTL_MS = 15_000;
 
 let nextPendingClientLaunchSeq = 1;
+let nextClientClaimSeq = 1;
 let launcherSettingsSnapshot: GhosttyLauncherSettingsSnapshot = {
   useGhosttyForPaseoTerminal:
     DEFAULT_GHOSTTY_SETTINGS.useGhosttyForPaseoTerminal,
@@ -170,9 +176,29 @@ function expireStaleClientLaunchLeases(
   now: number,
 ): void {
   for (const entry of queue) {
-    if (entry.leased && now - entry.leasedAt >= CLIENT_LAUNCH_LEASE_TTL_MS) {
-      entry.leased = false;
+    if (
+      entry.activeClaimId !== null &&
+      now - entry.leasedAt >= CLIENT_LAUNCH_LEASE_TTL_MS
+    ) {
+      entry.activeClaimId = null;
       entry.leasedAt = 0;
+    }
+  }
+}
+
+function notifyPendingClientLaunchListeners(
+  workspaceId: string,
+  launch: LeasedPendingClientLaunch,
+): void {
+  const listeners = pendingClientLaunchListeners.get(workspaceId);
+  if (!listeners || listeners.size === 0) {
+    return;
+  }
+  for (const listener of [...listeners]) {
+    try {
+      listener(launch);
+    } catch {
+      // Isolate subscriber errors; entry stays queued for claim.
     }
   }
 }
@@ -194,27 +220,18 @@ export function publishPendingClientLaunch(
   }
   queue.push({
     launch: leasedLaunch,
-    leased: false,
+    activeClaimId: null,
     leasedAt: 0,
   });
 
-  const listeners = pendingClientLaunchListeners.get(launch.workspaceId);
-  if (listeners && listeners.size > 0) {
-    for (const listener of [...listeners]) {
-      try {
-        listener(leasedLaunch);
-      } catch {
-        // Isolate subscriber errors; entry stays queued for claim.
-      }
-    }
-  }
+  notifyPendingClientLaunchListeners(launch.workspaceId, leasedLaunch);
   return leasedLaunch;
 }
 
 export function claimPendingClientLaunch(
   workspaceId: string,
   launchId?: string,
-): LeasedPendingClientLaunch | null {
+): ClaimedPendingClientLaunch | null {
   const queue = pendingClientLaunchQueues.get(workspaceId);
   if (!queue || queue.length === 0) {
     return null;
@@ -223,27 +240,44 @@ export function claimPendingClientLaunch(
   expireStaleClientLaunchLeases(queue, now);
   const entry = queue.find(
     (item) =>
-      !item.leased && (launchId === undefined || item.launch.id === launchId),
+      item.activeClaimId === null &&
+      (launchId === undefined || item.launch.id === launchId),
   );
   if (!entry) {
     return null;
   }
-  entry.leased = true;
+  const claimId = `client-claim-${nextClientClaimSeq++}`;
+  entry.activeClaimId = claimId;
   entry.leasedAt = now;
-  return entry.launch;
+  return { launch: entry.launch, claimId };
 }
 
+/**
+ * R2-M4 & R2-M5: Settles a claimed client launch ONLY when `claimId` matches
+ * the active lease (preventing stale claimants from deleting/releasing a newer
+ * claimant's lease). On `"release"`, wakes all waiting workspace listeners so
+ * another panel immediately drains the released launch.
+ */
 export function ackPendingClientLaunch(
   workspaceId: string,
-  launchId: string,
+  launchIdOrSessionId: string,
+  claimId: string,
   outcome: "attached" | "release",
 ): boolean {
   const queue = pendingClientLaunchQueues.get(workspaceId);
-  if (!queue || queue.length === 0) {
+  if (!queue || queue.length === 0 || !claimId) {
     return false;
   }
-  const idx = queue.findIndex((item) => item.launch.id === launchId);
+  const idx = queue.findIndex(
+    (item) =>
+      item.launch.id === launchIdOrSessionId ||
+      item.launch.sessionId === launchIdOrSessionId,
+  );
   if (idx < 0) {
+    return false;
+  }
+  const entry = queue[idx];
+  if (entry.activeClaimId !== claimId) {
     return false;
   }
   if (outcome === "attached") {
@@ -253,8 +287,9 @@ export function ackPendingClientLaunch(
     }
     return true;
   }
-  queue[idx].leased = false;
-  queue[idx].leasedAt = 0;
+  entry.activeClaimId = null;
+  entry.leasedAt = 0;
+  notifyPendingClientLaunchListeners(workspaceId, entry.launch);
   return true;
 }
 
@@ -265,8 +300,13 @@ export function consumePendingClientLaunch(
   if (!claimed) {
     return null;
   }
-  ackPendingClientLaunch(workspaceId, claimed.id, "attached");
-  return claimed;
+  ackPendingClientLaunch(
+    workspaceId,
+    claimed.launch.id,
+    claimed.claimId,
+    "attached",
+  );
+  return claimed.launch;
 }
 
 export function subscribePendingClientLaunch(
