@@ -961,6 +961,10 @@ export function GhosttySettingsScreen({ host, theme }: PluginSurfaceProps) {
         currentDirtyBases.customFontPath !== undefined
           ? prev.customFontPath
           : serverDraft.customFontPath,
+      cjkFontFamily:
+        currentDirtyBases.cjkFontFamily !== undefined
+          ? prev.cjkFontFamily
+          : serverDraft.cjkFontFamily,
       defaultShell:
         currentDirtyBases.defaultShell !== undefined
           ? prev.defaultShell
