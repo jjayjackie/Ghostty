@@ -33,6 +33,7 @@ const ALLOWED_RPC_METHODS = new Set([
   "ghostty.launch.claim",
   "ghostty.launch.ack",
   "ghostty.launcher.patch-settings",
+  "ghostty.sessions.cleanup-detached",
 ]);
 
 const ALLOWED_SUB_METHODS = new Set([
@@ -45,12 +46,28 @@ const ALLOWED_SUB_METHODS = new Set([
 const BUNDLED_NERD_SYMBOLS_FONT_ID = "000000000000000000000001";
 const BUNDLED_NERD_SYMBOLS_FONT_NAME = "Symbols Nerd Font";
 const BUNDLED_NERD_SYMBOLS_FONT_BYTES = 2440316;
+const BUNDLED_EMOJI_FONT_ID = "000000000000000000000002";
+const BUNDLED_EMOJI_FONT_NAME = "Noto Color Emoji";
+const BUNDLED_EMOJI_FONT_BYTES = 1982596;
+const BUNDLED_SYMBOLS2_FONT_ID = "000000000000000000000003";
+const BUNDLED_SYMBOLS2_FONT_NAME = "Noto Sans Symbols 2";
+const BUNDLED_SYMBOLS2_FONT_BYTES = 656828;
 
 function isBundledNerdSymbolsFontEnabled(targetDir) {
   const fontModulePath = path.join(targetDir, "server", "bundled-nerd-symbols-font.ts");
   if (!fs.existsSync(fontModulePath)) return false;
   const content = fs.readFileSync(fontModulePath, "utf8");
   return /\bBUNDLED_NERD_SYMBOLS_FONT_AVAILABLE\s*=\s*true\b/.test(content);
+}
+
+function isBundledEmojiSymbolsEnabled(targetDir) {
+  const fontModulePath = path.join(targetDir, "server", "bundled-emoji-symbols-fonts.ts");
+  if (!fs.existsSync(fontModulePath)) return false;
+  const content = fs.readFileSync(fontModulePath, "utf8");
+  return (
+    /\bBUNDLED_EMOJI_FONT_AVAILABLE\s*=\s*true\b/.test(content) &&
+    /\bBUNDLED_SYMBOLS2_FONT_AVAILABLE\s*=\s*true\b/.test(content)
+  );
 }
 
 function parseCliArgs(argv) {
@@ -284,9 +301,16 @@ function analyzeGlyphRowBands(pngBuf, bgRgb = { r: 17, g: 19, b: 24 }) {
     if (litPixels < 20 || maxX < minX) continue;
     const bandWidth = maxX - minX + 1;
     const bitmap = new Uint8Array(bandWidth * bandHeight);
+    const rgb = new Uint8Array(bandWidth * bandHeight * 3);
     for (let y = 0; y < bandHeight; y += 1) {
       for (let x = 0; x < bandWidth; x += 1) {
-        bitmap[y * bandWidth + x] = litMask[(raw.y0 + y) * width + (minX + x)];
+        const srcIdx = (raw.y0 + y) * width + (minX + x);
+        const dstIdx = y * bandWidth + x;
+        bitmap[dstIdx] = litMask[srcIdx];
+        const pxIdx = srcIdx * bpp;
+        rgb[dstIdx * 3] = pixels[pxIdx];
+        rgb[dstIdx * 3 + 1] = pixels[pxIdx + 1];
+        rgb[dstIdx * 3 + 2] = pixels[pxIdx + 2];
       }
     }
     bands.push({
@@ -298,6 +322,7 @@ function analyzeGlyphRowBands(pngBuf, bgRgb = { r: 17, g: 19, b: 24 }) {
       height: bandHeight,
       litPixels,
       bitmap,
+      rgb,
     });
   }
   return { width, height, bands };
@@ -310,11 +335,22 @@ function computeBitmapXorRatio(bandA, bandB) {
   let union = 0;
   for (let y = 0; y < h; y += 1) {
     for (let x = 0; x < w; x += 1) {
-      const a = y < bandA.height && x < bandA.width ? bandA.bitmap[y * bandA.width + x] : 0;
-      const b = y < bandB.height && x < bandB.width ? bandB.bitmap[y * bandB.width + x] : 0;
+      const inA = y < bandA.height && x < bandA.width;
+      const inB = y < bandB.height && x < bandB.width;
+      const idxA = inA ? y * bandA.width + x : -1;
+      const idxB = inB ? y * bandB.width + x : -1;
+      const a = inA ? bandA.bitmap[idxA] : 0;
+      const b = inB ? bandB.bitmap[idxB] : 0;
       if (a || b) {
         union += 1;
-        if (a !== b) diff += 1;
+        if (a !== b) {
+          diff += 1;
+        } else {
+          const dr = Math.abs(bandA.rgb[idxA * 3] - bandB.rgb[idxB * 3]);
+          const dg = Math.abs(bandA.rgb[idxA * 3 + 1] - bandB.rgb[idxB * 3 + 1]);
+          const db = Math.abs(bandA.rgb[idxA * 3 + 2] - bandB.rgb[idxB * 3 + 2]);
+          if (Math.max(dr, dg, db) > 28) diff += 1;
+        }
       }
     }
   }
@@ -354,7 +390,7 @@ function buildBrowserBootstrapScript(workspaceDir) {
   const E2E = {
     mounted: false,
     mountError: null,
-    tabState: { sessionId: null, title: null, themeOverride: null },
+    tabState: { sessionId: null, title: null, themeOverride: null, initialized: false },
     toasts: [],
     activeSubStates: Object.create(null),
     connectionStatuses: [],
@@ -2909,54 +2945,108 @@ async function main() {
       `Browser E2E Step A passed (default minimalMode=true toolbar hidden, edge-to-edge top=${stepA1xLayout.canvasRect.top}px..bottom=${stepA1xLayout.canvasRect.bottom}px, PTY=${stepA1xLayout.ptyCols}x${stepA1xLayout.ptyRows}, maxTouchPoints=${stepA1xLayout.maxTouchPoints}, 4-edge full-bleed DPR 1x=${stepA1xLayout.canvasWidth}x${stepA1xLayout.canvasHeight} -> 2x=${stepA2xLayout.canvasWidth}x${stepA2xLayout.canvasHeight} -> 1x=${stepABack1xLayout.canvasWidth}x${stepABack1xLayout.canvasHeight} -> 2x=${stepAMinimal2x.canvasWidth}x${stepAMinimal2x.canvasHeight}, rightEdge=rgb(${edgePixels1x.rightRgb.r},${edgePixels1x.rightRgb.g},${edgePixels1x.rightRgb.b}), bottomEdge=rgb(${edgePixels1x.bottomRgb.r},${edgePixels1x.bottomRgb.g},${edgePixels1x.bottomRgb.b}), ${pixelStats.distinctColors}+ RGB colors, ${loadedFonts.length} font(s) / ${totalFontBytes} B over ${binaryOutputFrameCount} binary 0x21 WS frame(s), ${binaryEventFrameCount} binary 0x20 PTY frames, ack-initial ok, keyboard-shortcut WASM Find "browser-e2e-ok" 1/1, zero CDN)`,
     );
 
-    // === Step A2 (L3): Powerline Separators & Nerd Fonts Icons — Exact requestId 0x21 Correlation + All 7 Individual Glyphs ===
+    // === Step A2 (L3 + Bug #231): Powerline, Nerd Icons, Emoji & Unicode Symbols — Exact requestId 0x21 Correlation + All 13 Individual Glyphs ===
     const nerdBundled = isBundledNerdSymbolsFontEnabled(TARGET_DIR);
+    const emojiSymbolsBundled = isBundledEmojiSymbolsEnabled(TARGET_DIR);
     let nerdLoaded = null;
     let nerdBinaryFrame = null;
-    if (nerdBundled) {
+    let emojiLoaded = null;
+    let emojiBinaryFrame = null;
+    let symbols2Loaded = null;
+    let symbols2BinaryFrame = null;
+
+    const findCorrelatedBinaryFrame = (loaded) => {
+      if (!loaded) return null;
+      return (
+        binaryOutputFrames.find(
+          (frame) =>
+            frame.requestId === loaded.requestId &&
+            frame.opcode === PluginFrameOpcode.Output &&
+            frame.method === "ghostty.fonts.read" &&
+            frame.id === loaded.id &&
+            frame.bytes === loaded.bytes &&
+            frame.magicHex === loaded.magicHex,
+        ) || null
+      );
+    };
+
+    if (nerdBundled || emojiSymbolsBundled) {
       const correlated = await waitFor(
-        'Step A2 (L3): "Symbols Nerd Font" exact requestId -> binary 0x21 WS frame (2,440,316 B, zero CDN)',
+        'Step A2 (L3 + Bug #231): exact requestId -> binary 0x21 WS frames for bundled "Symbols Nerd Font" + Emoji + "Noto Sans Symbols 2" (zero CDN)',
         STEP_TIMEOUT_MS,
         async () => {
-          const found = loadedFonts.find(
+          const foundNerd = loadedFonts.find(
             (f) =>
               f.name === BUNDLED_NERD_SYMBOLS_FONT_NAME &&
               (f.id !== BUNDLED_NERD_SYMBOLS_FONT_ID ||
                 (f.bytes === BUNDLED_NERD_SYMBOLS_FONT_BYTES && f.magicHex === "00010000")),
           );
-          if (!found) return null;
-          const matchedFrame = binaryOutputFrames.find(
-            (frame) =>
-              frame.requestId === found.requestId &&
-              frame.opcode === PluginFrameOpcode.Output &&
-              frame.method === "ghostty.fonts.read" &&
-              frame.id === found.id &&
-              frame.bytes === found.bytes &&
-              frame.magicHex === found.magicHex,
+          const nerdFrame = findCorrelatedBinaryFrame(foundNerd);
+          if (nerdBundled && (!foundNerd || !nerdFrame)) return null;
+
+          const foundEmoji = loadedFonts.find(
+            (f) =>
+              f.kind === "emoji" &&
+              (f.id !== BUNDLED_EMOJI_FONT_ID ||
+                (f.bytes === BUNDLED_EMOJI_FONT_BYTES && f.magicHex === "00010000")),
           );
-          if (!matchedFrame) return null;
+          const emojiFrame = findCorrelatedBinaryFrame(foundEmoji);
+          if (emojiSymbolsBundled && (!foundEmoji || !emojiFrame)) return null;
+
+          const foundSymbols2 = loadedFonts.find(
+            (f) =>
+              f.name === BUNDLED_SYMBOLS2_FONT_NAME &&
+              (f.id !== BUNDLED_SYMBOLS2_FONT_ID ||
+                (f.bytes === BUNDLED_SYMBOLS2_FONT_BYTES && f.magicHex === "00010000")),
+          );
+          const symbols2Frame = findCorrelatedBinaryFrame(foundSymbols2);
+          if (emojiSymbolsBundled && (!foundSymbols2 || !symbols2Frame)) return null;
+
           // Wait until client font fetch finishes all listed descriptors so setFonts() commits cleanly.
           if (listedFontsById.size > 0 && loadedFonts.length < listedFontsById.size) {
             return null;
           }
-          return { found, matchedFrame };
+          return {
+            foundNerd,
+            nerdFrame,
+            foundEmoji,
+            emojiFrame,
+            foundSymbols2,
+            symbols2Frame,
+          };
         },
         getDiagnostics,
       );
-      nerdLoaded = correlated.found;
-      nerdBinaryFrame = correlated.matchedFrame;
-      // Allow restty's serialized setFonts() queue to commit the loaded Nerd Symbols buffer into the text shaper.
+      nerdLoaded = correlated.foundNerd;
+      nerdBinaryFrame = correlated.nerdFrame;
+      emojiLoaded = correlated.foundEmoji;
+      emojiBinaryFrame = correlated.emojiFrame;
+      symbols2Loaded = correlated.foundSymbols2;
+      symbols2BinaryFrame = correlated.symbols2Frame;
+      // Allow restty's serialized setFonts() queue to commit all loaded font buffers into the text shaper.
       await sleep(350);
     } else {
       nerdLoaded =
         loadedFonts.find((f) => f.name === BUNDLED_NERD_SYMBOLS_FONT_NAME) || null;
-      nerdBinaryFrame = nerdLoaded
-        ? binaryOutputFrames.find((f) => f.requestId === nerdLoaded.requestId) || null
-        : null;
+      nerdBinaryFrame = findCorrelatedBinaryFrame(nerdLoaded);
+      emojiLoaded = loadedFonts.find((f) => f.kind === "emoji") || null;
+      emojiBinaryFrame = findCorrelatedBinaryFrame(emojiLoaded);
+      symbols2Loaded =
+        loadedFonts.find((f) => f.name === BUNDLED_SYMBOLS2_FONT_NAME) || null;
+      symbols2BinaryFrame = findCorrelatedBinaryFrame(symbols2Loaded);
     }
 
-    // L3: Render ALL 7 individual target codepoints on separate, known terminal rows (2, 4, 6, 8, 10, 12, 14)
-    // plus a combined statusline on row 16, parking the cursor & shell prompt safely down at row 30.
+    // L3 + Bug #231: Render ALL 13 individual target codepoints on separate even terminal rows (2..26)
+    // plus a combined statusline on row 28, parking the cursor & shell prompt safely below row 30.
+    const stepA2SessionInfo = await invokeWorkerRpc("ghostty.session.get", {
+      sessionId: initialSessionId,
+    });
+    const stepA2PtyRows =
+      typeof stepA2SessionInfo?.rows === "number" && stepA2SessionInfo.rows >= 32
+        ? stepA2SessionInfo.rows
+        : 40;
+    const promptRow = Math.max(32, Math.min(stepA2PtyRows - 2, 36));
+
     const rowLeftPill = "\uE0B6 \uE0B6 \uE0B6 \uE0B6";
     const rowRightPill = "\uE0B4 \uE0B4 \uE0B4 \uE0B4";
     const rowRightTri = "\uE0B0 \uE0B0 \uE0B0 \uE0B0";
@@ -2964,32 +3054,44 @@ async function main() {
     const rowBmpGithub = "\uF09B \uF09B \uF09B \uF09B";
     const rowBmpBranch = "\uE725 \uE725 \uE725 \uE725";
     const rowSmpFolder = "\u{F024B} \u{F024B} \u{F024B} \u{F024B}";
-    const rowCombinedPrefix = "\uE0B6 \uF09B \uE725 \u{F024B} \uE0B0 \uE0B2 \uE0B4";
+    const rowEmojiRobot = "\u{1F916} \u{1F916} \u{1F916} \u{1F916}";
+    const rowEmojiFire = "\u{1F525} \u{1F525} \u{1F525} \u{1F525}";
+    const rowEmojiChart = "\u{1F4CA} \u{1F4CA} \u{1F4CA} \u{1F4CA}";
+    const rowEmojiHourglass = "\u23F3 \u23F3 \u23F3 \u23F3";
+    const rowEmojiSparkles = "\u2728 \u2728 \u2728 \u2728";
+    const rowSymbolStopwatch = "\u23F1 \u23F1 \u23F1 \u23F1";
+    const rowCombinedPrefix =
+      "\uE0B6 \uF09B \uE725 \u{F024B} \u{1F916} \u{1F525} \u{1F4CA} \u23F3 \u2728 \u23F1 \uE0B0 \uE0B2 \uE0B4";
 
     const powerlineProbeWrite = await invokeWorkerRpc("ghostty.session.write", {
       sessionId: initialSessionId,
-      data: `printf '\\033[2J\\033[2;1H${rowLeftPill}\\033[4;1H${rowRightPill}\\033[6;1H${rowRightTri}\\033[8;1H${rowLeftTri}\\033[10;1H${rowBmpGithub}\\033[12;1H${rowBmpBranch}\\033[14;1H${rowSmpFolder}\\033[16;1H${rowCombinedPrefix} %s-%s\\033[30;1H' pl-nerd ok\n`,
+      data: `printf '\\033[2J\\033[2;1H${rowLeftPill}\\033[4;1H${rowRightPill}\\033[6;1H${rowRightTri}\\033[8;1H${rowLeftTri}\\033[10;1H${rowBmpGithub}\\033[12;1H${rowBmpBranch}\\033[14;1H${rowSmpFolder}\\033[16;1H${rowEmojiRobot}\\033[18;1H${rowEmojiFire}\\033[20;1H${rowEmojiChart}\\033[22;1H${rowEmojiHourglass}\\033[24;1H${rowEmojiSparkles}\\033[26;1H${rowSymbolStopwatch}\\033[28;1H${rowCombinedPrefix} %s-%s\\033[${promptRow};1H' pl-nerd ok\n`,
     });
     if (!powerlineProbeWrite?.ok) {
-      throw new Error(`Step A2 Powerline/Nerd probe write failed: ${JSON.stringify(powerlineProbeWrite)}`);
+      throw new Error(`Step A2 Powerline/Nerd/Emoji probe write failed: ${JSON.stringify(powerlineProbeWrite)}`);
     }
 
-    // Prove real restty WASM parsed the entire UTF-8 Powerline + BMP/SMP Nerd Font statusline cleanly.
+    // Prove real restty WASM parsed the entire UTF-8 Powerline + Nerd + Emoji + Symbols statusline cleanly.
     await assertMarkersInResttyWasmFind(cdp, ["pl-nerd-ok"], getDiagnostics);
     // Allow 2+ clean WebGL2 frames after closing the Find bar before capturing glyph pixels.
-    await sleep(200);
+    await sleep(250);
 
     const stepA2Layout = await inspectFullBleedLayout();
     if (!stepA2Layout?.canvasRect) {
       throw new Error(`Step A2: failed to inspect active canvas rect (${JSON.stringify(stepA2Layout)})`);
     }
+    const cellHeightCss = stepA2Layout.canvasRect.height / Math.max(20, stepA2PtyRows);
+    const clipHeightCss = Math.min(
+      Math.floor(stepA2Layout.canvasRect.height),
+      Math.ceil(29.5 * cellHeightCss),
+    );
     const glyphClipShot = await cdp.sendPage("Page.captureScreenshot", {
       format: "png",
       clip: {
         x: Math.max(0, Math.floor(stepA2Layout.canvasRect.x)),
         y: Math.max(0, Math.floor(stepA2Layout.canvasRect.y)),
         width: Math.min(Math.floor(stepA2Layout.canvasRect.width), 380),
-        height: Math.min(Math.floor(stepA2Layout.canvasRect.height), 360),
+        height: clipHeightCss,
         scale: 1,
       },
     });
@@ -2997,15 +3099,17 @@ async function main() {
     const glyphColorStats = countDistinctPngRgbColors(glyphClipBuf);
     if (glyphColorStats.distinctColors < 4) {
       throw new Error(
-        `Step A2: Powerline/Nerd statusline clip appears blank (${glyphColorStats.distinctColors} RGB color(s))`,
+        `Step A2: Powerline/Nerd/Emoji statusline clip appears blank (${glyphColorStats.distinctColors} RGB color(s))`,
       );
     }
 
     if (nerdBundled || nerdLoaded) {
       const bandReport = analyzeGlyphRowBands(glyphClipBuf);
-      if (bandReport.bands.length < 8) {
+      const checkAll13 = Boolean(emojiSymbolsBundled && emojiLoaded && symbols2Loaded);
+      const requiredBands = checkAll13 ? 14 : 8;
+      if (bandReport.bands.length < requiredBands) {
         throw new Error(
-          `Step A2 (L3): expected >= 8 rendered glyph bands (7 individual target codepoints + combined statusline), found ${bandReport.bands.length} (bands=${JSON.stringify(bandReport.bands.map((b) => ({ y0: b.y0, y1: b.y1, w: b.width, h: b.height, lit: b.litPixels })))})`,
+          `Step A2 (L3 + Bug #231): expected >= ${requiredBands} rendered glyph bands (${checkAll13 ? "13 individual target codepoints + combined statusline" : "7 Powerline/Nerd codepoints + combined statusline"}), found ${bandReport.bands.length} (ptyRows=${stepA2PtyRows}, clipHeight=${clipHeightCss}, bands=${JSON.stringify(bandReport.bands.map((b) => ({ y0: b.y0, y1: b.y1, w: b.width, h: b.height, lit: b.litPixels })))})`,
         );
       }
       const individualGlyphBands = [
@@ -3016,17 +3120,27 @@ async function main() {
         { name: "U+F09B-github", band: bandReport.bands[4] },
         { name: "U+E725-branch", band: bandReport.bands[5] },
         { name: "U+F024B-folder", band: bandReport.bands[6] },
+        ...(checkAll13
+          ? [
+              { name: "U+1F916-robot", band: bandReport.bands[7] },
+              { name: "U+1F525-fire", band: bandReport.bands[8] },
+              { name: "U+1F4CA-chart", band: bandReport.bands[9] },
+              { name: "U+23F3-hourglass", band: bandReport.bands[10] },
+              { name: "U+2728-sparkles", band: bandReport.bands[11] },
+              { name: "U+23F1-stopwatch", band: bandReport.bands[12] },
+            ]
+          : []),
       ];
       for (let idx = 0; idx < individualGlyphBands.length; idx += 1) {
         const entry = individualGlyphBands[idx];
         if (entry.band.litPixels < 40) {
           throw new Error(
-            `Step A2 (L3): individual codepoint row ${entry.name} rendered too few foreground pixels (${entry.band.litPixels} < 40, band=${JSON.stringify({ y0: entry.band.y0, y1: entry.band.y1, w: entry.band.width, h: entry.band.height })})`,
+            `Step A2 (L3 + Bug #231): individual codepoint row ${entry.name} rendered too few foreground pixels (${entry.band.litPixels} < 40, band=${JSON.stringify({ y0: entry.band.y0, y1: entry.band.y1, w: entry.band.width, h: entry.band.height })})`,
           );
         }
         if (idx > 0 && entry.band.y0 <= individualGlyphBands[idx - 1].band.y1) {
           throw new Error(
-            `Step A2 (L3): individual glyph band ${entry.name} overlapped previous band vertically`,
+            `Step A2 (L3 + Bug #231): individual glyph band ${entry.name} overlapped previous band vertically`,
           );
         }
       }
@@ -3042,17 +3156,21 @@ async function main() {
           xorPairs.push(`${individualGlyphBands[i].name}/${individualGlyphBands[j].name}=${ratio.toFixed(2)}`);
         }
       }
+      const totalPairs = (individualGlyphBands.length * (individualGlyphBands.length - 1)) / 2;
       if (minXorDiff < 0.12) {
         throw new Error(
-          `Step A2 (L3): individual Powerline/Nerd glyph rows appear visually identical across 21 pairs (possible .notdef tofu fallback! minXorDiff=${minXorDiff.toFixed(3)}, pairs=[${xorPairs.join(", ")}])`,
+          `Step A2 (L3 + Bug #231): individual glyph rows appear visually identical across ${totalPairs} pairs (possible .notdef tofu fallback! minXorDiff=${minXorDiff.toFixed(3)}, pairs=[${xorPairs.join(", ")}])`,
         );
       }
+      const emojiSymbolsDetail = checkAll13
+        ? ` + emoji("${emojiLoaded.name}" ${emojiLoaded.bytes} B req=${emojiBinaryFrame?.requestId ?? "n/a"}) + "${symbols2Loaded.name}" (${symbols2Loaded.bytes} B req=${symbols2BinaryFrame?.requestId ?? "n/a"}); ALL 13 individual codepoints (7 Powerline/Nerd + U+1F916/U+1F525/U+1F4CA/U+23F3/U+2728/U+23F1)`
+        : " (Emoji+Symbols2 pre-sync; ALL 7 Powerline/Nerd codepoints U+E0B6/U+E0B4/U+E0B0/U+E0B2/U+F09B/U+E725/U+F024B)";
       pass(
-        `Browser E2E Step A2 passed (L3: exact requestId=${nerdBinaryFrame?.requestId ?? "n/a"} -> binary 0x21 WS frame for "${nerdLoaded.name}" ${nerdLoaded.bytes} B zero-CDN; ALL 7 individual codepoints U+E0B6/U+E0B4/U+E0B0/U+E0B2/U+F09B/U+E725/U+F024B rendered on separate rows [${bandReport.bands.length} bands], minPairwiseXorDiff=${minXorDiff.toFixed(2)} across all 21 pairs proving every glyph is non-blank & distinct, ${glyphColorStats.distinctColors}+ RGB colors, WASM Find "pl-nerd-ok" 1/1)`,
+        `Browser E2E Step A2 passed (L3 + Bug #231: exact requestId=${nerdBinaryFrame?.requestId ?? "n/a"} -> binary 0x21 WS frame for "${nerdLoaded.name}" ${nerdLoaded.bytes} B zero-CDN${emojiSymbolsDetail} rendered on separate rows [${bandReport.bands.length} bands], minPairwiseDiff=${minXorDiff.toFixed(2)} across all ${totalPairs} pairs proving every glyph is non-blank & distinct, ${glyphColorStats.distinctColors}+ RGB colors, WASM Find "pl-nerd-ok" 1/1)`,
       );
     } else {
       pass(
-        `Browser E2E Step A2 passed (pre-sync: BUNDLED_NERD_SYMBOLS_FONT_AVAILABLE=false, Powerline+Nerd probe parsed with ${glyphColorStats.distinctColors}+ RGB colors and WASM Find "pl-nerd-ok" 1/1; strict binary 0x21 + 7-codepoint glyph bitmap checks activate once sync-nerd-symbols-font.yml runs)`,
+        `Browser E2E Step A2 passed (pre-sync: BUNDLED_NERD_SYMBOLS_FONT_AVAILABLE=false, Powerline+Nerd+Emoji probe parsed with ${glyphColorStats.distinctColors}+ RGB colors and WASM Find "pl-nerd-ok" 1/1; strict binary 0x21 + 13-codepoint glyph bitmap checks activate once sync-nerd-symbols-font.yml runs)`,
       );
     }
 

@@ -6,7 +6,7 @@ Ghostty 终端为 Paseo 工作区提供基于 WebAssembly 与 GPU 加速的 Ghos
 
 在 Paseo 守护进程主机上，插件服务端会在所选工作区目录中启动真实的 POSIX 伪终端（PTY）会话，并在移交会话前验证启动或 `tmux` 附加就绪状态。终端输出通过 Paseo 的 `Uint8Array` 二进制流式传输订阅帧（附带 24 字节偏移帧头）实时推送到客户端，键盘输入与窗口尺寸变化通过类型化 RPC 调用传输并提供输入背压错误反馈。标签页重连时会自动去重已应用的字节偏移而不重复输出，单个慢订阅者的背压溢出恢复相互隔离，不会影响同一会话中的其他健康视图。
 
-为保证离线可用性与渲染一致性，字体由守护进程主机在非阻塞文件描述符与字体魔数校验下本地发现，并内置开源 MIT 协议的 `Symbols Nerd Font` 服务端字体资源以开箱即用地渲染 Powerline 分隔符与 Nerd Fonts 图标，通过服务端签发的不透明字体 ID 与修订号按需传输给 GPU 文本整形器，不向任何外部 CDN 发起字体请求。
+为保证离线可用性与渲染一致性，字体由守护进程主机在非阻塞文件描述符与字体魔数校验下本地发现，并内置开源 MIT 协议的 `Symbols Nerd Font` 与 SIL OFL 1.1 协议的 `Noto Emoji` 和 `Noto Sans Symbols 2` 服务端字体资源以开箱即用地渲染 Powerline 分隔符、Nerd Fonts 图标、彩色 Emoji 与 Unicode 符号，通过服务端签发的不透明字体 ID 与修订号按需传输给 GPU 文本整形器，不向任何外部 CDN 发起字体请求。
 
 ## 运行要求
 
@@ -18,10 +18,10 @@ Ghostty 终端为 Paseo 工作区提供基于 WebAssembly 与 GPU 加速的 Ghos
 
 ## 功能与设置
 
-- 支持从工作区 `+` 标签页菜单、可选的工作区顶栏 **Ghostty** 启动菜单或命令中心（打开 Ghostty 终端）快速创建终端面板。
+- 支持从工作区 `+` 标签页菜单、可选的一键式工作区顶栏 **Ghostty** 按钮或命令中心（打开 Ghostty 终端与按配置启动项）快速创建终端面板。
 - 支持直接读取并启动 Paseo 的 `Terminal profiles` 终端配置，并通过面板内的 **配置** 与 **会话标签栏** 在多个运行中的工作区终端之间一键切换而不关闭已有会话。
-- 支持 WebGPU / WebGL2 渲染后端切换（`auto`、`webgpu`、`webgl2`）、GPU 上下文丢失与渲染停滞自动恢复、工具栏 **重载渲染** 操作、编程连字、字体微调、离线 Powerline 分隔符与 Nerd Fonts 图标渲染、Kitty 图形协议图像显示、跟随光标的 IME 输入法组合、OSC 8 超链接以及全终端搜索。
-- 提供健壮的会话生命周期控制：带就绪验证的原子化重启与 `tmux` 切换（直到新流就绪前始终保留当前 Shell）、需服务端确认的显式 **结束** 按钮以及分离闲置会话自动回收机制。
+- 支持 WebGPU / WebGL2 渲染后端切换（`auto`、`webgpu`、`webgl2`）、GPU 上下文丢失与渲染停滞自动恢复、工具栏 **重载渲染** 操作、编程连字、字体微调、离线 Powerline 分隔符、Nerd Fonts 图标、彩色 Emoji 与 Unicode 符号渲染、Kitty 图形协议图像显示、跟随光标的 IME 输入法组合、OSC 8 超链接以及全终端搜索。
+- 提供健壮的会话生命周期控制：带就绪验证的原子化重启与 `tmux` 切换（直到新流就绪前始终保留当前 Shell）、需服务端确认的显式 **结束** 按钮，以及重新打开已关闭的 Ghostty 标签页时自动清理遗留无视图的分离会话。
 - 提供三种主题模式：自动同步当前 Paseo 主题（自适应深色与浅色界面）、内置 Ghostty 配色方案（如 TokyoNight、Catppuccin Mocha、Gruvbox Dark、Dracula、Nord 等）或自定义 Ghostty 主题配置文本。
 - 在 **设置 > 插件 > Ghostty 终端** 中提供带字段级远端冲突检测的主机级配置项：
   - **渲染器**：`auto`、`webgpu` 或 `webgl2`（新建终端标签页或重载渲染器后生效）
@@ -32,8 +32,8 @@ Ghostty 终端为 Paseo 工作区提供基于 WebAssembly 与 GPU 加速的 Ghos
   - **默认 Shell**：可选指定 Shell 可执行文件路径（默认使用守护进程主机的登录 Shell）
   - **tmux 自动附加** 与 **tmux 会话前缀**：按会话 ID 附加现有 `tmux` 会话，或自动创建并附加防冲突的工作区专属 `tmux` 会话（同时平滑兼容旧版未加哈希的工作区会话名）
   - **macOS Option 作为 Meta 键** 与 **调整尺寸浮层**：控制 Option 键 Meta 转义序列以及缩放时的行列尺寸提示
-  - **精简模式（隐藏顶部工具栏）**（默认开启）：隐藏顶部状态与操作工具栏以提供纯净全屏终端画布；关闭后可显示渲染器状态、网格尺寸、主题、终端配置、`tmux` 与会话操作按钮；即使同时开启精简模式并隐藏顶栏菜单，仍可通过命令中心执行切换精简模式、切换 Paseo 终端接管、结束当前会话和打开插件设置等操作
-  - **使用 Ghostty 启动 Paseo 终端** 与 **显示工作区顶栏启动菜单**：可选通过 Paseo 官方 `terminal.create.before` 钩子，仅在桌面端或网页端渲染器在线时将交互式 Paseo 终端与 `Terminal profiles` 启动请求（仅限 `source === "client"`，不影响智能体、脚本或工作树终端，且 CLI/SDK 调用方可通过 `PASEO_GHOSTTY_BYPASS=1` 绕过）路由至 Ghostty 终端，并可按需开关顶栏快捷菜单
+  - **精简模式（隐藏顶部工具栏）**（默认开启）：隐藏顶部状态与操作工具栏以提供纯净全屏终端画布；关闭后可显示渲染器状态、网格尺寸、主题、终端配置、`tmux` 与会话操作按钮；即使同时开启精简模式并隐藏顶栏按钮，仍可通过命令中心执行切换精简模式、切换 Paseo 终端接管、打开插件设置与按配置启动等操作
+  - **使用 Ghostty 启动 Paseo 终端** 与 **显示工作区顶栏启动按钮**：可选通过 Paseo 官方 `terminal.create.before` 钩子，仅在桌面端或网页端渲染器在线时将交互式 Paseo 终端与 `Terminal profiles` 启动请求（仅限 `source === "client"`，不影响智能体、脚本或工作树终端，且 CLI/SDK 调用方可通过 `PASEO_GHOSTTY_BYPASS=1` 绕过）路由至 Ghostty 终端，并可按需开关一键式顶栏启动按钮
 - 完整支持英文与简体中文（`zh-CN`）双语界面。
 
 ## 本地访问与透明度说明
@@ -42,7 +42,7 @@ Ghostty 终端为 Paseo 工作区提供基于 WebAssembly 与 GPU 加速的 Ghos
 
 - **进程执行**：在目标工作区目录中通过 `node-pty` 或受隔离的系统 `python3`（`-I -S`）PTY 辅助进程启动你配置的登录 Shell、守护进程配置的 Paseo 终端配置命令（严格在服务端按配置 ID 解析，不接受客户端任意命令）或在启用时附加 `tmux`，并在查询或附加会话时执行 `tmux list-sessions` / `tmux has-session`。
 - **Paseo 守护进程配置读取与可选终端启动接管**：通过 `paseo.config.get()` 读取 Paseo 的 `terminalProfiles` 列表以支持在 Ghostty 终端中启动对应配置。仅当你主动开启 **使用 Ghostty 启动 Paseo 终端**（默认关闭）且 Paseo 桌面端或网页端渲染器在线时，插件才会通过 `terminal.create.before` 钩子拦截交互式 `source === "client"` 终端启动请求，在 Ghostty 中启动工作区默认 Shell 或已配置的终端命令并返回无副作用包装进程让 Paseo 自动关闭临时内置标签页；智能体、脚本与工作树终端绝不会被拦截，CLI 或 SDK 调用方也可通过环境变量 `PASEO_GHOSTTY_BYPASS=1` 按次跳过接管。
-- **文件系统读取**：通过流式目录枚举、规范路径约束、`O_NOFOLLOW` / `O_NONBLOCK` 与字体文件头校验扫描守护进程主机的标准系统与用户字体目录（以及主机设置中显式指定的自定义字体文件），并结合服务端内置的开源 MIT 协议 `Symbols Nerd Font` 字体资源（详见 `THIRD_PARTY_LICENSES.md`）向 WebGPU / WebGL2 渲染器提供本地 `.ttf`、`.otf` 和 `.ttc` 字体。客户端仅通过服务端下发的不透明 ID 与修订号读取字体，无法请求任意路径。
+- **文件系统读取**：通过流式目录枚举、规范路径约束、`O_NOFOLLOW` / `O_NONBLOCK` 与字体文件头校验扫描守护进程主机的标准系统与用户字体目录（以及主机设置中显式指定的自定义字体文件），并结合服务端内置的开源 MIT 协议 `Symbols Nerd Font` 与 SIL OFL 1.1 协议 `Noto Emoji` / `Noto Sans Symbols 2` 字体资源（详见 `THIRD_PARTY_LICENSES.md`）向 WebGPU / WebGL2 渲染器提供本地 `.ttf`、`.otf` 和 `.ttc` 字体。客户端仅通过服务端下发的不透明 ID 与修订号读取字体，无法请求任意路径。
 - **配置存储**：通过 Paseo 内置的主机级设置存储保存插件偏好。
 
 ## 使用限制

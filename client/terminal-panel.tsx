@@ -16,6 +16,7 @@ import {
   ackInitialAttachRpc,
   ackLaunchRequestRpc,
   claimLaunchRequestRpc,
+  cleanupDetachedSessionsRpc,
   closeSessionRpc,
   confirmHandoverRpc,
   createSessionRpc,
@@ -1233,6 +1234,7 @@ export function GhosttyTerminalPanel({
   const listTerminalProfiles = useRpc(listTerminalProfilesRpc);
   const claimLaunchRequest = useRpc(claimLaunchRequestRpc);
   const ackLaunchRequest = useRpc(ackLaunchRequestRpc);
+  const cleanupDetachedSessions = useRpc(cleanupDetachedSessionsRpc);
 
   const webSupported =
     layout.platform === "web" && Platform.OS === "web" && isWebHost();
@@ -1396,6 +1398,11 @@ export function GhosttyTerminalPanel({
   workspaceSessionsRef.current = workspaceSessions;
   const sessionSelectionSeqRef = useRef<number>(0);
   const pendingLaunchLeaseRef = useRef<PendingLaunchLease | null>(null);
+  const freshTabCleanedRef = useRef<boolean>(false);
+  const [initialBootstrapCleanupDone, setInitialBootstrapCleanupDone] =
+    useState<boolean>(
+      () => tabState.initialized || tabState.sessionId !== null,
+    );
   const [sessionTitle, setSessionTitle] = useState<string | null>(null);
   const [togglingTakeover, setTogglingTakeover] = useState<boolean>(false);
 
@@ -1941,6 +1948,7 @@ export function GhosttyTerminalPanel({
           ...tabStateRef.current,
           sessionId: targetSessionId,
           title: resolvedTitle,
+          initialized: true,
         });
         terminalRef.current?.notifyConnected(existing.shell ?? "shell");
         terminalRef.current?.focus();
@@ -2340,8 +2348,72 @@ export function GhosttyTerminalPanel({
       setIsResyncing(false);
 
       try {
-        // 1. Claim & attach any queued client launch created by the Workspace Header launcher.
+        const isFreshTabAfterClose =
+          !freshTabCleanedRef.current &&
+          !tabStateRef.current.initialized &&
+          tabStateRef.current.sessionId === null;
+
+        // 1. Claim any queued client launch created by the Workspace Header / Command Center.
         const pendingClientLaunch = claimPendingClientLaunch(workspaceId);
+
+        // 2. If no client launch, claim any pending daemon launch redirected from Paseo Terminal.
+        const claimed = !pendingClientLaunch
+          ? await claimLaunchRequest({ workspaceId }).catch(() => null)
+          : null;
+        if (attempt !== bootstrapAttemptRef.current) {
+          if (pendingClientLaunch) {
+            settleLaunchLease(
+              { requestId: pendingClientLaunch.id, source: "client" },
+              "release",
+            );
+          }
+          if (claimed?.launch) {
+            settleLaunchLease(
+              { requestId: claimed.launch.requestId, source: "server" },
+              "release",
+            );
+          }
+          return;
+        }
+
+        // Bug #230: When reopening a closed top-level Ghostty tab, Paseo resets
+        // tab.state to undefined (`initialized: false, sessionId: null`). Clean up
+        // orphaned 0-viewer PTYs in this workspace BEFORE mounting the watcher or
+        // spawning a fresh shell, excluding any freshly claimed launch session!
+        if (isFreshTabAfterClose) {
+          freshTabCleanedRef.current = true;
+          const excludeSessionIds: string[] = [];
+          if (pendingClientLaunch?.sessionId) {
+            excludeSessionIds.push(pendingClientLaunch.sessionId);
+          }
+          if (
+            claimed?.launch?.sessionId &&
+            !excludeSessionIds.includes(claimed.launch.sessionId)
+          ) {
+            excludeSessionIds.push(claimed.launch.sessionId);
+          }
+          await cleanupDetachedSessions({
+            workspaceId,
+            excludeSessionIds,
+          }).catch(() => undefined);
+          if (attempt !== bootstrapAttemptRef.current) {
+            if (pendingClientLaunch) {
+              settleLaunchLease(
+                { requestId: pendingClientLaunch.id, source: "client" },
+                "release",
+              );
+            }
+            if (claimed?.launch) {
+              settleLaunchLease(
+                { requestId: claimed.launch.requestId, source: "server" },
+                "release",
+              );
+            }
+            return;
+          }
+        }
+        setInitialBootstrapCleanupDone(true);
+
         if (pendingClientLaunch) {
           const attachedClientLaunch = await attachExistingSession(
             pendingClientLaunch.sessionId,
@@ -2365,19 +2437,6 @@ export function GhosttyTerminalPanel({
           }
         }
 
-        // 2. Claim any pending daemon launch redirected from Paseo Terminal / profiles.
-        const claimed = await claimLaunchRequest({ workspaceId }).catch(
-          () => null,
-        );
-        if (attempt !== bootstrapAttemptRef.current) {
-          if (claimed?.launch) {
-            settleLaunchLease(
-              { requestId: claimed.launch.requestId, source: "server" },
-              "release",
-            );
-          }
-          return;
-        }
         if (claimed?.launch) {
           const attachedClaimed = await attachExistingSession(
             claimed.launch.sessionId,
@@ -2456,6 +2515,14 @@ export function GhosttyTerminalPanel({
               setPtyBackend(existing.backend);
               setSessionTitle(existing.title ?? null);
               tab.setModified(false);
+              if (!tabStateRef.current.initialized) {
+                setTabState({
+                  ...tabStateRef.current,
+                  sessionId: savedSessionId,
+                  title: existing.title ?? null,
+                  initialized: true,
+                });
+              }
               terminalRef.current?.notifyConnected(existing.shell ?? "shell");
 
               if (existing.cols !== cols || existing.rows !== rows) {
@@ -2532,6 +2599,7 @@ export function GhosttyTerminalPanel({
           ...tabStateRef.current,
           sessionId: created.sessionId,
           title: created.title ?? null,
+          initialized: true,
         });
         terminalRef.current?.notifyConnected(created.shell);
         terminalRef.current?.focus();
@@ -2557,6 +2625,7 @@ export function GhosttyTerminalPanel({
       bumpStatusSubNonce,
       bumpSubNonce,
       claimLaunchRequest,
+      cleanupDetachedSessions,
       closeSession,
       createSession,
       flushDesiredResize,
@@ -2966,6 +3035,7 @@ export function GhosttyTerminalPanel({
       setTabState({
         ...tabStateRef.current,
         sessionId: target.sessionId,
+        initialized: true,
       });
 
       stagingHandle.fit();
@@ -4455,6 +4525,7 @@ export function GhosttyTerminalPanel({
         setTabState({
           ...tabStateRef.current,
           sessionId: created.sessionId,
+          initialized: true,
         });
         terminalRef.current?.notifyConnected(created.shell);
         terminalRef.current?.focus();
@@ -4949,6 +5020,7 @@ export function GhosttyTerminalPanel({
           ...tabStateRef.current,
           sessionId: created.sessionId,
           title: resolvedTitle,
+          initialized: true,
         });
         terminalRef.current?.notifyConnected(created.shell);
         terminalRef.current?.focus();
@@ -5412,10 +5484,12 @@ export function GhosttyTerminalPanel({
         onLaunchEvent={handleLaunchEvent}
       />
 
-      <WorkspaceSessionsWatcher
-        workspaceId={workspaceId}
-        onSessionsUpdate={handleWorkspaceSessionsUpdate}
-      />
+      {initialBootstrapCleanupDone ? (
+        <WorkspaceSessionsWatcher
+          workspaceId={workspaceId}
+          onSessionsUpdate={handleWorkspaceSessionsUpdate}
+        />
+      ) : null}
 
       {!isMinimalMode ? (
         <View

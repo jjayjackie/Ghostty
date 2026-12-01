@@ -1,7 +1,6 @@
 import { settingsRpc, type PluginCleanup } from "@getpaseo/plugin";
 import type {
   PluginButton,
-  PluginButtonMenuEntry,
   PluginButtonRegistration,
   PluginClientContext,
   PluginSubscriptionHandle,
@@ -95,6 +94,59 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
   let settingsHydrated = typeof client.rpc !== "function";
 
   const headerButtons = new Map<string, PluginButtonRegistration<PluginText>>();
+  let profileCommandCleanups: PluginCleanup[] = [];
+
+  const clearProfileCommands = () => {
+    const cleanups = profileCommandCleanups;
+    profileCommandCleanups = [];
+    for (const remove of cleanups) {
+      try {
+        void remove();
+      } catch {
+        // Ignore cleanup errors on already-removed command items.
+      }
+    }
+  };
+
+  const syncProfileCommands = () => {
+    clearProfileCommands();
+    if (disposed || typeof client.addCommandCenterItem !== "function") {
+      return;
+    }
+    const usedIds = new Set<string>([
+      "open-ghostty-terminal",
+      "toggle-ghostty-minimal-mode",
+      "toggle-paseo-terminal-ghostty",
+      "open-ghostty-settings",
+    ]);
+    for (const profile of cachedProfiles) {
+      const profileId = profile.id;
+      const commandId = sanitizeButtonMenuId(
+        "launch-profile",
+        profileId,
+        usedIds,
+      );
+      try {
+        const remove = client.addCommandCenterItem({
+          id: commandId,
+          title: `Ghostty: ${profile.name}`,
+          icon: "Terminal",
+          keywords: ["ghostty", "terminal", "profile", profile.name, profileId],
+          context: "workspace",
+          onSelect(ctx) {
+            const wsId = ctx?.workspace?.id;
+            if (wsId) {
+              return launchInGhostty(wsId, profileId);
+            }
+            ctx?.openPanel?.(PANEL_ID);
+          },
+        });
+        profileCommandCleanups.push(remove);
+      } catch {
+        // Ignore duplicate or unsupported command center registrations.
+      }
+    }
+  };
 
   const openSettingsSafe = () => {
     if (disposed || typeof client.openSettings !== "function") {
@@ -180,6 +232,7 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
         showHeaderLauncher,
         minimalMode,
       });
+      syncProfileCommands();
       updateAllHeaderButtons();
     } catch {
       // Ignore transient daemon RPC failures during initial connect.
@@ -294,92 +347,22 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
     );
   };
 
-  const buildHeaderButton = (workspaceId: string): PluginButton<PluginText> => {
-    const usedIds = new Set<string>();
-    const items: PluginButtonMenuEntry<PluginText>[] = [
-      {
-        kind: "item",
-        id: sanitizeButtonMenuId("default", "shell", usedIds),
-        title: ghosttyMessages.message("header.defaultShell"),
-        icon: GHOSTTY_PLUGIN_ICON,
-        behavior: {
-          kind: "action",
-          onPress: () => launchInGhostty(workspaceId),
-        },
+  /**
+   * Bug #229: Uses direct `behavior.kind === "action"` instead of `"menu"` so
+   * Paseo 0.18.2 renders a plain Pressable with zero `<MenuRoot>` overlay,
+   * eliminating upstream duplicate dropdown menus at `(8, 8)` (paseo#7235/#8167).
+   */
+  const buildHeaderButton = (workspaceId: string): PluginButton<PluginText> => ({
+    title: ghosttyMessages.message("header.launchGhostty"),
+    icon: GHOSTTY_PLUGIN_ICON,
+    visible: settingsHydrated && showHeaderLauncher,
+    behavior: {
+      kind: "action",
+      onPress: () => {
+        openWorkspaceGhosttyPanel(workspaceId);
       },
-    ];
-
-    for (const profile of cachedProfiles) {
-      const profileId = profile.id;
-      items.push({
-        kind: "item",
-        id: sanitizeButtonMenuId("profile", profileId, usedIds),
-        title: profile.name,
-        icon: "Terminal",
-        behavior: {
-          kind: "action",
-          onPress: () => launchInGhostty(workspaceId, profileId),
-        },
-      });
-    }
-
-    items.push(
-      {
-        kind: "separator",
-        id: sanitizeButtonMenuId("ghostty", "settings-separator", usedIds),
-      },
-      {
-        kind: "item",
-        id: sanitizeButtonMenuId("toggle", "minimal-mode", usedIds),
-        title: ghosttyMessages.message("header.toggleMinimalMode"),
-        icon: minimalMode ? "Check" : "PanelTop",
-        behavior: {
-          kind: "action",
-          onPress: async () => {
-            await handleToggleMinimalMode();
-          },
-        },
-      },
-      {
-        kind: "item",
-        id: sanitizeButtonMenuId("toggle", "paseo-takeover", usedIds),
-        title: ghosttyMessages.message(
-          useGhosttyForPaseoTerminal
-            ? "toolbar.paseoTakeoverOn"
-            : "toolbar.paseoTakeoverOff",
-        ),
-        icon: useGhosttyForPaseoTerminal ? "Check" : "SquareTerminal",
-        behavior: {
-          kind: "action",
-          onPress: async () => {
-            await handleToggleTakeover();
-          },
-        },
-      },
-      {
-        kind: "item",
-        id: sanitizeButtonMenuId("open", "ghostty-settings", usedIds),
-        title: ghosttyMessages.message("header.openSettings"),
-        icon: "Settings",
-        behavior: {
-          kind: "action",
-          onPress: () => {
-            openSettingsSafe();
-          },
-        },
-      },
-    );
-
-    return {
-      title: ghosttyMessages.message("header.launchGhostty"),
-      icon: GHOSTTY_PLUGIN_ICON,
-      visible: settingsHydrated && showHeaderLauncher,
-      behavior: {
-        kind: "menu",
-        items,
-      },
-    };
-  };
+    },
+  });
 
   const removeHeaderButton = (workspaceId: string) => {
     const existing = headerButtons.get(workspaceId);
@@ -592,6 +575,7 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
     for (const workspaceId of [...headerButtons.keys()]) {
       removeHeaderButton(workspaceId);
     }
+    clearProfileCommands();
     void removeSettings();
     void removeOpenSettingsCommand();
     void removeTakeoverCommand();

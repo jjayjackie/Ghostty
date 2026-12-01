@@ -1110,9 +1110,11 @@ function createUtf8StreamDecoder(): Utf8StreamDecoder {
 }
 
 export const CANONICAL_NERD_SYMBOLS_FONT_NAME = "Symbols Nerd Font";
+export const CANONICAL_EMOJI_FONT_NAME = "Noto Color Emoji";
 
 const NERD_SYMBOLS_FONT_NAME_RE =
   /symbols\s*nerd|nerd\s*fonts?\s*symbols|symbolsnerd/i;
+const NOTO_EMOJI_FONT_NAME_RE = /noto\s*(?:color\s*)?emoji/i;
 
 export interface SynchronizedOutputState {
   readonly active: boolean;
@@ -1170,6 +1172,9 @@ export function normalizeLocalFontName(name: string): string {
   if (NERD_SYMBOLS_FONT_NAME_RE.test(trimmed)) {
     return CANONICAL_NERD_SYMBOLS_FONT_NAME;
   }
+  if (NOTO_EMOJI_FONT_NAME_RE.test(trimmed)) {
+    return CANONICAL_EMOJI_FONT_NAME;
+  }
   return trimmed;
 }
 
@@ -1179,7 +1184,9 @@ export function hasPrimaryLocalFont(
   return loadedFonts.some(
     (font) =>
       font.kind === "primary" ||
-      (font.kind === undefined && !NERD_SYMBOLS_FONT_NAME_RE.test(font.name)),
+      (font.kind === undefined &&
+        !NERD_SYMBOLS_FONT_NAME_RE.test(font.name) &&
+        !NOTO_EMOJI_FONT_NAME_RE.test(font.name)),
   );
 }
 
@@ -1190,13 +1197,13 @@ function fontSortRank(font: LocalFontBuffer): number {
   if (NERD_SYMBOLS_FONT_NAME_RE.test(font.name)) {
     return 1;
   }
-  if (font.kind === "symbol") {
+  if (font.kind === "emoji" || NOTO_EMOJI_FONT_NAME_RE.test(font.name)) {
     return 2;
   }
-  if (font.kind === "cjk") {
+  if (font.kind === "symbol") {
     return 3;
   }
-  if (font.kind === "emoji") {
+  if (font.kind === "cjk") {
     return 4;
   }
   return 0;

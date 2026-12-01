@@ -34,6 +34,7 @@ import {
   ackInitialAttachRpc,
   ackLaunchRequestRpc,
   claimLaunchRequestRpc,
+  cleanupDetachedSessionsRpc,
   closeSessionRpc,
   confirmHandoverRpc,
   createSessionRpc,
@@ -65,6 +66,16 @@ import {
   reconcileStreamFrame,
   type DecodedStreamFrame,
 } from "../shared/stream-frame";
+import {
+  BUNDLED_EMOJI_FONT_AVAILABLE,
+  BUNDLED_EMOJI_FONT_ID,
+  BUNDLED_EMOJI_FONT_NAME,
+  BUNDLED_SYMBOLS2_FONT_AVAILABLE,
+  BUNDLED_SYMBOLS2_FONT_ID,
+  BUNDLED_SYMBOLS2_FONT_NAME,
+  loadBundledEmojiFont,
+  loadBundledSymbols2Font,
+} from "../server/bundled-emoji-symbols-fonts";
 import {
   BUNDLED_NERD_SYMBOLS_FONT_ID,
   BUNDLED_NERD_SYMBOLS_FONT_NAME,
@@ -122,12 +133,19 @@ import {
 } from "../server/pty-adapter";
 import {
   DEFAULT_MAX_REPLAY_BYTES,
+  DEFAULT_UNWATCHED_DETACHED_SESSION_TTL_MS,
   MAX_CONFIGURED_REPLAY_BYTES,
   ReplayRingBuffer,
   STATUS_CLOSE_DRAIN_MS,
   SessionManager,
   scrollbackMbToReplayBytes,
 } from "../server/session-manager";
+
+const BUNDLED_FONT_IDS = new Set([
+  BUNDLED_NERD_SYMBOLS_FONT_ID,
+  BUNDLED_EMOJI_FONT_ID,
+  BUNDLED_SYMBOLS2_FONT_ID,
+]);
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -2562,6 +2580,120 @@ describe("SessionManager", () => {
     await manager.disposeAll();
     await expect(disposeWatcherDone).resolves.toBeUndefined();
   });
+
+  it("closes detached workspace sessions selectively via closeDetachedWorkspaceSessions and defaults unwatched detach TTL to 60s (Bug #230)", async () => {
+    vi.useFakeTimers();
+    const harness = createMockPtyHarness({ autoExitOnKill: true });
+    expect(DEFAULT_UNWATCHED_DETACHED_SESSION_TTL_MS).toBe(60_000);
+
+    // Default SessionManager uses 60s unwatched detach TTL when no watcher is active
+    const defaultManager = new SessionManager({ spawner: harness.spawner });
+    const autoReapSession = await defaultManager.createSession({
+      workspaceId: "ws-default-ttl",
+      cwd: "/tmp",
+      shell: "/bin/sh",
+      cols: 80,
+      rows: 24,
+    });
+    vi.advanceTimersByTime(59_999);
+    expect(defaultManager.getSession(autoReapSession.sessionId).exists).toBe(true);
+    vi.advanceTimersByTime(2);
+    expect(defaultManager.getSession(autoReapSession.sessionId).exists).toBe(false);
+    await defaultManager.disposeAll();
+
+    // closeDetachedWorkspaceSessions kills 0-viewer alive & exited sessions in target workspace,
+    // preserves active-viewer sessions, preserves excluded session IDs, and isolates other workspaces
+    const manager = new SessionManager({
+      spawner: harness.spawner,
+      detachedSessionTtlMs: Number.POSITIVE_INFINITY,
+    });
+
+    const watchedUpdates: WorkspaceSessionsEvent[] = [];
+    const watcherCtrl = new AbortController();
+    const watcherDone = manager.subscribeWorkspaceSessions("ws-target", {
+      signal: watcherCtrl.signal,
+      push: async (ev) => {
+        watchedUpdates.push(ev);
+      },
+    });
+    await flushMicrotasks();
+
+    const orphanAlive = await manager.createSession({
+      workspaceId: "ws-target",
+      cwd: "/tmp",
+      shell: "/bin/sh",
+      cols: 80,
+      rows: 24,
+      title: "Orphan Alive",
+    });
+    const orphanExited = await manager.createSession({
+      workspaceId: "ws-target",
+      cwd: "/tmp",
+      shell: "/bin/sh",
+      cols: 80,
+      rows: 24,
+      title: "Orphan Exited",
+    });
+    const activeViewed = await manager.createSession({
+      workspaceId: "ws-target",
+      cwd: "/tmp",
+      shell: "/bin/sh",
+      cols: 80,
+      rows: 24,
+      title: "Active Viewed",
+    });
+    const excludedLaunch = await manager.createSession({
+      workspaceId: "ws-target",
+      cwd: "/tmp",
+      shell: "/bin/sh",
+      cols: 80,
+      rows: 24,
+      title: "Excluded Launch",
+    });
+    const otherWorkspace = await manager.createSession({
+      workspaceId: "ws-other",
+      cwd: "/tmp",
+      shell: "/bin/sh",
+      cols: 80,
+      rows: 24,
+      title: "Other WS",
+    });
+
+    // Mark orphanExited as already exited
+    harness.spawned[2].emitExit(0);
+
+    // Attach active output viewer to activeViewed
+    const outCtrl = new AbortController();
+    const outDone = manager.subscribeOutput(activeViewed.sessionId, {
+      fromOffset: 0,
+      signal: outCtrl.signal,
+      push: async () => {},
+    });
+    await flushMicrotasks();
+
+    const closedCount = manager.closeDetachedWorkspaceSessions("ws-target", [
+      excludedLaunch.sessionId,
+    ]);
+    expect(closedCount).toBe(2);
+    expect(manager.getSession(orphanAlive.sessionId).exists).toBe(false);
+    expect(manager.getSession(orphanExited.sessionId).exists).toBe(false);
+    expect(manager.getSession(activeViewed.sessionId).exists).toBe(true);
+    expect(manager.getSession(excludedLaunch.sessionId).exists).toBe(true);
+    expect(manager.getSession(otherWorkspace.sessionId).exists).toBe(true);
+
+    // Workspace watcher received live update reflecting only surviving ws-target sessions
+    await flushMicrotasks();
+    expect(watchedUpdates[watchedUpdates.length - 1].sessions.map((s) => s.sessionId)).toEqual([
+      activeViewed.sessionId,
+      excludedLaunch.sessionId,
+    ]);
+
+    outCtrl.abort();
+    watcherCtrl.abort();
+    await expect(outDone).resolves.toBeUndefined();
+    await expect(watcherDone).resolves.toBeUndefined();
+    await manager.disposeAll();
+  });
 });
 
 describe("FontDiscoveryService", () => {
@@ -2619,11 +2751,12 @@ describe("FontDiscoveryService", () => {
     });
 
     const fonts = await service.listFonts({ preferredFamily: "JetBrains Mono" });
-    expect(fonts.map((f) => f.kind)).toEqual(["primary", "symbol", "cjk", "emoji"]);
-    expect(fonts[0].name).toBe("JetBrainsMono-Regular");
-    expect(fonts[1].name).toBe(BUNDLED_NERD_SYMBOLS_FONT_NAME);
-    expect(fonts[2].name).toBe("NotoSansCJKsc-Regular");
-    expect(fonts[3].name).toBe("NotoColorEmoji");
+    const hostFonts = fonts.filter((f) => !BUNDLED_FONT_IDS.has(f.id));
+    expect(hostFonts.map((f) => f.kind)).toEqual(["primary", "symbol", "emoji", "cjk"]);
+    expect(hostFonts[0].name).toBe("JetBrainsMono-Regular");
+    expect(hostFonts[1].name).toBe(BUNDLED_NERD_SYMBOLS_FONT_NAME);
+    expect(hostFonts[2].name).toBe("NotoColorEmoji");
+    expect(hostFonts[3].name).toBe("NotoSansCJKsc-Regular");
 
     for (const font of fonts) {
       expect(font.id).toMatch(/^[a-f0-9]{24}$/);
@@ -2687,7 +2820,7 @@ describe("FontDiscoveryService", () => {
       service.listFonts(),
       service.listFonts(),
     ]);
-    expect(r1.filter((f) => f.id !== BUNDLED_NERD_SYMBOLS_FONT_ID)).toHaveLength(1);
+    expect(r1.filter((f) => !BUNDLED_FONT_IDS.has(f.id))).toHaveLength(1);
     expect(r2).toEqual(r1);
     expect(r3).toEqual(r1);
     expect(service.completedScanCount).toBe(1);
@@ -2821,7 +2954,7 @@ describe("FontDiscoveryService", () => {
         } else if (process.platform === "linux") {
           expect(service.lastTraversalMode).toBe("linux-proc-dirfd");
         }
-        expect(listed.filter((f) => f.id !== BUNDLED_NERD_SYMBOLS_FONT_ID)).toHaveLength(1);
+        expect(listed.filter((f) => !BUNDLED_FONT_IDS.has(f.id))).toHaveLength(1);
         expect(listed[0].name).toBe("SwapMono");
         expect(await service.validateCustomFontPath(fifoPath)).toBeNull();
 
@@ -2909,7 +3042,7 @@ describe("FontDiscoveryService", () => {
       expect(await noDirFdService.discoverFonts()).toEqual([]);
       expect(noDirFdService.lastTraversalMode).toBe("unavailable");
       expect(
-        (await noDirFdService.listFonts()).filter((f) => f.id !== BUNDLED_NERD_SYMBOLS_FONT_ID),
+        (await noDirFdService.listFonts()).filter((f) => !BUNDLED_FONT_IDS.has(f.id)),
       ).toEqual([]);
       expect(
         await noDirFdService.validateCustomFontPath(
@@ -3690,6 +3823,22 @@ describe("FontDiscoveryService", () => {
         revision: bundledRevision,
         load: () => rawBundled.slice(),
       },
+      bundledEmoji: {
+        available: false,
+        id: BUNDLED_EMOJI_FONT_ID,
+        name: BUNDLED_EMOJI_FONT_NAME,
+        bytes: 0,
+        revision: "0000000000000000",
+        load: () => null,
+      },
+      bundledSymbols2: {
+        available: false,
+        id: BUNDLED_SYMBOLS2_FONT_ID,
+        name: BUNDLED_SYMBOLS2_FONT_NAME,
+        bytes: 0,
+        revision: "0000000000000000",
+        load: () => null,
+      },
     });
 
     const bundledList = await bundledService.listFonts({ preferredFamily: "JetBrains Mono" });
@@ -3736,6 +3885,158 @@ describe("FontDiscoveryService", () => {
     const readHostNerd = await bundledService.readFontById(hostSymbols[0].id, hostSymbols[0].revision);
     expect(Array.from(readHostNerd)).toEqual(Array.from(hostNerdPayload));
     await bundledService.dispose();
+  });
+
+  it("discovers and serves bundled Noto Color Emoji & Noto Sans Symbols 2 in optimal priority order with budget, slice isolation, and host overrides (Bug #231)", async () => {
+    // Pre-sync / post-sync contract for module loaders
+    const moduleEmoji = loadBundledEmojiFont();
+    if (BUNDLED_EMOJI_FONT_AVAILABLE) {
+      expect(moduleEmoji).toBeInstanceOf(Uint8Array);
+      expect(hasValidFontMagicHeader(moduleEmoji!)).toBe(true);
+    } else {
+      expect(moduleEmoji).toBeNull();
+    }
+    const moduleSymbols2 = loadBundledSymbols2Font();
+    if (BUNDLED_SYMBOLS2_FONT_AVAILABLE) {
+      expect(moduleSymbols2).toBeInstanceOf(Uint8Array);
+      expect(hasValidFontMagicHeader(moduleSymbols2!)).toBe(true);
+    } else {
+      expect(moduleSymbols2).toBeNull();
+    }
+
+    await fs.writeFile(
+      path.join(fontsDir, "JetBrainsMono-Regular.ttf"),
+      makeFakeFontBytes("ttf", "jb-regular"),
+    );
+    await fs.writeFile(
+      path.join(fontsDir, "AppleSymbols.ttf"),
+      makeFakeFontBytes("ttf", "apple-symbols"),
+    );
+    await fs.writeFile(
+      path.join(fontsDir, "NotoSansCJKsc-Regular.otf"),
+      makeFakeFontBytes("otf", "cjk-regular"),
+    );
+
+    const nerdBytes = new Uint8Array(makeFakeFontBytes("ttf", "bundled-nerd-payload"));
+    const emojiBytes = new Uint8Array(makeFakeFontBytes("ttf", "bundled-emoji-payload-123456"));
+    const symbols2Bytes = new Uint8Array(makeFakeFontBytes("ttf", "bundled-symbols2-payload"));
+    const nerdRev = crypto.createHash("sha256").update(nerdBytes).digest("hex").slice(0, 16);
+    const emojiRev = crypto.createHash("sha256").update(emojiBytes).digest("hex").slice(0, 16);
+    const symbols2Rev = crypto
+      .createHash("sha256")
+      .update(symbols2Bytes)
+      .digest("hex")
+      .slice(0, 16);
+
+    const beforeReadIds: string[] = [];
+    let releaseReadGate!: () => void;
+    const readGate = new Promise<void>((resolve) => {
+      releaseReadGate = resolve;
+    });
+
+    const service = new FontDiscoveryService({
+      fontDirs: [fontsDir],
+      homeDir,
+      scanCacheTtlMs: 0,
+      maxInFlightReadBytes: emojiBytes.byteLength + 4,
+      onBeforeFileRead: async (id) => {
+        beforeReadIds.push(id);
+        if (id === BUNDLED_EMOJI_FONT_ID && beforeReadIds.length === 1) {
+          await readGate;
+        }
+      },
+      bundledNerdSymbols: {
+        available: true,
+        id: BUNDLED_NERD_SYMBOLS_FONT_ID,
+        name: BUNDLED_NERD_SYMBOLS_FONT_NAME,
+        bytes: nerdBytes.byteLength,
+        revision: nerdRev,
+        load: () => nerdBytes.slice(),
+      },
+      bundledEmoji: {
+        available: true,
+        id: BUNDLED_EMOJI_FONT_ID,
+        name: BUNDLED_EMOJI_FONT_NAME,
+        bytes: emojiBytes.byteLength,
+        revision: emojiRev,
+        load: () => emojiBytes.slice(),
+      },
+      bundledSymbols2: {
+        available: true,
+        id: BUNDLED_SYMBOLS2_FONT_ID,
+        name: BUNDLED_SYMBOLS2_FONT_NAME,
+        bytes: symbols2Bytes.byteLength,
+        revision: symbols2Rev,
+        load: () => symbols2Bytes.slice(),
+      },
+    });
+
+    // 1. Exact priority order: primary -> Symbols Nerd Font -> Noto Color Emoji -> AppleSymbols -> Noto Sans Symbols 2 -> cjk
+    const listed = await service.listFonts({ preferredFamily: "JetBrains Mono" });
+    expect(listed.map((f) => ({ kind: f.kind, name: f.name }))).toEqual([
+      { kind: "primary", name: "JetBrainsMono-Regular" },
+      { kind: "symbol", name: "Symbols Nerd Font" },
+      { kind: "emoji", name: "Noto Color Emoji" },
+      { kind: "symbol", name: "AppleSymbols" },
+      { kind: "symbol", name: "Noto Sans Symbols 2" },
+      { kind: "cjk", name: "NotoSansCJKsc-Regular" },
+    ]);
+    expect(listed[2].id).toBe(BUNDLED_EMOJI_FONT_ID);
+    expect(listed[4].id).toBe(BUNDLED_SYMBOLS2_FONT_ID);
+
+    // 2. Read budget serializes concurrent bundled reads; returns independent .slice() copies; enforces revision!
+    const pendingEmoji = service.readFontById(BUNDLED_EMOJI_FONT_ID, emojiRev);
+    const pendingSymbols2 = service.readFontById(BUNDLED_SYMBOLS2_FONT_ID, symbols2Rev);
+    await flushMicrotasks();
+    // Budget fits only 1 bundled font at a time -> symbols2 waits until emoji finishes!
+    expect(beforeReadIds).toEqual([BUNDLED_EMOJI_FONT_ID]);
+
+    releaseReadGate();
+    const [readEmojiA, readSymbols2A] = await Promise.all([pendingEmoji, pendingSymbols2]);
+    expect(beforeReadIds).toEqual([BUNDLED_EMOJI_FONT_ID, BUNDLED_SYMBOLS2_FONT_ID]);
+    expect(Array.from(readEmojiA)).toEqual(Array.from(emojiBytes));
+    expect(Array.from(readSymbols2A)).toEqual(Array.from(symbols2Bytes));
+
+    // Mutating returned buffer does NOT corrupt subsequent reads (.slice() isolation)
+    readEmojiA[0] = 0xee;
+    readSymbols2A[0] = 0xdd;
+    const readEmojiB = await service.readFontById(BUNDLED_EMOJI_FONT_ID, emojiRev);
+    const readSymbols2B = await service.readFontById(BUNDLED_SYMBOLS2_FONT_ID, symbols2Rev);
+    expect(readEmojiB[0]).toBe(emojiBytes[0]);
+    expect(readSymbols2B[0]).toBe(symbols2Bytes[0]);
+
+    await expect(
+      service.readFontById(BUNDLED_EMOJI_FONT_ID, "0000000000000000"),
+    ).rejects.toThrow(/revision mismatch/i);
+    await expect(
+      service.readFontById(BUNDLED_SYMBOLS2_FONT_ID, "0000000000000000"),
+    ).rejects.toThrow(/revision mismatch/i);
+
+    // 3. Host NotoColorEmoji.ttf & NotoSansSymbols2-Regular.ttf suppress bundled fallbacks cleanly
+    await fs.writeFile(
+      path.join(fontsDir, "NotoColorEmoji.ttf"),
+      makeFakeFontBytes("ttf", "host-emoji-override"),
+    );
+    await fs.writeFile(
+      path.join(fontsDir, "NotoSansSymbols2-Regular.ttf"),
+      makeFakeFontBytes("ttf", "host-symbols2-override"),
+    );
+
+    const hostOverrideList = await service.listFonts({ preferredFamily: "JetBrains Mono" });
+    const emojiDesc = hostOverrideList.find((f) => f.kind === "emoji");
+    expect(emojiDesc).toBeDefined();
+    expect(emojiDesc?.id).not.toBe(BUNDLED_EMOJI_FONT_ID);
+    expect(emojiDesc?.name).toBe("NotoColorEmoji");
+    expect(hostOverrideList.some((f) => f.id === BUNDLED_SYMBOLS2_FONT_ID)).toBe(false);
+
+    // 4. Post-dispose reads reject cleanly
+    await service.dispose();
+    await expect(service.readFontById(BUNDLED_EMOJI_FONT_ID, emojiRev)).rejects.toThrow(
+      /disposed/i,
+    );
+    await expect(service.readFontById(BUNDLED_SYMBOLS2_FONT_ID, symbols2Rev)).rejects.toThrow(
+      /disposed/i,
+    );
   });
 });
 
@@ -4521,7 +4822,7 @@ describe("index.server.ts contribute()", () => {
     await fs.rm(tmpDir, { recursive: true, force: true });
   });
 
-  it("registers all 19 handlers, reads customFontPath strictly from host settings (M3), and validates tmuxAttachTarget (M8)", async () => {
+  it("registers all 20 handlers, reads customFontPath strictly from host settings (M3), and validates tmuxAttachTarget (M8)", async () => {
     const customFont = path.join(tmpDir, "HostOnlyMono.ttf");
     const fontBytes = makeFakeFontBytes("ttf", "host-only-font-data");
     await fs.writeFile(customFont, fontBytes);
@@ -4544,6 +4845,7 @@ describe("index.server.ts contribute()", () => {
           writeInputRpc.name,
           resizeSessionRpc.name,
           closeSessionRpc.name,
+          cleanupDetachedSessionsRpc.name,
           ackInitialAttachRpc.name,
           confirmHandoverRpc.name,
           listFontsRpc.name,
@@ -5985,5 +6287,144 @@ describe("index.server.ts contribute()", () => {
     await expect(nativeSub).resolves.toBeUndefined();
     expect(coord.subscriberCount).toBe(0);
     expect(coord.activeDesktopWebRendererCount).toBe(0);
+  });
+
+  it("reaps 0-viewer workspace PTYs via ghostty.sessions.cleanup-detached while protecting active viewers, excludeSessionIds, pending LaunchCoordinator launches, and other workspaces (Bug #230)", async () => {
+    const wsDirA = path.join(tmpDir, "ws-clean-a");
+    const wsDirB = path.join(tmpDir, "ws-clean-b");
+    await Promise.all([
+      fs.mkdir(wsDirA, { recursive: true }),
+      fs.mkdir(wsDirB, { recursive: true }),
+    ]);
+
+    const paseo = createMockPaseo({
+      "ws-clean-a": { workspaceDirectory: wsDirA, projectRootPath: wsDirA },
+      "ws-clean-b": { workspaceDirectory: wsDirB, projectRootPath: wsDirB },
+    });
+
+    const harness = createMockPtyHarness({ autoExitOnKill: true });
+    const manager = new SessionManager({
+      spawner: harness.spawner,
+      detachedSessionTtlMs: Number.POSITIVE_INFINITY,
+    });
+    const coordinator = new LaunchCoordinator();
+    const mock = createMockServerHarness({
+      ...DEFAULT_GHOSTTY_SETTINGS,
+      defaultShell: "/bin/sh",
+    });
+
+    const cleanup = createServerPlugin(mock.server, {
+      sessionManager: manager,
+      launchCoordinator: coordinator,
+    });
+
+    const createHandler = mock.rpcHandlers.get(createSessionRpc.name)!;
+    const getHandler = mock.rpcHandlers.get(getSessionRpc.name)!;
+    const cleanupDetachedHandler = mock.rpcHandlers.get(cleanupDetachedSessionsRpc.name)!;
+    const outputSubHandler = mock.subHandlers.get(sessionOutputSub.name)!;
+
+    try {
+      const orphan1 = (await createHandler(
+        { workspaceId: "ws-clean-a", cols: 80, rows: 24 },
+        { paseo },
+      )) as { sessionId: string; cwd: string; shell: string; backend: "node-pty" | "python-pty"; createdAt: number };
+      const orphan2 = (await createHandler(
+        { workspaceId: "ws-clean-a", cols: 80, rows: 24 },
+        { paseo },
+      )) as { sessionId: string };
+      const activeViewed = (await createHandler(
+        { workspaceId: "ws-clean-a", cols: 80, rows: 24 },
+        { paseo },
+      )) as { sessionId: string };
+      const explicitlyExcluded = (await createHandler(
+        { workspaceId: "ws-clean-a", cols: 80, rows: 24 },
+        { paseo },
+      )) as { sessionId: string };
+      const pendingIntercepted = (await createHandler(
+        { workspaceId: "ws-clean-a", cols: 80, rows: 24 },
+        { paseo },
+      )) as { sessionId: string; cwd: string; shell: string; backend: "node-pty" | "python-pty"; createdAt: number };
+      const otherWorkspaceSession = (await createHandler(
+        { workspaceId: "ws-clean-b", cols: 80, rows: 24 },
+        { paseo },
+      )) as { sessionId: string };
+
+      // Register `pendingIntercepted` in LaunchCoordinator (simulating an in-flight Paseo Terminal takeover!)
+      coordinator.publishLaunch({
+        requestId: "req-inflight-1",
+        workspaceId: "ws-clean-a",
+        sessionId: pendingIntercepted.sessionId,
+        title: "Claude Limited",
+        shell: pendingIntercepted.shell,
+        cwd: pendingIntercepted.cwd,
+        backend: pendingIntercepted.backend,
+        createdAt: pendingIntercepted.createdAt,
+        source: "paseo-terminal",
+      });
+      expect(coordinator.getPendingSessionIds("ws-clean-a")).toEqual([
+        pendingIntercepted.sessionId,
+      ]);
+
+      // Attach an active viewer to `activeViewed`
+      const viewerCtrl = new AbortController();
+      const viewerDone = outputSubHandler(
+        { sessionId: activeViewed.sessionId, fromOffset: 0 },
+        { paseo, push: async () => {}, signal: viewerCtrl.signal },
+      );
+      await flushMicrotasks();
+
+      // Call ghostty.sessions.cleanup-detached on ws-clean-a
+      const cleanupResult = (await cleanupDetachedHandler(
+        {
+          workspaceId: "ws-clean-a",
+          excludeSessionIds: [explicitlyExcluded.sessionId],
+        },
+        { paseo },
+      )) as { ok: boolean; closedCount: number };
+
+      expect(cleanupResult).toEqual({ ok: true, closedCount: 2 });
+
+      // orphan1 & orphan2 were terminated
+      expect(await getHandler({ sessionId: orphan1.sessionId }, { paseo })).toMatchObject({
+        exists: false,
+      });
+      expect(await getHandler({ sessionId: orphan2.sessionId }, { paseo })).toMatchObject({
+        exists: false,
+      });
+
+      // activeViewed, explicitlyExcluded, pendingIntercepted, and otherWorkspaceSession ALL survived!
+      expect(await getHandler({ sessionId: activeViewed.sessionId }, { paseo })).toMatchObject({
+        exists: true,
+        alive: true,
+      });
+      expect(
+        await getHandler({ sessionId: explicitlyExcluded.sessionId }, { paseo }),
+      ).toMatchObject({
+        exists: true,
+        alive: true,
+      });
+      expect(
+        await getHandler({ sessionId: pendingIntercepted.sessionId }, { paseo }),
+      ).toMatchObject({
+        exists: true,
+        alive: true,
+      });
+      expect(
+        await getHandler({ sessionId: otherWorkspaceSession.sessionId }, { paseo }),
+      ).toMatchObject({
+        exists: true,
+        alive: true,
+      });
+
+      viewerCtrl.abort();
+      await expect(viewerDone).resolves.toBeUndefined();
+    } finally {
+      await cleanup();
+    }
+
+    // Throws cleanly after plugin cleanup()
+    expect(() =>
+      cleanupDetachedHandler({ workspaceId: "ws-clean-a", excludeSessionIds: [] }, { paseo }),
+    ).toThrow(/shutting down/i);
   });
 });

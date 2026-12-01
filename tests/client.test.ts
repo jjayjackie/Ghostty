@@ -89,6 +89,7 @@ import {
   resolveRecoverySubscribeMode,
 } from "../client/terminal-panel";
 import {
+  CANONICAL_EMOJI_FONT_NAME,
   CANONICAL_NERD_SYMBOLS_FONT_NAME,
   computeMinRenderableSize,
   createFontReconciler,
@@ -711,11 +712,22 @@ describe("client/web.ts pure helpers", () => {
       name: "Symbols Nerd Font",
     });
 
-    // M7: Explicit kinds are sorted strictly: primary -> Symbols Nerd Font -> symbol -> cjk -> emoji
+    // M7 + Bug #231: Explicit kinds are sorted strictly:
+    // primary -> Symbols Nerd Font -> emoji (Noto Color Emoji) -> other symbols -> cjk
+    expect(CANONICAL_EMOJI_FONT_NAME).toBe("Noto Color Emoji");
+    expect(normalizeLocalFontName("NotoEmoji[wght].ttf")).toBe(
+      "Noto Color Emoji",
+    );
+    expect(normalizeLocalFontName("NotoEmoji")).toBe("Noto Color Emoji");
+    expect(normalizeLocalFontName("Noto Sans Symbols 2")).toBe(
+      "Noto Sans Symbols 2",
+    );
+
     const unsortedTyped: LocalFontBuffer[] = [
-      { name: "Apple Color Emoji.ttc", kind: "emoji", data: ttf },
       { name: "PingFang.ttc", kind: "cjk", data: ttf },
+      { name: "Noto Sans Symbols 2", kind: "symbol", data: ttf },
       { name: "Apple Symbols.ttf", kind: "symbol", data: ttf },
+      { name: "NotoEmoji[wght].ttf", kind: "emoji", data: ttf },
       { name: "SymbolsNerdFont-Regular.ttf", kind: "symbol", data: ttf },
       { name: "JetBrainsMono-Regular.ttf", kind: "primary", data: ttf },
     ];
@@ -729,9 +741,10 @@ describe("client/web.ts pure helpers", () => {
     ).toEqual([
       "JetBrainsMono-Regular.ttf",
       "Symbols Nerd Font",
+      "Noto Color Emoji",
+      "Noto Sans Symbols 2",
       "Apple Symbols.ttf",
       "PingFang.ttc",
-      "Apple Color Emoji.ttc",
     ]);
   });
 
@@ -2113,9 +2126,10 @@ describe("index.client.tsx registration contract", () => {
       },
     );
 
+    const addCommandCenterItem = vi.fn(() => removeCommand);
     const mockClient = {
       addWorkspacePanel: vi.fn(() => removePanel),
-      addCommandCenterItem: vi.fn(() => removeCommand),
+      addCommandCenterItem,
       addSettingsScreen: vi.fn(() => removeSettings),
       addHeaderButton,
       openPanel,
@@ -2156,32 +2170,50 @@ describe("index.client.tsx registration contract", () => {
       workspaceId: "ws-42",
     });
 
-    // Header button for ws-1 was registered and populated with daemon profiles
+    // Bug #229: Header button uses direct behavior.kind === "action" (never "menu")
+    // so Paseo 0.18.2 never renders a duplicate dropdown overlay at (8, 8).
     expect(addHeaderButton).toHaveBeenCalled();
     const ws1Button = latestHeaderButtons.get("ws-1") as {
+      visible?: boolean;
       behavior?: {
         kind: string;
-        items?: Array<{
-          kind: string;
-          id: string;
-          title?: unknown;
-          behavior?: { kind: string; onPress?: () => void | Promise<void> };
-        }>;
+        onPress?: () => void | Promise<void>;
       };
     };
-    expect(ws1Button?.behavior?.kind).toBe("menu");
-    const claudeItem = ws1Button?.behavior?.items?.find(
-      (item) => item.id === "profile-claude-limited",
-    );
-    expect(claudeItem).toBeDefined();
-    expect(claudeItem?.title).toBe("Claude Limited");
-    const minimalModeItem = ws1Button?.behavior?.items?.find(
-      (item) => item.id === "toggle-minimal-mode",
-    );
-    expect(minimalModeItem).toBeDefined();
+    expect(ws1Button?.visible).toBe(true);
+    expect(ws1Button?.behavior?.kind).toBe("action");
+    await ws1Button?.behavior?.onPress?.();
+    expect(openPanel).toHaveBeenCalledWith("terminal", {
+      workspaceId: "ws-1",
+    });
 
-    // Pressing a profile item creates a Ghostty session via profileId and opens panel
-    await claudeItem?.behavior?.onPress?.();
+    // Dynamic Workspace Command Center items are registered per live daemon profile
+    const registeredCommands = (
+      addCommandCenterItem.mock.calls as unknown[][]
+    ).map(
+      (call) =>
+        call[0] as {
+          id: string;
+          title?: unknown;
+          context?: string;
+          onSelect?: (ctx: {
+            workspace?: { id: string };
+            openPanel?: (id: string) => void;
+          }) => void | Promise<void>;
+        },
+    );
+    const claudeCmd = registeredCommands.find(
+      (cmd) => cmd.id === "launch-profile-claude-limited",
+    );
+    expect(claudeCmd).toBeDefined();
+    expect(claudeCmd?.title).toBe("Ghostty: Claude Limited");
+    expect(claudeCmd?.context).toBe("workspace");
+
+    // Selecting the profile Command Center item creates a Ghostty session via profileId and opens panel
+    await claudeCmd?.onSelect?.({
+      workspace: { id: "ws-1" },
+      openPanel: vi.fn(),
+    });
     expect(rpc).toHaveBeenCalledWith(
       expect.objectContaining({ name: "ghostty.session.create" }),
       {
@@ -2195,14 +2227,14 @@ describe("index.client.tsx registration contract", () => {
       workspaceId: "ws-1",
     });
 
-    // Cleanup releases launch subscription, workspace subscription, and all header buttons
+    // Cleanup releases launch subscription, workspace subscription, all header buttons, and all 6 commands (4 static + 2 profiles)
     void cleanup();
     expect(releaseLaunchSub).toHaveBeenCalledTimes(1);
     expect(unsubscribeWorkspaces).toHaveBeenCalledTimes(1);
     expect(headerButtonRemoves.get("ws-1")).toHaveBeenCalledTimes(1);
     expect(headerButtonRemoves.get("ws-42")).toHaveBeenCalledTimes(1);
     expect(removePanel).toHaveBeenCalledTimes(1);
-    expect(removeCommand).toHaveBeenCalledTimes(4);
+    expect(removeCommand).toHaveBeenCalledTimes(6);
     expect(removeSettings).toHaveBeenCalledTimes(1);
   });
 
@@ -2343,16 +2375,20 @@ describe("index.client.tsx registration contract", () => {
     expect(visibilityHistory.length).toBeGreaterThan(0);
     expect(visibilityHistory.every((v) => v === false)).toBe(true);
 
-    // All menu IDs strictly match Paseo's /^[a-z][a-z0-9-]*$/ with zero collisions
-    const menuItems =
-      (
-        captured.latestWs1Button as {
-          behavior?: { items?: Array<{ id: string }> };
-        } | null
-      )?.behavior?.items ?? [];
-    const itemIds = menuItems.map((item) => item.id);
-    expect(new Set(itemIds).size).toBe(itemIds.length);
-    for (const id of itemIds) {
+    // Bug #229: Header button uses direct action behavior (no duplicate menu overlay)
+    expect(
+      (captured.latestWs1Button as { behavior?: { kind?: string } } | null)
+        ?.behavior?.kind,
+    ).toBe("action");
+
+    // All Command Center item IDs (4 static + 4 hostile/colliding profile slugs)
+    // strictly match Paseo's /^[a-z][a-z0-9-]*$/ with zero collisions
+    const commandIds = (addCommandCenterItem.mock.calls as unknown[][]).map(
+      (call) => (call[0] as { id: string }).id,
+    );
+    expect(commandIds.length).toBe(8);
+    expect(new Set(commandIds).size).toBe(commandIds.length);
+    for (const id of commandIds) {
       expect(PASEO_ID_RE.test(id)).toBe(true);
     }
 

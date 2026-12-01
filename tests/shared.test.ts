@@ -3,6 +3,7 @@ import {
   ackInitialAttachRpc,
   ackLaunchRequestRpc,
   claimLaunchRequestRpc,
+  cleanupDetachedSessionsRpc,
   closeSessionRpc,
   confirmHandoverRpc,
   createSessionRpc,
@@ -169,6 +170,7 @@ describe("shared/contracts", () => {
   it("validates GhosttyTabState as strict JSON-compatible tab state", () => {
     const emptyParsed = GhosttyTabStateSchema.parse({});
     expect(emptyParsed).toEqual(DEFAULT_GHOSTTY_TAB_STATE);
+    expect(emptyParsed.initialized).toBe(false);
 
     const partialParsed = GhosttyTabStateSchema.parse({
       sessionId: "sess-123",
@@ -177,11 +179,18 @@ describe("shared/contracts", () => {
       sessionId: "sess-123",
       title: null,
       themeOverride: null,
+      initialized: false,
     });
 
-    const roundTripped: unknown = JSON.parse(JSON.stringify(partialParsed));
-    expect(roundTripped).toEqual(partialParsed);
-    for (const value of Object.values(partialParsed)) {
+    const initializedParsed = GhosttyTabStateSchema.parse({
+      sessionId: "sess-123",
+      initialized: true,
+    });
+    expect(initializedParsed.initialized).toBe(true);
+
+    const roundTripped: unknown = JSON.parse(JSON.stringify(initializedParsed));
+    expect(roundTripped).toEqual(initializedParsed);
+    for (const value of Object.values(initializedParsed)) {
       expect(value).not.toBeUndefined();
     }
   });
@@ -207,6 +216,7 @@ describe("shared/contracts", () => {
       ackLaunchRequestRpc,
       launchEventsSub,
       workspaceSessionsSub,
+      cleanupDetachedSessionsRpc,
     ];
 
     const names = contracts.map((contract) => contract.name);
@@ -871,6 +881,58 @@ describe("shared/contracts", () => {
         },
       ],
     });
+
+    expect(cleanupDetachedSessionsRpc.name).toBe(
+      "ghostty.sessions.cleanup-detached",
+    );
+    expect(
+      cleanupDetachedSessionsRpc.input.parse({ workspaceId: "ws-1" }),
+    ).toEqual({
+      workspaceId: "ws-1",
+      excludeSessionIds: [],
+    });
+    expect(
+      cleanupDetachedSessionsRpc.input.parse({
+        workspaceId: "ws-1",
+        excludeSessionIds: ["s-keep-1", "s-keep-2"],
+      }),
+    ).toEqual({
+      workspaceId: "ws-1",
+      excludeSessionIds: ["s-keep-1", "s-keep-2"],
+    });
+    expect(
+      cleanupDetachedSessionsRpc.input.safeParse({ workspaceId: "" }).success,
+    ).toBe(false);
+    expect(
+      cleanupDetachedSessionsRpc.input.safeParse({
+        workspaceId: "ws-1",
+        excludeSessionIds: [""],
+      }).success,
+    ).toBe(false);
+    expect(
+      cleanupDetachedSessionsRpc.input.safeParse({
+        workspaceId: "ws-1",
+        excludeSessionIds: Array.from({ length: 33 }, (_, i) => `s-${i}`),
+      }).success,
+    ).toBe(false);
+    expect(
+      cleanupDetachedSessionsRpc.output.parse({ ok: true, closedCount: 2 }),
+    ).toEqual({
+      ok: true,
+      closedCount: 2,
+    });
+    expect(
+      cleanupDetachedSessionsRpc.output.safeParse({
+        ok: true,
+        closedCount: -1,
+      }).success,
+    ).toBe(false);
+    expect(
+      cleanupDetachedSessionsRpc.output.safeParse({
+        ok: true,
+        closedCount: 1.5,
+      }).success,
+    ).toBe(false);
   });
 
   it("enforces top-level Uint8Array wire contracts, offset resume, and host-owned font settings", () => {

@@ -424,6 +424,8 @@ const { harness } = vi.hoisted(() => {
               return { launch: null };
             case "ghostty.launch.ack":
               return { ok: true };
+            case "ghostty.sessions.cleanup-detached":
+              return { ok: true, closedCount: 0 };
             default:
               throw new Error(`Unhandled mock RPC: ${method}`);
           }
@@ -1297,6 +1299,7 @@ function createPanelHarness(
     readonly height?: number;
     readonly initialDisplay?: string;
     readonly minimalMode?: boolean;
+    readonly initialized?: boolean;
   } = {},
 ) {
   if (options.minimalMode !== undefined) {
@@ -1330,6 +1333,7 @@ function createPanelHarness(
     sessionId: initialSessionId,
     title: null,
     themeOverride: null,
+    initialized: options.initialized ?? initialSessionId !== null,
   };
 
   const tab: PluginWorkspacePanelProps["tab"] = {
@@ -5844,6 +5848,82 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     expect(fonts[1]).toMatchObject({ name: "Symbols Nerd Font" });
     expect(panel.container.textContent ?? "").toContain(
       "No usable local monospace font was found",
+    );
+  });
+
+  it("Bug #230: cleans up orphaned detached workspace PTYs when reopening a closed top-level tab while preserving freshly claimed launches and retained tabs", async () => {
+    // 1. Fresh top-level tab after closing previous tab (initialized: false, sessionId: null)
+    const freshPanel = createPanelHarness(null, { initialized: false });
+    await freshPanel.mount();
+
+    const freshCleanupCalls = harness.rpcCalls.filter(
+      (c) => c.method === "ghostty.sessions.cleanup-detached",
+    );
+    expect(freshCleanupCalls).toEqual([
+      {
+        method: "ghostty.sessions.cleanup-detached",
+        input: { workspaceId: "ws-1", excludeSessionIds: [] },
+      },
+    ]);
+    expect(freshPanel.getTabState().initialized).toBe(true);
+    expect(freshPanel.getTabState().sessionId).toBe("sess-1");
+
+    // 2. Fresh top-level tab opened by a freshly intercepted Paseo launch excludes that launch sessionId from cleanup
+    harness.rpcCalls.length = 0;
+    const freshLaunch: GhosttyLaunchEvent = {
+      requestId: "req-fresh-launch-1",
+      workspaceId: "ws-1",
+      sessionId: "sess-fresh-paseo",
+      title: "Antigravity Limited",
+      shell: "/usr/local/bin/antigravity",
+      cwd: "/workspace/demo",
+      backend: "node-pty",
+      createdAt: Date.now(),
+      source: "paseo-terminal",
+    };
+    let claimedOnce = false;
+    harness.customRpcHandlers.set("ghostty.launch.claim", () => {
+      if (!claimedOnce) {
+        claimedOnce = true;
+        return { launch: freshLaunch };
+      }
+      return { launch: null };
+    });
+
+    const launchPanel = createPanelHarness(null, { initialized: false });
+    await launchPanel.mount();
+
+    expect(
+      harness.rpcCalls.filter(
+        (c) => c.method === "ghostty.sessions.cleanup-detached",
+      ),
+    ).toEqual([
+      {
+        method: "ghostty.sessions.cleanup-detached",
+        input: {
+          workspaceId: "ws-1",
+          excludeSessionIds: ["sess-fresh-paseo"],
+        },
+      },
+    ]);
+    expect(launchPanel.getTabState().initialized).toBe(true);
+    expect(launchPanel.getTabState().sessionId).toBe("sess-fresh-paseo");
+
+    // 3. Restoring a retained / Cmd+R reloaded tab (initialized: true, sessionId: "sess-retained")
+    // MUST NOT call cleanupDetachedSessionsRpc and seamlessly reattaches "sess-retained"
+    harness.rpcCalls.length = 0;
+    const retainedPanel = createPanelHarness("sess-retained", {
+      initialized: true,
+    });
+    await retainedPanel.mount();
+
+    expect(
+      harness.rpcCalls.filter(
+        (c) => c.method === "ghostty.sessions.cleanup-detached",
+      ),
+    ).toEqual([]);
+    expect(requireActiveOutputSub("sess-retained").input.sessionId).toBe(
+      "sess-retained",
     );
   });
 });

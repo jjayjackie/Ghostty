@@ -41,6 +41,7 @@ const EXPECTED_RPC_METHODS = [
   "ghostty.launch.claim",
   "ghostty.launch.ack",
   "ghostty.launcher.patch-settings",
+  "ghostty.sessions.cleanup-detached",
 ];
 
 const EXPECTED_SUBSCRIPTIONS = [
@@ -53,12 +54,28 @@ const EXPECTED_SUBSCRIPTIONS = [
 const BUNDLED_NERD_SYMBOLS_FONT_ID = "000000000000000000000001";
 const BUNDLED_NERD_SYMBOLS_FONT_NAME = "Symbols Nerd Font";
 const BUNDLED_NERD_SYMBOLS_FONT_BYTES = 2440316;
+const BUNDLED_EMOJI_FONT_ID = "000000000000000000000002";
+const BUNDLED_EMOJI_FONT_NAME = "Noto Color Emoji";
+const BUNDLED_EMOJI_FONT_BYTES = 1982596;
+const BUNDLED_SYMBOLS2_FONT_ID = "000000000000000000000003";
+const BUNDLED_SYMBOLS2_FONT_NAME = "Noto Sans Symbols 2";
+const BUNDLED_SYMBOLS2_FONT_BYTES = 656828;
 
 function isBundledNerdSymbolsFontEnabled(targetDir) {
   const fontModulePath = path.join(targetDir, "server", "bundled-nerd-symbols-font.ts");
   if (!fs.existsSync(fontModulePath)) return false;
   const content = fs.readFileSync(fontModulePath, "utf8");
   return /\bBUNDLED_NERD_SYMBOLS_FONT_AVAILABLE\s*=\s*true\b/.test(content);
+}
+
+function isBundledEmojiSymbolsEnabled(targetDir) {
+  const fontModulePath = path.join(targetDir, "server", "bundled-emoji-symbols-fonts.ts");
+  if (!fs.existsSync(fontModulePath)) return false;
+  const content = fs.readFileSync(fontModulePath, "utf8");
+  return (
+    /\bBUNDLED_EMOJI_FONT_AVAILABLE\s*=\s*true\b/.test(content) &&
+    /\bBUNDLED_SYMBOLS2_FONT_AVAILABLE\s*=\s*true\b/.test(content)
+  );
 }
 
 function hasValidSfntMagic(bytes) {
@@ -609,19 +626,39 @@ function verifyMetadataConsistency() {
     }
   }
 
-  // L1: Verify THIRD_PARTY_LICENSES.md ships alongside bundled Symbols Nerd Font.
-  if (isBundledNerdSymbolsFontEnabled(TARGET_DIR)) {
+  // L1 & Bug #231: Verify THIRD_PARTY_LICENSES.md ships alongside bundled server fonts.
+  const nerdBundled = isBundledNerdSymbolsFontEnabled(TARGET_DIR);
+  const emojiSymbolsBundled = isBundledEmojiSymbolsEnabled(TARGET_DIR);
+  if (nerdBundled || emojiSymbolsBundled) {
     const thirdPartyPath = path.join(TARGET_DIR, "THIRD_PARTY_LICENSES.md");
     if (!fs.existsSync(thirdPartyPath)) {
-      fail("THIRD_PARTY_LICENSES.md is missing while BUNDLED_NERD_SYMBOLS_FONT_AVAILABLE=true");
+      fail("THIRD_PARTY_LICENSES.md is missing while bundled server font(s) are enabled");
     } else {
       const licContent = fs.readFileSync(thirdPartyPath, "utf8");
-      if (!licContent.includes("The MIT License (MIT)") || !licContent.includes("SymbolsNerdFont-Regular.ttf")) {
+      let licIssues = 0;
+      if (nerdBundled && (!licContent.includes("The MIT License (MIT)") || !licContent.includes("SymbolsNerdFont-Regular.ttf"))) {
         fail("THIRD_PARTY_LICENSES.md is missing MIT License attribution for SymbolsNerdFont-Regular.ttf");
-      } else if (!Array.isArray(pkg.files) || !pkg.files.includes("THIRD_PARTY_LICENSES.md")) {
-        fail('package.json#files must include "THIRD_PARTY_LICENSES.md" when bundled font is enabled');
-      } else {
-        pass("THIRD_PARTY_LICENSES.md present alongside bundled Symbols Nerd Font and included in package.json#files");
+        licIssues++;
+      }
+      if (
+        emojiSymbolsBundled &&
+        (!licContent.includes("SIL OPEN FONT LICENSE Version 1.1") ||
+          !licContent.includes("NotoEmoji[wght].ttf") ||
+          !licContent.includes("NotoSansSymbols2-Regular.ttf"))
+      ) {
+        fail(
+          "THIRD_PARTY_LICENSES.md is missing SIL OFL 1.1 attribution for NotoEmoji[wght].ttf and/or NotoSansSymbols2-Regular.ttf",
+        );
+        licIssues++;
+      }
+      if (!Array.isArray(pkg.files) || !pkg.files.includes("THIRD_PARTY_LICENSES.md")) {
+        fail('package.json#files must include "THIRD_PARTY_LICENSES.md" when bundled fonts are enabled');
+        licIssues++;
+      }
+      if (licIssues === 0) {
+        pass(
+          `THIRD_PARTY_LICENSES.md present alongside bundled server fonts (nerd=${nerdBundled}, emoji+symbols2=${emojiSymbolsBundled}) and included in package.json#files`,
+        );
       }
     }
   }
@@ -938,14 +975,107 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
       throw new Error(`Expected unknown worker ghostty.launch.ack to return { ok: false }, got ${JSON.stringify(missingAck)}`);
     }
 
-    // 0b. Verify ghostty.fonts.list / ghostty.fonts.read returning "Symbols Nerd Font" (2,440,316 B valid TTF once bundled!).
+    // 0a-2 (Bug #230): Verify ghostty.sessions.cleanup-detached reaps 0-viewer orphans while honoring excludeSessionIds.
+    const emptyCleanup = await invokeRpc("ghostty.sessions.cleanup-detached", {
+      workspaceId: "ws-ipc-smoke",
+    });
+    if (!emptyCleanup || emptyCleanup.ok !== true || emptyCleanup.closedCount !== 0) {
+      throw new Error(
+        `Expected empty worker ghostty.sessions.cleanup-detached to return { ok: true, closedCount: 0 }, got ${JSON.stringify(emptyCleanup)}`,
+      );
+    }
+    const orphanToReap = await invokeRpc("ghostty.session.create", {
+      workspaceId: "ws-ipc-smoke",
+      cols: 80,
+      rows: 24,
+    });
+    const orphanExcluded = await invokeRpc("ghostty.session.create", {
+      workspaceId: "ws-ipc-smoke",
+      cols: 80,
+      rows: 24,
+    });
+    if (!orphanToReap?.ready || !orphanExcluded?.ready) {
+      throw new Error("Failed to spawn detached orphan test sessions for cleanup-detached smoke");
+    }
+    const selectiveCleanup = await invokeRpc("ghostty.sessions.cleanup-detached", {
+      workspaceId: "ws-ipc-smoke",
+      excludeSessionIds: [orphanExcluded.sessionId],
+    });
+    if (!selectiveCleanup || selectiveCleanup.ok !== true || selectiveCleanup.closedCount !== 1) {
+      throw new Error(
+        `Expected selective worker ghostty.sessions.cleanup-detached to close 1 orphan, got ${JSON.stringify(selectiveCleanup)}`,
+      );
+    }
+    const reapedCheck = await invokeRpc("ghostty.session.get", { sessionId: orphanToReap.sessionId });
+    const excludedCheck = await invokeRpc("ghostty.session.get", { sessionId: orphanExcluded.sessionId });
+    if (reapedCheck?.alive !== false || !excludedCheck?.exists || excludedCheck?.alive !== true) {
+      throw new Error(
+        `Worker cleanup-detached state mismatch (reaped=${JSON.stringify(reapedCheck)}, excluded=${JSON.stringify(excludedCheck)})`,
+      );
+    }
+    const finalOrphanCleanup = await invokeRpc("ghostty.sessions.cleanup-detached", {
+      workspaceId: "ws-ipc-smoke",
+    });
+    if (!finalOrphanCleanup || finalOrphanCleanup.ok !== true || finalOrphanCleanup.closedCount !== 1) {
+      throw new Error(
+        `Expected final worker ghostty.sessions.cleanup-detached to close remaining orphan, got ${JSON.stringify(finalOrphanCleanup)}`,
+      );
+    }
+
+    // 0b. Verify ghostty.fonts.list / ghostty.fonts.read returning "Symbols Nerd Font" (2,440,316 B),
+    //     Emoji fallback ("Noto Color Emoji" 1,982,596 B bundled or host NotoColorEmoji),
+    //     and "Noto Sans Symbols 2" (656,828 B bundled) over Paseo binary Output frames!
     const nerdBundled = isBundledNerdSymbolsFontEnabled(TARGET_DIR);
+    const emojiSymbolsBundled = isBundledEmojiSymbolsEnabled(TARGET_DIR);
     const workerFontsRes = await invokeRpc("ghostty.fonts.list", {
       preferredFamily: "JetBrains Mono",
     });
     if (!workerFontsRes || !Array.isArray(workerFontsRes.fonts)) {
       throw new Error(`Unexpected worker ghostty.fonts.list output: ${JSON.stringify(workerFontsRes)}`);
     }
+
+    const verifyWorkerFontBinaryRead = async (desc, label, bundledExpectedId, bundledExpectedBytes) => {
+      if (desc.id === bundledExpectedId && desc.bytes !== bundledExpectedBytes) {
+        throw new Error(
+          `Expected bundled ${label} descriptor bytes=${bundledExpectedBytes}, got ${JSON.stringify(desc)}`,
+        );
+      }
+      const bytes = await invokeRpc("ghostty.fonts.read", {
+        id: desc.id,
+        revision: desc.revision,
+      });
+      if (!(bytes instanceof Uint8Array)) {
+        throw new Error(
+          `Worker ghostty.fonts.read for ${label} did not return Uint8Array: ${Object.prototype.toString.call(bytes)}`,
+        );
+      }
+      assertPluginWireValue(bytes, `worker ghostty.fonts.read ${label}`);
+      const wire = encodePluginOutputFrame(`worker-font-${desc.id}`, bytes);
+      const decoded = decodePluginFrame(wire);
+      if (!decoded || decoded.opcode !== PluginFrameOpcode.Output || !bytesEqual(decoded.payload, bytes)) {
+        throw new Error(`Paseo binary Output frame round-trip failed for worker ${label}`);
+      }
+      if (!hasValidSfntMagic(bytes)) {
+        throw new Error(
+          `Worker ${label} failed SFNT magic validation: ${Buffer.from(bytes.subarray(0, 4)).toString("hex")}`,
+        );
+      }
+      if (desc.id === bundledExpectedId) {
+        if (
+          bytes.byteLength !== bundledExpectedBytes ||
+          bytes[0] !== 0x00 ||
+          bytes[1] !== 0x01 ||
+          bytes[2] !== 0x00 ||
+          bytes[3] !== 0x00
+        ) {
+          throw new Error(
+            `Bundled ${label} bytes/magic mismatch (bytes=${bytes.byteLength}, magic=${Buffer.from(bytes.subarray(0, 4)).toString("hex")})`,
+          );
+        }
+      }
+      return bytes;
+    };
+
     const nerdDesc = workerFontsRes.fonts.find(
       (f) => f?.kind === "symbol" && f?.name === BUNDLED_NERD_SYMBOLS_FONT_NAME,
     );
@@ -956,58 +1086,60 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
           `Expected "${BUNDLED_NERD_SYMBOLS_FONT_NAME}" in worker ghostty.fonts.list when bundled (got ${JSON.stringify(workerFontsRes.fonts)})`,
         );
       }
-      if (nerdDesc.id === BUNDLED_NERD_SYMBOLS_FONT_ID && nerdDesc.bytes !== BUNDLED_NERD_SYMBOLS_FONT_BYTES) {
-        throw new Error(
-          `Expected bundled Symbols Nerd Font descriptor bytes=${BUNDLED_NERD_SYMBOLS_FONT_BYTES}, got ${JSON.stringify(nerdDesc)}`,
-        );
-      }
-      const nerdBytes = await invokeRpc("ghostty.fonts.read", {
-        id: nerdDesc.id,
-        revision: nerdDesc.revision,
-      });
-      if (!(nerdBytes instanceof Uint8Array)) {
-        throw new Error(
-          `Worker ghostty.fonts.read for Symbols Nerd Font did not return Uint8Array: ${Object.prototype.toString.call(nerdBytes)}`,
-        );
-      }
-      assertPluginWireValue(nerdBytes, "worker ghostty.fonts.read Symbols Nerd Font");
-      const nerdWire = encodePluginOutputFrame("worker-nerd-font", nerdBytes);
-      const nerdDecoded = decodePluginFrame(nerdWire);
-      if (
-        !nerdDecoded ||
-        nerdDecoded.opcode !== PluginFrameOpcode.Output ||
-        !bytesEqual(nerdDecoded.payload, nerdBytes)
-      ) {
-        throw new Error("Paseo binary Output frame round-trip failed for worker Symbols Nerd Font");
-      }
-      if (!hasValidSfntMagic(nerdBytes)) {
-        throw new Error(
-          `Worker Symbols Nerd Font failed SFNT magic validation: ${Buffer.from(nerdBytes.subarray(0, 4)).toString("hex")}`,
-        );
-      }
-      if (nerdDesc.id === BUNDLED_NERD_SYMBOLS_FONT_ID) {
-        if (
-          nerdBytes.byteLength !== BUNDLED_NERD_SYMBOLS_FONT_BYTES ||
-          nerdBytes[0] !== 0x00 ||
-          nerdBytes[1] !== 0x01 ||
-          nerdBytes[2] !== 0x00 ||
-          nerdBytes[3] !== 0x00
-        ) {
-          throw new Error(
-            `Bundled Symbols Nerd Font bytes/magic mismatch (bytes=${nerdBytes.byteLength}, magic=${Buffer.from(nerdBytes.subarray(0, 4)).toString("hex")})`,
-          );
-        }
-      }
+      const nerdBytes = await verifyWorkerFontBinaryRead(
+        nerdDesc,
+        BUNDLED_NERD_SYMBOLS_FONT_NAME,
+        BUNDLED_NERD_SYMBOLS_FONT_ID,
+        BUNDLED_NERD_SYMBOLS_FONT_BYTES,
+      );
       nerdFontSummary = `${BUNDLED_NERD_SYMBOLS_FONT_NAME} ${nerdBytes.byteLength} B valid TTF ok`;
     } else if (nerdDesc) {
-      const nerdBytes = await invokeRpc("ghostty.fonts.read", {
-        id: nerdDesc.id,
-        revision: nerdDesc.revision,
-      });
-      if (!(nerdBytes instanceof Uint8Array) || !hasValidSfntMagic(nerdBytes)) {
-        throw new Error("Host Symbols Nerd Font failed Uint8Array / SFNT validation");
-      }
+      const nerdBytes = await verifyWorkerFontBinaryRead(
+        nerdDesc,
+        BUNDLED_NERD_SYMBOLS_FONT_NAME,
+        BUNDLED_NERD_SYMBOLS_FONT_ID,
+        BUNDLED_NERD_SYMBOLS_FONT_BYTES,
+      );
       nerdFontSummary = `host ${BUNDLED_NERD_SYMBOLS_FONT_NAME} ${nerdBytes.byteLength} B valid SFNT ok`;
+    }
+
+    const emojiDesc = workerFontsRes.fonts.find((f) => f?.kind === "emoji");
+    const symbols2Desc = workerFontsRes.fonts.find(
+      (f) => f?.kind === "symbol" && f?.name === BUNDLED_SYMBOLS2_FONT_NAME,
+    );
+    let emojiSymbolsSummary = "Emoji+Symbols2 pending sync";
+    if (emojiSymbolsBundled) {
+      if (!emojiDesc) {
+        throw new Error(
+          `Expected an emoji font descriptor in worker ghostty.fonts.list when bundled (got ${JSON.stringify(workerFontsRes.fonts)})`,
+        );
+      }
+      if (!symbols2Desc) {
+        throw new Error(
+          `Expected "${BUNDLED_SYMBOLS2_FONT_NAME}" in worker ghostty.fonts.list when bundled (got ${JSON.stringify(workerFontsRes.fonts)})`,
+        );
+      }
+      const emojiBytes = await verifyWorkerFontBinaryRead(
+        emojiDesc,
+        BUNDLED_EMOJI_FONT_NAME,
+        BUNDLED_EMOJI_FONT_ID,
+        BUNDLED_EMOJI_FONT_BYTES,
+      );
+      const symbols2Bytes = await verifyWorkerFontBinaryRead(
+        symbols2Desc,
+        BUNDLED_SYMBOLS2_FONT_NAME,
+        BUNDLED_SYMBOLS2_FONT_ID,
+        BUNDLED_SYMBOLS2_FONT_BYTES,
+      );
+      emojiSymbolsSummary = `emoji(${emojiDesc.name}) ${emojiBytes.byteLength} B + ${BUNDLED_SYMBOLS2_FONT_NAME} ${symbols2Bytes.byteLength} B ok`;
+    } else if (emojiDesc) {
+      const emojiBytes = await verifyWorkerFontBinaryRead(
+        emojiDesc,
+        BUNDLED_EMOJI_FONT_NAME,
+        BUNDLED_EMOJI_FONT_ID,
+        BUNDLED_EMOJI_FONT_BYTES,
+      );
+      emojiSymbolsSummary = `host emoji(${emojiDesc.name}) ${emojiBytes.byteLength} B ok, Symbols2 pending sync`;
     }
 
     // 0c. Subscribe to ghostty.sessions.watch (M4) and verify live empty -> created updates.
@@ -2081,7 +2213,7 @@ async function runRealPluginWorkerIpcSmoke(pluginsDir, serverBundle, protocolBin
     }
 
     pass(
-      `Real Paseo plugin-process.js worker IPC smoke passed (${created.backend}, profiles.list ${profilesRes.profiles.length} ok, launcher.patch-settings ok, launch.claim/ack ok, sessions.watch ok, getSession.initialAttachCompleted false->true ok, ${nerdFontSummary}, ${ipcFrames} frames, replyId dedup ok, resize ok/error ok, unacked startup-probe promotion ok, pre-ack initial retry + confirm-handover + ack-initial + post-ack downgrade ok, ${droppedOverlapBytes}/${postAckBaseOffset} reconnect bytes deduplicated, split UTF-8 "中文🚀-utf8-ok" STREAM_FLAG_CATCHUP ok, natural & shared-PTY explicit close STREAM_FLAG_SESSION_EXITED + status exit/auto-closed ok, idempotent close ok, exit code 0)`,
+      `Real Paseo plugin-process.js worker IPC smoke passed (${created.backend}, profiles.list ${profilesRes.profiles.length} ok, launcher.patch-settings ok, launch.claim/ack ok, sessions.cleanup-detached ok, sessions.watch ok, getSession.initialAttachCompleted false->true ok, ${nerdFontSummary}, ${emojiSymbolsSummary}, ${ipcFrames} frames, replyId dedup ok, resize ok/error ok, unacked startup-probe promotion ok, pre-ack initial retry + confirm-handover + ack-initial + post-ack downgrade ok, ${droppedOverlapBytes}/${postAckBaseOffset} reconnect bytes deduplicated, split UTF-8 "中文🚀-utf8-ok" STREAM_FLAG_CATCHUP ok, natural & shared-PTY explicit close STREAM_FLAG_SESSION_EXITED + status exit/auto-closed ok, idempotent close ok, exit code 0)`,
     );
   } finally {
     if (child.exitCode === null && child.signalCode === null) {
@@ -2820,6 +2952,8 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
     showHeaderLauncher: true,
     minimalMode: true,
   };
+  const activeCommandIds = new Set();
+  const sandboxCreateCalls = [];
 
   const mockClient = {
     addWorkspacePanel(def) {
@@ -2829,8 +2963,16 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
       };
     },
     addCommandCenterItem(def) {
+      if (!def || typeof def.id !== "string" || !PASEO_BUTTON_ID_RE.test(def.id)) {
+        throw new Error(`Invalid Paseo command center id "${String(def?.id)}" (must match ${PASEO_BUTTON_ID_RE})`);
+      }
+      if (activeCommandIds.has(def.id)) {
+        throw new Error(`Duplicate Paseo command center item id: ${def.id}`);
+      }
+      activeCommandIds.add(def.id);
       commands.set(def.id, def);
       return () => {
+        activeCommandIds.delete(def.id);
         removedCommands.push(def.id);
       };
     },
@@ -2881,6 +3023,20 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
             { id: "123", name: "Numeric Profile", command: "/bin/sh", args: [], icon: null },
           ],
           ...mockLauncherState,
+        };
+      }
+      if (contract?.name === "ghostty.session.create") {
+        sandboxCreateCalls.push(input ?? null);
+        return {
+          sessionId: `sess-sandbox-${sandboxCreateCalls.length}`,
+          cwd: "/tmp",
+          shell: "/bin/sh",
+          backend: "node-pty",
+          createdAt: Date.now(),
+          tmuxSession: null,
+          streamOffset: 0,
+          ready: true,
+          title: input?.profileId ?? null,
         };
       }
       if (contract?.name === "ghostty.launcher.patch-settings") {
@@ -2937,7 +3093,18 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
   }
 
   // Wait for cold-start async hydration (listTerminalProfilesRpc + paseo.workspaces.list).
-  for (let i = 0; i < 20 && headerButtons.size < 2; i += 1) {
+  const expectedProfileCmdIds = [
+    "launch-profile-claude-limited",
+    "launch-profile-codex-limited",
+    "launch-profile-codex-limited-2",
+    "launch-profile-123",
+  ];
+  for (let i = 0; i < 30; i += 1) {
+    const allButtonsVisible =
+      headerButtons.size === 2 &&
+      [...headerButtons.values()].every((entry) => entry.button.visible === true);
+    const allProfileCmdsPresent = expectedProfileCmdIds.every((id) => commands.has(id));
+    if (allButtonsVisible && allProfileCmdsPresent) break;
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
   if (headerButtons.size !== 2) {
@@ -2945,12 +3112,60 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
       `Expected compiled clientBundle to register 2 validated workspace header buttons, got ${headerButtons.size} (${JSON.stringify([...headerButtons.keys()])})`,
     );
   }
+  // Bug #229: Every header button MUST use direct behavior.kind === "action" (NOT "menu") so Paseo 0.18.2
+  // renders a plain Pressable with zero duplicate dropdown menu overlay.
   for (const [key, entry] of headerButtons) {
-    const items = entry.button.behavior?.items ?? [];
-    const profileTitles = items.filter((it) => it.kind === "item").map((it) => it.title);
-    if (!profileTitles.includes("Claude Limited") || !profileTitles.includes("Codex Limited") || !profileTitles.includes("Numeric Profile")) {
-      throw new Error(`Header button ${key} missing hydrated daemon profiles: ${JSON.stringify(profileTitles)}`);
+    if (
+      entry.button.visible !== true ||
+      entry.button.behavior?.kind !== "action" ||
+      typeof entry.button.behavior?.onPress !== "function"
+    ) {
+      throw new Error(
+        `Header button ${key} must use visible action behavior (Bug #229), got ${JSON.stringify(entry.button)}`,
+      );
     }
+  }
+  // Bug #229: Per-profile launchers live in Command Center with strictly sanitized unique IDs.
+  for (const cmdId of expectedProfileCmdIds) {
+    const cmd = commands.get(cmdId);
+    if (!cmd || typeof cmd.onSelect !== "function") {
+      throw new Error(
+        `Compiled clientBundle missing sanitized Command Center profile launcher "${cmdId}" (registered=${JSON.stringify([...commands.keys()])})`,
+      );
+    }
+  }
+
+  // Pressing ws-sandbox-2's header action button opens "terminal" directly for ws-sandbox-2.
+  const ws2Button = headerButtons.get("ghostty-terminal-launcher:ws-sandbox-2");
+  ws2Button.button.behavior.onPress();
+  if (
+    openedPanelsByClient.length !== 1 ||
+    openedPanelsByClient[0].panelId !== "terminal" ||
+    openedPanelsByClient[0].opts?.workspaceId !== "ws-sandbox-2"
+  ) {
+    throw new Error(
+      `Header action button did not open "terminal" for ws-sandbox-2 (opened=${JSON.stringify(openedPanelsByClient)})`,
+    );
+  }
+
+  // Invoking a Command Center profile launcher creates a profile session and opens "terminal" for ws-sandbox-2.
+  await commands.get("launch-profile-claude-limited").onSelect({
+    workspace: { id: "ws-sandbox-2" },
+    openPanel(panelId) {
+      openedPanelsByClient.push({ panelId, opts: null });
+    },
+  });
+  if (
+    sandboxCreateCalls.length !== 1 ||
+    sandboxCreateCalls[0]?.workspaceId !== "ws-sandbox-2" ||
+    sandboxCreateCalls[0]?.profileId !== "Claude:Limited" ||
+    openedPanelsByClient.length !== 2 ||
+    openedPanelsByClient[1].panelId !== "terminal" ||
+    openedPanelsByClient[1].opts?.workspaceId !== "ws-sandbox-2"
+  ) {
+    throw new Error(
+      `Command Center profile launcher did not create profile session + open "terminal" (creates=${JSON.stringify(sandboxCreateCalls)}, opened=${JSON.stringify(openedPanelsByClient)})`,
+    );
   }
 
   // Workspace removal must remove ws-sandbox-1's button while keeping ws-sandbox-2 intact.
@@ -2980,9 +3195,9 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
     source: "paseo-terminal",
   });
   if (
-    openedPanelsByClient.length !== 1 ||
-    openedPanelsByClient[0].panelId !== "terminal" ||
-    openedPanelsByClient[0].opts?.workspaceId !== "ws-sandbox-2"
+    openedPanelsByClient.length !== 3 ||
+    openedPanelsByClient[2].panelId !== "terminal" ||
+    openedPanelsByClient[2].opts?.workspaceId !== "ws-sandbox-2"
   ) {
     throw new Error(
       `launchEventsSub did not open "terminal" for ws-sandbox-2 (opened=${JSON.stringify(openedPanelsByClient)})`,
@@ -3028,18 +3243,20 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
   if (
     !removedPanels.includes("terminal") ||
     !removedCommands.includes("open-ghostty-terminal") ||
+    !expectedProfileCmdIds.every((id) => removedCommands.includes(id)) ||
+    activeCommandIds.size !== 0 ||
     !removedSettings.includes("settings") ||
     headerButtons.size !== 0 ||
     !workspaceSubRemoved ||
     !launchSubRemoved
   ) {
     throw new Error(
-      `Compiled clientBundle cleanup did not dispose all contributions (panels=${JSON.stringify(removedPanels)}, commands=${JSON.stringify(removedCommands)}, settings=${JSON.stringify(removedSettings)}, remainingHeaderButtons=${headerButtons.size}, wsSubRemoved=${workspaceSubRemoved}, launchSubRemoved=${launchSubRemoved})`,
+      `Compiled clientBundle cleanup did not dispose all contributions (panels=${JSON.stringify(removedPanels)}, commands=${JSON.stringify(removedCommands)}, activeCommands=${JSON.stringify([...activeCommandIds])}, settings=${JSON.stringify(removedSettings)}, remainingHeaderButtons=${headerButtons.size}, wsSubRemoved=${workspaceSubRemoved}, launchSubRemoved=${launchSubRemoved})`,
     );
   }
 
   pass(
-    `Compiled clientBundle evaluated cleanly in 9-module Paseo sandbox (${requiredSpecifiers.size} allowlisted modules required, registered "terminal", ${commands.size} command(s), "settings", strict Paseo validateButton ^[a-z][a-z0-9-]*$ + hostile profile slugs ok across 2 workspaces + removal, launchEventsSub auto-open ok, cleanup ok)`,
+    `Compiled clientBundle evaluated cleanly in 9-module Paseo sandbox (${requiredSpecifiers.size} allowlisted modules required, registered "terminal", ${commands.size} command(s) incl. 4 sanitized profile launchers ^[a-z][a-z0-9-]*$, "settings", Bug #229 direct action header buttons across 2 workspaces + removal, launchEventsSub auto-open ok, cleanup ok)`,
   );
 }
 

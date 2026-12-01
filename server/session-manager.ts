@@ -35,7 +35,8 @@ export const DEFAULT_MAX_SESSIONS = 32;
 export const DEFAULT_MAX_REPLAY_BYTES = 1024 * 1024; // 1 MiB
 export const MAX_CONFIGURED_REPLAY_BYTES = 2 * 1024 * 1024; // 2 MiB
 export const DEFAULT_EXITED_SESSION_TTL_MS = 5 * 60 * 1000; // 5 minutes
-export const DEFAULT_DETACHED_SESSION_TTL_MS = 15 * 60 * 1000; // 15 minutes
+export const DEFAULT_DETACHED_SESSION_TTL_MS = 15 * 60 * 1000; // 15 minutes (legacy exported constant)
+export const DEFAULT_UNWATCHED_DETACHED_SESSION_TTL_MS = 60 * 1000; // 60 seconds when no workspace watcher is connected (Bug #230)
 export const DEFAULT_MIN_DETACHED_EVICTION_AGE_MS = 30 * 1000; // 30 seconds
 export const DEFAULT_EVICTION_WAIT_TIMEOUT_MS = 2500; // 2.5 seconds
 export const DEFAULT_MAX_SUBSCRIBER_QUEUE_CHUNKS = 512;
@@ -64,6 +65,7 @@ export interface SessionManagerOptions {
   defaultMaxReplayBytes?: number;
   exitedSessionTtlMs?: number;
   detachedSessionTtlMs?: number;
+  unwatchedDetachedSessionTtlMs?: number;
   minDetachedEvictionAgeMs?: number;
   evictionWaitTimeoutMs?: number;
   maxSubscriberQueueChunks?: number;
@@ -419,13 +421,14 @@ export class SessionManager {
       options?.exitedSessionTtlMs === Number.POSITIVE_INFINITY
         ? Number.POSITIVE_INFINITY
         : Math.max(0, Math.floor(options?.exitedSessionTtlMs ?? DEFAULT_EXITED_SESSION_TTL_MS));
+    const resolvedDetachedTtl =
+      options?.unwatchedDetachedSessionTtlMs ??
+      options?.detachedSessionTtlMs ??
+      DEFAULT_UNWATCHED_DETACHED_SESSION_TTL_MS;
     this.detachedSessionTtlMs =
-      options?.detachedSessionTtlMs === Number.POSITIVE_INFINITY
+      resolvedDetachedTtl === Number.POSITIVE_INFINITY
         ? Number.POSITIVE_INFINITY
-        : Math.max(
-            0,
-            Math.floor(options?.detachedSessionTtlMs ?? DEFAULT_DETACHED_SESSION_TTL_MS),
-          );
+        : Math.max(0, Math.floor(resolvedDetachedTtl));
     this.minDetachedEvictionAgeMs = Math.max(
       0,
       Math.floor(options?.minDetachedEvictionAgeMs ?? DEFAULT_MIN_DETACHED_EVICTION_AGE_MS),
@@ -927,6 +930,48 @@ export class SessionManager {
 
   close(sessionId: string): boolean {
     return this.closeSessionInternal(sessionId) !== undefined;
+  }
+
+  /**
+   * Bug #230: Closes all detached (0 active output subscribers) non-provisional
+   * sessions in `workspaceId` except any listed in `excludeSessionIds`.
+   * Notifies `workspaceSessionsSub` watchers cleanly and returns the exact
+   * number of closed sessions.
+   */
+  closeDetachedWorkspaceSessions(
+    workspaceId: string,
+    excludeSessionIds?: readonly string[],
+  ): number {
+    const targetWorkspace = workspaceId.trim();
+    if (!targetWorkspace) {
+      return 0;
+    }
+    const excluded = new Set<string>();
+    if (excludeSessionIds) {
+      for (const rawId of excludeSessionIds) {
+        const trimmed = rawId.trim();
+        if (trimmed.length > 0) {
+          excluded.add(trimmed);
+        }
+      }
+    }
+
+    const toClose: string[] = [];
+    for (const session of this.sessions.values()) {
+      if (session.workspaceId.trim() !== targetWorkspace) continue;
+      if (excluded.has(session.sessionId)) continue;
+      if (session.provisional) continue;
+      if (session.outputSubscribers.size > 0) continue;
+      toClose.push(session.sessionId);
+    }
+
+    let closedCount = 0;
+    for (const sessionId of toClose) {
+      if (this.close(sessionId)) {
+        closedCount++;
+      }
+    }
+    return closedCount;
   }
 
   private closeSessionInternal(sessionId: string): ClosingProcessEntry | null | undefined {

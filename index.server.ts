@@ -12,6 +12,7 @@ import {
   ackInitialAttachRpc,
   ackLaunchRequestRpc,
   claimLaunchRequestRpc,
+  cleanupDetachedSessionsRpc,
   closeSessionRpc,
   confirmHandoverRpc,
   createSessionRpc,
@@ -360,6 +361,25 @@ export class LaunchCoordinator {
 
     entry.leaseExpiresAt = 0;
     return true;
+  }
+
+  /**
+   * Returns all session IDs belonging to pending (unclaimed or leased but not yet
+   * attached) launches in `workspaceId` so `cleanupDetachedSessionsRpc` never kills
+   * an in-flight intercepted Paseo Terminal launch (Bug #230).
+   */
+  getPendingSessionIds(workspaceId: string): string[] {
+    if (this.disposed) return [];
+    this.pruneExpired();
+    const target = workspaceId.trim();
+    if (!target) return [];
+    const sessionIds: string[] = [];
+    for (const entry of this.pending.values()) {
+      if (entry.event.workspaceId.trim() === target) {
+        sessionIds.push(entry.event.sessionId);
+      }
+    }
+    return sessionIds;
   }
 
   subscribe(options: {
@@ -1482,6 +1502,25 @@ export function createServerPlugin(
       push,
       signal,
     });
+  });
+
+  // Bug #230: Reaps 0-viewer detached PTYs in a workspace when a freshly opened
+  // top-level Ghostty tab detects a prior close, while preserving any pending
+  // (unacknowledged) intercepted Paseo Terminal launches in LaunchCoordinator.
+  server.handle(cleanupDetachedSessionsRpc, (input) => {
+    assertNotDisposed();
+    const excludeIds = new Set<string>(input.excludeSessionIds ?? []);
+    for (const pendingSessionId of launchCoordinator.getPendingSessionIds(input.workspaceId)) {
+      excludeIds.add(pendingSessionId);
+    }
+    const closedCount = sessionManager.closeDetachedWorkspaceSessions(
+      input.workspaceId,
+      [...excludeIds],
+    );
+    return {
+      ok: true,
+      closedCount,
+    };
   });
 
   // Official Paseo 0.18.2 hook (H1 & H2): 2-phase policy-safe takeover!

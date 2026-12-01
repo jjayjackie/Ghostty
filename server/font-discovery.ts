@@ -6,6 +6,20 @@ import os from "node:os";
 import path from "node:path";
 import type { FontDescriptor, FontKind } from "../shared/contracts";
 import {
+  BUNDLED_EMOJI_FONT_AVAILABLE,
+  BUNDLED_EMOJI_FONT_ID,
+  BUNDLED_EMOJI_FONT_NAME,
+  BUNDLED_EMOJI_FONT_RAW_BYTES,
+  BUNDLED_EMOJI_FONT_REVISION,
+  BUNDLED_SYMBOLS2_FONT_AVAILABLE,
+  BUNDLED_SYMBOLS2_FONT_ID,
+  BUNDLED_SYMBOLS2_FONT_NAME,
+  BUNDLED_SYMBOLS2_FONT_RAW_BYTES,
+  BUNDLED_SYMBOLS2_FONT_REVISION,
+  loadBundledEmojiFont,
+  loadBundledSymbols2Font,
+} from "./bundled-emoji-symbols-fonts";
+import {
   BUNDLED_NERD_SYMBOLS_FONT_AVAILABLE,
   BUNDLED_NERD_SYMBOLS_FONT_ID,
   BUNDLED_NERD_SYMBOLS_FONT_NAME,
@@ -57,7 +71,9 @@ export interface BundledNerdSymbolsFontSource {
   readonly load: () => Uint8Array | null;
 }
 
-const DEFAULT_BUNDLED_NERD_SYMBOLS_FONT: BundledNerdSymbolsFontSource = {
+export type BundledFontSource = BundledNerdSymbolsFontSource;
+
+const DEFAULT_BUNDLED_NERD_SYMBOLS_FONT: BundledFontSource = {
   get available() {
     return BUNDLED_NERD_SYMBOLS_FONT_AVAILABLE;
   },
@@ -70,6 +86,36 @@ const DEFAULT_BUNDLED_NERD_SYMBOLS_FONT: BundledNerdSymbolsFontSource = {
     return BUNDLED_NERD_SYMBOLS_FONT_REVISION;
   },
   load: loadBundledNerdSymbolsFont,
+};
+
+const DEFAULT_BUNDLED_EMOJI_FONT: BundledFontSource = {
+  get available() {
+    return BUNDLED_EMOJI_FONT_AVAILABLE;
+  },
+  id: BUNDLED_EMOJI_FONT_ID,
+  name: BUNDLED_EMOJI_FONT_NAME,
+  get bytes() {
+    return BUNDLED_EMOJI_FONT_RAW_BYTES;
+  },
+  get revision() {
+    return BUNDLED_EMOJI_FONT_REVISION;
+  },
+  load: loadBundledEmojiFont,
+};
+
+const DEFAULT_BUNDLED_SYMBOLS2_FONT: BundledFontSource = {
+  get available() {
+    return BUNDLED_SYMBOLS2_FONT_AVAILABLE;
+  },
+  id: BUNDLED_SYMBOLS2_FONT_ID,
+  name: BUNDLED_SYMBOLS2_FONT_NAME,
+  get bytes() {
+    return BUNDLED_SYMBOLS2_FONT_RAW_BYTES;
+  },
+  get revision() {
+    return BUNDLED_SYMBOLS2_FONT_REVISION;
+  },
+  load: loadBundledSymbols2Font,
 };
 
 interface BigIntFileStat {
@@ -164,7 +210,15 @@ export interface FontDiscoveryOptions {
   /**
    * Optional bundled Nerd Symbols font source override (primarily for tests).
    */
-  bundledNerdSymbols?: BundledNerdSymbolsFontSource;
+  bundledNerdSymbols?: BundledFontSource;
+  /**
+   * Optional bundled Emoji font source override (primarily for tests).
+   */
+  bundledEmoji?: BundledFontSource;
+  /**
+   * Optional bundled Noto Sans Symbols 2 font source override (primarily for tests).
+   */
+  bundledSymbols2?: BundledFontSource;
   /**
    * Optional test hook replacing `terminateHelperGroup` for deterministic stuck-slot tests.
    */
@@ -1057,7 +1111,10 @@ export class FontDiscoveryService {
   private readonly helperCleanupGraceMs: number;
   private readonly helperCleanupTimeoutMs: number;
   private readonly quarantinePollIntervalMs: number;
-  private readonly bundledNerdSymbols: BundledNerdSymbolsFontSource;
+  private readonly bundledNerdSymbols: BundledFontSource;
+  private readonly bundledEmoji: BundledFontSource;
+  private readonly bundledSymbols2: BundledFontSource;
+  private readonly bundledSourcesById: ReadonlyMap<string, BundledFontSource>;
   private readonly terminateHelperGroupOverride:
     | ((pgid: number, graceMs: number, maxWaitMs: number) => Promise<boolean>)
     | undefined;
@@ -1145,6 +1202,13 @@ export class FontDiscoveryService {
         ? Math.max(10, Math.floor(options.quarantinePollIntervalMs))
         : DEFAULT_QUARANTINE_POLL_INTERVAL_MS;
     this.bundledNerdSymbols = options?.bundledNerdSymbols ?? DEFAULT_BUNDLED_NERD_SYMBOLS_FONT;
+    this.bundledEmoji = options?.bundledEmoji ?? DEFAULT_BUNDLED_EMOJI_FONT;
+    this.bundledSymbols2 = options?.bundledSymbols2 ?? DEFAULT_BUNDLED_SYMBOLS2_FONT;
+    this.bundledSourcesById = new Map<string, BundledFontSource>([
+      [this.bundledNerdSymbols.id, this.bundledNerdSymbols],
+      [this.bundledEmoji.id, this.bundledEmoji],
+      [this.bundledSymbols2.id, this.bundledSymbols2],
+    ]);
     this.terminateHelperGroupOverride = options?.terminateHelperGroupOverride;
   }
 
@@ -2048,34 +2112,31 @@ export class FontDiscoveryService {
       register(primary, "primary");
     }
 
-    // 2a. Dedicated Nerd Symbols font (host preferred, else bundled MIT Symbols Nerd Font,
-    //     else host Nerd-patched fallback) labeled "Symbols Nerd Font" so restty@0.3.0
-    //     activates Ghostty's NERD_CONSTRAINTS & Powerline rendering.
-    const hostNerdSymbols = selectBestCandidate(candidates, selectedPaths, (candidate) => {
-      if (!isDedicatedNerdSymbolsFont(candidate)) return null;
-      const nonMonoBonus = candidate.normalizedName.includes("mono") ? 0 : 50;
-      return 1000 + nonMonoBonus + computeStyleScore(candidate.normalizedName, candidate.extension);
-    });
-    if (hostNerdSymbols) {
-      register(hostNerdSymbols, "symbol", BUNDLED_NERD_SYMBOLS_FONT_NAME);
-    } else if (
-      this.bundledNerdSymbols.available &&
-      this.bundledNerdSymbols.bytes >= MIN_FONT_FILE_BYTES &&
-      this.bundledNerdSymbols.bytes <= this.maxFontBytes
-    ) {
+    const registerBundled = (
+      source: BundledFontSource,
+      kind: FontKind,
+      virtualPath: string,
+    ): boolean => {
+      if (
+        !source.available ||
+        source.bytes < MIN_FONT_FILE_BYTES ||
+        source.bytes > this.maxFontBytes
+      ) {
+        return false;
+      }
       this.registerAllowlistEntry({
-        id: this.bundledNerdSymbols.id,
-        path: "bundled://SymbolsNerdFont-Regular.ttf",
-        name: this.bundledNerdSymbols.name,
-        kind: "symbol",
-        bytes: this.bundledNerdSymbols.bytes,
+        id: source.id,
+        path: virtualPath,
+        name: source.name,
+        kind,
+        bytes: source.bytes,
         dev: 0,
         ino: 0,
         devStr: "0",
         inoStr: "0",
         mtimeMs: 0,
         mtimeNs: "0",
-        revision: this.bundledNerdSymbols.revision,
+        revision: source.revision,
         backend: "bundled",
         rootPath: null,
         rootDev: null,
@@ -2085,13 +2146,32 @@ export class FontDiscoveryService {
         relativeSegments: [],
       });
       descriptors.push({
-        id: this.bundledNerdSymbols.id,
-        name: this.bundledNerdSymbols.name,
-        kind: "symbol",
-        bytes: this.bundledNerdSymbols.bytes,
-        revision: this.bundledNerdSymbols.revision,
+        id: source.id,
+        name: source.name,
+        kind,
+        bytes: source.bytes,
+        revision: source.revision,
       });
-    } else {
+      return true;
+    };
+
+    // 2. Dedicated Nerd Symbols font (host preferred, else bundled MIT Symbols Nerd Font,
+    //    else host Nerd-patched fallback) labeled "Symbols Nerd Font" so restty@0.3.0
+    //    activates Ghostty's NERD_CONSTRAINTS & Powerline rendering.
+    const hostNerdSymbols = selectBestCandidate(candidates, selectedPaths, (candidate) => {
+      if (!isDedicatedNerdSymbolsFont(candidate)) return null;
+      const nonMonoBonus = candidate.normalizedName.includes("mono") ? 0 : 50;
+      return 1000 + nonMonoBonus + computeStyleScore(candidate.normalizedName, candidate.extension);
+    });
+    if (hostNerdSymbols) {
+      register(hostNerdSymbols, "symbol", BUNDLED_NERD_SYMBOLS_FONT_NAME);
+    } else if (
+      !registerBundled(
+        this.bundledNerdSymbols,
+        "symbol",
+        "bundled://SymbolsNerdFont-Regular.ttf",
+      )
+    ) {
       const hostNerdFallback = selectBestCandidate(candidates, selectedPaths, (candidate) => {
         if (!isNerdPatchedFontName(candidate.name)) return null;
         return 500 + computeStyleScore(candidate.normalizedName, candidate.extension);
@@ -2101,8 +2181,19 @@ export class FontDiscoveryService {
       }
     }
 
-    // 2b. General system symbol fallback (Apple Symbols, Noto Sans Symbols 2, etc.)
-    //     registered as a second `symbol` descriptor so standard Unicode symbols remain crisp.
+    // 3. Emoji fallback (host <= 24 MiB preferred, else bundled SIL OFL 1.1 Noto Color Emoji)
+    //    registered BEFORE giant CJK fonts so emoji never misses the client's 32 MiB cache
+    //    and triggers restty@0.3.0's Canvas2D native Apple/Windows/Linux Color Emoji rendering.
+    const emoji = selectBestCandidate(candidates, selectedPaths, (candidate) =>
+      scorePriorityMatch(candidate, EMOJI_FAMILY_PRIORITIES),
+    );
+    if (emoji) {
+      register(emoji, "emoji");
+    } else {
+      registerBundled(this.bundledEmoji, "emoji", "bundled://NotoEmoji[wght].ttf");
+    }
+
+    // 4. General host system symbol fallback (Apple Symbols, Noto Sans Symbols 2, etc.)
     const systemSymbol = selectBestCandidate(candidates, selectedPaths, (candidate) =>
       scorePriorityMatch(candidate, SYSTEM_SYMBOL_FAMILY_PRIORITIES),
     );
@@ -2110,20 +2201,23 @@ export class FontDiscoveryService {
       register(systemSymbol, "symbol");
     }
 
-    // 3. CJK fallback
+    // 5. Bundled SIL OFL 1.1 Noto Sans Symbols 2 fallback (covers technical, clock, dingbat,
+    //    and geometric Unicode symbols absent from macOS Apple Symbols.ttf) unless the host
+    //    already provided Noto Sans Symbols 2.
+    if (!systemSymbol || !systemSymbol.normalizedName.includes("notosanssymbols2")) {
+      registerBundled(
+        this.bundledSymbols2,
+        "symbol",
+        "bundled://NotoSansSymbols2-Regular.ttf",
+      );
+    }
+
+    // 6. CJK fallback
     const cjk = selectBestCandidate(candidates, selectedPaths, (candidate) =>
       scorePriorityMatch(candidate, CJK_FAMILY_PRIORITIES),
     );
     if (cjk) {
       register(cjk, "cjk");
-    }
-
-    // 4. Emoji fallback
-    const emoji = selectBestCandidate(candidates, selectedPaths, (candidate) =>
-      scorePriorityMatch(candidate, EMOJI_FAMILY_PRIORITIES),
-    );
-    if (emoji) {
-      register(emoji, "emoji");
     }
 
     return descriptors;
@@ -2193,10 +2287,11 @@ export class FontDiscoveryService {
       }
 
       if (entry.backend === "bundled") {
-        const bundledBytes = this.bundledNerdSymbols.load();
+        const bundledSource = this.bundledSourcesById.get(id);
+        const bundledBytes = bundledSource?.load() ?? null;
         if (!bundledBytes) {
           this.allowlist.delete(id);
-          throw new Error("Bundled Nerd Symbols font is unavailable");
+          throw new Error(`Bundled font ${entry.name} is unavailable`);
         }
         this.completedReads++;
         return bundledBytes;

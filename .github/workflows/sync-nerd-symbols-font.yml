@@ -1,4 +1,4 @@
-name: Sync Bundled Symbols Nerd Font
+name: Sync Bundled Fonts (Nerd Symbols, Noto Emoji, Noto Symbols 2)
 
 on:
   workflow_dispatch:
@@ -12,14 +12,15 @@ concurrency:
 
 jobs:
   prepare-and-verify:
-    name: Download, verify, compress, and test Symbols Nerd Font v3.4.0
+    name: Download, verify, compress, and test bundled server fonts
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read
     outputs:
       changed: ${{ steps.diff.outputs.changed }}
-      font_module_sha256: ${{ steps.diff.outputs.font_module_sha256 }}
+      nerd_font_module_sha256: ${{ steps.diff.outputs.nerd_font_module_sha256 }}
+      emoji_symbols_module_sha256: ${{ steps.diff.outputs.emoji_symbols_module_sha256 }}
       licenses_sha256: ${{ steps.diff.outputs.licenses_sha256 }}
 
     steps:
@@ -31,7 +32,7 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Download, stream-cap, verify, Brotli-compress, and embed SymbolsNerdFont-Regular.ttf
+      - name: Download, stream-cap, verify, Brotli-compress, and embed all 3 server fonts
         shell: bash
         run: |
           set -euo pipefail
@@ -41,19 +42,58 @@ jobs:
           import path from "node:path";
           import zlib from "node:zlib";
 
-          const FONT_VERSION = "v3.4.0";
-          const FONT_URL =
-            "https://raw.githubusercontent.com/ryanoasis/nerd-fonts/v3.4.0/patched-fonts/NerdFontsSymbolsOnly/SymbolsNerdFont-Regular.ttf";
-          const LICENSE_URL =
-            "https://raw.githubusercontent.com/ryanoasis/nerd-fonts/v3.4.0/patched-fonts/NerdFontsSymbolsOnly/LICENSE";
-
           const MAX_DOWNLOAD_BYTES = 4 * 1024 * 1024;
-          const EXPECTED_FONT_BYTES = 2440316;
-          const EXPECTED_FONT_GIT_BLOB_SHA1 = "38c24fbbac296e834655a2888017d027684ff6d8";
-          const EXPECTED_FONT_SHA256 =
-            "71db104aa66567d0efe0b98758f9dfc1895573a453fe85fb53d1c38544a55106";
-          const EXPECTED_LICENSE_BYTES = 1082;
-          const EXPECTED_LICENSE_GIT_BLOB_SHA1 = "06eb073d6b545f7f505919a52e6af903f913d4b8";
+
+          const FONT_SPECS = {
+            nerdSymbols: {
+              label: "SymbolsNerdFont-Regular.ttf",
+              version: "v3.4.0",
+              fontUrl:
+                "https://raw.githubusercontent.com/ryanoasis/nerd-fonts/v3.4.0/patched-fonts/NerdFontsSymbolsOnly/SymbolsNerdFont-Regular.ttf",
+              expectedFontBytes: 2440316,
+              expectedFontGitBlobSha1: "38c24fbbac296e834655a2888017d027684ff6d8",
+              expectedFontSha256:
+                "71db104aa66567d0efe0b98758f9dfc1895573a453fe85fb53d1c38544a55106",
+              licenseLabel: "Nerd Fonts LICENSE",
+              licenseUrl:
+                "https://raw.githubusercontent.com/ryanoasis/nerd-fonts/v3.4.0/patched-fonts/NerdFontsSymbolsOnly/LICENSE",
+              expectedLicenseBytes: 1082,
+              expectedLicenseGitBlobSha1: "06eb073d6b545f7f505919a52e6af903f913d4b8",
+              requiredLicenseSnippet: "The MIT License (MIT)",
+            },
+            notoEmoji: {
+              label: "NotoEmoji[wght].ttf",
+              version: "v3.002",
+              fontUrl:
+                "https://raw.githubusercontent.com/google/fonts/b979dba422e445492b0eb9951ac52ee0b4d648c3/ofl/notoemoji/NotoEmoji%5Bwght%5D.ttf",
+              expectedFontBytes: 1982596,
+              expectedFontGitBlobSha1: "c2c26ab612a88a8610ff9cfbb89299bf2aea6c7a",
+              expectedFontSha256:
+                "de6c18832938afc99caf132b39d6a30a19bac7f2e812e28db2535b4608d27551",
+              licenseLabel: "Noto Emoji OFL.txt",
+              licenseUrl:
+                "https://raw.githubusercontent.com/google/fonts/b979dba422e445492b0eb9951ac52ee0b4d648c3/ofl/notoemoji/OFL.txt",
+              expectedLicenseBytes: 4330,
+              expectedLicenseGitBlobSha1: "d09d3d0e09169f6747754e6b25faf5ba5ef6402d",
+              requiredLicenseSnippet: "SIL OPEN FONT LICENSE Version 1.1",
+            },
+            notoSymbols2: {
+              label: "NotoSansSymbols2-Regular.ttf",
+              version: "2021-11-02",
+              fontUrl:
+                "https://raw.githubusercontent.com/notofonts/noto-fonts/be555adc61c20b2240bce79203b1ab1459765171/unhinted/ttf/NotoSansSymbols2/NotoSansSymbols2-Regular.ttf",
+              expectedFontBytes: 656828,
+              expectedFontGitBlobSha1: "429a51d56ea70601c183464fd948307a8e5fdfff",
+              expectedFontSha256:
+                "882d142b9a1ef3fd7fa4225dbe95c10fab6664206eb4964c8ff705a4f6d02988",
+              licenseLabel: "Noto Sans Symbols 2 LICENSE",
+              licenseUrl:
+                "https://raw.githubusercontent.com/notofonts/noto-fonts/be555adc61c20b2240bce79203b1ab1459765171/LICENSE",
+              expectedLicenseBytes: 4377,
+              expectedLicenseGitBlobSha1: "c82d72e422e2d08c5ab439b6bac7c2177ea0c565",
+              requiredLicenseSnippet: "SIL OPEN FONT LICENSE Version 1.1",
+            },
+          };
 
           async function fetchVerifiedBytes(url, label, maxBytes = MAX_DOWNLOAD_BYTES) {
             const controller = new AbortController();
@@ -110,167 +150,308 @@ jobs:
               .digest("hex");
           }
 
-          function replaceOnce(source, pattern, replacement, label) {
+          function replaceOnce(source, pattern, replacement, label, moduleLabel) {
             const matches = source.match(
               new RegExp(pattern.source, pattern.flags.includes("g") ? pattern.flags : `${pattern.flags}g`),
             );
             if (!matches || matches.length !== 1) {
               throw new Error(
-                `Expected exactly 1 match for ${label} in server/bundled-nerd-symbols-font.ts, found ${matches ? matches.length : 0}`,
+                `Expected exactly 1 match for ${label} in ${moduleLabel}, found ${matches ? matches.length : 0}`,
               );
             }
             return source.replace(pattern, replacement);
           }
 
-          const rawFont = await fetchVerifiedBytes(
-            FONT_URL,
-            "SymbolsNerdFont-Regular.ttf",
-            MAX_DOWNLOAD_BYTES,
-          );
-          if (rawFont.byteLength !== EXPECTED_FONT_BYTES) {
-            throw new Error(
-              `SymbolsNerdFont-Regular.ttf byte length mismatch: expected ${EXPECTED_FONT_BYTES}, got ${rawFont.byteLength}`,
+          async function fetchAndCompressFont(spec) {
+            const rawFont = await fetchVerifiedBytes(spec.fontUrl, spec.label, MAX_DOWNLOAD_BYTES);
+            if (rawFont.byteLength !== spec.expectedFontBytes) {
+              throw new Error(
+                `${spec.label} byte length mismatch: expected ${spec.expectedFontBytes}, got ${rawFont.byteLength}`,
+              );
+            }
+            const fontGitBlobSha1 = computeGitBlobSha1(rawFont);
+            if (fontGitBlobSha1 !== spec.expectedFontGitBlobSha1) {
+              throw new Error(
+                `${spec.label} git blob SHA-1 mismatch: expected ${spec.expectedFontGitBlobSha1}, got ${fontGitBlobSha1}`,
+              );
+            }
+            if (
+              rawFont[0] !== 0x00 ||
+              rawFont[1] !== 0x01 ||
+              rawFont[2] !== 0x00 ||
+              rawFont[3] !== 0x00
+            ) {
+              throw new Error(
+                `${spec.label} TrueType magic mismatch: got ${rawFont.subarray(0, 4).toString("hex")}`,
+              );
+            }
+            const fontSha256 = crypto.createHash("sha256").update(rawFont).digest("hex");
+            if (fontSha256 !== spec.expectedFontSha256) {
+              throw new Error(
+                `${spec.label} SHA-256 mismatch: expected ${spec.expectedFontSha256}, got ${fontSha256}`,
+              );
+            }
+            const fontRevision = fontSha256.slice(0, 16);
+
+            const rawLicense = await fetchVerifiedBytes(
+              spec.licenseUrl,
+              spec.licenseLabel,
+              MAX_DOWNLOAD_BYTES,
             );
-          }
-          const fontGitBlobSha1 = computeGitBlobSha1(rawFont);
-          if (fontGitBlobSha1 !== EXPECTED_FONT_GIT_BLOB_SHA1) {
-            throw new Error(
-              `SymbolsNerdFont-Regular.ttf git blob SHA-1 mismatch: expected ${EXPECTED_FONT_GIT_BLOB_SHA1}, got ${fontGitBlobSha1}`,
-            );
-          }
-          if (
-            rawFont[0] !== 0x00 ||
-            rawFont[1] !== 0x01 ||
-            rawFont[2] !== 0x00 ||
-            rawFont[3] !== 0x00
-          ) {
-            throw new Error(
-              `SymbolsNerdFont-Regular.ttf TrueType magic mismatch: got ${rawFont.subarray(0, 4).toString("hex")}`,
-            );
+            if (rawLicense.byteLength !== spec.expectedLicenseBytes) {
+              throw new Error(
+                `${spec.licenseLabel} byte length mismatch: expected ${spec.expectedLicenseBytes}, got ${rawLicense.byteLength}`,
+              );
+            }
+            const licenseGitBlobSha1 = computeGitBlobSha1(rawLicense);
+            if (licenseGitBlobSha1 !== spec.expectedLicenseGitBlobSha1) {
+              throw new Error(
+                `${spec.licenseLabel} git blob SHA-1 mismatch: expected ${spec.expectedLicenseGitBlobSha1}, got ${licenseGitBlobSha1}`,
+              );
+            }
+            const licenseText = rawLicense.toString("utf8").trimEnd();
+            if (!licenseText.includes(spec.requiredLicenseSnippet)) {
+              throw new Error(
+                `${spec.licenseLabel} does not contain expected text "${spec.requiredLicenseSnippet}"`,
+              );
+            }
+
+            const compressed = zlib.brotliCompressSync(rawFont, {
+              params: {
+                [zlib.constants.BROTLI_PARAM_QUALITY]: 11,
+                [zlib.constants.BROTLI_PARAM_SIZE_HINT]: rawFont.byteLength,
+              },
+            });
+            const brotliBase64 = compressed.toString("base64");
+
+            // Verify bit-for-bit Brotli round-trip before writing module.
+            const roundTrip = zlib.brotliDecompressSync(Buffer.from(brotliBase64, "base64"), {
+              maxOutputLength: spec.expectedFontBytes + 1,
+            });
+            if (!roundTrip.equals(rawFont)) {
+              throw new Error(`Brotli compression round-trip did not match raw TTF bytes for ${spec.label}`);
+            }
+
+            return {
+              spec,
+              rawBytes: rawFont.byteLength,
+              brotliBytes: compressed.byteLength,
+              brotliBase64,
+              fontSha256,
+              fontRevision,
+              licenseText,
+            };
           }
 
-          const fontSha256 = crypto.createHash("sha256").update(rawFont).digest("hex");
-          if (fontSha256 !== EXPECTED_FONT_SHA256) {
-            throw new Error(
-              `SymbolsNerdFont-Regular.ttf SHA-256 mismatch: expected ${EXPECTED_FONT_SHA256}, got ${fontSha256}`,
-            );
-          }
-          const fontRevision = fontSha256.slice(0, 16);
+          const nerd = await fetchAndCompressFont(FONT_SPECS.nerdSymbols);
+          const emoji = await fetchAndCompressFont(FONT_SPECS.notoEmoji);
+          const symbols2 = await fetchAndCompressFont(FONT_SPECS.notoSymbols2);
 
-          const rawLicense = await fetchVerifiedBytes(
-            LICENSE_URL,
-            "Nerd Fonts LICENSE",
-            MAX_DOWNLOAD_BYTES,
-          );
-          if (rawLicense.byteLength !== EXPECTED_LICENSE_BYTES) {
-            throw new Error(
-              `Nerd Fonts LICENSE byte length mismatch: expected ${EXPECTED_LICENSE_BYTES}, got ${rawLicense.byteLength}`,
-            );
-          }
-          const licenseGitBlobSha1 = computeGitBlobSha1(rawLicense);
-          if (licenseGitBlobSha1 !== EXPECTED_LICENSE_GIT_BLOB_SHA1) {
-            throw new Error(
-              `Nerd Fonts LICENSE git blob SHA-1 mismatch: expected ${EXPECTED_LICENSE_GIT_BLOB_SHA1}, got ${licenseGitBlobSha1}`,
-            );
-          }
-          const licenseText = rawLicense.toString("utf8").trimEnd();
-          if (!licenseText.includes("The MIT License (MIT)")) {
-            throw new Error("Nerd Fonts LICENSE does not contain expected MIT License text");
-          }
-
-          const compressed = zlib.brotliCompressSync(rawFont, {
-            params: {
-              [zlib.constants.BROTLI_PARAM_QUALITY]: 11,
-              [zlib.constants.BROTLI_PARAM_SIZE_HINT]: rawFont.byteLength,
-            },
-          });
-          const brotliBase64 = compressed.toString("base64");
-
-          // Verify bit-for-bit Brotli round-trip before writing module.
-          const roundTrip = zlib.brotliDecompressSync(Buffer.from(brotliBase64, "base64"), {
-            maxOutputLength: EXPECTED_FONT_BYTES + 1,
-          });
-          if (!roundTrip.equals(rawFont)) {
-            throw new Error("Brotli compression round-trip did not match raw TTF bytes");
-          }
-
-          const modulePath = path.resolve("server/bundled-nerd-symbols-font.ts");
-          let moduleSource = fs.readFileSync(modulePath, "utf8");
-
-          // Verify core contract exports remain intact before updating generated constants.
+          // 1. Update server/bundled-nerd-symbols-font.ts
+          const nerdModulePath = path.resolve("server/bundled-nerd-symbols-font.ts");
+          let nerdSource = fs.readFileSync(nerdModulePath, "utf8");
           for (const requiredSnippet of [
             'export const BUNDLED_NERD_SYMBOLS_FONT_ID = "000000000000000000000001";',
             'export const BUNDLED_NERD_SYMBOLS_FONT_NAME = "Symbols Nerd Font";',
-            `export const BUNDLED_NERD_SYMBOLS_FONT_VERSION = "${FONT_VERSION}";`,
+            `export const BUNDLED_NERD_SYMBOLS_FONT_VERSION = "${nerd.spec.version}";`,
             'export const BUNDLED_NERD_SYMBOLS_FONT_LICENSE = "MIT";',
-            EXPECTED_FONT_GIT_BLOB_SHA1,
+            nerd.spec.expectedFontGitBlobSha1,
             "export function loadBundledNerdSymbolsFont(): Uint8Array | null",
           ]) {
-            if (!moduleSource.includes(requiredSnippet)) {
+            if (!nerdSource.includes(requiredSnippet)) {
               throw new Error(
                 `server/bundled-nerd-symbols-font.ts is missing required contract snippet: ${requiredSnippet}`,
               );
             }
           }
 
-          moduleSource = replaceOnce(
-            moduleSource,
+          nerdSource = replaceOnce(
+            nerdSource,
             /^export const BUNDLED_NERD_SYMBOLS_FONT_RAW_BYTES = \d+;$/m,
-            `export const BUNDLED_NERD_SYMBOLS_FONT_RAW_BYTES = ${EXPECTED_FONT_BYTES};`,
+            `export const BUNDLED_NERD_SYMBOLS_FONT_RAW_BYTES = ${nerd.rawBytes};`,
             "BUNDLED_NERD_SYMBOLS_FONT_RAW_BYTES",
+            "server/bundled-nerd-symbols-font.ts",
           );
-          moduleSource = replaceOnce(
-            moduleSource,
+          nerdSource = replaceOnce(
+            nerdSource,
             /^export const BUNDLED_NERD_SYMBOLS_FONT_SHA256 = "[a-f0-9]*";$/im,
-            `export const BUNDLED_NERD_SYMBOLS_FONT_SHA256 = "${fontSha256}";`,
+            `export const BUNDLED_NERD_SYMBOLS_FONT_SHA256 = "${nerd.fontSha256}";`,
             "BUNDLED_NERD_SYMBOLS_FONT_SHA256",
+            "server/bundled-nerd-symbols-font.ts",
           );
-          moduleSource = replaceOnce(
-            moduleSource,
+          nerdSource = replaceOnce(
+            nerdSource,
             /^export const BUNDLED_NERD_SYMBOLS_FONT_REVISION = "[a-f0-9]*";$/im,
-            `export const BUNDLED_NERD_SYMBOLS_FONT_REVISION = "${fontRevision}";`,
+            `export const BUNDLED_NERD_SYMBOLS_FONT_REVISION = "${nerd.fontRevision}";`,
             "BUNDLED_NERD_SYMBOLS_FONT_REVISION",
+            "server/bundled-nerd-symbols-font.ts",
           );
-          moduleSource = replaceOnce(
-            moduleSource,
+          nerdSource = replaceOnce(
+            nerdSource,
             /^export const BUNDLED_NERD_SYMBOLS_FONT_AVAILABLE = (?:true|false);$/m,
             "export const BUNDLED_NERD_SYMBOLS_FONT_AVAILABLE = true;",
             "BUNDLED_NERD_SYMBOLS_FONT_AVAILABLE",
+            "server/bundled-nerd-symbols-font.ts",
           );
-          moduleSource = replaceOnce(
-            moduleSource,
+          nerdSource = replaceOnce(
+            nerdSource,
             /^const BUNDLED_NERD_SYMBOLS_FONT_BROTLI_BASE64 = "[A-Za-z0-9+/=]*";$/m,
-            `const BUNDLED_NERD_SYMBOLS_FONT_BROTLI_BASE64 = "${brotliBase64}";`,
+            `const BUNDLED_NERD_SYMBOLS_FONT_BROTLI_BASE64 = "${nerd.brotliBase64}";`,
             "BUNDLED_NERD_SYMBOLS_FONT_BROTLI_BASE64",
+            "server/bundled-nerd-symbols-font.ts",
           );
+          fs.writeFileSync(nerdModulePath, nerdSource, "utf8");
 
-          fs.writeFileSync(modulePath, moduleSource, "utf8");
+          // 2. Update server/bundled-emoji-symbols-fonts.ts
+          const emojiSymbolsModulePath = path.resolve("server/bundled-emoji-symbols-fonts.ts");
+          let emojiSymbolsSource = fs.readFileSync(emojiSymbolsModulePath, "utf8");
+          for (const requiredSnippet of [
+            'export const BUNDLED_EMOJI_FONT_ID = "000000000000000000000002";',
+            'export const BUNDLED_EMOJI_FONT_NAME = "Noto Color Emoji";',
+            `export const BUNDLED_EMOJI_FONT_VERSION = "${emoji.spec.version}";`,
+            'export const BUNDLED_EMOJI_FONT_LICENSE = "OFL-1.1";',
+            emoji.spec.expectedFontGitBlobSha1,
+            "export function loadBundledEmojiFont(): Uint8Array | null",
+            'export const BUNDLED_SYMBOLS2_FONT_ID = "000000000000000000000003";',
+            'export const BUNDLED_SYMBOLS2_FONT_NAME = "Noto Sans Symbols 2";',
+            `export const BUNDLED_SYMBOLS2_FONT_VERSION = "${symbols2.spec.version}";`,
+            'export const BUNDLED_SYMBOLS2_FONT_LICENSE = "OFL-1.1";',
+            symbols2.spec.expectedFontGitBlobSha1,
+            "export function loadBundledSymbols2Font(): Uint8Array | null",
+          ]) {
+            if (!emojiSymbolsSource.includes(requiredSnippet)) {
+              throw new Error(
+                `server/bundled-emoji-symbols-fonts.ts is missing required contract snippet: ${requiredSnippet}`,
+              );
+            }
+          }
 
+          emojiSymbolsSource = replaceOnce(
+            emojiSymbolsSource,
+            /^export const BUNDLED_EMOJI_FONT_RAW_BYTES = \d+;$/m,
+            `export const BUNDLED_EMOJI_FONT_RAW_BYTES = ${emoji.rawBytes};`,
+            "BUNDLED_EMOJI_FONT_RAW_BYTES",
+            "server/bundled-emoji-symbols-fonts.ts",
+          );
+          emojiSymbolsSource = replaceOnce(
+            emojiSymbolsSource,
+            /^export const BUNDLED_EMOJI_FONT_SHA256 = "[a-f0-9]*";$/im,
+            `export const BUNDLED_EMOJI_FONT_SHA256 = "${emoji.fontSha256}";`,
+            "BUNDLED_EMOJI_FONT_SHA256",
+            "server/bundled-emoji-symbols-fonts.ts",
+          );
+          emojiSymbolsSource = replaceOnce(
+            emojiSymbolsSource,
+            /^export const BUNDLED_EMOJI_FONT_REVISION = "[a-f0-9]*";$/im,
+            `export const BUNDLED_EMOJI_FONT_REVISION = "${emoji.fontRevision}";`,
+            "BUNDLED_EMOJI_FONT_REVISION",
+            "server/bundled-emoji-symbols-fonts.ts",
+          );
+          emojiSymbolsSource = replaceOnce(
+            emojiSymbolsSource,
+            /^export const BUNDLED_EMOJI_FONT_AVAILABLE = (?:true|false);$/m,
+            "export const BUNDLED_EMOJI_FONT_AVAILABLE = true;",
+            "BUNDLED_EMOJI_FONT_AVAILABLE",
+            "server/bundled-emoji-symbols-fonts.ts",
+          );
+          emojiSymbolsSource = replaceOnce(
+            emojiSymbolsSource,
+            /^const BUNDLED_EMOJI_FONT_BROTLI_BASE64 = "[A-Za-z0-9+/=]*";$/m,
+            `const BUNDLED_EMOJI_FONT_BROTLI_BASE64 = "${emoji.brotliBase64}";`,
+            "BUNDLED_EMOJI_FONT_BROTLI_BASE64",
+            "server/bundled-emoji-symbols-fonts.ts",
+          );
+          emojiSymbolsSource = replaceOnce(
+            emojiSymbolsSource,
+            /^export const BUNDLED_SYMBOLS2_FONT_RAW_BYTES = \d+;$/m,
+            `export const BUNDLED_SYMBOLS2_FONT_RAW_BYTES = ${symbols2.rawBytes};`,
+            "BUNDLED_SYMBOLS2_FONT_RAW_BYTES",
+            "server/bundled-emoji-symbols-fonts.ts",
+          );
+          emojiSymbolsSource = replaceOnce(
+            emojiSymbolsSource,
+            /^export const BUNDLED_SYMBOLS2_FONT_SHA256 = "[a-f0-9]*";$/im,
+            `export const BUNDLED_SYMBOLS2_FONT_SHA256 = "${symbols2.fontSha256}";`,
+            "BUNDLED_SYMBOLS2_FONT_SHA256",
+            "server/bundled-emoji-symbols-fonts.ts",
+          );
+          emojiSymbolsSource = replaceOnce(
+            emojiSymbolsSource,
+            /^export const BUNDLED_SYMBOLS2_FONT_REVISION = "[a-f0-9]*";$/im,
+            `export const BUNDLED_SYMBOLS2_FONT_REVISION = "${symbols2.fontRevision}";`,
+            "BUNDLED_SYMBOLS2_FONT_REVISION",
+            "server/bundled-emoji-symbols-fonts.ts",
+          );
+          emojiSymbolsSource = replaceOnce(
+            emojiSymbolsSource,
+            /^export const BUNDLED_SYMBOLS2_FONT_AVAILABLE = (?:true|false);$/m,
+            "export const BUNDLED_SYMBOLS2_FONT_AVAILABLE = true;",
+            "BUNDLED_SYMBOLS2_FONT_AVAILABLE",
+            "server/bundled-emoji-symbols-fonts.ts",
+          );
+          emojiSymbolsSource = replaceOnce(
+            emojiSymbolsSource,
+            /^const BUNDLED_SYMBOLS2_FONT_BROTLI_BASE64 = "[A-Za-z0-9+/=]*";$/m,
+            `const BUNDLED_SYMBOLS2_FONT_BROTLI_BASE64 = "${symbols2.brotliBase64}";`,
+            "BUNDLED_SYMBOLS2_FONT_BROTLI_BASE64",
+            "server/bundled-emoji-symbols-fonts.ts",
+          );
+          fs.writeFileSync(emojiSymbolsModulePath, emojiSymbolsSource, "utf8");
+
+          // 3. Write THIRD_PARTY_LICENSES.md with complete MIT + both SIL OFL 1.1 texts.
           const thirdPartyLicensesMd = [
             "# Third-Party Licenses",
             "",
-            "This project bundles the following third-party font asset on the Paseo daemon server (`server/bundled-nerd-symbols-font.ts`) for offline Powerline separator and Nerd Fonts icon rendering with zero runtime CDN requests:",
+            "This project bundles the following third-party font assets exclusively on the Paseo daemon server (`server/bundled-nerd-symbols-font.ts` and `server/bundled-emoji-symbols-fonts.ts`) for offline Powerline separator, Nerd Fonts icon, Emoji, and Unicode symbol rendering with zero runtime CDN requests:",
             "",
             "## Symbols Nerd Font (`SymbolsNerdFont-Regular.ttf`)",
             "",
-            `- **Upstream project**: [ryanoasis/nerd-fonts](https://github.com/ryanoasis/nerd-fonts) (\`${FONT_VERSION}\`)`,
-            `- **Source file**: [SymbolsNerdFont-Regular.ttf](${FONT_URL})`,
-            `- **License**: MIT License`,
-            `- **Raw size**: \`${EXPECTED_FONT_BYTES}\` bytes`,
-            `- **Git blob SHA-1**: \`${EXPECTED_FONT_GIT_BLOB_SHA1}\``,
-            `- **SHA-256**: \`${fontSha256}\``,
+            `- **Upstream project**: [ryanoasis/nerd-fonts](https://github.com/ryanoasis/nerd-fonts) (\`${nerd.spec.version}\`)`,
+            `- **Source file**: [SymbolsNerdFont-Regular.ttf](${nerd.spec.fontUrl})`,
+            "- **License**: MIT License",
+            `- **Raw size**: \`${nerd.rawBytes}\` bytes`,
+            `- **Git blob SHA-1**: \`${nerd.spec.expectedFontGitBlobSha1}\``,
+            `- **SHA-256**: \`${nerd.fontSha256}\``,
             "",
             "```text",
-            licenseText,
+            nerd.licenseText,
+            "```",
+            "",
+            "## Noto Emoji (`NotoEmoji[wght].ttf`)",
+            "",
+            `- **Upstream project**: [google/fonts](https://github.com/google/fonts) (\`${emoji.spec.version}\`, commit \`b979dba422e445492b0eb9951ac52ee0b4d648c3\`)`,
+            `- **Source file**: [NotoEmoji[wght].ttf](${emoji.spec.fontUrl})`,
+            "- **License**: SIL Open Font License 1.1 (OFL-1.1)",
+            `- **Raw size**: \`${emoji.rawBytes}\` bytes`,
+            `- **Git blob SHA-1**: \`${emoji.spec.expectedFontGitBlobSha1}\``,
+            `- **SHA-256**: \`${emoji.fontSha256}\``,
+            "",
+            "```text",
+            emoji.licenseText,
+            "```",
+            "",
+            "## Noto Sans Symbols 2 (`NotoSansSymbols2-Regular.ttf`)",
+            "",
+            `- **Upstream project**: [notofonts/noto-fonts](https://github.com/notofonts/noto-fonts) (\`${symbols2.spec.version}\`, commit \`be555adc61c20b2240bce79203b1ab1459765171\`)`,
+            `- **Source file**: [NotoSansSymbols2-Regular.ttf](${symbols2.spec.fontUrl})`,
+            "- **License**: SIL Open Font License 1.1 (OFL-1.1)",
+            `- **Raw size**: \`${symbols2.rawBytes}\` bytes`,
+            `- **Git blob SHA-1**: \`${symbols2.spec.expectedFontGitBlobSha1}\``,
+            `- **SHA-256**: \`${symbols2.fontSha256}\``,
+            "",
+            "```text",
+            symbols2.licenseText,
             "```",
             "",
           ].join("\n");
 
           fs.writeFileSync(path.resolve("THIRD_PARTY_LICENSES.md"), thirdPartyLicensesMd, "utf8");
 
-          console.log(
-            `Embedded SymbolsNerdFont-Regular.ttf (${FONT_VERSION}): raw=${rawFont.byteLength} B, brotli=${compressed.byteLength} B, base64=${brotliBase64.length} B, sha256=${fontSha256}, revision=${fontRevision}`,
-          );
+          for (const entry of [nerd, emoji, symbols2]) {
+            console.log(
+              `Embedded ${entry.spec.label} (${entry.spec.version}): raw=${entry.rawBytes} B, brotli=${entry.brotliBytes} B, base64=${entry.brotliBase64.length} B, sha256=${entry.fontSha256}, revision=${entry.fontRevision}`,
+            );
+          }
           EOF
 
       - name: Install dependencies from package-lock.json
@@ -315,29 +496,32 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          FONT_SHA="$(sha256sum server/bundled-nerd-symbols-font.ts | awk '{print $1}')"
+          NERD_SHA="$(sha256sum server/bundled-nerd-symbols-font.ts | awk '{print $1}')"
+          EMOJI_SHA="$(sha256sum server/bundled-emoji-symbols-fonts.ts | awk '{print $1}')"
           LIC_SHA="$(sha256sum THIRD_PARTY_LICENSES.md | awk '{print $1}')"
-          echo "font_module_sha256=${FONT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "nerd_font_module_sha256=${NERD_SHA}" >> "$GITHUB_OUTPUT"
+          echo "emoji_symbols_module_sha256=${EMOJI_SHA}" >> "$GITHUB_OUTPUT"
           echo "licenses_sha256=${LIC_SHA}" >> "$GITHUB_OUTPUT"
-          if [ -n "$(git status --porcelain server/bundled-nerd-symbols-font.ts THIRD_PARTY_LICENSES.md)" ]; then
+          if [ -n "$(git status --porcelain server/bundled-nerd-symbols-font.ts server/bundled-emoji-symbols-fonts.ts THIRD_PARTY_LICENSES.md)" ]; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "Bundled Symbols Nerd Font and THIRD_PARTY_LICENSES.md are already up to date."
+            echo "Bundled server fonts and THIRD_PARTY_LICENSES.md are already up to date."
           fi
 
       - name: Upload verified generated files for publish job
         if: steps.diff.outputs.changed == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: bundled-nerd-symbols-font
+          name: bundled-server-fonts
           retention-days: 1
           path: |
             server/bundled-nerd-symbols-font.ts
+            server/bundled-emoji-symbols-fonts.ts
             THIRD_PARTY_LICENSES.md
 
   publish:
-    name: Commit verified bundled Symbols Nerd Font
+    name: Commit verified bundled server fonts
     needs: [prepare-and-verify]
     if: needs.prepare-and-verify.outputs.changed == 'true'
     runs-on: ubuntu-latest
@@ -352,34 +536,41 @@ jobs:
       - name: Download verified generated files
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: bundled-nerd-symbols-font
-          path: /tmp/bundled-nerd-symbols-font
+          name: bundled-server-fonts
+          path: /tmp/bundled-server-fonts
 
       - name: Verify artifact SHA-256 digests and commit
         shell: bash
         env:
-          EXPECTED_FONT_MODULE_SHA256: ${{ needs.prepare-and-verify.outputs.font_module_sha256 }}
+          EXPECTED_NERD_SHA256: ${{ needs.prepare-and-verify.outputs.nerd_font_module_sha256 }}
+          EXPECTED_EMOJI_SHA256: ${{ needs.prepare-and-verify.outputs.emoji_symbols_module_sha256 }}
           EXPECTED_LICENSES_SHA256: ${{ needs.prepare-and-verify.outputs.licenses_sha256 }}
         run: |
           set -euo pipefail
-          ACTUAL_FONT_SHA="$(sha256sum /tmp/bundled-nerd-symbols-font/server/bundled-nerd-symbols-font.ts | awk '{print $1}')"
-          ACTUAL_LIC_SHA="$(sha256sum /tmp/bundled-nerd-symbols-font/THIRD_PARTY_LICENSES.md | awk '{print $1}')"
-          if [ "$ACTUAL_FONT_SHA" != "$EXPECTED_FONT_MODULE_SHA256" ]; then
+          ACTUAL_NERD_SHA="$(sha256sum /tmp/bundled-server-fonts/server/bundled-nerd-symbols-font.ts | awk '{print $1}')"
+          ACTUAL_EMOJI_SHA="$(sha256sum /tmp/bundled-server-fonts/server/bundled-emoji-symbols-fonts.ts | awk '{print $1}')"
+          ACTUAL_LIC_SHA="$(sha256sum /tmp/bundled-server-fonts/THIRD_PARTY_LICENSES.md | awk '{print $1}')"
+          if [ "$ACTUAL_NERD_SHA" != "$EXPECTED_NERD_SHA256" ]; then
             echo "::error::Artifact server/bundled-nerd-symbols-font.ts SHA-256 mismatch"
+            exit 1
+          fi
+          if [ "$ACTUAL_EMOJI_SHA" != "$EXPECTED_EMOJI_SHA256" ]; then
+            echo "::error::Artifact server/bundled-emoji-symbols-fonts.ts SHA-256 mismatch"
             exit 1
           fi
           if [ "$ACTUAL_LIC_SHA" != "$EXPECTED_LICENSES_SHA256" ]; then
             echo "::error::Artifact THIRD_PARTY_LICENSES.md SHA-256 mismatch"
             exit 1
           fi
-          cp /tmp/bundled-nerd-symbols-font/server/bundled-nerd-symbols-font.ts server/bundled-nerd-symbols-font.ts
-          cp /tmp/bundled-nerd-symbols-font/THIRD_PARTY_LICENSES.md THIRD_PARTY_LICENSES.md
-          if [ -n "$(git status --porcelain server/bundled-nerd-symbols-font.ts THIRD_PARTY_LICENSES.md)" ]; then
+          cp /tmp/bundled-server-fonts/server/bundled-nerd-symbols-font.ts server/bundled-nerd-symbols-font.ts
+          cp /tmp/bundled-server-fonts/server/bundled-emoji-symbols-fonts.ts server/bundled-emoji-symbols-fonts.ts
+          cp /tmp/bundled-server-fonts/THIRD_PARTY_LICENSES.md THIRD_PARTY_LICENSES.md
+          if [ -n "$(git status --porcelain server/bundled-nerd-symbols-font.ts server/bundled-emoji-symbols-fonts.ts THIRD_PARTY_LICENSES.md)" ]; then
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add server/bundled-nerd-symbols-font.ts THIRD_PARTY_LICENSES.md
-            git commit -m "chore: bundle MIT Symbols Nerd Font v3.4.0 for offline Powerline and icon rendering"
+            git add server/bundled-nerd-symbols-font.ts server/bundled-emoji-symbols-fonts.ts THIRD_PARTY_LICENSES.md
+            git commit -m "chore: bundle Symbols Nerd Font + SIL OFL 1.1 Noto Emoji and Noto Sans Symbols 2"
             git push
           else
-            echo "Bundled Symbols Nerd Font and THIRD_PARTY_LICENSES.md are already up to date."
+            echo "Bundled server fonts and THIRD_PARTY_LICENSES.md are already up to date."
           fi

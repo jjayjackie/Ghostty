@@ -136,13 +136,14 @@ export const ghosttySettings = defineSettings({
 
 /**
  * Tab state persisted by Paseo's `useTabState(tab, schema, defaultState)`.
- * All fields resolve to non-undefined `JsonValue` types (`string | null`) so
- * `GhosttyTabState` satisfies Paseo's strict `T extends JsonValue` constraint.
+ * All fields resolve to non-undefined `JsonValue` types (`string | boolean | null`)
+ * so `GhosttyTabState` satisfies Paseo's strict `T extends JsonValue` constraint.
  */
 export const GhosttyTabStateSchema = z.object({
   sessionId: z.string().nullable().default(null),
   title: z.string().nullable().default(null),
   themeOverride: z.string().nullable().default(null),
+  initialized: z.boolean().default(false),
 });
 
 export type GhosttyTabState = z.output<typeof GhosttyTabStateSchema>;
@@ -151,6 +152,7 @@ export const DEFAULT_GHOSTTY_TAB_STATE: GhosttyTabState = {
   sessionId: null,
   title: null,
   themeOverride: null,
+  initialized: false,
 };
 
 export const SessionSummarySchema = z.object({
@@ -464,6 +466,18 @@ export const workspaceSessionsSub = defineSubscription({
   }),
 });
 
+export const cleanupDetachedSessionsRpc = defineRpc({
+  name: "ghostty.sessions.cleanup-detached",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    excludeSessionIds: z.array(z.string().min(1)).max(32).default([]),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    closedCount: z.number().int().min(0),
+  }),
+});
+
 export type CreateSessionInput = RpcInput<typeof createSessionRpc>;
 export type CreateSessionOutput = RpcOutput<typeof createSessionRpc>;
 export type GetSessionInput = RpcInput<typeof getSessionRpc>;
@@ -512,4 +526,10 @@ export type WorkspaceSessionsInput = SubscriptionInput<
 >;
 export type WorkspaceSessionsEvent = SubscriptionEvent<
   typeof workspaceSessionsSub
+>;
+export type CleanupDetachedSessionsInput = RpcInput<
+  typeof cleanupDetachedSessionsRpc
+>;
+export type CleanupDetachedSessionsOutput = RpcOutput<
+  typeof cleanupDetachedSessionsRpc
 >;
