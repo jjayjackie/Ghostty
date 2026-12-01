@@ -2172,14 +2172,14 @@ async function main() {
       `Browser E2E Step B passed (handover rollback closed provisional ${rollbackState.provisionalId}, preserved exact original <canvas> DOM identity & output sub ${origSubInfo.workerSubId}, real restty WASM Find verified "still-alive" 1/1)`,
     );
 
-    // === Step C (R7-L1 + R7-H1): Wrapped-ring (>1 MiB) transparent Paseo original-input reconnect continuity ===
-    // Emit paced ~210 KiB batches via simple `seq` commands until the 1 MiB server replay ring wraps
-    // cleanly without bursting >512 subscriber queue chunks before the browser drains.
+    // === Step C (R7-L1 + R7-H1): Wrapped-ring (>2 MiB configured replay cap) transparent Paseo reconnect continuity ===
+    // Emit paced ~240 KiB batches via simple `seq` commands until the server replay ring wraps
+    // cleanly (replayStartOffset > 0) without bursting >512 subscriber queue chunks before the browser drains.
     let wrappedInfo = null;
-    for (let batch = 0; batch < 8; batch += 1) {
+    for (let batch = 0; batch < 14; batch += 1) {
       await typeTerminalCommandViaCdp(
         cdp,
-        "seq -f wrap-0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghij-%g 1 3200\n",
+        "seq -f wrap-0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghij-%g 1 3600\n",
       );
       await sleep(250);
       const info = await invokeWorkerRpc("ghostty.session.get", { sessionId: initialSessionId });
@@ -2191,7 +2191,7 @@ async function main() {
 
     if (!wrappedInfo) {
       wrappedInfo = await waitFor(
-        "Step C: server 1 MiB replay ring to wrap (replayStartOffset > 0)",
+        "Step C: server replay ring to wrap (replayStartOffset > 0)",
         STEP_TIMEOUT_MS,
         async () => {
           const info = await invokeWorkerRpc("ghostty.session.get", { sessionId: initialSessionId });
