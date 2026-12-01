@@ -6200,7 +6200,7 @@ async function main() {
         inputType: "insertFromComposition",
         isComposing: false,
       });
-      // Blink strips Safari's Level-2 `insertFromComposition` to `""` in InputEvent's
+      // Blink strips Safari's Level-2 "insertFromComposition" to "" in InputEvent's
       // constructor; preserve it via an own property so we genuinely exercise that path!
       if (followUpInput.inputType !== "insertFromComposition") {
         Object.defineProperty(followUpInput, "inputType", {
@@ -6313,8 +6313,8 @@ async function main() {
       if (!ime) return { ok: false, reason: "missing ime textarea after Order 2 switch" };
       ime.value = "跨会话顺序二";
       // Verify Safari/WebKit-style beforeinput(insertFromComposition) before compositionend:
-      // Blink normalizes unknown `insertFromComposition` to `""` in InputEvent's constructor,
-      // so restore the exact `inputType` string when running on Chromium!
+      // Blink normalizes unknown "insertFromComposition" to "" in InputEvent's constructor,
+      // so restore the exact inputType string when running on Chromium!
       const safariBiEvt = new InputEvent("beforeinput", {
         bubbles: true,
         cancelable: true,
