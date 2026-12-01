@@ -933,7 +933,7 @@ export function encodeTerminalKeyEvent(
     return null;
   }
 
-  if (modeState.modifyOtherKeys > 0) {
+  if (modeState.modifyOtherKeys === 1 || modeState.modifyOtherKeys === 2) {
     return encodeModifyOtherKeys(
       resolved,
       event,
