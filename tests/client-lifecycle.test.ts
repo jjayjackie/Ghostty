@@ -5834,7 +5834,11 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
 
     expect(harness.resttyInstances.length).toBe(1);
     const inst = harness.resttyInstances[0];
-    const fonts = inst.config.terminal?.fonts ?? [];
+    const terminalConfig =
+      typeof inst.config.terminal === "function"
+        ? undefined
+        : inst.config.terminal;
+    const fonts = terminalConfig?.fonts ?? [];
     expect(fonts.length).toBe(2);
     expect(fonts[0]).toEqual({ family: "JetBrains Mono", local: "require" });
     expect(fonts[1]).toMatchObject({ name: "Symbols Nerd Font" });
