@@ -2477,6 +2477,7 @@ async function main() {
         .evaluate(`(() => ({
           mounted: window.__paseoE2E?.mounted,
           mountError: window.__paseoE2E?.mountError,
+          dpr: window.devicePixelRatio,
           tabState: window.__paseoE2E?.tabState,
           toasts: window.__paseoE2E?.toasts,
           connectionStatuses: window.__paseoE2E?.connectionStatuses,

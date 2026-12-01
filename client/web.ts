@@ -39,8 +39,12 @@ interface WebTextDecoderConstructorLike {
   new (label?: string, options?: { fatal?: boolean }): WebTextDecoderLike;
 }
 
+interface WebResizeObserverOptionsLike {
+  readonly box?: "content-box" | "border-box" | "device-pixel-content-box";
+}
+
 interface WebResizeObserverLike {
-  observe(target: WebElementLike): void;
+  observe(target: WebElementLike, options?: WebResizeObserverOptionsLike): void;
   disconnect(): void;
 }
 
@@ -1640,6 +1644,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
     let disposed = false;
     let mountInitialized = false;
     let resizeObserver: WebResizeObserverLike | null = null;
+    let devicePixelResizeObserver: WebResizeObserverLike | null = null;
     let intersectionObserver: WebIntersectionObserverLike | null = null;
     let resizeRafId: number | null = null;
     let postResumeHealthRafId: number | null = null;
@@ -1734,6 +1739,14 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       return evaluateCurrentVisibility().result.visible;
     };
 
+    const readCurrentDpr = (): number =>
+      typeof globals.devicePixelRatio === "number" &&
+      Number.isFinite(globals.devicePixelRatio) &&
+      globals.devicePixelRatio > 0
+        ? globals.devicePixelRatio
+        : 1;
+    let lastObservedDpr = readCurrentDpr();
+
     const safeUpdateSize = (force: boolean): boolean => {
       const instance = resttyRef.current;
       if (disposed || !instance) {
@@ -1743,6 +1756,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       if (!result.visible) {
         return false;
       }
+      lastObservedDpr = readCurrentDpr();
       reportSurfaceWidth(rect.width);
       enforceFullBleedPaneStyles(container, activePaneRef);
       try {
@@ -2103,7 +2117,12 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         return;
       }
 
-      if (fitOnVisible) {
+      const dprChanged = readCurrentDpr() !== lastObservedDpr;
+      if (dprChanged) {
+        lastObservedDpr = readCurrentDpr();
+        armDprListener();
+      }
+      if (fitOnVisible || dprChanged) {
         scheduleSafeResize(false);
       }
     };
@@ -2125,18 +2144,14 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       if (disposed || typeof globals.matchMedia !== "function") {
         return;
       }
-      const dpr =
-        typeof globals.devicePixelRatio === "number" &&
-        Number.isFinite(globals.devicePixelRatio) &&
-        globals.devicePixelRatio > 0
-          ? globals.devicePixelRatio
-          : 1;
+      const dpr = readCurrentDpr();
       try {
         const mql = globals.matchMedia(`(resolution: ${dpr}dppx)`);
         const onChange = () => {
           if (disposed) {
             return;
           }
+          lastObservedDpr = readCurrentDpr();
           armDprListener();
           scheduleSafeResize(false);
         };
@@ -2150,6 +2165,20 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       } catch {
         // Ignore unsupported resolution media queries.
       }
+    };
+
+    const syncDprIfChanged = (): boolean => {
+      if (disposed || !mountInitialized) {
+        return false;
+      }
+      const currentDpr = readCurrentDpr();
+      if (currentDpr === lastObservedDpr) {
+        return false;
+      }
+      lastObservedDpr = currentDpr;
+      armDprListener();
+      scheduleSafeResize(false);
+      return true;
     };
 
     const restorePaneCanvasGetContext = () => {
@@ -2887,6 +2916,21 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         ) {
           resizeObserver.observe(activePaneRef.container);
         }
+        try {
+          const dpRo = new ResizeObserverCtor(() => {
+            if (disposed || !mountInitialized) {
+              return;
+            }
+            lastObservedDpr = readCurrentDpr();
+            armDprListener();
+            syncVisibilityAndSize(true);
+          });
+          dpRo.observe(container, { box: "device-pixel-content-box" });
+          devicePixelResizeObserver = dpRo;
+        } catch {
+          // Fallback for engines that do not support device-pixel-content-box.
+          devicePixelResizeObserver = null;
+        }
       }
 
       const IntersectionObserverCtor = globals.IntersectionObserver;
@@ -2922,6 +2966,8 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         }
         if (elapsed > WAKE_DRIFT_THRESHOLD_MS) {
           probePaneLiveness("wake");
+        } else {
+          syncDprIfChanged();
         }
       }, WAKE_DRIFT_POLL_MS);
 
@@ -2997,6 +3043,8 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       }
       resizeObserver?.disconnect();
       resizeObserver = null;
+      devicePixelResizeObserver?.disconnect();
+      devicePixelResizeObserver = null;
       intersectionObserver?.disconnect();
       intersectionObserver = null;
 
