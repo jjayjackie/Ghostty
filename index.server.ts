@@ -755,7 +755,7 @@ export function buildTakeoverWrapArgv(
   socketPath: string,
   takeoverToken: string,
   options?: BuildTakeoverWrapArgvOptions,
-): readonly string[] {
+): string[] {
   const platform = options?.platform ?? process.platform;
   const runtimeExecPath = options?.execPath ?? process.execPath;
   const isElectronRuntime =
@@ -779,7 +779,7 @@ export function buildTakeoverWrapArgv(
         "--",
         socketPath,
         takeoverToken,
-      ] as const;
+      ];
     }
     const fallbackBin =
       isElectronRuntime && typeof options?.nodeBin === "string" && options.nodeBin.length > 0
@@ -792,7 +792,7 @@ export function buildTakeoverWrapArgv(
       "--",
       socketPath,
       takeoverToken,
-    ] as const;
+    ];
   }
 
   const winExecBin =
@@ -806,7 +806,7 @@ export function buildTakeoverWrapArgv(
     "--",
     socketPath,
     takeoverToken,
-  ] as const;
+  ];
 }
 
 function extractSafeWrapEnv(raw: unknown): Record<string, string> {
