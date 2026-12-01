@@ -4028,6 +4028,9 @@ describe("FontDiscoveryService", () => {
     expect(emojiDesc?.id).not.toBe(BUNDLED_EMOJI_FONT_ID);
     expect(emojiDesc?.name).toBe("NotoColorEmoji");
     expect(hostOverrideList.some((f) => f.id === BUNDLED_SYMBOLS2_FONT_ID)).toBe(false);
+    const hostSymbols2Desc = hostOverrideList.find((f) => f.name === BUNDLED_SYMBOLS2_FONT_NAME);
+    expect(hostSymbols2Desc).toBeDefined();
+    expect(hostSymbols2Desc?.id).not.toBe(BUNDLED_SYMBOLS2_FONT_ID);
 
     // 4. Post-dispose reads reject cleanly
     await service.dispose();

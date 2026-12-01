@@ -2201,15 +2201,25 @@ export class FontDiscoveryService {
       register(systemSymbol, "symbol");
     }
 
-    // 5. Bundled SIL OFL 1.1 Noto Sans Symbols 2 fallback (covers technical, clock, dingbat,
-    //    and geometric Unicode symbols absent from macOS Apple Symbols.ttf) unless the host
-    //    already provided Noto Sans Symbols 2.
+    // 5. Noto Sans Symbols 2 fallback (covers technical, clock, dingbat, and geometric
+    //    Unicode symbols absent from macOS Apple Symbols.ttf): if Step 4 did not already
+    //    select Noto Sans Symbols 2 (e.g. because Apple Symbols won Step 4), first prefer
+    //    a host-installed `notosanssymbols2` font; ONLY fall back to bundled SIL OFL 1.1
+    //    Noto Sans Symbols 2 when no host `notosanssymbols2` exists.
     if (!systemSymbol || !systemSymbol.normalizedName.includes("notosanssymbols2")) {
-      registerBundled(
-        this.bundledSymbols2,
-        "symbol",
-        "bundled://NotoSansSymbols2-Regular.ttf",
-      );
+      const hostSymbols2 = selectBestCandidate(candidates, selectedPaths, (candidate) => {
+        if (!candidate.normalizedName.includes("notosanssymbols2")) return null;
+        return 1000 + computeStyleScore(candidate.normalizedName, candidate.extension);
+      });
+      if (hostSymbols2) {
+        register(hostSymbols2, "symbol", BUNDLED_SYMBOLS2_FONT_NAME);
+      } else {
+        registerBundled(
+          this.bundledSymbols2,
+          "symbol",
+          "bundled://NotoSansSymbols2-Regular.ttf",
+        );
+      }
     }
 
     // 6. CJK fallback
