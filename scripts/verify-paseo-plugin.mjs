@@ -3315,10 +3315,27 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
   let storeWriteAttempts = 0;
   let patchRpcFallbackCalls = 0;
 
-  // R2-M2: Provide temporary mock document.createElement("canvas").getContext("webgl2") so
-  // probeWebGpuOrWebGl2Support() detects WebGL2 capability inside Node sandbox cleanly.
+  // R2-M2 + R3-M5: Provide temporary mock document.createElement("canvas").getContext("webgl2")
+  // and daemon-namespaced localStorage so GPU probe & overflow persistence execute cleanly in Node sandbox.
   const prevDocumentDesc = Object.getOwnPropertyDescriptor(globalThis, "document");
+  const prevLocalStorageDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const sandboxStorageMap = new Map();
   let webglLoseContextCalled = false;
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    writable: true,
+    value: {
+      getItem(key) {
+        return sandboxStorageMap.has(String(key)) ? sandboxStorageMap.get(String(key)) : null;
+      },
+      setItem(key, value) {
+        sandboxStorageMap.set(String(key), String(value));
+      },
+      removeItem(key) {
+        sandboxStorageMap.delete(String(key));
+      },
+    },
+  });
   Object.defineProperty(globalThis, "document", {
     configurable: true,
     writable: true,
@@ -3352,6 +3369,7 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
 
   try {
   const mockClient = {
+    host: { id: "sandbox-daemon-1" },
     addWorkspacePanel(def) {
       panels.set(def.id, def);
       return () => {
@@ -3486,6 +3504,25 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
           title: input?.profileId ?? null,
         };
       }
+      if (contract?.name === "ghostty.session.close") {
+        return { ok: true };
+      }
+      if (contract?.name === "ghostty.session.get") {
+        return {
+          exists: true,
+          alive: true,
+          exitCode: null,
+          cwd: "/tmp",
+          shell: "/bin/sh",
+          cols: 120,
+          rows: 36,
+          backend: "node-pty",
+          streamOffset: 0,
+          replayStartOffset: 0,
+          title: null,
+          initialAttachCompleted: true,
+        };
+      }
       if (contract?.name === "ghostty.launcher.patch-settings") {
         patchRpcFallbackCalls += 1;
         return { ok: false, ...mockLauncherState };
@@ -3616,40 +3653,58 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
     );
   }
 
-  // Pressing ws-sandbox-2's header action button opens "terminal" directly for ws-sandbox-2.
+  // R3-L4 + R3-M1: Host-backed multi-tab verification with Paseo cap:3 LRU retention!
+  // Rapid synchronous double-click on ws-sandbox-2's header action button BEFORE React mounts
+  // MUST reserve & open two distinct Paseo top-level tabs ("terminal" and "terminal-2")!
   const ws2Button = headerButtons.get("ghostty-terminal-launcher:ws-sandbox-2");
   ws2Button.button.behavior.onPress();
+  ws2Button.button.behavior.onPress();
+  const overflow2 = panels.get("terminal-2");
   if (
-    openedPanelsByClient.length !== 1 ||
+    openedPanelsByClient.length !== 2 ||
     openedPanelsByClient[0].panelId !== "terminal" ||
-    openedPanelsByClient[0].opts?.workspaceId !== "ws-sandbox-2"
+    openedPanelsByClient[0].opts?.workspaceId !== "ws-sandbox-2" ||
+    openedPanelsByClient[1].panelId !== "terminal-2" ||
+    openedPanelsByClient[1].opts?.workspaceId !== "ws-sandbox-2" ||
+    !overflow2 ||
+    typeof overflow2.title !== "object" ||
+    overflow2.title === null
   ) {
     throw new Error(
-      `Header action button did not open "terminal" for ws-sandbox-2 (opened=${JSON.stringify(openedPanelsByClient)})`,
+      `R3-M1/R3-L1: Rapid header double-launch did not reserve & open distinct localized tabs "terminal" + "terminal-2" (opened=${JSON.stringify(openedPanelsByClient)}, overflow2=${JSON.stringify(overflow2?.title)})`,
     );
   }
 
-  // Invoking a Command Center profile launcher creates a profile session and opens "terminal" for ws-sandbox-2.
+  // R3-M7 + R3-L1: Invoking a Command Center profile launcher while "terminal" & "terminal-2"
+  // are reserved creates a profile session tagged with ownerPanelId="terminal-3" and opens "terminal-3"
+  // with a stable localized slot label (never freezing the transient profile name onto the slot).
   await commands.get("launch-profile-claude-limited").onSelect({
     workspace: { id: "ws-sandbox-2" },
     openPanel(panelId) {
       openedPanelsByClient.push({ panelId, opts: null });
     },
   });
+  const overflow3 = panels.get("terminal-3");
   if (
     sandboxCreateCalls.length !== 1 ||
     sandboxCreateCalls[0]?.workspaceId !== "ws-sandbox-2" ||
     sandboxCreateCalls[0]?.profileId !== "Claude:Limited" ||
-    openedPanelsByClient.length !== 2 ||
-    openedPanelsByClient[1].panelId !== "terminal" ||
-    openedPanelsByClient[1].opts?.workspaceId !== "ws-sandbox-2"
+    sandboxCreateCalls[0]?.ownerPanelId !== "terminal-3" ||
+    openedPanelsByClient.length !== 3 ||
+    openedPanelsByClient[2].panelId !== "terminal-3" ||
+    openedPanelsByClient[2].opts?.workspaceId !== "ws-sandbox-2" ||
+    !overflow3 ||
+    typeof overflow3.title !== "object" ||
+    overflow3.title === null ||
+    overflow3.title === "Claude Limited"
   ) {
     throw new Error(
-      `Command Center profile launcher did not create profile session + open "terminal" (creates=${JSON.stringify(sandboxCreateCalls)}, opened=${JSON.stringify(openedPanelsByClient)})`,
+      `R3-M7/R3-L1: Command Center profile launcher did not create owner-scoped session + localized "terminal-3" (creates=${JSON.stringify(sandboxCreateCalls)}, opened=${JSON.stringify(openedPanelsByClient)}, overflow3=${JSON.stringify(overflow3?.title)})`,
     );
   }
 
-  // Workspace removal must remove ws-sandbox-1's button AND update launchEventsSub workspaceIds to ["ws-sandbox-2"].
+  // R3-M6: Workspace removal must remove ws-sandbox-1's button AND update launchEventsSub workspaceIds
+  // to ["ws-sandbox-2"] WITHOUT globally unregistering shared overflow slots used by ws-sandbox-2.
   if (typeof workspaceSubCallback !== "function") {
     throw new Error("Compiled clientBundle did not subscribe to paseo.workspaces");
   }
@@ -3663,18 +3718,19 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
     !Array.isArray(launchSubInput?.workspaceIds) ||
     launchSubInput.workspaceIds.includes("ws-sandbox-1") ||
     !launchSubInput.workspaceIds.includes("ws-sandbox-2") ||
-    activeLaunchSubs !== 1
+    activeLaunchSubs !== 1 ||
+    !panels.has("terminal-2") ||
+    !panels.has("terminal-3")
   ) {
     throw new Error(
-      `R2-M2: Workspace removal did not re-scope launchEventsSub workspaceIds (input=${JSON.stringify(launchSubInput)}, activeLaunchSubs=${activeLaunchSubs})`,
+      `R3-M6: Workspace removal did not re-scope launchEventsSub cleanly or dropped shared overflow slots (input=${JSON.stringify(launchSubInput)}, activeLaunchSubs=${activeLaunchSubs}, panels=${JSON.stringify([...panels.keys()])})`,
     );
   }
 
-  // Launch event on ghostty.launch.events must open workspace panel "terminal".
+  // Launch event on ghostty.launch.events: Batch B Bug 2A reason="released" MUST NOT open a panel.
   if (typeof launchSubCallback !== "function") {
     throw new Error("Compiled clientBundle did not subscribe to ghostty.launch.events");
   }
-  // Batch B Bug 2A: reason="released" wakeups MUST NOT re-open a closed Ghostty panel!
   launchSubCallback({
     requestId: "req-sandbox-released",
     workspaceId: "ws-sandbox-2",
@@ -3687,72 +3743,46 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
     source: "paseo-terminal",
     reason: "released",
   });
-  if (openedPanelsByClient.length !== 2) {
+  if (openedPanelsByClient.length !== 3) {
     throw new Error(
       `Batch B Bug 2A: launchEventsSub opened panel on reason="released" (opened=${JSON.stringify(openedPanelsByClient)})`,
     );
   }
-  launchSubCallback({
-    requestId: "req-sandbox-1",
-    workspaceId: "ws-sandbox-2",
-    sessionId: "sess-sandbox-1",
-    title: "Claude Limited",
-    shell: "/bin/sh",
-    cwd: "/tmp",
-    backend: "node-pty",
-    createdAt: Date.now(),
-    source: "paseo-terminal",
-    reason: "launch",
-  });
-  if (
-    openedPanelsByClient.length !== 3 ||
-    openedPanelsByClient[2].panelId !== "terminal" ||
-    openedPanelsByClient[2].opts?.workspaceId !== "ws-sandbox-2"
-  ) {
-    throw new Error(
-      `launchEventsSub did not open "terminal" for ws-sandbox-2 (opened=${JSON.stringify(openedPanelsByClient)})`,
-    );
-  }
 
-  // #286 + #287: When "terminal" is mounted & busy, pressing the top-right header quick-launch
-  // button dynamically registers "terminal-2" and opens a brand-new Paseo top-level tab;
-  // and a subsequent Paseo takeover launch when "terminal" & "terminal-2" are busy registers
-  // "terminal-3" titled "Antigravity Limited" and opens it cleanly!
+  // R3-L4 + R3-H2: Lightweight Paseo cap:3 layout store simulation — mount Tabs 1..3,
+  // deliver 4th Paseo takeover launch -> allocates localized "terminal-4" (NOT "Antigravity Limited"),
+  // LRU-evicts Tab 1 under cap:3, and verifies 4 strictly distinct open panel IDs.
   const registerMountedPanelFn = Reflect.get(exportsObj, "registerMountedPanel");
   if (typeof registerMountedPanelFn !== "function") {
     throw new Error("Compiled clientBundle did not export registerMountedPanel");
   }
-  const unregBusy1 = registerMountedPanelFn({
-    instanceId: "sandbox-busy-terminal-1",
-    workspaceId: "ws-sandbox-2",
-    panelId: "terminal",
-    isBusy: () => true,
-    wakeForLaunch: () => {},
-  });
-  let unregBusy2 = () => {};
-  try {
-    ws2Button.button.behavior.onPress();
-    if (
-      !panels.has("terminal-2") ||
-      openedPanelsByClient.length !== 4 ||
-      openedPanelsByClient[3].panelId !== "terminal-2" ||
-      openedPanelsByClient[3].opts?.workspaceId !== "ws-sandbox-2"
-    ) {
-      throw new Error(
-        `#287: Header quick-launch button did not register & open overflow "terminal-2" while "terminal" was busy (panels=${JSON.stringify([...panels.keys()])}, opened=${JSON.stringify(openedPanelsByClient)})`,
-      );
-    }
-    unregBusy2 = registerMountedPanelFn({
-      instanceId: "sandbox-busy-terminal-2",
+  const PASEO_RETENTION_CAP = 3;
+  const hostLayoutTabs = [];
+  const hostMountPanel = (panelId, sessionId) => {
+    const unreg = registerMountedPanelFn({
+      instanceId: `sandbox-host-${panelId}`,
       workspaceId: "ws-sandbox-2",
-      panelId: "terminal-2",
+      panelId,
       isBusy: () => true,
+      getActiveSessionId: () => sessionId,
       wakeForLaunch: () => {},
     });
+    hostLayoutTabs.push({ panelId, sessionId, mounted: true, unreg });
+    const mountedTabs = hostLayoutTabs.filter((t) => t.mounted);
+    if (mountedTabs.length > PASEO_RETENTION_CAP) {
+      const evicted = mountedTabs[0];
+      evicted.mounted = false;
+      evicted.unreg();
+    }
+  };
+  try {
+    hostMountPanel("terminal", "sess-host-1");
+    hostMountPanel("terminal-2", "sess-host-2");
+    hostMountPanel("terminal-3", "sess-host-3");
     launchSubCallback({
-      requestId: "req-sandbox-overflow-3",
+      requestId: "req-sandbox-overflow-4",
       workspaceId: "ws-sandbox-2",
-      sessionId: "sess-sandbox-overflow-3",
+      sessionId: "sess-sandbox-overflow-4",
       title: "Antigravity Limited",
       shell: "/bin/sh",
       cwd: "/tmp",
@@ -3761,21 +3791,35 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
       source: "paseo-terminal",
       reason: "launch",
     });
-    const overflow3 = panels.get("terminal-3");
+    const overflow4 = panels.get("terminal-4");
     if (
-      !overflow3 ||
-      overflow3.title !== "Antigravity Limited" ||
-      openedPanelsByClient.length !== 5 ||
-      openedPanelsByClient[4].panelId !== "terminal-3" ||
-      openedPanelsByClient[4].opts?.workspaceId !== "ws-sandbox-2"
+      !overflow4 ||
+      typeof overflow4.title !== "object" ||
+      overflow4.title === null ||
+      overflow4.title === "Antigravity Limited" ||
+      openedPanelsByClient.length !== 4 ||
+      openedPanelsByClient[3].panelId !== "terminal-4" ||
+      openedPanelsByClient[3].opts?.workspaceId !== "ws-sandbox-2"
     ) {
       throw new Error(
-        `#286: launchEventsSub did not register & open titled overflow "terminal-3" (overflow3=${JSON.stringify(overflow3?.title)}, opened=${JSON.stringify(openedPanelsByClient)})`,
+        `R3-L1/R3-L4: launchEventsSub did not register & open localized overflow "terminal-4" (overflow4=${JSON.stringify(overflow4?.title)}, opened=${JSON.stringify(openedPanelsByClient)})`,
+      );
+    }
+    hostMountPanel("terminal-4", "sess-sandbox-overflow-4");
+    const distinctTabPanels = new Set(hostLayoutTabs.map((t) => t.panelId));
+    const mountedCount = hostLayoutTabs.filter((t) => t.mounted).length;
+    if (distinctTabPanels.size !== 4 || mountedCount !== PASEO_RETENTION_CAP) {
+      throw new Error(
+        `R3-L4: Paseo cap:3 multi-tab layout invariant failed (tabs=${JSON.stringify(hostLayoutTabs.map((t) => ({ panelId: t.panelId, mounted: t.mounted })) )})`,
       );
     }
   } finally {
-    unregBusy2();
-    unregBusy1();
+    for (const tab of hostLayoutTabs) {
+      if (tab.mounted) {
+        tab.mounted = false;
+        tab.unreg();
+      }
+    }
   }
 
   const terminalPanel = panels.get("terminal");
@@ -3818,6 +3862,7 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
     !removedPanels.includes("terminal") ||
     !removedPanels.includes("terminal-2") ||
     !removedPanels.includes("terminal-3") ||
+    !removedPanels.includes("terminal-4") ||
     !removedCommands.includes("open-ghostty-terminal") ||
     !expectedProfileCmdIds.every((id) => removedCommands.includes(id)) ||
     activeCommandIds.size !== 0 ||
@@ -3832,10 +3877,51 @@ async function runClientBundleSmoke(clientBundle, req, serverReq) {
     );
   }
 
+  // R3-M5 + R3-L4: Verify daemon-namespaced overflow persistence survives reload synchronously
+  // without "Plugin unavailable" on Cmd+R!
+  const persistedRaw = sandboxStorageMap.get("paseo.ghostty.overflowPanels.v2:sandbox-daemon-1");
+  if (!persistedRaw || !persistedRaw.includes("terminal-4")) {
+    throw new Error(
+      `R3-M5: Overflow panels were not persisted under daemon-namespaced key (keys=${JSON.stringify([...sandboxStorageMap.keys()])})`,
+    );
+  }
+  const reloadPanels = new Map();
+  const reloadCleanup = contribute({
+    host: { id: "sandbox-daemon-1" },
+    addWorkspacePanel(def) {
+      reloadPanels.set(def.id, def);
+      return () => {
+        reloadPanels.delete(def.id);
+      };
+    },
+    addCommandCenterItem() {
+      return () => {};
+    },
+    addSettingsScreen() {
+      return () => {};
+    },
+  });
+  if (
+    !reloadPanels.has("terminal") ||
+    !reloadPanels.has("terminal-2") ||
+    !reloadPanels.has("terminal-3") ||
+    !reloadPanels.has("terminal-4")
+  ) {
+    throw new Error(
+      `R3-M5/R3-L4: Reload did not synchronously re-register persisted overflow slots (reloaded=${JSON.stringify([...reloadPanels.keys()])})`,
+    );
+  }
+  await reloadCleanup();
+
   pass(
-    `Compiled clientBundle evaluated cleanly in 9-module Paseo sandbox (${requiredSpecifiers.size} allowlisted modules required, registered "terminal", ${commands.size} command(s) incl. 4 sanitized profile launchers ^[a-z][a-z0-9-]*$, "settings", Bug #229 direct action header buttons, R2-M2 GPU probe [loseContext=${webglLoseContextCalled}] & per-workspace launchEventsSub ok, R2-M7 settingsRpc conflict-retry [2 attempts] ok, launchEventsSub auto-open ok, cleanup ok)`,
+    `Compiled clientBundle evaluated cleanly in 9-module Paseo sandbox (${requiredSpecifiers.size} allowlisted modules required, registered "terminal", ${commands.size} command(s) incl. 4 sanitized profile launchers ^[a-z][a-z0-9-]*$, "settings", Bug #229 direct action header buttons, R2-M2 GPU probe [loseContext=${webglLoseContextCalled}] & per-workspace launchEventsSub ok, R2-M7 settingsRpc conflict-retry [2 attempts] ok, R3-L4 host-backed cap:3 multi-tab + reload persistence ok, cleanup ok)`,
   );
   } finally {
+    if (prevLocalStorageDesc) {
+      Object.defineProperty(globalThis, "localStorage", prevLocalStorageDesc);
+    } else {
+      delete globalThis.localStorage;
+    }
     if (prevDocumentDesc) {
       Object.defineProperty(globalThis, "document", prevDocumentDesc);
     } else {

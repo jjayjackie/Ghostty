@@ -36,7 +36,7 @@ export const DEFAULT_MAX_REPLAY_BYTES = 1024 * 1024; // 1 MiB
 export const MAX_CONFIGURED_REPLAY_BYTES = 2 * 1024 * 1024; // 2 MiB
 export const DEFAULT_EXITED_SESSION_TTL_MS = 5 * 60 * 1000; // 5 minutes
 export const DEFAULT_DETACHED_SESSION_TTL_MS = 15 * 60 * 1000; // 15 minutes (legacy exported constant)
-export const DEFAULT_UNWATCHED_DETACHED_SESSION_TTL_MS = 60 * 1000; // 60 seconds when no workspace watcher is connected (Bug #230)
+export const DEFAULT_UNWATCHED_DETACHED_SESSION_TTL_MS = 10 * 60 * 1000; // 10 minutes (survives Paseo cap:3 tab eviction, R3-H1)
 export const DEFAULT_SESSION_RESERVATION_MS = 15 * 1000; // 15 seconds newly-created attach grace before orphan cleanup (R2-H3)
 export const DEFAULT_MIN_DETACHED_EVICTION_AGE_MS = 30 * 1000; // 30 seconds
 export const DEFAULT_EVICTION_WAIT_TIMEOUT_MS = 2500; // 2.5 seconds
@@ -91,15 +91,20 @@ export interface CreateSessionParams {
   authoritativeEnv?: Readonly<Record<string, string>>;
   initialInput?: string | null;
   title?: string | null;
+  ownerPanelId?: string | null;
   maxReplayBytes?: number;
   tmuxSession?: string | null;
   replaceSessionId?: string;
   preferredBackend?: PtyBackend | "auto";
+  shouldAbort?: () => boolean;
+  deadlineAt?: number;
 }
 
 export interface CreateSessionReadyOptions {
   readyTimeoutMs?: number;
   earlyExitWindowMs?: number;
+  shouldAbort?: () => boolean;
+  deadlineAt?: number;
 }
 
 export interface SubscribeOutputOptions {
@@ -201,6 +206,7 @@ interface ManagedSession {
   readonly cwd: string;
   readonly shell: string;
   readonly title: string | null;
+  ownerPanelId: string | null;
   readonly backend: PtyBackend;
   readonly createdAt: number;
   readonly maxReplayBytes: number;
@@ -527,12 +533,31 @@ export class SessionManager {
     params: CreateSessionParams,
     options?: CreateSessionReadyOptions,
   ): Promise<CreateSessionOutput> {
-    const { created, session } = await this.admitAndSpawnSession(params, true);
+    const shouldAbort = options?.shouldAbort ?? params.shouldAbort;
+    const deadlineAt = options?.deadlineAt ?? params.deadlineAt;
+    const assertNotAborted = (): void => {
+      if (this.disposed) {
+        throw new Error("Plugin is shutting down");
+      }
+      if (shouldAbort?.() || (deadlineAt !== undefined && this.now() >= deadlineAt)) {
+        throw new Error("Session creation cancelled or deadline exceeded");
+      }
+    };
 
-    const readyTimeoutMs = options?.readyTimeoutMs ?? 3000;
+    const { created, session } = await this.admitAndSpawnSession(params, true, {
+      shouldAbort,
+      deadlineAt,
+    });
+
+    const configuredReadyTimeoutMs = options?.readyTimeoutMs ?? 3000;
+    const readyTimeoutMs =
+      deadlineAt !== undefined
+        ? Math.max(1, Math.min(configuredReadyTimeoutMs, deadlineAt - this.now()))
+        : configuredReadyTimeoutMs;
     const earlyExitWindowMs = Math.max(0, options?.earlyExitWindowMs ?? 30);
 
     try {
+      assertNotAborted();
       if (typeof session.pty.waitReady === "function") {
         await session.pty.waitReady(readyTimeoutMs);
       }
@@ -543,6 +568,7 @@ export class SessionManager {
           this.disposed ? "Plugin is shutting down" : "Session closed before startup completed",
         );
       }
+      assertNotAborted();
 
       if (
         session.alive &&
@@ -558,28 +584,36 @@ export class SessionManager {
       }
 
       if (earlyExitWindowMs > 0 && session.alive) {
-        await new Promise<void>((resolve) => {
-          let settled = false;
-          let timer: ReturnType<typeof setTimeout> | null = null;
-          let disposeWatch: () => void = () => {};
-          let disposeShutdownWatch: () => void = () => {};
-          const finish = (): void => {
-            if (settled) return;
-            settled = true;
-            if (timer !== null) {
-              clearTimeout(timer);
-              timer = null;
-            }
-            disposeWatch();
-            disposeShutdownWatch();
-            resolve();
-          };
-          timer = setTimeout(finish, earlyExitWindowMs);
-          timer.unref?.();
-          disposeWatch = session.pty.onExit(() => finish());
-          disposeShutdownWatch = this.registerDisposeWaiter(finish);
-        });
+        const effectiveEarlyExitMs =
+          deadlineAt !== undefined
+            ? Math.max(0, Math.min(earlyExitWindowMs, deadlineAt - this.now()))
+            : earlyExitWindowMs;
+        if (effectiveEarlyExitMs > 0) {
+          await new Promise<void>((resolve) => {
+            let settled = false;
+            let timer: ReturnType<typeof setTimeout> | null = null;
+            let disposeWatch: () => void = () => {};
+            let disposeShutdownWatch: () => void = () => {};
+            const finish = (): void => {
+              if (settled) return;
+              settled = true;
+              if (timer !== null) {
+                clearTimeout(timer);
+                timer = null;
+              }
+              disposeWatch();
+              disposeShutdownWatch();
+              resolve();
+            };
+            timer = setTimeout(finish, effectiveEarlyExitMs);
+            timer.unref?.();
+            disposeWatch = session.pty.onExit(() => finish());
+            disposeShutdownWatch = this.registerDisposeWaiter(finish);
+          });
+        }
       }
+
+      assertNotAborted();
     } catch (err) {
       session.provisional = false;
       if (this.sessions.has(created.sessionId)) {
@@ -658,22 +692,29 @@ export class SessionManager {
   private async admitAndSpawnSession(
     params: CreateSessionParams,
     provisional: boolean,
+    guard?: { readonly shouldAbort?: () => boolean; readonly deadlineAt?: number },
   ): Promise<{ readonly created: CreateSessionOutput; readonly session: ManagedSession }> {
-    if (this.disposed) {
-      throw new Error("Plugin is shutting down");
-    }
-
-    return this.runSerializedAdmission(async () => {
+    const shouldAbort = guard?.shouldAbort ?? params.shouldAbort;
+    const deadlineAt = guard?.deadlineAt ?? params.deadlineAt;
+    const assertAdmissionActive = (): void => {
       if (this.disposed) {
         throw new Error("Plugin is shutting down");
       }
+      if (shouldAbort?.() || (deadlineAt !== undefined && this.now() >= deadlineAt)) {
+        throw new Error("Session creation cancelled or deadline exceeded");
+      }
+    };
+
+    assertAdmissionActive();
+
+    return this.runSerializedAdmission(async () => {
+      // R3-M11: Abort/deadline check inside serialized admission BEFORE evicting any session!
+      assertAdmissionActive();
 
       await this.ensureCapacityForCreate(params.replaceSessionId);
 
-      // R4-M4: Synchronous disposal check immediately before invoking spawner(...)
-      if (this.disposed) {
-        throw new Error("Plugin is shutting down");
-      }
+      // R4-M4 & R3-M11: Synchronous disposal & abort/deadline check immediately BEFORE spawner(...)!
+      assertAdmissionActive();
 
       return this.spawnAndRegisterSession(params, provisional);
     });
@@ -711,6 +752,10 @@ export class SessionManager {
       typeof params.title === "string" && params.title.trim().length > 0
         ? params.title.trim()
         : null;
+    const normalizedOwnerPanelId =
+      typeof params.ownerPanelId === "string" && params.ownerPanelId.trim().length > 0
+        ? params.ownerPanelId.trim()
+        : null;
 
     const session: ManagedSession = {
       sessionId,
@@ -718,6 +763,7 @@ export class SessionManager {
       cwd: params.cwd,
       shell: executable,
       title: normalizedTitle,
+      ownerPanelId: normalizedOwnerPanelId,
       backend: pty.backend,
       createdAt,
       maxReplayBytes,
@@ -943,15 +989,31 @@ export class SessionManager {
     return this.closeSessionInternal(sessionId) !== undefined;
   }
 
+  setSessionOwnerPanel(sessionId: string, ownerPanelId: string): boolean {
+    const session = this.sessions.get(sessionId);
+    const normalized = ownerPanelId.trim();
+    if (!session || normalized.length === 0) {
+      return false;
+    }
+    session.ownerPanelId = normalized;
+    return true;
+  }
+
+  getSessionOwnerPanel(sessionId: string): string | null {
+    return this.sessions.get(sessionId)?.ownerPanelId ?? null;
+  }
+
   /**
-   * Bug #230 & R2-H3: Closes unowned, unreserved detached (0 active output
+   * Bug #230, R2-H3 & R3-H1: Closes unowned, unreserved detached (0 active output
    * subscribers) non-provisional sessions in `workspaceId` except any listed in
-   * `excludeSessionIds`. If another panel is actively watching `workspaceId`,
-   * immediately returns `0` without killing watcher-pinned Session Tabs.
+   * `excludeSessionIds`. When `ownerPanelId` is provided, strictly scopes cleanup to
+   * sessions owned by that exact panel (never killing sibling or evicted panels' PTYs).
+   * If another panel is actively watching `workspaceId`, immediately returns `0`.
    */
   closeDetachedWorkspaceSessions(
     workspaceId: string,
     excludeSessionIds?: readonly string[],
+    ownerPanelId?: string,
   ): number {
     const targetWorkspace = workspaceId.trim();
     if (!targetWorkspace) {
@@ -961,6 +1023,10 @@ export class SessionManager {
     if (this.isWorkspaceWatched(targetWorkspace)) {
       return 0;
     }
+    const normalizedOwnerPanelId =
+      typeof ownerPanelId === "string" && ownerPanelId.trim().length > 0
+        ? ownerPanelId.trim()
+        : null;
     const excluded = new Set<string>();
     if (excludeSessionIds) {
       for (const rawId of excludeSessionIds) {
@@ -975,6 +1041,9 @@ export class SessionManager {
     const toClose: string[] = [];
     for (const session of this.sessions.values()) {
       if (session.workspaceId.trim() !== targetWorkspace) continue;
+      if (normalizedOwnerPanelId !== null && session.ownerPanelId !== normalizedOwnerPanelId) {
+        continue;
+      }
       if (excluded.has(session.sessionId)) continue;
       if (session.provisional) continue;
       if (session.outputSubscribers.size > 0) continue;

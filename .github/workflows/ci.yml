@@ -44,16 +44,23 @@ jobs:
           set -euo pipefail
           ZERO_SHA="0000000000000000000000000000000000000000"
           if [ "$EVENT_NAME" = "pull_request" ]; then
+            if [ -z "$PR_BASE" ] || ! git cat-file -e "${PR_BASE}^{commit}" 2>/dev/null; then
+              echo "PR base SHA missing or unreachable; defaulting run_macos=true."
+              echo "run_macos=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
             CHANGED="$(git diff --name-only "${PR_BASE}...${PR_HEAD}")"
           elif [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "$ZERO_SHA" ] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
-            CHANGED="$(git diff --name-only "${PUSH_BEFORE}...${PUSH_AFTER}")"
+            CHANGED="$(git diff --name-only "${PUSH_BEFORE}..${PUSH_AFTER}")"
           else
-            # Initial branch push or force-push where previous SHA is absent: inspect commit tree safely.
-            CHANGED="$(git diff-tree --no-commit-id --name-only -r --root "${PUSH_AFTER}")"
+            # Initial branch push, force-push, or shallow history where previous SHA is missing/unreachable: fail open to macOS verification.
+            echo "Previous push SHA missing, all-zeros, or unreachable; defaulting run_macos=true."
+            echo "run_macos=true" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
           echo "Changed files:"
           echo "$CHANGED"
-          if echo "$CHANGED" | grep -Eq '^(server/.*|index\.server\.ts|index\.client\.tsx|client/web\.ts|client/terminal-panel\.tsx|shared/contracts\.ts|scripts/verify-[^/]+\.mjs|tests/server\.test\.ts|tests/client[^/]*\.test\.ts|\.github/workflows/ci\.yml)$'; then
+          if echo "$CHANGED" | grep -Eq '^(client/.*|server/.*|shared/.*|scripts/.*|tests/.*|index\.client\.tsx|index\.server\.ts|paseo-plugin\.json|package\.json|package-lock\.json|tsconfig\.json|tsup\.config\.[^/]+|vitest\.config\.[^/]+|\.github/workflows/ci\.yml)$'; then
             echo "run_macos=true" >> "$GITHUB_OUTPUT"
           else
             echo "run_macos=false" >> "$GITHUB_OUTPUT"

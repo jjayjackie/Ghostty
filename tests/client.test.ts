@@ -61,15 +61,22 @@ vi.mock("restty/internal/runtime", () => {
 });
 
 import contribute, { sanitizeButtonMenuId } from "../index.client";
+import { ghosttyMessages } from "../client/i18n";
 import { GHOSTTY_PLUGIN_ICON, GHOSTTY_SVG } from "../client/icon";
 import {
+  clearPanelSlotReservationForPanel,
+  getEvictedPanelSession,
   getLaunchTargetPanel,
+  isPanelSlotReserved,
+  recordEvictedPanelSession,
   registerMountedPanel,
   resetPanelRegistryForTests,
 } from "../client/panel-registry";
 import {
   ackPendingClientLaunch,
   claimPendingClientLaunch,
+  clearPendingLaunchErrorsForTests,
+  consumePendingLaunchError,
   createReloadCoordinator,
   createTextDraft,
   detectSettingsFieldConflicts,
@@ -97,6 +104,8 @@ import {
 import {
   CANONICAL_EMOJI_FONT_NAME,
   CANONICAL_NERD_SYMBOLS_FONT_NAME,
+  clearPersistedOverflowPanels,
+  clearRendererBackendFailure,
   computeMinRenderableSize,
   createFontReconciler,
   createLatestOnlySerializer,
@@ -116,10 +125,13 @@ import {
   MAX_PENDING_OUTPUT_BYTES,
   MIN_RENDERABLE_CONTAINER_PX,
   normalizeLocalFontName,
+  probeWebGpuAdapterAsync,
   probeWebGpuOrWebGl2Support,
+  reportRendererBackendFailure,
   resetGpuSupportProbeCache,
   resolveGhosttyTheme,
   savePersistedOverflowPanels,
+  subscribeGpuSupportChange,
   updateSynchronizedOutputState,
   VT_FULL_RESET_SEQUENCE,
   type LocalFontBuffer,
@@ -278,6 +290,8 @@ function makeFontBytes(
 
 afterEach(() => {
   mockPlatform.OS = "ios";
+  resetPanelRegistryForTests();
+  clearPendingLaunchErrorsForTests();
   if ("document" in globalThis) {
     Reflect.deleteProperty(globalThis, "document");
   }
@@ -2196,6 +2210,8 @@ describe("index.client.tsx registration contract", () => {
     expect(openPanel).toHaveBeenCalledWith("terminal", {
       workspaceId: "ws-1",
     });
+    // Release synchronous slot reservation since no React panel mounts in this unit mock
+    clearPanelSlotReservationForPanel("ws-1", "terminal");
 
     // Dynamic Workspace Command Center items are registered per live daemon profile
     const registeredCommands = (
@@ -2230,6 +2246,7 @@ describe("index.client.tsx registration contract", () => {
         workspaceId: "ws-1",
         cols: 120,
         rows: 36,
+        ownerPanelId: "terminal",
         profileId: "claude-limited",
       },
     );
@@ -2960,22 +2977,28 @@ describe("index.client.tsx registration contract", () => {
       expect(registeredPanels.has("terminal")).toBe(true);
       expect(headerButtons.has("ws-overflow")).toBe(true);
 
-      // 1. When "terminal" is mounted and IDLE, header button reuses "terminal" without registering overflow slots
+      // 1. When "terminal" is mounted and IDLE, header button reuses "terminal" and wakes for new shell (R3-M2) without registering overflow slots
       let primaryBusy = false;
       const wakePrimary = vi.fn();
+      const wakePrimaryNewShell = vi.fn();
       const unregPrimary = registerMountedPanel({
         instanceId: "inst-primary",
         workspaceId: "ws-overflow",
         panelId: "terminal",
         isBusy: () => primaryBusy,
         wakeForLaunch: wakePrimary,
+        wakeForNewShell: wakePrimaryNewShell,
       });
 
       headerButtons.get("ws-overflow")!.button.behavior.onPress!();
       expect(openedPanels).toEqual([
         { panelId: "terminal", opts: { workspaceId: "ws-overflow" } },
       ]);
+      expect(wakePrimaryNewShell).toHaveBeenCalledTimes(1);
       expect(registeredPanels.has("terminal-2")).toBe(false);
+
+      // Simulate tab bootstrap finishing and releasing its synchronous slot reservation
+      clearPanelSlotReservationForPanel("ws-overflow", "terminal");
 
       // Idle "terminal" also reuses "terminal" on incoming Paseo takeover launch and wakes directly
       launchCallback!({
@@ -2994,18 +3017,21 @@ describe("index.client.tsx registration contract", () => {
       expect(getLaunchTargetPanel("req-idle-reuse")).toBe("terminal");
       expect(registeredPanels.has("terminal-2")).toBe(false);
 
-      // 2. #287: Now "terminal" is BUSY -> pressing top-right header [👻] allocates & opens "terminal-2"!
+      // 2. #287: Now "terminal" is BUSY -> pressing top-right header [👻] allocates & opens "terminal-2" with stable localized slot title (R3-L1)!
       primaryBusy = true;
       openedPanels.length = 0;
       headerButtons.get("ws-overflow")!.button.behavior.onPress!();
       expect(registeredPanels.has("terminal-2")).toBe(true);
+      expect(registeredPanels.get("terminal-2")?.title).toEqual(
+        ghosttyMessages.message("panel.slotTitle", { slot: 2 }),
+      );
       expect(openedPanels).toEqual([
         { panelId: "terminal-2", opts: { workspaceId: "ws-overflow" } },
       ]);
       expect(loadPersistedOverflowPanels()).toEqual([
         {
           id: "terminal-2",
-          title: "Ghostty Terminal",
+          title: "Ghostty Terminal 2",
           workspaceId: "ws-overflow",
         },
       ]);
@@ -3028,7 +3054,7 @@ describe("index.client.tsx registration contract", () => {
         { panelId: "terminal-3", opts: { workspaceId: "ws-overflow" } },
       ]);
 
-      // 4. #286: Paseo takeover launch while "terminal", "terminal-2", "terminal-3" are busy opens titled "terminal-4"!
+      // 4. #286 + R3-L1: Paseo takeover launch while "terminal", "terminal-2", "terminal-3" are busy opens "terminal-4" with stable localized slot label (never freezing a transient profile name)!
       const unregSlot3 = registerMountedPanel({
         instanceId: "inst-slot-3",
         workspaceId: "ws-overflow",
@@ -3049,8 +3075,8 @@ describe("index.client.tsx registration contract", () => {
         source: "paseo-terminal",
         reason: "launch",
       });
-      expect(registeredPanels.get("terminal-4")?.title).toBe(
-        "Antigravity Limited",
+      expect(registeredPanels.get("terminal-4")?.title).toEqual(
+        ghosttyMessages.message("panel.slotTitle", { slot: 4 }),
       );
       expect(getLaunchTargetPanel("req-busy-overflow")).toBe("terminal-4");
       expect(openedPanels).toEqual([
@@ -3076,26 +3102,27 @@ describe("index.client.tsx registration contract", () => {
         "terminal-4",
       ]);
 
-      // 6. Startup reload synchronously re-registers persisted overflow panels (no "Plugin unavailable")
+      // 6. Startup reload synchronously re-registers persisted overflow panels (no "Plugin unavailable") with stable localized slot labels
       registeredPanels.clear();
       removedPanelIds.length = 0;
       const cleanup2 = contribute(makeMockClient());
       expect(registeredPanels.has("terminal")).toBe(true);
       expect(registeredPanels.has("terminal-2")).toBe(true);
       expect(registeredPanels.has("terminal-3")).toBe(true);
-      expect(registeredPanels.get("terminal-4")?.title).toBe(
-        "Antigravity Limited",
+      expect(registeredPanels.get("terminal-4")?.title).toEqual(
+        ghosttyMessages.message("panel.slotTitle", { slot: 4 }),
       );
 
-      // 7. Workspace archive/removal unregisters that workspace's overflow panels & updates storage
+      // 7. R3-M6: Workspace archive/removal clears ONLY that workspace's occupancy/eviction state and NEVER globally unregisters shared overflow slots!
+      recordEvictedPanelSession("ws-overflow", "terminal-2", "sess-evicted-ws");
       workspaceSubCallback!({
         kind: "remove",
         workspace: { id: "ws-overflow" },
       });
-      expect(registeredPanels.has("terminal-2")).toBe(false);
-      expect(registeredPanels.has("terminal-3")).toBe(false);
-      expect(registeredPanels.has("terminal-4")).toBe(false);
-      expect(loadPersistedOverflowPanels()).toEqual([]);
+      expect(getEvictedPanelSession("ws-overflow", "terminal-2")).toBeUndefined();
+      expect(registeredPanels.has("terminal-2")).toBe(true);
+      expect(registeredPanels.has("terminal-3")).toBe(true);
+      expect(registeredPanels.has("terminal-4")).toBe(true);
 
       // Also verify client launch queue targetPanelId routing
       const targetedLaunch = publishPendingClientLaunch({
@@ -3131,7 +3158,7 @@ describe("index.client.tsx registration contract", () => {
 
       void cleanup2();
     } finally {
-      savePersistedOverflowPanels([]);
+      clearPersistedOverflowPanels();
       resetPanelRegistryForTests();
       if (prevDoc === undefined) {
         Reflect.deleteProperty(globalThis, "document");
@@ -3142,6 +3169,519 @@ describe("index.client.tsx registration contract", () => {
         Reflect.deleteProperty(globalThis, "localStorage");
       } else {
         Reflect.set(globalThis, "localStorage", prevStorage);
+      }
+    }
+  });
+
+  it("R3-M13: enforces zero useToast or toast.* calls across index.client.tsx and all client/ files", () => {
+    const clientFiles = [
+      path.join(ROOT, "index.client.tsx"),
+      ...fs
+        .readdirSync(path.join(ROOT, "client"))
+        .filter((f) => /\.(ts|tsx)$/.test(f))
+        .map((f) => path.join(ROOT, "client", f)),
+    ];
+    for (const filePath of clientFiles) {
+      const content = fs.readFileSync(filePath, "utf8");
+      expect(content, `${path.relative(ROOT, filePath)} must not use useToast`).not.toMatch(
+        /\buseToast\b/,
+      );
+      expect(content, `${path.relative(ROOT, filePath)} must not call toast.*`).not.toMatch(
+        /\btoast\./,
+      );
+    }
+  });
+
+  it("R3-M4: does not blindly trust navigator.gpu when requestAdapter resolves null, reacts to async WebGPU confirmation and runtime GPU revocation", async () => {
+    mockPlatform.OS = "web";
+    const prevDoc = Reflect.get(globalThis, "document");
+    const prevNav = Reflect.get(globalThis, "navigator");
+
+    try {
+      // 1. WebGL2 unavailable + navigator.gpu present with requestAdapter() -> null MUST stay false!
+      resetGpuSupportProbeCache();
+      Reflect.set(globalThis, "document", {
+        createElement: () => ({ getContext: () => null }),
+      });
+      Reflect.set(globalThis, "navigator", {
+        gpu: { requestAdapter: vi.fn(async () => null) },
+      });
+      expect(probeWebGpuOrWebGl2Support()).toBe(false);
+      expect(await probeWebGpuAdapterAsync()).toBe(false);
+      expect(probeWebGpuOrWebGl2Support()).toBe(false);
+
+      // 2. WebGL2 unavailable + navigator.gpu requestAdapter() -> valid adapter upgrades gpuSupported asynchronously & notifies listeners!
+      resetGpuSupportProbeCache();
+      let resolveAdapter!: (adapter: object | null) => void;
+      const adapterPromise = new Promise<object | null>((resolve) => {
+        resolveAdapter = resolve;
+      });
+      Reflect.set(globalThis, "navigator", {
+        gpu: { requestAdapter: vi.fn(() => adapterPromise) },
+      });
+
+      const subInputs: Array<Record<string, unknown>> = [];
+      const mockClient = {
+        addWorkspacePanel: vi.fn(() => vi.fn()),
+        addCommandCenterItem: vi.fn(() => vi.fn()),
+        addSettingsScreen: vi.fn(() => vi.fn()),
+        openPanel: vi.fn(),
+        subscribe: vi.fn(
+          (contract: { name?: string }, input: Record<string, unknown>) => {
+            if (contract?.name === "ghostty.launch.events") {
+              subInputs.push(input);
+            }
+            return vi.fn();
+          },
+        ),
+      } as unknown as PluginClientContext;
+
+      const observedChanges: boolean[] = [];
+      const unsubGpu = subscribeGpuSupportChange((supported) => {
+        observedChanges.push(supported);
+      });
+
+      const cleanup = contribute(mockClient);
+      expect(probeWebGpuOrWebGl2Support()).toBe(false);
+      expect(subInputs[subInputs.length - 1]?.gpuSupported).toBe(false);
+
+      resolveAdapter({ features: new Set() });
+      await adapterPromise;
+      await Promise.resolve();
+      expect(probeWebGpuOrWebGl2Support()).toBe(true);
+      expect(observedChanges).toContain(true);
+      expect(subInputs[subInputs.length - 1]?.gpuSupported).toBe(true);
+
+      // 3. Runtime GPU renderer failure revokes gpuSupported to false -> re-subscribes immediately!
+      reportRendererBackendFailure("context-lost");
+      expect(probeWebGpuOrWebGl2Support()).toBe(false);
+      expect(subInputs[subInputs.length - 1]?.gpuSupported).toBe(false);
+
+      // 4. Subsequent renderer recovery restores gpuSupported to true
+      clearRendererBackendFailure();
+      expect(probeWebGpuOrWebGl2Support()).toBe(true);
+      expect(subInputs[subInputs.length - 1]?.gpuSupported).toBe(true);
+
+      unsubGpu();
+      void cleanup();
+    } finally {
+      resetGpuSupportProbeCache();
+      if (prevDoc === undefined) {
+        Reflect.deleteProperty(globalThis, "document");
+      } else {
+        Reflect.set(globalThis, "document", prevDoc);
+      }
+      if (prevNav === undefined) {
+        Reflect.deleteProperty(globalThis, "navigator");
+      } else {
+        Reflect.set(globalThis, "navigator", prevNav);
+      }
+    }
+  });
+
+  it("R3-M5: namespaces overflow persistence per daemon, preserves sibling windows via read-merge-write, and syncs via storage events", () => {
+    mockPlatform.OS = "web";
+    const storageMap = new Map<string, string>();
+    const storageListeners = new Set<(event: Record<string, unknown>) => void>();
+    const prevDoc = Reflect.get(globalThis, "document");
+    const prevStorage = Reflect.get(globalThis, "localStorage");
+    const prevAddListener = Reflect.get(globalThis, "addEventListener");
+    const prevRemoveListener = Reflect.get(globalThis, "removeEventListener");
+
+    Reflect.set(globalThis, "document", {});
+    Reflect.set(globalThis, "localStorage", {
+      getItem: (key: string) => storageMap.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        storageMap.set(key, value);
+      },
+      removeItem: (key: string) => {
+        storageMap.delete(key);
+      },
+    });
+    Reflect.set(
+      globalThis,
+      "addEventListener",
+      (type: string, fn: (event: Record<string, unknown>) => void) => {
+        if (type === "storage") {
+          storageListeners.add(fn);
+        }
+      },
+    );
+    Reflect.set(
+      globalThis,
+      "removeEventListener",
+      (type: string, fn: (event: Record<string, unknown>) => void) => {
+        if (type === "storage") {
+          storageListeners.delete(fn);
+        }
+      },
+    );
+
+    try {
+      // Daemon-namespaced isolation
+      savePersistedOverflowPanels(
+        [{ id: "terminal-2", title: "Ghostty Terminal 2", workspaceId: "ws-a" }],
+        "daemon-alpha",
+      );
+      savePersistedOverflowPanels(
+        [{ id: "terminal-3", title: "Ghostty Terminal 3", workspaceId: "ws-b" }],
+        "daemon-beta",
+      );
+      expect(loadPersistedOverflowPanels("daemon-alpha").map((e) => e.id)).toEqual([
+        "terminal-2",
+      ]);
+      expect(loadPersistedOverflowPanels("daemon-beta").map((e) => e.id)).toEqual([
+        "terminal-3",
+      ]);
+
+      // Read-merge-write preserves sibling window slots on the same daemon
+      savePersistedOverflowPanels(
+        [{ id: "terminal-4", title: "Ghostty Terminal 4", workspaceId: "ws-c" }],
+        "daemon-alpha",
+      );
+      expect(loadPersistedOverflowPanels("daemon-alpha").map((e) => e.id)).toEqual([
+        "terminal-2",
+        "terminal-4",
+      ]);
+
+      // Cross-window storage event dynamically registers new overflow slots on sibling window!
+      const registeredPanelIds = new Set<string>();
+      const client = {
+        host: { id: "daemon-alpha" },
+        addWorkspacePanel: vi.fn((def: { id: string }) => {
+          registeredPanelIds.add(def.id);
+          return () => {
+            registeredPanelIds.delete(def.id);
+          };
+        }),
+        addCommandCenterItem: vi.fn(() => vi.fn()),
+        addSettingsScreen: vi.fn(() => vi.fn()),
+      } as unknown as PluginClientContext;
+
+      const cleanup = contribute(client);
+      expect(registeredPanelIds.has("terminal-2")).toBe(true);
+      expect(registeredPanelIds.has("terminal-4")).toBe(true);
+      expect(registeredPanelIds.has("terminal-5")).toBe(false);
+
+      savePersistedOverflowPanels(
+        [{ id: "terminal-5", title: "Ghostty Terminal 5", workspaceId: "ws-d" }],
+        "daemon-alpha",
+      );
+      for (const listener of storageListeners) {
+        listener({ key: "paseo.ghostty.overflowPanels.v2:daemon-alpha" });
+      }
+      expect(registeredPanelIds.has("terminal-5")).toBe(true);
+
+      void cleanup();
+    } finally {
+      clearPersistedOverflowPanels("daemon-alpha");
+      clearPersistedOverflowPanels("daemon-beta");
+      if (prevDoc === undefined) {
+        Reflect.deleteProperty(globalThis, "document");
+      } else {
+        Reflect.set(globalThis, "document", prevDoc);
+      }
+      if (prevStorage === undefined) {
+        Reflect.deleteProperty(globalThis, "localStorage");
+      } else {
+        Reflect.set(globalThis, "localStorage", prevStorage);
+      }
+      if (prevAddListener === undefined) {
+        Reflect.deleteProperty(globalThis, "addEventListener");
+      } else {
+        Reflect.set(globalThis, "addEventListener", prevAddListener);
+      }
+      if (prevRemoveListener === undefined) {
+        Reflect.deleteProperty(globalThis, "removeEventListener");
+      } else {
+        Reflect.set(globalThis, "removeEventListener", prevRemoveListener);
+      }
+    }
+  });
+
+  it("R3-M1, R3-H2, R3-M7 & R3-M10: prevents double-click collisions via synchronous reservations, protects evicted tabs, surfaces profile failures without default shell, closes orphans on open failure, and chunks >128 workspace launch subscriptions make-before-break", async () => {
+    resetPanelRegistryForTests();
+    clearPendingLaunchErrorsForTests();
+    mockPlatform.OS = "web";
+    const prevDoc = Reflect.get(globalThis, "document");
+    Reflect.set(globalThis, "document", {
+      createElement: () => ({
+        getContext: (id: string) =>
+          id === "webgl2"
+            ? { getExtension: () => ({ loseContext: vi.fn() }) }
+            : null,
+      }),
+    });
+    resetGpuSupportProbeCache();
+
+    try {
+      const openedPanels: Array<{ readonly panelId: string; readonly wsId: string }> = [];
+      let throwOnOpen = false;
+      const closedSessions: string[] = [];
+      let failCreateWithError: string | null = null;
+      const createdPayloads: Array<Record<string, unknown>> = [];
+      const aliveSessions = new Set<string>(["sess-evicted-live"]);
+      const subEvents: string[] = [];
+      const subChunks: string[][] = [];
+      const commandItems = new Map<
+        string,
+        { onSelect: (ctx: Record<string, unknown>) => unknown }
+      >();
+      const headerButtons = new Map<
+        string,
+        { behavior: { onPress?: () => void } }
+      >();
+      const workspaces135 = Array.from({ length: 135 }, (_, idx) => ({
+        id: `ws-${String(idx).padStart(3, "0")}`,
+        archivedAt: null,
+      }));
+      let wsSubCb: ((update: Record<string, unknown>) => void) | undefined;
+      let latestLaunchCb: ((event: Record<string, unknown>) => void) | undefined;
+
+      const client = {
+        addWorkspacePanel: vi.fn(() => vi.fn()),
+        addCommandCenterItem: vi.fn(
+          (def: {
+            id: string;
+            onSelect: (ctx: Record<string, unknown>) => unknown;
+          }) => {
+            commandItems.set(def.id, def);
+            return () => {
+              commandItems.delete(def.id);
+            };
+          },
+        ),
+        addSettingsScreen: vi.fn(() => vi.fn()),
+        addHeaderButton: vi.fn(
+          (def: {
+            workspaceId: string;
+            button: { behavior: { onPress?: () => void } };
+          }) => {
+            headerButtons.set(def.workspaceId, def.button);
+            return {
+              update: (next: { behavior: { onPress?: () => void } }) => {
+                headerButtons.set(def.workspaceId, next);
+              },
+              remove: () => {
+                headerButtons.delete(def.workspaceId);
+              },
+            };
+          },
+        ),
+        openPanel: vi.fn((panelId: string, opts?: { workspaceId?: string }) => {
+          if (throwOnOpen) {
+            throw new Error("Host openPanel unavailable");
+          }
+          openedPanels.push({ panelId, wsId: opts?.workspaceId ?? "" });
+        }),
+        rpc: vi.fn(
+          async (
+            contract: { name?: string },
+            input: Record<string, unknown>,
+          ) => {
+            if (contract?.name === "ghostty.profiles.list") {
+              return {
+                profiles: [
+                  {
+                    id: "prof-codex",
+                    name: "Codex",
+                    command: "codex",
+                    args: [],
+                    icon: null,
+                  },
+                ],
+                useGhosttyForPaseoTerminal: true,
+                showHeaderLauncher: true,
+                minimalMode: true,
+              };
+            }
+            if (contract?.name === "ghostty.session.create") {
+              createdPayloads.push(input);
+              if (failCreateWithError) {
+                throw new Error(failCreateWithError);
+              }
+              return {
+                sessionId: `sess-created-${createdPayloads.length}`,
+                cwd: "/tmp",
+                shell: "/bin/zsh",
+                backend: "node-pty",
+                createdAt: Date.now(),
+                tmuxSession: null,
+                streamOffset: 0,
+                ready: true,
+                title: input.profileId ? "Codex" : null,
+              };
+            }
+            if (contract?.name === "ghostty.session.close") {
+              closedSessions.push(String(input.sessionId));
+              return { ok: true };
+            }
+            if (contract?.name === "ghostty.session.get") {
+              const alive = aliveSessions.has(String(input.sessionId));
+              return {
+                exists: alive,
+                alive,
+                exitCode: alive ? null : 0,
+                cwd: "/tmp",
+                shell: "/bin/zsh",
+                cols: 120,
+                rows: 36,
+                backend: "node-pty",
+                streamOffset: 0,
+                replayStartOffset: 0,
+                title: null,
+                initialAttachCompleted: true,
+              };
+            }
+            return { ok: true };
+          },
+        ),
+        subscribe: vi.fn(
+          (
+            contract: { name?: string },
+            input: { workspaceIds?: string[] },
+            cb: (event: Record<string, unknown>) => void,
+          ) => {
+            if (contract?.name === "ghostty.launch.events") {
+              const ids = input.workspaceIds ?? [];
+              const subId = `sub-${subChunks.length + 1}(len=${ids.length})`;
+              subChunks.push(ids);
+              subEvents.push(`subscribe:${subId}`);
+              latestLaunchCb = cb;
+              return () => {
+                subEvents.push(`unsubscribe:${subId}`);
+              };
+            }
+            return vi.fn();
+          },
+        ),
+        paseo: {
+          workspaces: {
+            list: async () => ({ entries: workspaces135 }),
+            subscribe: (cb: (update: Record<string, unknown>) => void) => {
+              wsSubCb = cb;
+              return vi.fn();
+            },
+          },
+        },
+      } as unknown as PluginClientContext;
+
+      const cleanup = contribute(client);
+      for (let i = 0; i < 8; i += 1) {
+        await Promise.resolve();
+      }
+
+      // 1. R3-M10: 135 workspaces split into 2 chunks (128 + 7) using make-before-break!
+      expect(subChunks[subChunks.length - 2]?.length).toBe(128);
+      expect(subChunks[subChunks.length - 1]?.length).toBe(7);
+      // Both replacement chunks subscribed BEFORE the initial empty sub was unsubscribed!
+      const idxNewChunk1 = subEvents.indexOf("subscribe:sub-2(len=128)");
+      const idxNewChunk2 = subEvents.indexOf("subscribe:sub-3(len=7)");
+      const idxOldUnsub = subEvents.indexOf("unsubscribe:sub-1(len=0)");
+      expect(idxNewChunk1).toBeGreaterThan(-1);
+      expect(idxNewChunk2).toBeGreaterThan(idxNewChunk1);
+      expect(idxOldUnsub).toBeGreaterThan(idxNewChunk2);
+
+      // Replaying an already-routed server launch event does not double-allocate a second tab
+      openedPanels.length = 0;
+      latestLaunchCb!({
+        requestId: "req-replay-dedup",
+        workspaceId: "ws-000",
+        sessionId: "sess-replay-dedup",
+        title: "Codex",
+        shell: "/bin/zsh",
+        cwd: "/tmp",
+        backend: "node-pty",
+        createdAt: Date.now(),
+        source: "paseo-terminal",
+        reason: "launch",
+      });
+      latestLaunchCb!({
+        requestId: "req-replay-dedup",
+        workspaceId: "ws-000",
+        sessionId: "sess-replay-dedup",
+        title: "Codex",
+        shell: "/bin/zsh",
+        cwd: "/tmp",
+        backend: "node-pty",
+        createdAt: Date.now(),
+        source: "paseo-terminal",
+        reason: "launch",
+      });
+      expect(openedPanels).toEqual([{ panelId: "terminal", wsId: "ws-000" }]);
+
+      // 2. R3-M1: Rapid double-click BEFORE React mounts reserves "terminal" then allocates "terminal-2"!
+      openedPanels.length = 0;
+      const btnWs1 = headerButtons.get("ws-001")!;
+      btnWs1.behavior.onPress!();
+      btnWs1.behavior.onPress!();
+      expect(isPanelSlotReserved("ws-001", "terminal")).toBe(true);
+      expect(isPanelSlotReserved("ws-001", "terminal-2")).toBe(true);
+      expect(openedPanels).toEqual([
+        { panelId: "terminal", wsId: "ws-001" },
+        { panelId: "terminal-2", wsId: "ws-001" },
+      ]);
+
+      // 3. R3-H2: Evicted live "terminal" slot is protected from reuse; when all 9 slots are occupied,
+      // dead evicted slots are pruned via getSessionRpc and zero orphan PTYs are created if still full!
+      openedPanels.length = 0;
+      recordEvictedPanelSession("ws-002", "terminal", "sess-evicted-live");
+      headerButtons.get("ws-002")!.behavior.onPress!();
+      expect(openedPanels).toEqual([{ panelId: "terminal-2", wsId: "ws-002" }]);
+
+      // Occupy remaining slots 3..9 for ws-002 (all 9 occupied/evicted)
+      for (let slot = 3; slot <= 9; slot += 1) {
+        recordEvictedPanelSession("ws-002", `terminal-${slot}`, "sess-evicted-live");
+      }
+      createdPayloads.length = 0;
+      openedPanels.length = 0;
+      const profileCmd = commandItems.get("launch-profile-prof-codex");
+      expect(profileCmd).toBeDefined();
+      await profileCmd!.onSelect({ workspace: { id: "ws-002" } });
+      expect(createdPayloads).toHaveLength(0);
+      expect(openedPanels).toHaveLength(0);
+
+      // Mark slot 9's evicted session dead -> pruning frees slot 9 cleanly!
+      recordEvictedPanelSession("ws-002", "terminal-9", "sess-evicted-dead");
+      await profileCmd!.onSelect({ workspace: { id: "ws-002" } });
+      expect(createdPayloads).toHaveLength(1);
+      expect(createdPayloads[0]?.ownerPanelId).toBe("terminal-9");
+      expect(openedPanels).toEqual([{ panelId: "terminal-9", wsId: "ws-002" }]);
+
+      // 4. R3-M7: Failed Command Center profile launch publishes pending launch error + opens panel WITHOUT spawning default shell
+      openedPanels.length = 0;
+      failCreateWithError = "Profile binary missing";
+      await profileCmd!.onSelect({ workspace: { id: "ws-003" } });
+      expect(openedPanels).toEqual([{ panelId: "terminal", wsId: "ws-003" }]);
+      const pendingErr = consumePendingLaunchError("ws-003", "terminal");
+      expect(pendingErr).toMatchObject({
+        workspaceId: "ws-003",
+        targetPanelId: "terminal",
+        profileId: "prof-codex",
+        profileName: "Codex",
+        message: "Profile binary missing",
+      });
+
+      // 5. R3-M7: openPanel failure after createSessionRpc closes the orphan PTY cleanly!
+      failCreateWithError = null;
+      throwOnOpen = true;
+      closedSessions.length = 0;
+      await profileCmd!.onSelect({ workspace: { id: "ws-004" } });
+      expect(closedSessions.length).toBe(1);
+      expect(isPanelSlotReserved("ws-004", "terminal")).toBe(false);
+
+      // Ensure wsSubCb still works cleanly
+      wsSubCb?.({ kind: "remove", id: "ws-000" });
+      void cleanup();
+    } finally {
+      clearPendingLaunchErrorsForTests();
+      clearPersistedOverflowPanels();
+      resetPanelRegistryForTests();
+      resetGpuSupportProbeCache();
+      if (prevDoc === undefined) {
+        Reflect.deleteProperty(globalThis, "document");
+      } else {
+        Reflect.set(globalThis, "document", prevDoc);
       }
     }
   });

@@ -8,7 +8,7 @@ import {
   useWorkspace,
   type PluginWorkspacePanelProps,
 } from "@getpaseo/plugin/client";
-import { Icon, Loading, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, Loading } from "@getpaseo/plugin/client/ui";
 import {
   DEFAULT_GHOSTTY_SETTINGS,
   DEFAULT_GHOSTTY_TAB_STATE,
@@ -54,23 +54,34 @@ import { CURATED_GHOSTTY_THEMES } from "../shared/themes";
 import { useGhosttyTranslation } from "./i18n";
 import { GHOSTTY_PLUGIN_ICON } from "./icon";
 import {
+  clearEvictedPanelSession,
   clearLaunchTargetPanel,
+  clearPanelSlotReservationForPanel,
+  consumeRevealOpen,
   getLaunchTargetPanel,
+  getRequestIdsTargetedToOtherPanels,
+  getTargetedRequestIdsForPanel,
+  recordEvictedPanelSession,
   registerMountedPanel,
 } from "./panel-registry";
 import {
   ackPendingClientLaunch,
   claimPendingClientLaunch,
+  consumePendingLaunchError,
   publishGhosttyLauncherSettings,
   subscribePendingClientLaunch,
+  subscribePendingLaunchError,
   unregisterMinimalModeToggle,
   unregisterTakeoverToggle,
+  type GhosttyPendingLaunchError,
   type LeasedPendingClientLaunch,
 } from "./settings-screen";
 import {
   GhosttyWebTerminalCanvas,
+  clearRendererBackendFailure,
   isWebHost,
   probeWebGpuOrWebGl2Support,
+  reportRendererBackendFailure,
   subscribeWebOfflineEvent,
   type GhosttyWebTerminalHandle,
   type LocalFontBuffer,
@@ -305,6 +316,7 @@ export const ACK_INITIAL_BACKOFF_MS: readonly number[] = [50, 100, 200, 400];
 export const RESIZE_RETRY_BACKOFF_MS: readonly number[] = [100, 250, 500, 1000];
 export const LAUNCH_RETRY_BACKOFF_MS: readonly number[] = [250, 500, 1000];
 export const MAX_LAUNCH_ATTACH_ATTEMPTS = LAUNCH_RETRY_BACKOFF_MS.length;
+const LEASED_WAIT_BACKOFF_MS: readonly number[] = [100, 200, 300];
 
 const MAX_FONT_CACHE_BYTES = 32 * 1024 * 1024;
 const FONT_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -1128,7 +1140,7 @@ function getLaunchAttemptKey(
 
 interface InlinePanelNotice {
   readonly text: string;
-  readonly variant: "info" | "warning" | "success";
+  readonly variant: "info" | "warning" | "success" | "error";
 }
 
 interface WorkspaceLaunchSubscriberProps {
@@ -1148,13 +1160,15 @@ function WorkspaceLaunchSubscriber({
   onLiveRef.current = onLive;
   const prevStatusRef = useRef<string>("");
 
+  // R3-M3: Workspace panel subscribers only receive wakeups for already-mounted
+  // panels and cannot open new Paseo tabs (`canOpenPanel: false`).
   const launchInput = useMemo(
     () => ({
       workspaceId,
       clientPlatform: "web" as const,
       desktopRenderer: true,
       gpuSupported: probeWebGpuOrWebGl2Support(),
-      canOpenPanel: true,
+      canOpenPanel: false,
     }),
     [workspaceId],
   );
@@ -1246,7 +1260,6 @@ export function GhosttyTerminalPanel({
   onOpenNewTab,
 }: GhosttyTerminalPanelProps) {
   const { locale, t } = useGhosttyTranslation();
-  const toast = useToast();
   const workspace = useWorkspace(workspaceId);
   const settingsState = useSettings(ghosttySettings);
   const [tabState, setTabState] = useTabState<GhosttyTabState>(
@@ -1386,6 +1399,10 @@ export function GhosttyTerminalPanel({
   connectionStatusRef.current = connectionStatus;
 
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [retryProfileTarget, setRetryProfileTarget] = useState<{
+    readonly profileId: string;
+    readonly profileName?: string | null;
+  } | null>(null);
   const [rendererError, setRendererError] = useState<string | null>(null);
   const rendererErrorRef = useRef<string | null>(rendererError);
   rendererErrorRef.current = rendererError;
@@ -1450,6 +1467,9 @@ export function GhosttyTerminalPanel({
   const [togglingTakeover, setTogglingTakeover] = useState<boolean>(false);
 
   const isPanelBusy = useCallback((): boolean => {
+    if (bootstrapInFlightRef.current) {
+      return true;
+    }
     return (
       activeSessionIdRef.current !== null &&
       connectionStatusRef.current !== "ended" &&
@@ -1770,37 +1790,6 @@ export function GhosttyTerminalPanel({
     return next;
   }, []);
 
-  const abortProvisionalHandover = useCallback(
-    (handoverId: number, reason?: string, silent: boolean = false) => {
-      const target = provisionalTargetRef.current;
-      if (!target || target.handoverId !== handoverId) {
-        return;
-      }
-      provisionalBufferRef.current?.invalidateReadiness();
-      provisionalTargetRef.current = null;
-      provisionalBufferRef.current = null;
-      setProvisionalTarget(null);
-      setIsSwitchingSession(false);
-
-      void closeSession({ sessionId: target.sessionId }).catch(() => undefined);
-
-      if (!silent && reason) {
-        toast.error(t("status.switchFailed", { message: reason }));
-      }
-    },
-    [closeSession, t, toast],
-  );
-
-  const abortProvisionalHandoverRef = useRef(abortProvisionalHandover);
-  abortProvisionalHandoverRef.current = abortProvisionalHandover;
-
-  const cancelActiveProvisionalHandover = useCallback(() => {
-    const target = provisionalTargetRef.current;
-    if (target) {
-      abortProvisionalHandover(target.handoverId, undefined, true);
-    }
-  }, [abortProvisionalHandover]);
-
   const clearInlineNotice = useCallback(() => {
     if (inlineNoticeTimerRef.current !== null) {
       clearTimeout(inlineNoticeTimerRef.current);
@@ -1831,6 +1820,37 @@ export function GhosttyTerminalPanel({
     },
     [],
   );
+
+  const abortProvisionalHandover = useCallback(
+    (handoverId: number, reason?: string, silent: boolean = false) => {
+      const target = provisionalTargetRef.current;
+      if (!target || target.handoverId !== handoverId) {
+        return;
+      }
+      provisionalBufferRef.current?.invalidateReadiness();
+      provisionalTargetRef.current = null;
+      provisionalBufferRef.current = null;
+      setProvisionalTarget(null);
+      setIsSwitchingSession(false);
+
+      void closeSession({ sessionId: target.sessionId }).catch(() => undefined);
+
+      if (!silent && reason) {
+        showInlineNotice(t("status.switchFailed", { message: reason }), "error");
+      }
+    },
+    [closeSession, showInlineNotice, t],
+  );
+
+  const abortProvisionalHandoverRef = useRef(abortProvisionalHandover);
+  abortProvisionalHandoverRef.current = abortProvisionalHandover;
+
+  const cancelActiveProvisionalHandover = useCallback(() => {
+    const target = provisionalTargetRef.current;
+    if (target) {
+      abortProvisionalHandover(target.handoverId, undefined, true);
+    }
+  }, [abortProvisionalHandover]);
 
   const clearLaunchRetryTimer = useCallback(() => {
     if (launchRetryTimerRef.current !== null) {
@@ -1921,8 +1941,12 @@ export function GhosttyTerminalPanel({
     [],
   );
 
-  const settleLaunchLease = useCallback(
-    (lease: LaunchLeaseDescriptor, outcome: "attached" | "release") => {
+  const settleLaunchLeaseAsync = useCallback(
+    async (
+      lease: LaunchLeaseDescriptor,
+      outcome: "attached" | "release",
+      ownerPanelId?: string,
+    ): Promise<boolean> => {
       const releaseKey = getLaunchAttemptKey(
         lease.source,
         lease.requestId,
@@ -1946,22 +1970,30 @@ export function GhosttyTerminalPanel({
         if (outcome === "release") {
           markReleasing();
         }
-        void ackLaunchRequest({
-          workspaceId,
-          requestId: lease.requestId,
-          claimId: lease.claimId,
-          outcome,
-        })
-          .catch(() => undefined)
-          .finally(() => {
-            if (outcome === "release") {
-              unmarkReleasing();
-            }
+        try {
+          const result = await ackLaunchRequest({
+            workspaceId,
+            requestId: lease.requestId,
+            claimId: lease.claimId,
+            outcome,
+            ...(outcome === "attached" && ownerPanelId
+              ? { ownerPanelId }
+              : {}),
           });
-      } else if (outcome === "release") {
+          return result?.ok === true;
+        } catch {
+          return false;
+        } finally {
+          if (outcome === "release") {
+            unmarkReleasing();
+          }
+        }
+      }
+
+      if (outcome === "release") {
         markReleasing();
         try {
-          ackPendingClientLaunch(
+          return ackPendingClientLaunch(
             workspaceId,
             lease.requestId,
             lease.claimId,
@@ -1970,16 +2002,26 @@ export function GhosttyTerminalPanel({
         } finally {
           unmarkReleasing();
         }
-      } else {
-        ackPendingClientLaunch(
-          workspaceId,
-          lease.requestId,
-          lease.claimId,
-          outcome,
-        );
       }
+      return ackPendingClientLaunch(
+        workspaceId,
+        lease.requestId,
+        lease.claimId,
+        outcome,
+      );
     },
     [ackLaunchRequest, workspaceId],
+  );
+
+  const settleLaunchLease = useCallback(
+    (
+      lease: LaunchLeaseDescriptor,
+      outcome: "attached" | "release",
+      ownerPanelId?: string,
+    ) => {
+      void settleLaunchLeaseAsync(lease, outcome, ownerPanelId);
+    },
+    [settleLaunchLeaseAsync],
   );
 
   const releasePendingLaunchLease = useCallback(() => {
@@ -2005,9 +2047,9 @@ export function GhosttyTerminalPanel({
         return;
       }
       pendingLaunchLeaseRef.current = null;
-      settleLaunchLease(activeLease, "attached");
+      settleLaunchLease(activeLease, "attached", panelId);
     },
-    [settleLaunchLease],
+    [panelId, settleLaunchLease],
   );
 
   const consumePendingLaunchLeaseForSession = useCallback(
@@ -2024,14 +2066,17 @@ export function GhosttyTerminalPanel({
         return;
       }
       pendingLaunchLeaseRef.current = null;
-      settleLaunchLease(activeLease, "attached");
+      settleLaunchLease(activeLease, "attached", panelId);
     },
-    [settleLaunchLease],
+    [panelId, settleLaunchLease],
   );
 
   /**
    * Attaches this 1-to-1 Ghostty terminal panel to an already-running workspace
    * PTY session (e.g. claimed Paseo Terminal takeover or pre-created profile launch).
+   * R3-M9: Awaits launch lease confirmation (`outcome: "attached"`, `ownerPanelId`)
+   * strictly BEFORE mutating activeSessionId, persisting tabState, or subscribing
+   * to the PTY output stream.
    */
   const attachExistingSession = useCallback(
     async (
@@ -2042,6 +2087,7 @@ export function GhosttyTerminalPanel({
         readonly outerBootstrapAttempt?: number;
         readonly launchLease?: LaunchLeaseDescriptor;
         readonly deferLeaseRelease?: boolean;
+        readonly onLeaseAckAttempted?: () => void;
         readonly onAttachFailure?: (
           reason: "missing_or_dead" | "rpc_error",
         ) => void;
@@ -2082,6 +2128,27 @@ export function GhosttyTerminalPanel({
           return false;
         }
 
+        // R3-M9: Confirm launch lease ownership BEFORE binding activeSessionId,
+        // persisting tabState, or subscribing to the PTY output stream.
+        if (opts.launchLease) {
+          opts.onLeaseAckAttempted?.();
+          const confirmed = await settleLaunchLeaseAsync(
+            opts.launchLease,
+            "attached",
+            panelId,
+          );
+          if (
+            !confirmed ||
+            unmountedRef.current ||
+            attempt !== bootstrapAttemptRef.current
+          ) {
+            if (!confirmed) {
+              opts.onAttachFailure?.("missing_or_dead");
+            }
+            return false;
+          }
+        }
+
         // M3 + R2-L1: Honor daemon initialAttachCompleted on every attach and
         // always start from the daemon's reported replayStartOffset so wrapped
         // initial attaches never trigger ERR_OFFSET_GAP on fromOffset=0.
@@ -2103,8 +2170,11 @@ export function GhosttyTerminalPanel({
             clearLaunchTargetPanel(opts.launchLease.requestId);
           }
         }
+        clearPanelSlotReservationForPanel(workspaceId, panelId);
+        clearEvictedPanelSession(workspaceId, panelId);
         releasePendingLaunchLease();
         clearInlineNotice();
+        setRetryProfileTarget(null);
 
         terminalRef.current?.setAllowAutoReplies(false);
         terminalRef.current?.resetForReplay();
@@ -2159,12 +2229,6 @@ export function GhosttyTerminalPanel({
           title: resolvedTitle,
           initialized: true,
         });
-        // Bug 2B: Confirm launch lease as "attached" immediately once the panel
-        // binds the live session and persists tabState, so closing the tab
-        // before REPLAY_END never releases/re-broadcasts/re-opens the tab.
-        if (opts.launchLease) {
-          settleLaunchLease(opts.launchLease, "attached");
-        }
         terminalRef.current?.notifyConnected(existing.shell ?? "shell");
         terminalRef.current?.focus();
 
@@ -2188,12 +2252,15 @@ export function GhosttyTerminalPanel({
       clearLaunchAttachFailure,
       flushDesiredResize,
       getSession,
+      panelId,
       releasePendingLaunchLease,
       resetActiveStartupDelivery,
       resetResizeSync,
       setTabState,
       settleLaunchLease,
+      settleLaunchLeaseAsync,
       tab,
+      workspaceId,
     ],
   );
 
@@ -2230,6 +2297,26 @@ export function GhosttyTerminalPanel({
       provisionalBufferRef.current?.invalidateReadiness();
     });
   }, [webSupported]);
+
+  /**
+   * R3-H2 + R3-M1: Track live sessions whose React panel was unmounted (e.g.
+   * Paseo LRU retention cap: 3 eviction) so new launches never collide with an
+   * evicted-but-alive tab slot, and release any pending slot reservation.
+   */
+  useEffect(() => {
+    clearEvictedPanelSession(workspaceId, panelId);
+    return () => {
+      clearPanelSlotReservationForPanel(workspaceId, panelId);
+      const liveSessionId = activeSessionIdRef.current;
+      if (
+        liveSessionId !== null &&
+        connectionStatusRef.current !== "ended" &&
+        connectionStatusRef.current !== "exited"
+      ) {
+        recordEvictedPanelSession(workspaceId, panelId, liveSessionId);
+      }
+    };
+  }, [panelId, workspaceId]);
 
   useEffect(() => {
     unmountedRef.current = false;
@@ -2341,9 +2428,9 @@ export function GhosttyTerminalPanel({
         return;
       }
       lastInputErrorToastAtRef.current = now;
-      toast.error(t("status.inputFailed", { message }));
+      showInlineNotice(t("status.inputFailed", { message }), "error");
     },
-    [t, toast],
+    [showInlineNotice, t],
   );
 
   /**
@@ -2584,6 +2671,7 @@ export function GhosttyTerminalPanel({
         freshTabCleanedRef.current = true;
         await cleanupDetachedSessions({
           workspaceId,
+          ownerPanelId: panelId,
           excludeSessionIds,
         }).catch(() => undefined);
         return checkAttemptValid();
@@ -2603,7 +2691,6 @@ export function GhosttyTerminalPanel({
         }
       }
 
-      let nextPreferredRequestId = opts?.preferredRequestId;
       let totalClaims = 0;
       const transientRetry = { earliestAt: null as number | null };
       const recordTransientRetry = (state: LaunchAttemptState) => {
@@ -2692,21 +2779,50 @@ export function GhosttyTerminalPanel({
         }
       }
 
-      // 2. Drain daemon server claim queue (including fallthrough from failed client claim).
-      // Hold skipped/failed server leases in deferredServerReleases until the end of this
-      // pass so subsequent claimLaunchRequest() calls skip them and reach the next distinct
-      // eligible server launch, then release all deferred leases in finally.
+      // 2 (R3-M8): Drain daemon server claim queue (including fallthrough from
+      // failed client claim). First try requestIds explicitly targeted to THIS
+      // panel; on generic claims, pass `excludeRequestIds` for requestIds
+      // targeted to OTHER panels so Panel A never leases Panel B's launch.
+      // During bootstrap, if `hasActiveLeasedForWorkspace` is true, wait
+      // briefly before falling through to spawning a default shell.
+      const targetedRequestQueue: string[] = [];
+      const seenTargeted = new Set<string>();
+      const pushTargeted = (id: string | undefined) => {
+        if (id && !seenTargeted.has(id)) {
+          seenTargeted.add(id);
+          targetedRequestQueue.push(id);
+        }
+      };
+      pushTargeted(opts?.preferredRequestId);
+      for (const targetedId of getTargetedRequestIdsForPanel(
+        workspaceId,
+        panelId,
+      )) {
+        pushTargeted(targetedId);
+      }
+
+      let leasedWaitIdx = 0;
       const deferredServerReleases: LaunchLeaseDescriptor[] = [];
       try {
         while (totalClaims < MAX_DRAIN_CLAIMS_PER_PASS) {
           if (!checkAttemptValid()) {
             return false;
           }
-          const reqId = nextPreferredRequestId;
-          nextPreferredRequestId = undefined;
-          const claimedServer = await claimLaunchRequest(
-            reqId ? { workspaceId, requestId: reqId } : { workspaceId },
-          ).catch(() => null);
+          const reqId = targetedRequestQueue.shift();
+          const excludeIdsForOtherPanels = !reqId
+            ? getRequestIdsTargetedToOtherPanels(workspaceId, panelId).slice(
+                0,
+                64,
+              )
+            : [];
+          const claimPayload = reqId
+            ? { workspaceId, requestId: reqId }
+            : excludeIdsForOtherPanels.length > 0
+              ? { workspaceId, excludeRequestIds: excludeIdsForOtherPanels }
+              : { workspaceId };
+          const claimedServer = await claimLaunchRequest(claimPayload).catch(
+            () => null,
+          );
           if (!checkAttemptValid()) {
             if (claimedServer?.launch && claimedServer.claimId) {
               deferredServerReleases.push({
@@ -2720,7 +2836,22 @@ export function GhosttyTerminalPanel({
           }
           if (!claimedServer?.launch) {
             if (reqId) {
-              // Preferred requestId already claimed or expired; do one generic pass.
+              // Preferred/targeted requestId already claimed or expired; continue to next targeted or generic pass.
+              continue;
+            }
+            if (
+              isBootstrap &&
+              claimedServer?.hasActiveLeasedForWorkspace === true &&
+              leasedWaitIdx < LEASED_WAIT_BACKOFF_MS.length
+            ) {
+              const waitMs = LEASED_WAIT_BACKOFF_MS[leasedWaitIdx++];
+              const stillValidAfterWait = await waitCancellable(
+                waitMs,
+                checkAttemptValid,
+              );
+              if (!stillValidAfterWait) {
+                return false;
+              }
               continue;
             }
             break;
@@ -2765,6 +2896,7 @@ export function GhosttyTerminalPanel({
             return false;
           }
 
+          const leaseAckState = { attempted: false };
           const attached = await attachExistingSession(
             serverLaunch.sessionId,
             {
@@ -2773,6 +2905,9 @@ export function GhosttyTerminalPanel({
               outerBootstrapAttempt: opts?.outerBootstrapAttempt,
               launchLease: serverLease,
               deferLeaseRelease: true,
+              onLeaseAckAttempted: () => {
+                leaseAckState.attempted = true;
+              },
               onAttachFailure: (reason) => {
                 const failureState = recordLaunchAttachFailure(
                   "server",
@@ -2789,7 +2924,9 @@ export function GhosttyTerminalPanel({
             clearLaunchRetryTimer();
             return true;
           }
-          deferredServerReleases.push(serverLease);
+          if (!leaseAckState.attempted) {
+            deferredServerReleases.push(serverLease);
+          }
           if (!checkAttemptValid()) {
             return false;
           }
@@ -2822,6 +2959,7 @@ export function GhosttyTerminalPanel({
       recordLaunchAttachFailure,
       scheduleLaunchRetryTimer,
       settleLaunchLease,
+      waitCancellable,
       workspaceId,
     ],
   );
@@ -2872,6 +3010,36 @@ export function GhosttyTerminalPanel({
   );
   scheduleLaunchDrainRef.current = scheduleLaunchDrain;
 
+  const applyPendingLaunchError = useCallback(
+    (err: GhosttyPendingLaunchError) => {
+      clearPanelSlotReservationForPanel(workspaceId, panelId);
+      clearEvictedPanelSession(workspaceId, panelId);
+      activeSessionIdRef.current = null;
+      resetResizeSync(null);
+      resetActiveStartupDelivery(null, 0);
+      connectionStatusRef.current = "error";
+      exitCodeRef.current = null;
+      const formattedMessage = err.profileName
+        ? t("status.profileLaunchFailed", {
+            name: err.profileName,
+            message: err.message,
+          })
+        : err.message;
+      setActiveSessionId(null);
+      setSuspendingForReload(false);
+      setConnectionStatus("error");
+      setExitCode(null);
+      setStatusMessage(formattedMessage);
+      setRetryProfileTarget(
+        err.profileId
+          ? { profileId: err.profileId, profileName: err.profileName }
+          : null,
+      );
+      terminalRef.current?.notifyError(formattedMessage);
+    },
+    [panelId, resetActiveStartupDelivery, resetResizeSync, t, workspaceId],
+  );
+
   const bootstrapSession = useCallback(
     async (initialSize: GridDimensions) => {
       const attempt = ++bootstrapAttemptRef.current;
@@ -2885,12 +3053,22 @@ export function GhosttyTerminalPanel({
       setConnectionStatus("connecting");
       setExitCode(null);
       setStatusMessage(null);
+      setRetryProfileTarget(null);
       setHistoryGapNotice(false);
       setResyncExhausted(false);
       isResyncingRef.current = false;
       setIsResyncing(false);
 
       try {
+        // 0 (R3-M7): If a Command Center profile launch targeting THIS panel
+        // failed before opening, surface the exact inline error + Retry Profile
+        // action instead of silently spawning a default shell!
+        const pendingError = consumePendingLaunchError(workspaceId, panelId);
+        if (pendingError) {
+          applyPendingLaunchError(pendingError);
+          return;
+        }
+
         // 1. If this Paseo tab already owns a persisted sessionId (e.g. Cmd+R
         // reload or tab revisit), restore its own live session FIRST so it
         // never steals a pending launch targeted for another Ghostty tab.
@@ -2912,6 +3090,8 @@ export function GhosttyTerminalPanel({
               const startOffset = existing.replayStartOffset ?? 0;
               const nextGen = ++nextSessionGenRef.current;
 
+              clearPanelSlotReservationForPanel(workspaceId, panelId);
+              clearEvictedPanelSession(workspaceId, panelId);
               releasePendingLaunchLease();
               activeSessionIdRef.current = savedSessionId;
               activeSessionGenRef.current = nextGen;
@@ -2976,14 +3156,20 @@ export function GhosttyTerminalPanel({
           }
         }
 
+        // R3-H1: Only trigger panel-scoped detached-session cleanup when THIS
+        // panel was opened via a plugin reveal marker (`markRevealOpen`) on a
+        // fresh uninitialized tab — never when the user opened a brand-new tab
+        // via Paseo's `+` panel picker.
+        const revealedByPlugin = consumeRevealOpen(workspaceId, panelId);
         const isFreshTabAfterClose =
+          revealedByPlugin &&
           !freshTabCleanedRef.current &&
           !tabStateRef.current.initialized &&
           tabStateRef.current.sessionId === null;
 
         // 2 (R2-M4, R2-M5, Bug #230): Drain client & server launch queues
         // cleanly for this panel (falling through from failed client claim ->
-        // server queue) and clean up detached workspace orphans on fresh-tab reopen.
+        // server queue) and clean up panel-owned detached orphans on fresh-tab reopen.
         const attachedFromLaunch = await drainPendingLaunchesOnce({
           outerBootstrapAttempt: attempt,
           cleanupFreshOrphans: isFreshTabAfterClose,
@@ -2996,6 +3182,7 @@ export function GhosttyTerminalPanel({
           workspaceId,
           cols,
           rows,
+          ownerPanelId: panelId,
         });
 
         if (attempt !== bootstrapAttemptRef.current) {
@@ -3012,6 +3199,8 @@ export function GhosttyTerminalPanel({
           throw new Error("Shell session did not pass startup readiness check");
         }
 
+        clearPanelSlotReservationForPanel(workspaceId, panelId);
+        clearEvictedPanelSession(workspaceId, panelId);
         const nextGen = ++nextSessionGenRef.current;
         activeSessionIdRef.current = created.sessionId;
         activeSessionGenRef.current = nextGen;
@@ -3071,6 +3260,7 @@ export function GhosttyTerminalPanel({
       } finally {
         if (attempt === bootstrapAttemptRef.current) {
           bootstrapInFlightRef.current = false;
+          clearPanelSlotReservationForPanel(workspaceId, panelId);
           if (
             launchDrainQueuedRef.current &&
             !unmountedRef.current &&
@@ -3084,6 +3274,7 @@ export function GhosttyTerminalPanel({
       }
     },
     [
+      applyPendingLaunchError,
       bumpStatusSubNonce,
       bumpSubNonce,
       closeSession,
@@ -3092,6 +3283,7 @@ export function GhosttyTerminalPanel({
       flushDesiredResize,
       getSession,
       isPanelBusy,
+      panelId,
       releasePendingLaunchLease,
       resetActiveStartupDelivery,
       resetResizeSync,
@@ -3101,6 +3293,8 @@ export function GhosttyTerminalPanel({
       workspaceId,
     ],
   );
+  const bootstrapSessionRef = useRef(bootstrapSession);
+  bootstrapSessionRef.current = bootstrapSession;
 
   const handleTerminalConnect = useCallback(
     (info: TerminalConnectInfo) => {
@@ -3475,6 +3669,8 @@ export function GhosttyTerminalPanel({
       setResyncExhausted(false);
       setHistoryGapNotice(false);
       clearInlineNotice();
+      setRetryProfileTarget(null);
+      clearEvictedPanelSession(workspaceId, panelId);
       setTmuxBarOpen(false);
       setExitCode(null);
       setStatusMessage(null);
@@ -3514,10 +3710,12 @@ export function GhosttyTerminalPanel({
       closeSession,
       drainBufferedFramesToStagingCanvas,
       flushDesiredResize,
+      panelId,
       resetActiveStartupDelivery,
       resetResizeSync,
       setTabState,
       tab,
+      workspaceId,
     ],
   );
 
@@ -3829,7 +4027,9 @@ export function GhosttyTerminalPanel({
   const markSessionTerminallyEnded = useCallback(() => {
     bootstrapAttemptRef.current += 1;
     consumePendingLaunchLeaseForSession();
+    clearEvictedPanelSession(workspaceId, panelId);
     clearInlineNotice();
+    setRetryProfileTarget(null);
     activeSessionGenRef.current = ++nextSessionGenRef.current;
     activeSessionIdRef.current = null;
     resetResizeSync(null);
@@ -3862,10 +4062,12 @@ export function GhosttyTerminalPanel({
   }, [
     clearInlineNotice,
     consumePendingLaunchLeaseForSession,
+    panelId,
     resetActiveStartupDelivery,
     resetResizeSync,
     setTabState,
     tab,
+    workspaceId,
   ]);
 
   /**
@@ -4111,6 +4313,7 @@ export function GhosttyTerminalPanel({
         connectionStatusRef.current !== "ended"
       ) {
         consumePendingLaunchLeaseForSession(sessionId);
+        clearEvictedPanelSession(workspaceId, panelId);
         isResyncingRef.current = false;
         clearResizeRetryTimer();
         connectionStatusRef.current = "exited";
@@ -4133,10 +4336,12 @@ export function GhosttyTerminalPanel({
       consumePendingLaunchLeaseForSession,
       finalizeActiveStartupAck,
       flushDesiredResize,
+      panelId,
       resetActiveStartupDelivery,
       setTabState,
       tab,
       triggerStreamRecovery,
+      workspaceId,
       writeStartupReplyWithRetry,
     ],
   );
@@ -4166,6 +4371,7 @@ export function GhosttyTerminalPanel({
 
       if (event.type === "exit") {
         consumePendingLaunchLeaseForSession(sessionId);
+        clearEvictedPanelSession(workspaceId, panelId);
         isResyncingRef.current = false;
         clearResizeRetryTimer();
         connectionStatusRef.current = "exited";
@@ -4205,9 +4411,11 @@ export function GhosttyTerminalPanel({
     [
       clearResizeRetryTimer,
       consumePendingLaunchLeaseForSession,
+      panelId,
       setTabState,
       tab,
       triggerStreamRecovery,
+      workspaceId,
     ],
   );
 
@@ -4289,6 +4497,7 @@ export function GhosttyTerminalPanel({
             return;
           }
           if (!info.alive) {
+            clearEvictedPanelSession(workspaceId, panelId);
             isResyncingRef.current = false;
             clearResizeRetryTimer();
             connectionStatusRef.current = "exited";
@@ -4314,8 +4523,10 @@ export function GhosttyTerminalPanel({
       clearResizeRetryTimer,
       getSession,
       markSessionTerminallyEnded,
+      panelId,
       setTabState,
       tab,
+      workspaceId,
     ],
   );
 
@@ -4625,6 +4836,7 @@ export function GhosttyTerminalPanel({
   }, []);
 
   const handleRendererReady = useCallback((backend: string) => {
+    clearRendererBackendFailure();
     setGpuBackend(backend);
     setRendererError(null);
     rendererReadyRef.current = true;
@@ -4632,10 +4844,12 @@ export function GhosttyTerminalPanel({
   }, []);
 
   const handleRendererError = useCallback((backend: string) => {
+    const detail = backend.trim() || "none";
+    reportRendererBackendFailure(detail);
     rendererReadyRef.current = false;
     setRendererReady(false);
     setSuspendingForReload(false);
-    setRendererError(backend.trim() || "none");
+    setRendererError(detail);
   }, []);
 
   const handleFontsLoadingChange = useCallback((loading: boolean) => {
@@ -4836,10 +5050,11 @@ export function GhosttyTerminalPanel({
       }
 
       if (!rendererReadyRef.current || rendererError !== null) {
-        toast.error(
+        showInlineNotice(
           t("status.rendererUnavailable", {
             backend: rendererError ?? (gpuBackend || "none"),
           }),
+          "error",
         );
         return;
       }
@@ -4857,6 +5072,7 @@ export function GhosttyTerminalPanel({
           workspaceId,
           cols,
           rows,
+          ownerPanelId: panelId,
           ...(previousSessionId
             ? { replaceSessionId: previousSessionId }
             : {}),
@@ -4984,6 +5200,8 @@ export function GhosttyTerminalPanel({
           initialized: true,
         });
         clearInlineNotice();
+        setRetryProfileTarget(null);
+        clearEvictedPanelSession(workspaceId, panelId);
         terminalRef.current?.notifyConnected(created.shell);
         terminalRef.current?.focus();
       } catch (err) {
@@ -4991,7 +5209,7 @@ export function GhosttyTerminalPanel({
           return;
         }
         const message = err instanceof Error ? err.message : String(err);
-        toast.error(t("status.switchFailed", { message }));
+        showInlineNotice(t("status.switchFailed", { message }), "error");
       } finally {
         if (!stagedProvisional) {
           setIsSwitchingSession(false);
@@ -5007,13 +5225,14 @@ export function GhosttyTerminalPanel({
       endingSession,
       gpuBackend,
       isSwitchingSession,
+      panelId,
       rendererError,
       resetActiveStartupDelivery,
       resetResizeSync,
       setTabState,
+      showInlineNotice,
       t,
       tab,
-      toast,
       workspaceId,
     ],
   );
@@ -5085,6 +5304,8 @@ export function GhosttyTerminalPanel({
       setResyncExhausted(false);
       setHistoryGapNotice(false);
       clearInlineNotice();
+      setRetryProfileTarget(null);
+      clearEvictedPanelSession(workspaceId, panelId);
       setTmuxBarOpen(false);
       setActiveSessionId(null);
       setExitCode(null);
@@ -5098,7 +5319,7 @@ export function GhosttyTerminalPanel({
       terminalRef.current?.notifyDisconnected();
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      toast.error(t("status.endFailed", { message }));
+      showInlineNotice(t("status.endFailed", { message }), "error");
     } finally {
       setEndingSession(false);
     }
@@ -5110,12 +5331,14 @@ export function GhosttyTerminalPanel({
     endingSession,
     getSession,
     isSwitchingSession,
+    panelId,
     resetActiveStartupDelivery,
     resetResizeSync,
     setTabState,
+    showInlineNotice,
     t,
     tab,
-    toast,
+    workspaceId,
   ]);
 
   /**
@@ -5196,6 +5419,7 @@ export function GhosttyTerminalPanel({
         return true;
       }
       const detail = reason.trim() || "context-lost";
+      reportRendererBackendFailure(detail);
       rendererReadyRef.current = false;
       suspendingForReloadRef.current = false;
       rendererErrorRef.current = detail;
@@ -5288,7 +5512,7 @@ export function GhosttyTerminalPanel({
       setTmuxBarOpen(true);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      toast.error(message);
+      showInlineNotice(message, "error");
     } finally {
       setTmuxLoading(false);
     }
@@ -5298,7 +5522,6 @@ export function GhosttyTerminalPanel({
     showInlineNotice,
     t,
     tmuxBarOpen,
-    toast,
     workspaceId,
   ]);
 
@@ -5390,13 +5613,13 @@ export function GhosttyTerminalPanel({
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      toast.error(message);
+      showInlineNotice(message, "error");
     } finally {
       if (!unmountedRef.current) {
         setProfilesLoading(false);
       }
     }
-  }, [listTerminalProfiles, profilesBarOpen, toast]);
+  }, [listTerminalProfiles, profilesBarOpen, showInlineNotice]);
 
   /**
    * Opens a new Ghostty PTY session (Default Shell or a Paseo Terminal profile).
@@ -5410,14 +5633,20 @@ export function GhosttyTerminalPanel({
       }
       if (isPanelBusy() && onOpenNewTab) {
         setProfilesBarOpen(false);
-        await onOpenNewTab(workspaceId, profile?.id);
+        try {
+          await onOpenNewTab(workspaceId, profile?.id);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          showInlineNotice(t("status.switchFailed", { message }), "error");
+        }
         return;
       }
       if (!rendererReadyRef.current || rendererError !== null) {
-        toast.error(
+        showInlineNotice(
           t("status.rendererUnavailable", {
             backend: rendererError ?? (gpuBackend || "none"),
           }),
+          "error",
         );
         return;
       }
@@ -5429,6 +5658,7 @@ export function GhosttyTerminalPanel({
           workspaceId,
           cols,
           rows,
+          ownerPanelId: panelId,
           ...(profile ? { profileId: profile.id } : {}),
         });
         if (unmountedRef.current) {
@@ -5443,6 +5673,9 @@ export function GhosttyTerminalPanel({
 
         cancelActiveProvisionalHandover();
         releasePendingLaunchLease();
+        clearPanelSlotReservationForPanel(workspaceId, panelId);
+        clearEvictedPanelSession(workspaceId, panelId);
+        setRetryProfileTarget(null);
         const nextGen = ++nextSessionGenRef.current;
         terminalRef.current?.setAllowAutoReplies(false);
         terminalRef.current?.resetForReplay();
@@ -5492,7 +5725,15 @@ export function GhosttyTerminalPanel({
         terminalRef.current?.focus();
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        toast.error(t("status.switchFailed", { message }));
+        if (connectionStatusRef.current === "error" && profile) {
+          setStatusMessage(
+            t("status.profileLaunchFailed", {
+              name: profile.name,
+              message,
+            }),
+          );
+        }
+        showInlineNotice(t("status.switchFailed", { message }), "error");
       } finally {
         if (!unmountedRef.current) {
           setIsSwitchingSession(false);
@@ -5511,14 +5752,15 @@ export function GhosttyTerminalPanel({
       isPanelBusy,
       isSwitchingSession,
       onOpenNewTab,
+      panelId,
       releasePendingLaunchLease,
       rendererError,
       resetActiveStartupDelivery,
       resetResizeSync,
       setTabState,
+      showInlineNotice,
       t,
       tab,
-      toast,
       workspaceId,
     ],
   );
@@ -5594,16 +5836,49 @@ export function GhosttyTerminalPanel({
     if (!webSupported) {
       return;
     }
+    return subscribePendingLaunchError(
+      workspaceId,
+      (err: GhosttyPendingLaunchError) => {
+        if (
+          unmountedRef.current ||
+          isPanelBusy() ||
+          err.targetPanelId !== panelId
+        ) {
+          return;
+        }
+        const consumed = consumePendingLaunchError(workspaceId, panelId);
+        if (consumed) {
+          applyPendingLaunchError(consumed);
+        }
+      },
+    );
+  }, [applyPendingLaunchError, isPanelBusy, panelId, webSupported, workspaceId]);
+
+  useEffect(() => {
+    if (!webSupported) {
+      return;
+    }
     return registerMountedPanel({
       instanceId: `panel-${panelIdRef.current}`,
       workspaceId,
       panelId,
       isBusy: () => isPanelBusy(),
+      getActiveSessionId: () => activeSessionIdRef.current,
       wakeForLaunch: (requestId?: string) => {
         if (unmountedRef.current || isPanelBusy()) {
           return;
         }
         scheduleLaunchDrainRef.current(requestId);
+      },
+      wakeForNewShell: () => {
+        if (
+          unmountedRef.current ||
+          isPanelBusy() ||
+          rendererErrorRef.current !== null
+        ) {
+          return;
+        }
+        void bootstrapSessionRef.current(gridSizeRef.current);
       },
     });
   }, [isPanelBusy, panelId, webSupported, workspaceId]);
@@ -6358,25 +6633,29 @@ export function GhosttyTerminalPanel({
             {
               backgroundColor: theme.colors.surface1,
               borderBottomColor:
-                inlineNotice.variant === "warning"
-                  ? theme.colors.statusWarning
-                  : inlineNotice.variant === "success"
-                    ? theme.colors.statusSuccess
-                    : theme.colors.border,
+                inlineNotice.variant === "error"
+                  ? theme.colors.statusDanger
+                  : inlineNotice.variant === "warning"
+                    ? theme.colors.statusWarning
+                    : inlineNotice.variant === "success"
+                      ? theme.colors.statusSuccess
+                      : theme.colors.border,
             },
           ]}
         >
           <Text
-            numberOfLines={1}
+            numberOfLines={2}
             style={[
               styles.statusBannerText,
               {
                 color:
-                  inlineNotice.variant === "warning"
-                    ? theme.colors.statusWarning
-                    : inlineNotice.variant === "success"
-                      ? theme.colors.statusSuccess
-                      : theme.colors.foregroundMuted,
+                  inlineNotice.variant === "error"
+                    ? theme.colors.statusDanger
+                    : inlineNotice.variant === "warning"
+                      ? theme.colors.statusWarning
+                      : inlineNotice.variant === "success"
+                        ? theme.colors.statusSuccess
+                        : theme.colors.foregroundMuted,
               },
             ]}
           >
@@ -6521,6 +6800,41 @@ export function GhosttyTerminalPanel({
             {t("status.error", { message: statusMessage ?? "" })}
           </Text>
           <View style={styles.bannerActionsRow}>
+            {retryProfileTarget !== null ? (
+              <Pressable
+                accessibilityRole="button"
+                disabled={isSwitchingSession || endingSession}
+                onPress={() => {
+                  void handleLaunchNewSession({
+                    id: retryProfileTarget.profileId,
+                    name:
+                      retryProfileTarget.profileName ??
+                      retryProfileTarget.profileId,
+                  });
+                }}
+                style={({ pressed }) => [
+                  styles.bannerActionButton,
+                  {
+                    backgroundColor: theme.colors.accent,
+                    opacity:
+                      isSwitchingSession || endingSession
+                        ? 0.5
+                        : pressed
+                          ? 0.85
+                          : 1,
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.bannerActionText,
+                    { color: theme.colors.accentForeground },
+                  ]}
+                >
+                  {t("toolbar.retryProfile")}
+                </Text>
+              </Pressable>
+            ) : null}
             {resyncExhausted && activeSessionId ? (
               <Pressable
                 accessibilityRole="button"
@@ -6552,22 +6866,37 @@ export function GhosttyTerminalPanel({
                 void handleAtomicSwitchSession();
               }}
               style={({ pressed }) => [
-                styles.bannerActionButton,
-                {
-                  backgroundColor: theme.colors.accent,
-                  opacity:
-                    isSwitchingSession || endingSession
-                      ? 0.5
-                      : pressed
-                        ? 0.85
-                        : 1,
-                },
+                retryProfileTarget !== null
+                  ? styles.bannerSecondaryButton
+                  : styles.bannerActionButton,
+                retryProfileTarget !== null
+                  ? {
+                      borderColor: theme.colors.border,
+                      backgroundColor: pressed
+                        ? theme.colors.surface0
+                        : theme.colors.surface2,
+                      opacity: isSwitchingSession || endingSession ? 0.5 : 1,
+                    }
+                  : {
+                      backgroundColor: theme.colors.accent,
+                      opacity:
+                        isSwitchingSession || endingSession
+                          ? 0.5
+                          : pressed
+                            ? 0.85
+                            : 1,
+                    },
               ]}
             >
               <Text
                 style={[
                   styles.bannerActionText,
-                  { color: theme.colors.accentForeground },
+                  {
+                    color:
+                      retryProfileTarget !== null
+                        ? theme.colors.foreground
+                        : theme.colors.accentForeground,
+                  },
                 ]}
               >
                 {t("toolbar.restart")}

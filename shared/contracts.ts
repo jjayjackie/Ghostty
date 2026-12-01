@@ -240,6 +240,7 @@ export const createSessionRpc = defineRpc({
     tmuxAttachTarget: z.string().min(1).max(128).optional(),
     replaceSessionId: z.string().min(1).optional(),
     profileId: z.string().min(1).max(128).optional(),
+    ownerPanelId: z.string().min(1).max(64).optional(),
   }),
   output: z.object({
     sessionId: z.string(),
@@ -429,10 +430,12 @@ export const claimLaunchRequestRpc = defineRpc({
   input: z.object({
     workspaceId: z.string().min(1),
     requestId: z.string().min(1).optional(),
+    excludeRequestIds: z.array(z.string().min(1)).max(64).optional(),
   }),
   output: z.object({
     launch: GhosttyLaunchEventSchema.nullable(),
     claimId: z.string().min(1).nullable().default(null),
+    hasActiveLeasedForWorkspace: z.boolean().default(false),
   }),
 });
 
@@ -443,6 +446,7 @@ export const ackLaunchRequestRpc = defineRpc({
     requestId: z.string().min(1),
     claimId: z.string().min(1),
     outcome: z.enum(["attached", "release"]),
+    ownerPanelId: z.string().min(1).max(64).optional(),
   }),
   output: z.object({
     ok: z.boolean(),

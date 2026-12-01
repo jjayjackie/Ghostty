@@ -14,7 +14,6 @@ import {
   SettingsSection,
   SettingsSelect,
   SettingsSwitch,
-  useToast,
   type SettingsInputHandle,
 } from "@getpaseo/plugin/client/ui";
 import {
@@ -318,6 +317,102 @@ export function consumePendingClientLaunch(
   return claimed.launch;
 }
 
+export interface GhosttyPendingLaunchError {
+  readonly workspaceId: string;
+  readonly targetPanelId: string;
+  readonly profileId?: string;
+  readonly profileName?: string | null;
+  readonly message: string;
+  readonly createdAt: number;
+}
+
+const PENDING_LAUNCH_ERROR_TTL_MS = 60_000;
+const pendingLaunchErrors = new Map<string, GhosttyPendingLaunchError>();
+const pendingLaunchErrorListeners = new Map<
+  string,
+  Set<(error: GhosttyPendingLaunchError) => void>
+>();
+
+function launchErrorKey(workspaceId: string, targetPanelId: string): string {
+  return `${workspaceId}\0${targetPanelId}`;
+}
+
+function pruneExpiredLaunchErrors(now: number): void {
+  for (const [key, entry] of pendingLaunchErrors) {
+    if (now - entry.createdAt >= PENDING_LAUNCH_ERROR_TTL_MS) {
+      pendingLaunchErrors.delete(key);
+    }
+  }
+}
+
+export function publishPendingLaunchError(
+  error: Omit<GhosttyPendingLaunchError, "createdAt">,
+): GhosttyPendingLaunchError {
+  const now = Date.now();
+  pruneExpiredLaunchErrors(now);
+  const entry: GhosttyPendingLaunchError = {
+    ...error,
+    createdAt: now,
+  };
+  pendingLaunchErrors.set(
+    launchErrorKey(entry.workspaceId, entry.targetPanelId),
+    entry,
+  );
+  const listeners = pendingLaunchErrorListeners.get(entry.workspaceId);
+  if (listeners) {
+    for (const listener of [...listeners]) {
+      try {
+        listener(entry);
+      } catch {
+        // Isolate subscriber errors.
+      }
+    }
+  }
+  return entry;
+}
+
+export function consumePendingLaunchError(
+  workspaceId: string,
+  targetPanelId: string,
+): GhosttyPendingLaunchError | null {
+  const now = Date.now();
+  pruneExpiredLaunchErrors(now);
+  const key = launchErrorKey(workspaceId, targetPanelId);
+  const entry = pendingLaunchErrors.get(key);
+  if (!entry) {
+    return null;
+  }
+  pendingLaunchErrors.delete(key);
+  return entry;
+}
+
+export function subscribePendingLaunchError(
+  workspaceId: string,
+  listener: (error: GhosttyPendingLaunchError) => void,
+): () => void {
+  let set = pendingLaunchErrorListeners.get(workspaceId);
+  if (!set) {
+    set = new Set<(error: GhosttyPendingLaunchError) => void>();
+    pendingLaunchErrorListeners.set(workspaceId, set);
+  }
+  set.add(listener);
+  return () => {
+    const current = pendingLaunchErrorListeners.get(workspaceId);
+    if (!current) {
+      return;
+    }
+    current.delete(listener);
+    if (current.size === 0) {
+      pendingLaunchErrorListeners.delete(workspaceId);
+    }
+  };
+}
+
+export function clearPendingLaunchErrorsForTests(): void {
+  pendingLaunchErrors.clear();
+  pendingLaunchErrorListeners.clear();
+}
+
 export function subscribePendingClientLaunch(
   workspaceId: string,
   listener: (launch: LeasedPendingClientLaunch) => void,
@@ -515,7 +610,6 @@ function parseBoundedInt(
 
 export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
   const { locale, t } = useGhosttyTranslation();
-  const toast = useToast();
   const settings = useSettings(ghosttySettings);
 
   const latestSettingsRef = useRef<SettingsSnapshotLike>(settings);
@@ -539,6 +633,7 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
 
   const [acknowledgedConflictRevision, setAcknowledgedConflictRevision] =
     useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [reloading, setReloading] = useState<boolean>(false);
   const [reloadCompletedGen, setReloadCompletedGen] = useState<number>(0);
 
@@ -614,13 +709,14 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
 
     if (reloadDecision.action === "apply_reload") {
       baseRevisionRef.current = reloadDecision.revision;
+      setErrorMessage(null);
       clearDirtyAndConflicts();
       syncAllInputsToDraft(createTextDraft(reloadDecision.values));
       return;
     }
 
     if (reloadDecision.action === "reload_failed") {
-      toast.error(t("settings.reloadFailed"));
+      setErrorMessage(t("settings.reloadFailed"));
       return;
     }
 
@@ -691,17 +787,16 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
     settings.status,
     syncAllInputsToDraft,
     t,
-    toast,
   ]);
 
   useEffect(() => {
     if (settings.saveError && settings.saveError !== lastSaveErrorRef.current) {
       lastSaveErrorRef.current = settings.saveError;
-      toast.error(t("settings.saveFailed", { error: settings.saveError }));
+      setErrorMessage(t("settings.saveFailed", { error: settings.saveError }));
     } else if (!settings.saveError) {
       lastSaveErrorRef.current = null;
     }
-  }, [settings.saveError, t, toast]);
+  }, [settings.saveError, t]);
 
   const handleDraftChange = useCallback(
     (field: DraftFieldKey, text: string) => {
@@ -838,16 +933,17 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
       if (!parsed.success) {
         const message =
           parsed.error.issues[0]?.message ?? t("settings.validationError");
-        toast.error(t("settings.saveFailed", { error: message }));
+        setErrorMessage(t("settings.saveFailed", { error: message }));
         return null;
       }
+      setErrorMessage(null);
       const ok = await settings.save(parsed.data, readyRevision);
       if (!ok) {
         return null;
       }
       return parsed.data;
     },
-    [readyRevision, settings, t, toast],
+    [readyRevision, settings, t],
   );
 
   const handlePatchImmediate = useCallback(
@@ -923,7 +1019,7 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
     }
 
     if (hasValidationErrors) {
-      toast.error(t("settings.validationError"));
+      setErrorMessage(t("settings.validationError"));
       return;
     }
 
@@ -984,13 +1080,13 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
     settings.saving,
     syncAllInputsToDraft,
     t,
-    toast,
   ]);
 
   const handleReset = useCallback(async () => {
     if (settings.saving || reloading) {
       return;
     }
+    setErrorMessage(null);
     const ok = await settings.reset();
     if (ok) {
       clearDirtyAndConflicts();
@@ -1016,11 +1112,11 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
       setReloadCompletedGen(nextCompletedGen);
     } catch {
       reloadCoordinatorRef.current.markReloadRejected();
-      toast.error(t("settings.reloadFailed"));
+      setErrorMessage(t("settings.reloadFailed"));
     } finally {
       setReloading(false);
     }
-  }, [reloading, settings, t, toast]);
+  }, [reloading, settings, t]);
 
   const isChineseLocale = locale.toLowerCase().startsWith("zh");
   const saveActionLabel = conflictAcknowledged
@@ -1136,6 +1232,48 @@ export function GhosttySettingsScreen({ theme }: PluginSurfaceProps) {
             }}
           />
         </SettingsCard>
+      ) : errorMessage ? (
+        <View
+          style={[
+            styles.saveBar,
+            {
+              backgroundColor: theme.colors.surface1,
+              borderColor: theme.colors.statusDanger,
+            },
+          ]}
+        >
+          <Text
+            style={[
+              styles.saveBarText,
+              { color: theme.colors.statusDanger },
+            ]}
+          >
+            {errorMessage}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Dismiss error"
+            onPress={() => setErrorMessage(null)}
+            style={({ pressed }) => [
+              styles.saveBarSecondaryButton,
+              {
+                borderColor: theme.colors.border,
+                backgroundColor: pressed
+                  ? theme.colors.surface0
+                  : theme.colors.surface2,
+              },
+            ]}
+          >
+            <Text
+              style={[
+                styles.saveBarButtonText,
+                { color: theme.colors.foreground },
+              ]}
+            >
+              ×
+            </Text>
+          </Pressable>
+        </View>
       ) : null}
 
       <SettingsSection

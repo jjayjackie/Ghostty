@@ -2588,13 +2588,13 @@ describe("SessionManager", () => {
     await expect(disposeWatcherDone).resolves.toBeUndefined();
   });
 
-  it("closes detached workspace sessions selectively via closeDetachedWorkspaceSessions while guarding watched workspaces and 15s creation reservation (Bug #230, R2-H3)", async () => {
+  it("closes detached workspace sessions selectively via closeDetachedWorkspaceSessions while guarding watched workspaces, 15s creation reservation, 10m default TTL, and ownerPanelId isolation (Bug #230, R2-H3, R3-H1)", async () => {
     vi.useFakeTimers();
     const harness = createMockPtyHarness({ autoExitOnKill: true });
-    expect(DEFAULT_UNWATCHED_DETACHED_SESSION_TTL_MS).toBe(60_000);
+    expect(DEFAULT_UNWATCHED_DETACHED_SESSION_TTL_MS).toBe(10 * 60_000);
     expect(DEFAULT_SESSION_RESERVATION_MS).toBe(15_000);
 
-    // Default SessionManager uses 60s unwatched detach TTL when no watcher is active
+    // R3-H1: Default SessionManager uses 10-minute unwatched detach TTL so Paseo cap:3 evicted tabs survive
     const defaultManager = new SessionManager({ spawner: harness.spawner });
     const autoReapSession = await defaultManager.createSession({
       workspaceId: "ws-default-ttl",
@@ -2603,15 +2603,14 @@ describe("SessionManager", () => {
       cols: 80,
       rows: 24,
     });
-    vi.advanceTimersByTime(59_999);
+    vi.advanceTimersByTime(10 * 60_000 - 1);
     expect(defaultManager.getSession(autoReapSession.sessionId).exists).toBe(true);
     vi.advanceTimersByTime(2);
     expect(defaultManager.getSession(autoReapSession.sessionId).exists).toBe(false);
     await defaultManager.disposeAll();
 
-    // closeDetachedWorkspaceSessions protects watched workspaces & 15s unattached reservations,
-    // then kills only unreserved 0-viewer alive & exited sessions in target workspace while
-    // preserving active-viewer sessions, excluded session IDs, and other workspaces
+    // closeDetachedWorkspaceSessions protects watched workspaces, 15s unattached reservations,
+    // and sibling ownerPanelIds, killing only eligible 0-viewer sessions in target workspace
     const manager = new SessionManager({
       spawner: harness.spawner,
       detachedSessionTtlMs: Number.POSITIVE_INFINITY,
@@ -2634,6 +2633,7 @@ describe("SessionManager", () => {
       cols: 80,
       rows: 24,
       title: "Orphan Alive",
+      ownerPanelId: "terminal",
     });
     const orphanExited = await manager.createSession({
       workspaceId: "ws-target",
@@ -2642,6 +2642,16 @@ describe("SessionManager", () => {
       cols: 80,
       rows: 24,
       title: "Orphan Exited",
+      ownerPanelId: "terminal",
+    });
+    const siblingEvicted = await manager.createSession({
+      workspaceId: "ws-target",
+      cwd: "/tmp",
+      shell: "/bin/sh",
+      cols: 80,
+      rows: 24,
+      title: "Sibling Evicted Panel",
+      ownerPanelId: "terminal-2",
     });
     const activeViewed = await manager.createSession({
       workspaceId: "ws-target",
@@ -2650,6 +2660,7 @@ describe("SessionManager", () => {
       cols: 80,
       rows: 24,
       title: "Active Viewed",
+      ownerPanelId: "terminal",
     });
     const excludedLaunch = await manager.createSession({
       workspaceId: "ws-target",
@@ -2659,6 +2670,13 @@ describe("SessionManager", () => {
       rows: 24,
       title: "Excluded Launch",
     });
+    expect(manager.getSessionOwnerPanel(orphanAlive.sessionId)).toBe("terminal");
+    expect(manager.getSessionOwnerPanel(siblingEvicted.sessionId)).toBe("terminal-2");
+    expect(manager.getSessionOwnerPanel(excludedLaunch.sessionId)).toBeNull();
+    expect(manager.setSessionOwnerPanel(excludedLaunch.sessionId, "terminal")).toBe(true);
+    expect(manager.getSessionOwnerPanel(excludedLaunch.sessionId)).toBe("terminal");
+    expect(manager.setSessionOwnerPanel("missing-id", "terminal")).toBe(false);
+
     const otherWorkspace = await manager.createSession({
       workspaceId: "ws-other",
       cwd: "/tmp",
@@ -2666,6 +2684,7 @@ describe("SessionManager", () => {
       cols: 80,
       rows: 24,
       title: "Other WS",
+      ownerPanelId: "terminal",
     });
 
     // Mark orphanExited as already exited
@@ -2680,62 +2699,178 @@ describe("SessionManager", () => {
     });
     await flushMicrotasks();
 
-    // Attach & detach orphanAlive once so its 15s reservation is cleared (`reservedUntil = 0`)
-    const detachCtrl = new AbortController();
-    const detachDone = manager.subscribeOutput(orphanAlive.sessionId, {
-      fromOffset: 0,
-      signal: detachCtrl.signal,
-      push: async () => {},
-    });
-    await flushMicrotasks();
-    detachCtrl.abort();
-    await expect(detachDone).resolves.toBeUndefined();
+    // Attach & detach orphanAlive and siblingEvicted once so their 15s reservations clear (`reservedUntil = 0`)
+    for (const sid of [orphanAlive.sessionId, siblingEvicted.sessionId]) {
+      const detachCtrl = new AbortController();
+      const detachDone = manager.subscribeOutput(sid, {
+        fromOffset: 0,
+        signal: detachCtrl.signal,
+        push: async () => {},
+      });
+      await flushMicrotasks();
+      detachCtrl.abort();
+      await expect(detachDone).resolves.toBeUndefined();
+    }
 
     // R2-H3: While ws-target has an active workspaceSessionsSub watcher, cleanup MUST be a no-op!
     expect(
-      manager.closeDetachedWorkspaceSessions("ws-target", [excludedLaunch.sessionId]),
+      manager.closeDetachedWorkspaceSessions("ws-target", [excludedLaunch.sessionId], "terminal"),
     ).toBe(0);
     expect(manager.getSession(orphanAlive.sessionId).exists).toBe(true);
     expect(manager.getSession(orphanExited.sessionId).exists).toBe(true);
+    expect(manager.getSession(siblingEvicted.sessionId).exists).toBe(true);
     await flushMicrotasks();
     expect(watchedUpdates[watchedUpdates.length - 1].sessions.map((s) => s.sessionId)).toEqual([
       orphanAlive.sessionId,
       orphanExited.sessionId,
+      siblingEvicted.sessionId,
       activeViewed.sessionId,
       excludedLaunch.sessionId,
     ]);
 
-    // Disconnect workspace watcher -> cleanup now reaps unreserved orphanAlive,
-    // while STILL protecting orphanExited (within its 15s initial reservation window)!
+    // Disconnect workspace watcher -> panel-scoped cleanup for "terminal" reaps ONLY orphanAlive,
+    // sparing orphanExited (still reserved 15s) AND siblingEvicted (owned by "terminal-2")!
     watcherCtrl.abort();
     await expect(watcherDone).resolves.toBeUndefined();
 
     expect(
-      manager.closeDetachedWorkspaceSessions("ws-target", [excludedLaunch.sessionId]),
+      manager.closeDetachedWorkspaceSessions("ws-target", [excludedLaunch.sessionId], "terminal"),
     ).toBe(1);
     expect(manager.getSession(orphanAlive.sessionId).exists).toBe(false);
     expect(manager.getSession(orphanExited.sessionId).exists).toBe(true);
+    expect(manager.getSession(siblingEvicted.sessionId).exists).toBe(true);
     expect(manager.getSession(activeViewed.sessionId).exists).toBe(true);
     expect(manager.getSession(excludedLaunch.sessionId).exists).toBe(true);
     expect(manager.getSession(otherWorkspace.sessionId).exists).toBe(true);
 
-    // Advance past the 15s reservation window -> orphanExited is now eligible and reaped,
-    // while activeViewed, excludedLaunch, and otherWorkspace survive!
+    // Advance past the 15s reservation window -> panel-scoped cleanup for "terminal" now reaps
+    // orphanExited while STILL protecting siblingEvicted ("terminal-2"), activeViewed, excludedLaunch, and otherWorkspace!
     vi.advanceTimersByTime(DEFAULT_SESSION_RESERVATION_MS + 1);
     expect(
-      manager.closeDetachedWorkspaceSessions("ws-target", [excludedLaunch.sessionId]),
+      manager.closeDetachedWorkspaceSessions("ws-target", [excludedLaunch.sessionId], "terminal"),
     ).toBe(1);
     expect(manager.getSession(orphanExited.sessionId).exists).toBe(false);
+    expect(manager.getSession(siblingEvicted.sessionId).exists).toBe(true);
     expect(manager.getSession(activeViewed.sessionId).exists).toBe(true);
     expect(manager.getSession(excludedLaunch.sessionId).exists).toBe(true);
     expect(manager.getSession(otherWorkspace.sessionId).exists).toBe(true);
     expect(manager.listSessions("ws-target").map((s) => s.sessionId)).toEqual([
+      siblingEvicted.sessionId,
       activeViewed.sessionId,
       excludedLaunch.sessionId,
     ]);
 
     outCtrl.abort();
     await expect(outDone).resolves.toBeUndefined();
+    await manager.disposeAll();
+  });
+
+  it("checks shouldAbort and deadlineAt inside serialized PTY admission before evicting or spawning (R3-M11)", async () => {
+    const clockState = { now: 10_000 };
+    const harness = createMockPtyHarness({ autoExitOnKill: true });
+    const manager = new SessionManager({
+      spawner: harness.spawner,
+      maxSessions: 1,
+      minDetachedEvictionAgeMs: 0,
+      detachedSessionTtlMs: Number.POSITIVE_INFINITY,
+      now: () => clockState.now,
+    });
+
+    // Existing idle detached session fills capacity (`maxSessions = 1`)
+    const existing = await manager.createSession({
+      workspaceId: "ws-admit",
+      cwd: "/tmp",
+      shell: "/bin/sh",
+      cols: 80,
+      rows: 24,
+      title: "Existing Idle",
+    });
+    expect(harness.spawned).toHaveLength(1);
+
+    // 1. Expired deadlineAt rejects inside admission WITHOUT evicting existing or spawning a new PTY!
+    await expect(
+      manager.createSessionReady(
+        {
+          workspaceId: "ws-admit",
+          cwd: "/tmp",
+          shell: "/bin/sh",
+          cols: 80,
+          rows: 24,
+        },
+        { deadlineAt: clockState.now },
+      ),
+    ).rejects.toThrow(/cancelled or deadline exceeded/i);
+    expect(manager.getSession(existing.sessionId).exists).toBe(true);
+    expect(harness.spawned).toHaveLength(1);
+
+    // 2. Queued create behind an in-flight admission whose shouldAbort flips true while queued
+    //    MUST NOT evict existing and MUST NOT spawn!
+    const abortState = { aborted: false };
+    // Hold serialized admission briefly by triggering an eviction wait on a non-auto-exiting PTY
+    const slowHarness = createMockPtyHarness({ autoExitOnKill: false });
+    const slowManager = new SessionManager({
+      spawner: slowHarness.spawner,
+      maxSessions: 1,
+      minDetachedEvictionAgeMs: 0,
+      evictionWaitTimeoutMs: 5_000,
+      detachedSessionTtlMs: Number.POSITIVE_INFINITY,
+      now: () => clockState.now,
+    });
+    const first = await slowManager.createSession({
+      workspaceId: "ws-admit-2",
+      cwd: "/tmp",
+      shell: "/bin/sh",
+      cols: 80,
+      rows: 24,
+    });
+    expect(slowHarness.spawned).toHaveLength(1);
+
+    // First create enters admission lock and waits for `first` to exit during eviction
+    const create1Promise = slowManager.createSessionReady(
+      {
+        workspaceId: "ws-admit-2",
+        cwd: "/tmp",
+        shell: "/bin/sh",
+        cols: 80,
+        rows: 24,
+      },
+      { earlyExitWindowMs: 0 },
+    );
+    await flushMicrotasks();
+
+    // Queue second create behind create1, then flip abortState.aborted = true BEFORE releasing create1!
+    const create2Promise = slowManager.createSessionReady(
+      {
+        workspaceId: "ws-admit-2",
+        cwd: "/tmp",
+        shell: "/bin/sh",
+        cols: 80,
+        rows: 24,
+      },
+      {
+        earlyExitWindowMs: 0,
+        shouldAbort: () => abortState.aborted,
+      },
+    );
+    abortState.aborted = true;
+
+    // Release first's eviction so create1 finishes spawning `second`
+    slowHarness.spawned[0].emitExit(0);
+    const second = await create1Promise;
+    expect(slowManager.getSession(second.sessionId).exists).toBe(true);
+    expect(slowHarness.spawned).toHaveLength(2);
+
+    // create2 wakes up inside serialized admission, sees shouldAbort() === true BEFORE eviction/spawn ->
+    // rejects cleanly, spares `second` (0 kills on spawned[1]), and spawns 0 extra PTYs!
+    await expect(create2Promise).rejects.toThrow(/cancelled or deadline exceeded/i);
+    expect(slowManager.getSession(second.sessionId).exists).toBe(true);
+    expect(slowHarness.spawned[1].kills).toHaveLength(0);
+    expect(slowHarness.spawned).toHaveLength(2);
+    expect(slowManager.getSession(first.sessionId).exists).toBe(false);
+
+    // Cleanup cleanly
+    slowHarness.spawned[1].emitExit(0);
+    await slowManager.disposeAll();
     await manager.disposeAll();
   });
 });
@@ -5554,8 +5689,9 @@ describe("index.server.ts contribute()", () => {
     expect(mergedEnv["BAD=KEY"]).toBeUndefined();
     expect(mergedEnv.BAD_VAL).toBeUndefined();
 
-    // R2-H2: buildPtyEnv with authoritativeEnv starts strictly from authoritativeEnv
-    // (never inheriting daemon baseEnv) and buildAuthoritativeTakeoverEnv strips SHLVL/OLDPWD/_
+    // R2-H2 & R3-M12: buildPtyEnv with authoritativeEnv starts strictly from authoritativeEnv,
+    // preserves explicit empty strings ("") verbatim, and buildAuthoritativeTakeoverEnv preserves
+    // OLDPWD/SHLVL while stripping wrapper-owned `_`/`ELECTRON_RUN_AS_NODE` ONLY when absent from stagedHookEnv
     const authEnv = buildPtyEnv({
       baseEnv: { DAEMON_SECRET: "must-not-leak", RESET_VAR: "daemon-value" },
       authoritativeEnv: {
@@ -5571,8 +5707,23 @@ describe("index.server.ts contribute()", () => {
     expect(authEnv.TERM).toBe("xterm-256color");
     expect(authEnv.COLORTERM).toBe("truecolor");
     expect(authEnv.TERM_PROGRAM).toBe("ghostty");
+    expect(authEnv.LANG).toBe("en_US.UTF-8");
     expect(authEnv["BAD=KEY"]).toBeUndefined();
     expect(authEnv.BAD_VAL).toBeUndefined();
+
+    const explicitEmptyAuthEnv = buildPtyEnv({
+      authoritativeEnv: {
+        LANG: "",
+        TERM: "",
+        COLORTERM: "",
+        TERM_PROGRAM: "",
+      },
+    });
+    expect(explicitEmptyAuthEnv.LANG).toBe("");
+    expect(explicitEmptyAuthEnv.TERM).toBe("");
+    expect(explicitEmptyAuthEnv.COLORTERM).toBe("");
+    expect(explicitEmptyAuthEnv.TERM_PROGRAM).toBe("");
+
     expect(
       buildAuthoritativeTakeoverEnv({
         KEEP: "yes",
@@ -5581,7 +5732,25 @@ describe("index.server.ts contribute()", () => {
         _: "/usr/bin/node",
         ELECTRON_RUN_AS_NODE: "1",
       }),
-    ).toEqual({ KEEP: "yes" });
+    ).toEqual({ KEEP: "yes", SHLVL: "2", OLDPWD: "/old" });
+
+    expect(
+      buildAuthoritativeTakeoverEnv(
+        {
+          KEEP: "yes",
+          _: "/usr/bin/env",
+          ELECTRON_RUN_AS_NODE: "1",
+        },
+        {
+          _: "/custom/tool",
+          ELECTRON_RUN_AS_NODE: "0",
+        },
+      ),
+    ).toEqual({
+      KEEP: "yes",
+      _: "/custom/tool",
+      ELECTRON_RUN_AS_NODE: "0",
+    });
 
     // Packaged Electron Desktop wrap argv (POSIX env ELECTRON_RUN_AS_NODE=1 + fallbacks)
     expect(
@@ -6008,6 +6177,84 @@ describe("index.server.ts contribute()", () => {
         ),
       ).toBe(false);
 
+      // R3-L2: Shared `{{{prompt}}}` substitution across BOTH profile.command AND profile.args
+      const templatedProfiles: TerminalProfileInfo[] = [
+        {
+          id: "templated-agent",
+          name: "Templated Agent",
+          command: "/opt/tools/agent-{{{prompt}}}",
+          args: ["--mode", "plan", "{{{prompt}}}"],
+          icon: null,
+        },
+        {
+          id: "command-only-prompt",
+          name: "Command Prompt",
+          command: "/opt/tools/run-{{{prompt}}}",
+          args: ["--fixed"],
+          icon: null,
+        },
+      ];
+      expect(
+        isEligibleInteractiveTakeoverRequest(
+          {
+            command: "/opt/tools/agent-fix",
+            args: ["--mode", "plan", "fix"],
+            name: "Templated Agent",
+          },
+          templatedProfiles,
+        ),
+      ).toBe(true);
+      expect(
+        isEligibleInteractiveTakeoverRequest(
+          {
+            command: "/opt/tools/agent-fix",
+            args: ["--mode", "plan", "different"],
+            name: "Templated Agent",
+          },
+          templatedProfiles,
+        ),
+      ).toBe(false);
+      expect(
+        isEligibleInteractiveTakeoverRequest(
+          {
+            command: "/opt/tools/agent-",
+            args: ["--mode", "plan"],
+            name: "Templated Agent",
+          },
+          templatedProfiles,
+        ),
+      ).toBe(true);
+      expect(
+        isEligibleInteractiveTakeoverRequest(
+          {
+            command: "/opt/tools/agent-fix",
+            args: ["--mode", "plan"],
+            name: "Templated Agent",
+          },
+          templatedProfiles,
+        ),
+      ).toBe(false);
+      expect(
+        isEligibleInteractiveTakeoverRequest(
+          {
+            command: "/opt/tools/run-audit",
+            args: ["--fixed"],
+            name: "Command Prompt",
+          },
+          templatedProfiles,
+        ),
+      ).toBe(true);
+      expect(
+        isEligibleInteractiveTakeoverRequest(
+          {
+            command: "/opt/tools/run-audit",
+            args: ["--other"],
+            name: "Command Prompt",
+          },
+          templatedProfiles,
+        ),
+      ).toBe(false);
+
       // 6. H2 & R2-M2: terminal.create.before guards
       const baseReq: MockTerminalCreateRequest = {
         workspaceId: "ws-p",
@@ -6413,22 +6660,52 @@ describe("index.server.ts contribute()", () => {
       await flushMicrotasks();
       expect(globalEvents).toHaveLength(2);
 
-      // 8. H5, R2-M4 & R2-M5: Non-destructive claimId-bound lease + explicit ack/release + release wake broadcast
+      // 8. H5, R2-M4, R2-M5, R3-M8 & R3-H1: Non-destructive claimId-bound lease + excludeRequestIds +
+      //    hasActiveLeasedForWorkspace + ownerPanelId tagging + explicit ack/release + release wake broadcast
       const firstRequestId = globalEvents[0].requestId;
       const claimed1 = (await claimHandler(
         { workspaceId: "ws-p", requestId: firstRequestId },
         { paseo: paseoWithProfiles },
-      )) as { launch: GhosttyLaunchEvent | null; claimId: string | null };
+      )) as {
+        launch: GhosttyLaunchEvent | null;
+        claimId: string | null;
+        hasActiveLeasedForWorkspace: boolean;
+      };
       expect(claimed1.launch?.sessionId).toBe(globalEvents[0].sessionId);
       expect(typeof claimed1.claimId).toBe("string");
       expect((claimed1.claimId ?? "").length).toBeGreaterThan(0);
+      expect(claimed1.hasActiveLeasedForWorkspace).toBe(false);
 
-      // Concurrent second claim while lease is active gets null launch & null claimId!
+      // Concurrent second claim while lease is active gets null launch & reports hasActiveLeasedForWorkspace: true!
       const claimedConcurrent = (await claimHandler(
         { workspaceId: "ws-p", requestId: firstRequestId },
         { paseo: paseoWithProfiles },
-      )) as { launch: GhosttyLaunchEvent | null; claimId: string | null };
-      expect(claimedConcurrent).toEqual({ launch: null, claimId: null });
+      )) as {
+        launch: GhosttyLaunchEvent | null;
+        claimId: string | null;
+        hasActiveLeasedForWorkspace: boolean;
+      };
+      expect(claimedConcurrent).toEqual({
+        launch: null,
+        claimId: null,
+        hasActiveLeasedForWorkspace: true,
+      });
+
+      // R3-M8: Excluding the leased requestId reports hasActiveLeasedForWorkspace: false when no other launch is leased
+      expect(
+        await claimHandler(
+          {
+            workspaceId: "ws-p",
+            requestId: firstRequestId,
+            excludeRequestIds: [firstRequestId],
+          },
+          { paseo: paseoWithProfiles },
+        ),
+      ).toEqual({
+        launch: null,
+        claimId: null,
+        hasActiveLeasedForWorkspace: false,
+      });
 
       // Wrong workspace ack is rejected without releasing or deleting
       expect(
@@ -6493,7 +6770,11 @@ describe("index.server.ts contribute()", () => {
       const reclaimed = (await claimHandler(
         { workspaceId: "ws-p", requestId: firstRequestId },
         { paseo: paseoWithProfiles },
-      )) as { launch: GhosttyLaunchEvent | null; claimId: string | null };
+      )) as {
+        launch: GhosttyLaunchEvent | null;
+        claimId: string | null;
+        hasActiveLeasedForWorkspace: boolean;
+      };
       expect(reclaimed.launch?.sessionId).toBe(globalEvents[0].sessionId);
       expect(reclaimed.claimId).not.toBeNull();
       expect(reclaimed.claimId).not.toBe(claimed1.claimId);
@@ -6521,7 +6802,7 @@ describe("index.server.ts contribute()", () => {
         ),
       ).toEqual({ ok: false });
 
-      // Explicit "attached" with active claimId2 removes pending launch permanently
+      // Explicit "attached" with active claimId2 + ownerPanelId removes pending launch AND tags session ownerPanelId (R3-H1)!
       expect(
         await ackLaunchHandler(
           {
@@ -6529,16 +6810,22 @@ describe("index.server.ts contribute()", () => {
             requestId: firstRequestId,
             claimId: reclaimed.claimId!,
             outcome: "attached",
+            ownerPanelId: "terminal-2",
           },
           { paseo: paseoWithProfiles },
         ),
       ).toEqual({ ok: true });
+      expect(manager.getSessionOwnerPanel(globalEvents[0].sessionId)).toBe("terminal-2");
       expect(
         await claimHandler(
           { workspaceId: "ws-p", requestId: firstRequestId },
           { paseo: paseoWithProfiles },
         ),
-      ).toEqual({ launch: null, claimId: null });
+      ).toEqual({
+        launch: null,
+        claimId: null,
+        hasActiveLeasedForWorkspace: false,
+      });
       expect(
         await ackLaunchHandler(
           {
@@ -6565,7 +6852,11 @@ describe("index.server.ts contribute()", () => {
           { workspaceId: "ws-p", requestId: secondLaunch.requestId },
           { paseo: paseoWithProfiles },
         ),
-      ).toEqual({ launch: null, claimId: null });
+      ).toEqual({
+        launch: null,
+        claimId: null,
+        hasActiveLeasedForWorkspace: false,
+      });
 
       // 9. R2-H1: Failed commit spawn MUST return NAK and exit non-zero (1) with stderr diagnostic,
       //    without publishing a broken launch event!
@@ -6869,14 +7160,35 @@ describe("index.server.ts contribute()", () => {
     coord.publishLaunch(makeEv("r2"));
     coord.publishLaunch(makeEv("r3")); // evicts oldest "r1"
     expect(coord.pendingCount).toBe(2);
-    expect(coord.claimLaunch("ws-a", "r1")).toEqual({ launch: null, claimId: null });
+    expect(coord.claimLaunch("ws-a", "r1")).toEqual({
+      launch: null,
+      claimId: null,
+      hasActiveLeasedForWorkspace: false,
+    });
 
-    // First claim leases "r2" with unique claimId (does NOT delete it); second claim returns null while leased
+    // First claim leases "r2" with unique claimId (does NOT delete it); second claim returns null + hasActiveLeasedForWorkspace: true
     const claimA = coord.claimLaunch("ws-a");
     expect(claimA.launch?.requestId).toBe("r2");
     expect(claimA.launch?.reason).toBe("launch");
     expect(claimA.claimId).not.toBeNull();
-    expect(coord.claimLaunch("ws-a", "r2")).toEqual({ launch: null, claimId: null });
+    expect(claimA.hasActiveLeasedForWorkspace).toBe(false);
+    expect(coord.claimLaunch("ws-a", "r2")).toEqual({
+      launch: null,
+      claimId: null,
+      hasActiveLeasedForWorkspace: true,
+    });
+    // R3-M8: Excluding all leased launches reports hasActiveLeasedForWorkspace: false;
+    // excluding only unleased "r3" reports hasActiveLeasedForWorkspace: true (because "r2" is leased)!
+    expect(coord.claimLaunch("ws-a", undefined, ["r2", "r3"])).toEqual({
+      launch: null,
+      claimId: null,
+      hasActiveLeasedForWorkspace: false,
+    });
+    expect(coord.claimLaunch("ws-a", undefined, ["r3"])).toEqual({
+      launch: null,
+      claimId: null,
+      hasActiveLeasedForWorkspace: true,
+    });
     expect(coord.pendingCount).toBe(2);
 
     // R2-M5 & Bug 2: Release wakes ONLY workspace-scoped panelSub with reason: "released",
@@ -6893,6 +7205,12 @@ describe("index.server.ts contribute()", () => {
     expect(panelReceived[panelReceived.length - 1].requestId).toBe("r2");
     expect(panelReceived[panelReceived.length - 1].reason).toBe("released");
 
+    // R3-M8: excludeRequestIds skips "r2" cleanly and claims "r3" instead!
+    const skippedToR3 = coord.claimLaunch("ws-a", undefined, ["r2"]);
+    expect(skippedToR3.launch?.requestId).toBe("r3");
+    expect(skippedToR3.claimId).not.toBeNull();
+    expect(coord.ackLaunch("ws-a", "r3", skippedToR3.claimId!, "release")).toBe(true);
+
     const claimB = coord.claimLaunch("ws-a", "r2");
     expect(claimB.launch?.requestId).toBe("r2");
     expect(claimB.claimId).not.toBeNull();
@@ -6908,17 +7226,94 @@ describe("index.server.ts contribute()", () => {
     // R2-M4: Stale claimB CANNOT release or attach claimC's active lease!
     expect(coord.ackLaunch("ws-a", "r2", claimB.claimId!, "release")).toBe(false);
     expect(coord.ackLaunch("ws-a", "r2", claimB.claimId!, "attached")).toBe(false);
-    expect(coord.claimLaunch("ws-a", "r2")).toEqual({ launch: null, claimId: null });
+    expect(coord.claimLaunch("ws-a", "r2")).toEqual({
+      launch: null,
+      claimId: null,
+      hasActiveLeasedForWorkspace: true,
+    });
 
-    // Active claimC permanently deletes "r2" on "attached"
-    expect(coord.ackLaunch("ws-a", "r2", claimC.claimId!, "attached")).toBe(true);
-    expect(coord.claimLaunch("ws-a", "r2")).toEqual({ launch: null, claimId: null });
+    // Active claimC permanently deletes "r2" on "attached" and returns its sessionId via ackLaunchWithDetails
+    expect(coord.ackLaunchWithDetails("ws-a", "r2", claimC.claimId!, "attached")).toEqual({
+      ok: true,
+      sessionId: "sess-r2",
+    });
+    expect(coord.claimLaunch("ws-a", "r2")).toEqual({
+      launch: null,
+      claimId: null,
+      hasActiveLeasedForWorkspace: false,
+    });
     expect(coord.pendingCount).toBe(1);
+
+    // R3-H3: Reconnecting subscribers immediately replay unexpired, unleased pending launches ("r3")
+    // with reason: "launch", while NOT replaying currently leased launches!
+    const replayAppEvents: GhosttyLaunchEvent[] = [];
+    const replayAppCtrl = new AbortController();
+    const replayAppSub = coord.subscribe({
+      workspaceIds: ["ws-a"],
+      clientPlatform: "web",
+      desktopRenderer: true,
+      gpuSupported: true,
+      canOpenPanel: true,
+      push: async (ev) => {
+        replayAppEvents.push(ev);
+      },
+      signal: replayAppCtrl.signal,
+    });
+    const replayPanelEvents: GhosttyLaunchEvent[] = [];
+    const replayPanelCtrl = new AbortController();
+    const replayPanelSub = coord.subscribe({
+      workspaceId: "ws-a",
+      clientPlatform: "web",
+      desktopRenderer: true,
+      gpuSupported: true,
+      canOpenPanel: false,
+      push: async (ev) => {
+        replayPanelEvents.push(ev);
+      },
+      signal: replayPanelCtrl.signal,
+    });
+    await flushMicrotasks();
+    expect(replayAppEvents.map((e) => ({ id: e.requestId, reason: e.reason }))).toEqual([
+      { id: "r3", reason: "launch" },
+    ]);
+    expect(replayPanelEvents.map((e) => ({ id: e.requestId, reason: e.reason }))).toEqual([
+      { id: "r3", reason: "launch" },
+    ]);
+
+    // While "r3" is leased, a newly subscribing panel does NOT receive a duplicate replay
+    const leasedR3 = coord.claimLaunch("ws-a", "r3");
+    expect(leasedR3.launch?.requestId).toBe("r3");
+    const whileLeasedEvents: GhosttyLaunchEvent[] = [];
+    const whileLeasedCtrl = new AbortController();
+    const whileLeasedSub = coord.subscribe({
+      workspaceId: "ws-a",
+      clientPlatform: "web",
+      desktopRenderer: true,
+      gpuSupported: true,
+      canOpenPanel: false,
+      push: async (ev) => {
+        whileLeasedEvents.push(ev);
+      },
+      signal: whileLeasedCtrl.signal,
+    });
+    await flushMicrotasks();
+    expect(whileLeasedEvents).toHaveLength(0);
+    whileLeasedCtrl.abort();
+    await expect(whileLeasedSub).resolves.toBeUndefined();
+    expect(coord.ackLaunch("ws-a", "r3", leasedR3.claimId!, "release")).toBe(true);
+    replayAppCtrl.abort();
+    replayPanelCtrl.abort();
+    await expect(replayAppSub).resolves.toBeUndefined();
+    await expect(replayPanelSub).resolves.toBeUndefined();
 
     // discardSession removes pending launches matching a closed sessionId
     coord.publishLaunch(makeEv("r-discard"));
     expect(coord.discardSession("sess-r-discard")).toBe(1);
-    expect(coord.claimLaunch("ws-a", "r-discard")).toEqual({ launch: null, claimId: null });
+    expect(coord.claimLaunch("ws-a", "r-discard")).toEqual({
+      launch: null,
+      claimId: null,
+      hasActiveLeasedForWorkspace: false,
+    });
     expect(coord.pendingCount).toBe(1);
 
     // Aborting both eligible desktop subscribers drops eligible renderer count back to 0
@@ -6931,7 +7326,11 @@ describe("index.server.ts contribute()", () => {
 
     // TTL expires "r3"
     clock += 800;
-    expect(coord.claimLaunch("ws-a", "r3")).toEqual({ launch: null, claimId: null });
+    expect(coord.claimLaunch("ws-a", "r3")).toEqual({
+      launch: null,
+      claimId: null,
+      hasActiveLeasedForWorkspace: false,
+    });
     expect(coord.pendingCount).toBe(0);
 
     // dispose() resolves remaining active subscribers cleanly
@@ -7136,7 +7535,125 @@ describe("index.server.ts contribute()", () => {
     }
   });
 
-  it("reaps only unreserved 0-viewer unwatched workspace PTYs via ghostty.sessions.cleanup-detached while protecting watchers, 15s reservations, active viewers, excludeSessionIds, pending launches, and other workspaces (Bug #230, R2-H3)", async () => {
+  it("commits irreversibly once 0x06 ACK succeeds and replays committed launch on renderer reconnect (R3-H3)", async () => {
+    const wsDir = path.join(tmpDir, "ws-r3-h3");
+    await fs.mkdir(wsDir, { recursive: true });
+    const paseo = createMockPaseo({
+      "ws-h3": { workspaceDirectory: wsDir, projectRootPath: wsDir },
+    });
+
+    const harness = createMockPtyHarness({ autoExitOnKill: true });
+    const manager = new SessionManager({
+      spawner: harness.spawner,
+      detachedSessionTtlMs: Number.POSITIVE_INFINITY,
+    });
+    const coordinator = new LaunchCoordinator();
+    const mock = createMockServerHarness({
+      ...DEFAULT_GHOSTTY_SETTINGS,
+      defaultShell: "/bin/sh",
+      useGhosttyForPaseoTerminal: true,
+    });
+    const cleanup = createServerPlugin(mock.server, {
+      sessionManager: manager,
+      launchCoordinator: coordinator,
+    });
+
+    const launchSub = mock.subHandlers.get(launchEventsSub.name)!;
+    const beforeHook = mock.hookHandlers.get("terminal.create.before")!;
+    const claimHandler = mock.rpcHandlers.get(claimLaunchRequestRpc.name)!;
+    const initialCtrl = new AbortController();
+    const initialDone = launchSub(
+      {
+        workspaceIds: ["ws-h3"],
+        clientPlatform: "web",
+        desktopRenderer: true,
+        gpuSupported: true,
+        canOpenPanel: true,
+      },
+      {
+        paseo,
+        push: async () => {
+          // Simulate brief client disconnect right as commit finishes!
+          initialCtrl.abort();
+        },
+        signal: initialCtrl.signal,
+      },
+    );
+
+    try {
+      const staged = (await beforeHook(
+        {
+          request: {
+            workspaceId: "ws-h3",
+            cwd: wsDir,
+            source: "client",
+            name: "Terminal",
+            command: null,
+            args: [],
+            input: null,
+            env: {},
+          },
+        },
+        { paseo },
+      )) as { wrap?: readonly string[] } | undefined;
+      expect(staged?.wrap).toBeDefined();
+
+      const [executable, ...wrapArgs] = staged!.wrap!;
+      const wrapExit = await new Promise<number>((resolve, reject) => {
+        const child = spawn(executable, [...wrapArgs, "/bin/sh"], {
+          env: { ...process.env },
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        child.once("error", reject);
+        child.once("close", (code) => resolve(code ?? -1));
+      });
+      expect(wrapExit).toBe(0);
+      await expect(initialDone).resolves.toBeUndefined();
+
+      // Committed PTY MUST stay alive even though initial subscriber disconnected right at commit
+      expect(harness.spawned).toHaveLength(1);
+      expect(harness.spawned[0].kills).toHaveLength(0);
+      expect(manager.listSessions("ws-h3")).toHaveLength(1);
+
+      // Reconnecting app-lifetime launchEventsSub immediately replays the unleased committed launch!
+      const replayed: GhosttyLaunchEvent[] = [];
+      const reconnectCtrl = new AbortController();
+      const reconnectDone = launchSub(
+        {
+          workspaceIds: ["ws-h3"],
+          clientPlatform: "web",
+          desktopRenderer: true,
+          gpuSupported: true,
+          canOpenPanel: true,
+        },
+        {
+          paseo,
+          push: async (ev) => {
+            replayed.push(ev as GhosttyLaunchEvent);
+          },
+          signal: reconnectCtrl.signal,
+        },
+      );
+      await flushMicrotasks();
+      expect(replayed).toHaveLength(1);
+      expect(replayed[0].workspaceId).toBe("ws-h3");
+      expect(replayed[0].reason).toBe("launch");
+
+      const claimed = (await claimHandler(
+        { workspaceId: "ws-h3", requestId: replayed[0].requestId },
+        { paseo },
+      )) as { launch: GhosttyLaunchEvent | null; claimId: string | null };
+      expect(claimed.launch?.sessionId).toBe(replayed[0].sessionId);
+
+      reconnectCtrl.abort();
+      await expect(reconnectDone).resolves.toBeUndefined();
+    } finally {
+      initialCtrl.abort();
+      await cleanup();
+    }
+  });
+
+  it("reaps only ownerPanelId-matched unreserved 0-viewer unwatched workspace PTYs via ghostty.sessions.cleanup-detached while protecting sibling panels, watchers, 15s reservations, active viewers, excludeSessionIds, pending launches, and other workspaces (Bug #230, R2-H3, R3-H1)", async () => {
     const wsDirA = path.join(tmpDir, "ws-clean-a");
     const wsDirB = path.join(tmpDir, "ws-clean-b");
     await Promise.all([
@@ -7167,6 +7684,8 @@ describe("index.server.ts contribute()", () => {
 
     const createHandler = mock.rpcHandlers.get(createSessionRpc.name)!;
     const getHandler = mock.rpcHandlers.get(getSessionRpc.name)!;
+    const claimHandler = mock.rpcHandlers.get(claimLaunchRequestRpc.name)!;
+    const ackHandler = mock.rpcHandlers.get(ackLaunchRequestRpc.name)!;
     const cleanupDetachedHandler = mock.rpcHandlers.get(cleanupDetachedSessionsRpc.name)!;
     const outputSubHandler = mock.subHandlers.get(sessionOutputSub.name)!;
     const wsSessionsSubHandler = mock.subHandlers.get(workspaceSessionsSub.name)!;
@@ -7184,33 +7703,72 @@ describe("index.server.ts contribute()", () => {
 
     try {
       const orphan1 = (await createHandler(
-        { workspaceId: "ws-clean-a", cols: 80, rows: 24 },
+        { workspaceId: "ws-clean-a", cols: 80, rows: 24, ownerPanelId: "panel-fresh" },
         { paseo },
       )) as { sessionId: string; cwd: string; shell: string; backend: "node-pty" | "python-pty"; createdAt: number };
       const orphan2 = (await createHandler(
-        { workspaceId: "ws-clean-a", cols: 80, rows: 24 },
+        { workspaceId: "ws-clean-a", cols: 80, rows: 24, ownerPanelId: "panel-fresh" },
         { paseo },
       )) as { sessionId: string };
-      const newlyReserved = (await createHandler(
-        { workspaceId: "ws-clean-a", cols: 80, rows: 24 },
+      const siblingEvicted = (await createHandler(
+        { workspaceId: "ws-clean-a", cols: 80, rows: 24, ownerPanelId: "panel-evicted-2" },
         { paseo },
       )) as { sessionId: string };
-      const activeViewed = (await createHandler(
-        { workspaceId: "ws-clean-a", cols: 80, rows: 24 },
-        { paseo },
-      )) as { sessionId: string };
-      const explicitlyExcluded = (await createHandler(
-        { workspaceId: "ws-clean-a", cols: 80, rows: 24 },
-        { paseo },
-      )) as { sessionId: string };
-      const pendingIntercepted = (await createHandler(
+      const takeoverOwned = (await createHandler(
         { workspaceId: "ws-clean-a", cols: 80, rows: 24 },
         { paseo },
       )) as { sessionId: string; cwd: string; shell: string; backend: "node-pty" | "python-pty"; createdAt: number };
-      const otherWorkspaceSession = (await createHandler(
-        { workspaceId: "ws-clean-b", cols: 80, rows: 24 },
+      const newlyReserved = (await createHandler(
+        { workspaceId: "ws-clean-a", cols: 80, rows: 24, ownerPanelId: "panel-fresh" },
         { paseo },
       )) as { sessionId: string };
+      const activeViewed = (await createHandler(
+        { workspaceId: "ws-clean-a", cols: 80, rows: 24, ownerPanelId: "panel-fresh" },
+        { paseo },
+      )) as { sessionId: string };
+      const explicitlyExcluded = (await createHandler(
+        { workspaceId: "ws-clean-a", cols: 80, rows: 24, ownerPanelId: "panel-fresh" },
+        { paseo },
+      )) as { sessionId: string };
+      const pendingIntercepted = (await createHandler(
+        { workspaceId: "ws-clean-a", cols: 80, rows: 24, ownerPanelId: "panel-fresh" },
+        { paseo },
+      )) as { sessionId: string; cwd: string; shell: string; backend: "node-pty" | "python-pty"; createdAt: number };
+      const otherWorkspaceSession = (await createHandler(
+        { workspaceId: "ws-clean-b", cols: 80, rows: 24, ownerPanelId: "panel-fresh" },
+        { paseo },
+      )) as { sessionId: string };
+
+      // R3-H1: Tag `takeoverOwned` with ownerPanelId="panel-fresh" via ackLaunchRequestRpc("attached")!
+      coordinator.publishLaunch({
+        requestId: "req-takeover-owned",
+        workspaceId: "ws-clean-a",
+        sessionId: takeoverOwned.sessionId,
+        title: "Takeover Owned",
+        shell: takeoverOwned.shell,
+        cwd: takeoverOwned.cwd,
+        backend: takeoverOwned.backend,
+        createdAt: takeoverOwned.createdAt,
+        source: "paseo-terminal",
+      });
+      const takeoverClaim = (await claimHandler(
+        { workspaceId: "ws-clean-a", requestId: "req-takeover-owned" },
+        { paseo },
+      )) as { launch: GhosttyLaunchEvent | null; claimId: string | null };
+      expect(takeoverClaim.claimId).not.toBeNull();
+      expect(
+        await ackHandler(
+          {
+            workspaceId: "ws-clean-a",
+            requestId: "req-takeover-owned",
+            claimId: takeoverClaim.claimId!,
+            outcome: "attached",
+            ownerPanelId: "panel-fresh",
+          },
+          { paseo },
+        ),
+      ).toEqual({ ok: true });
+      expect(manager.getSessionOwnerPanel(takeoverOwned.sessionId)).toBe("panel-fresh");
 
       // Register `pendingIntercepted` in LaunchCoordinator (simulating an in-flight Paseo Terminal takeover!)
       coordinator.publishLaunch({
@@ -7236,10 +7794,12 @@ describe("index.server.ts contribute()", () => {
         ),
       ).toEqual({ ok: true, closedCount: 0 });
 
-      // Clear initial 15s reservation on orphan1, orphan2, explicitlyExcluded, and pendingIntercepted
-      // (leaving newlyReserved unattached to prove reservation protection independently!)
+      // Clear initial 15s reservation on orphan1, orphan2, siblingEvicted, takeoverOwned,
+      // explicitlyExcluded, and pendingIntercepted (leaving newlyReserved unattached!)
       await attachAndDetachOnce(orphan1.sessionId);
       await attachAndDetachOnce(orphan2.sessionId);
+      await attachAndDetachOnce(siblingEvicted.sessionId);
+      await attachAndDetachOnce(takeoverOwned.sessionId);
       await attachAndDetachOnce(explicitlyExcluded.sessionId);
       await attachAndDetachOnce(pendingIntercepted.sessionId);
 
@@ -7269,7 +7829,8 @@ describe("index.server.ts contribute()", () => {
         ),
       ).toEqual({ ok: true, closedCount: 0 });
 
-      // Abort the workspace watcher -> now unwatched, cleanup reaps ONLY orphan1 & orphan2!
+      // Abort the workspace watcher -> now unwatched, panel-scoped cleanup for "panel-fresh" reaps
+      // ONLY orphan1, orphan2, and takeoverOwned (3), sparing siblingEvicted ("panel-evicted-2")!
       wsWatcherCtrl.abort();
       await expect(wsWatcherDone).resolves.toBeUndefined();
 
@@ -7282,17 +7843,24 @@ describe("index.server.ts contribute()", () => {
         { paseo },
       )) as { ok: boolean; closedCount: number };
 
-      expect(cleanupResult).toEqual({ ok: true, closedCount: 2 });
+      expect(cleanupResult).toEqual({ ok: true, closedCount: 3 });
 
-      // orphan1 & orphan2 were terminated
+      // orphan1, orphan2, and takeoverOwned were terminated
       expect(await getHandler({ sessionId: orphan1.sessionId }, { paseo })).toMatchObject({
         exists: false,
       });
       expect(await getHandler({ sessionId: orphan2.sessionId }, { paseo })).toMatchObject({
         exists: false,
       });
+      expect(await getHandler({ sessionId: takeoverOwned.sessionId }, { paseo })).toMatchObject({
+        exists: false,
+      });
 
-      // newlyReserved, activeViewed, explicitlyExcluded, pendingIntercepted, and otherWorkspaceSession ALL survived!
+      // siblingEvicted, newlyReserved, activeViewed, explicitlyExcluded, pendingIntercepted, and otherWorkspaceSession ALL survived!
+      expect(await getHandler({ sessionId: siblingEvicted.sessionId }, { paseo })).toMatchObject({
+        exists: true,
+        alive: true,
+      });
       expect(await getHandler({ sessionId: newlyReserved.sessionId }, { paseo })).toMatchObject({
         exists: true,
         alive: true,

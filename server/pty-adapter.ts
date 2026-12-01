@@ -765,13 +765,31 @@ export function buildPtyEnv(options?: BuildPtyEnvOptions): Record<string, string
     }
   }
 
-  env.TERM = "xterm-256color";
-  env.COLORTERM = "truecolor";
-  env.TERM_PROGRAM = "ghostty";
-  delete env.TERM_PROGRAM_VERSION;
+  if (options?.authoritativeEnv !== undefined) {
+    // R3-M12: Preserve explicit policy hook values (including explicit empty strings ""
+    // for LANG, TERM, COLORTERM, TERM_PROGRAM); only fill defaults when keys are absent.
+    if (!Object.prototype.hasOwnProperty.call(env, "TERM")) {
+      env.TERM = "xterm-256color";
+    }
+    if (!Object.prototype.hasOwnProperty.call(env, "COLORTERM")) {
+      env.COLORTERM = "truecolor";
+    }
+    if (!Object.prototype.hasOwnProperty.call(env, "TERM_PROGRAM")) {
+      env.TERM_PROGRAM = "ghostty";
+      delete env.TERM_PROGRAM_VERSION;
+    }
+    if (!Object.prototype.hasOwnProperty.call(env, "LANG")) {
+      env.LANG = "en_US.UTF-8";
+    }
+  } else {
+    env.TERM = "xterm-256color";
+    env.COLORTERM = "truecolor";
+    env.TERM_PROGRAM = "ghostty";
+    delete env.TERM_PROGRAM_VERSION;
 
-  if (!env.LANG || env.LANG.trim().length === 0) {
-    env.LANG = "en_US.UTF-8";
+    if (!env.LANG || env.LANG.trim().length === 0) {
+      env.LANG = "en_US.UTF-8";
+    }
   }
 
   if (options?.stripTmux) {

@@ -3,26 +3,75 @@ export interface MountedPanelRegistration {
   readonly workspaceId: string;
   readonly panelId: string;
   readonly isBusy: () => boolean;
+  readonly getActiveSessionId?: () => string | null;
   readonly wakeForLaunch: (requestId?: string) => void;
+  readonly wakeForNewShell?: () => void;
 }
 
 export interface AvailablePanelResult {
   readonly panelId: string;
   readonly alreadyMountedIdle: boolean;
   readonly wakeForLaunch?: (requestId?: string) => void;
+  readonly wakeForNewShell?: () => void;
+}
+
+export interface EvictedPanelSessionEntry {
+  readonly workspaceId: string;
+  readonly panelId: string;
+  readonly sessionId: string;
+  readonly evictedAt: number;
+}
+
+interface SlotReservationEntry {
+  readonly reservationId: string;
+  readonly workspaceId: string;
+  readonly panelId: string;
+  readonly expiresAt: number;
+}
+
+interface RevealOpenEntry {
+  readonly expiresAt: number;
 }
 
 interface TargetedLaunchEntry {
   readonly panelId: string;
+  readonly workspaceId: string;
   readonly createdAt: number;
 }
 
 const PRIMARY_PANEL_ID = "terminal";
 const MAX_TARGETED_LAUNCHES = 64;
 const TARGETED_LAUNCH_TTL_MS = 60_000;
+const DEFAULT_SLOT_RESERVATION_TTL_MS = 15_000;
+const DEFAULT_REVEAL_OPEN_TTL_MS = 5_000;
+
+let nextReservationSeq = 1;
 
 const mountedPanels = new Map<string, MountedPanelRegistration>();
+const evictedAlivePanels = new Map<string, EvictedPanelSessionEntry>();
+const slotReservations = new Map<string, SlotReservationEntry>();
+const revealOpenMarkers = new Map<string, RevealOpenEntry>();
 const launchTargetPanels = new Map<string, TargetedLaunchEntry>();
+
+function slotKey(workspaceId: string, panelId: string): string {
+  return `${workspaceId}\0${panelId}`;
+}
+
+function pruneExpiredReservations(now: number): void {
+  for (const [id, entry] of slotReservations) {
+    if (entry.expiresAt <= now) {
+      slotReservations.delete(id);
+    }
+  }
+}
+
+function pruneExpiredRevealMarkers(now: number): void {
+  for (const [key, entry] of revealOpenMarkers) {
+    if (entry.expiresAt <= now) {
+      revealOpenMarkers.delete(key);
+    }
+  }
+}
 
 function pruneExpiredLaunchTargets(now: number): void {
   for (const [requestId, entry] of launchTargetPanels) {
@@ -36,6 +85,7 @@ export function registerMountedPanel(
   entry: MountedPanelRegistration,
 ): () => void {
   mountedPanels.set(entry.instanceId, entry);
+  evictedAlivePanels.delete(slotKey(entry.workspaceId, entry.panelId));
   return () => {
     if (mountedPanels.get(entry.instanceId) === entry) {
       mountedPanels.delete(entry.instanceId);
@@ -44,15 +94,200 @@ export function registerMountedPanel(
 }
 
 /**
+ * R3-H2: Records a live session belonging to a panel that unmounted (e.g. Paseo
+ * `cap: 3` tab retention eviction) so overflow allocation never recycles that
+ * slot while the evicted tab's PTY is still alive.
+ */
+export function recordEvictedPanelSession(
+  workspaceId: string,
+  panelId: string,
+  sessionId: string,
+  now: number = Date.now(),
+): void {
+  const ws = workspaceId.trim();
+  const pid = panelId.trim();
+  const sid = sessionId.trim();
+  if (!ws || !pid || !sid) {
+    return;
+  }
+  evictedAlivePanels.set(slotKey(ws, pid), {
+    workspaceId: ws,
+    panelId: pid,
+    sessionId: sid,
+    evictedAt: now,
+  });
+}
+
+export function clearEvictedPanelSession(
+  workspaceId: string,
+  panelId: string,
+  expectedSessionId?: string,
+): void {
+  const key = slotKey(workspaceId, panelId);
+  const existing = evictedAlivePanels.get(key);
+  if (!existing) {
+    return;
+  }
+  if (
+    expectedSessionId !== undefined &&
+    existing.sessionId !== expectedSessionId
+  ) {
+    return;
+  }
+  evictedAlivePanels.delete(key);
+}
+
+export function getEvictedPanelSession(
+  workspaceId: string,
+  panelId: string,
+): EvictedPanelSessionEntry | undefined {
+  return evictedAlivePanels.get(slotKey(workspaceId, panelId));
+}
+
+export function listEvictedPanelSessionsForWorkspace(
+  workspaceId: string,
+): readonly EvictedPanelSessionEntry[] {
+  const out: EvictedPanelSessionEntry[] = [];
+  for (const entry of evictedAlivePanels.values()) {
+    if (entry.workspaceId === workspaceId) {
+      out.push(entry);
+    }
+  }
+  return out;
+}
+
+/**
+ * R3-M6: Clears per-workspace local occupancy, eviction, reservation, reveal,
+ * and launch-routing state on workspace removal/archive WITHOUT globally
+ * unregistering shared overflow slot definitions used by other workspaces.
+ */
+export function clearWorkspacePanelState(workspaceId: string): void {
+  for (const [key, entry] of evictedAlivePanels) {
+    if (entry.workspaceId === workspaceId) {
+      evictedAlivePanels.delete(key);
+    }
+  }
+  for (const [id, entry] of slotReservations) {
+    if (entry.workspaceId === workspaceId) {
+      slotReservations.delete(id);
+    }
+  }
+  const prefix = `${workspaceId}\0`;
+  for (const key of revealOpenMarkers.keys()) {
+    if (key.startsWith(prefix)) {
+      revealOpenMarkers.delete(key);
+    }
+  }
+  for (const [reqId, entry] of launchTargetPanels) {
+    if (entry.workspaceId === workspaceId) {
+      launchTargetPanels.delete(reqId);
+    }
+  }
+}
+
+/**
+ * R3-M1: Synchronously reserves `(workspaceId, panelId)` before async RPCs or
+ * React mount complete so rapid double-clicks / concurrent launches never
+ * collide on the same top-level Paseo tab slot.
+ */
+export function reservePanelSlot(
+  workspaceId: string,
+  panelId: string,
+  ttlMs: number = DEFAULT_SLOT_RESERVATION_TTL_MS,
+  now: number = Date.now(),
+): string {
+  pruneExpiredReservations(now);
+  const reservationId = `slot-res-${nextReservationSeq++}`;
+  slotReservations.set(reservationId, {
+    reservationId,
+    workspaceId,
+    panelId,
+    expiresAt: now + Math.max(100, ttlMs),
+  });
+  return reservationId;
+}
+
+export function releasePanelSlotReservation(reservationId: string): void {
+  if (!reservationId) {
+    return;
+  }
+  slotReservations.delete(reservationId);
+}
+
+export function clearPanelSlotReservationForPanel(
+  workspaceId: string,
+  panelId: string,
+): void {
+  for (const [id, entry] of slotReservations) {
+    if (entry.workspaceId === workspaceId && entry.panelId === panelId) {
+      slotReservations.delete(id);
+    }
+  }
+}
+
+export function isPanelSlotReserved(
+  workspaceId: string,
+  panelId: string,
+  now: number = Date.now(),
+): boolean {
+  pruneExpiredReservations(now);
+  for (const entry of slotReservations.values()) {
+    if (entry.workspaceId === workspaceId && entry.panelId === panelId) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * R3-H1: Marks that `index.client.tsx` is opening `(workspaceId, panelId)` via
+ * Paseo's `client.openPanel` (`intent: "reveal"`). If Paseo mounts a brand-new
+ * uninitialized tab (`!tabState.initialized && !tabState.sessionId`), consuming
+ * this marker proves no existing/evicted tab for `panelId` remained open, so
+ * detached-orphan cleanup scoped strictly to `ownerPanelId: panelId` is safe.
+ * Tabs opened via `+ -> Ghostty Terminal` (`intent: "new"`) do NOT set this
+ * marker and therefore never reap an evicted `"terminal"` tab's live PTY.
+ */
+export function markRevealOpen(
+  workspaceId: string,
+  panelId: string,
+  ttlMs: number = DEFAULT_REVEAL_OPEN_TTL_MS,
+  now: number = Date.now(),
+): void {
+  pruneExpiredRevealMarkers(now);
+  revealOpenMarkers.set(slotKey(workspaceId, panelId), {
+    expiresAt: now + Math.max(100, ttlMs),
+  });
+}
+
+export function consumeRevealOpen(
+  workspaceId: string,
+  panelId: string,
+  now: number = Date.now(),
+): boolean {
+  pruneExpiredRevealMarkers(now);
+  const key = slotKey(workspaceId, panelId);
+  const entry = revealOpenMarkers.get(key);
+  if (!entry) {
+    return false;
+  }
+  revealOpenMarkers.delete(key);
+  return entry.expiresAt > now;
+}
+
+/**
  * Finds an available panel slot for a new Ghostty terminal launch in `workspaceId`:
- * 1. An already-mounted idle/ended panel in `workspaceId` (preferring `"terminal"`).
- * 2. Primary `"terminal"` if no mounted panel in `workspaceId` currently owns `"terminal"`.
- * 3. `null` when `"terminal"` and all other mounted panels in `workspaceId` are busy
- *    with live sessions (signaling `index.client.tsx` to allocate an overflow Paseo tab).
+ * 1. An already-mounted idle/ended panel in `workspaceId` that is NOT reserved
+ *    (preferring `"terminal"`).
+ * 2. Primary `"terminal"` if no mounted panel in `workspaceId` currently owns
+ *    `"terminal"`, it is NOT reserved, and it has NO evicted-alive session.
+ * 3. `null` otherwise (caller checks overflow slots / evicted liveness).
  */
 export function findAvailablePanelForWorkspace(
   workspaceId: string,
+  now: number = Date.now(),
 ): AvailablePanelResult | null {
+  pruneExpiredReservations(now);
   let firstIdle: MountedPanelRegistration | null = null;
   let primaryMountedInWorkspace = false;
 
@@ -62,6 +297,9 @@ export function findAvailablePanelForWorkspace(
     }
     if (entry.panelId === PRIMARY_PANEL_ID) {
       primaryMountedInWorkspace = true;
+    }
+    if (isPanelSlotReserved(workspaceId, entry.panelId, now)) {
+      continue;
     }
     let busy = true;
     try {
@@ -75,6 +313,7 @@ export function findAvailablePanelForWorkspace(
           panelId: entry.panelId,
           alreadyMountedIdle: true,
           wakeForLaunch: entry.wakeForLaunch,
+          wakeForNewShell: entry.wakeForNewShell,
         };
       }
       if (firstIdle === null) {
@@ -88,10 +327,15 @@ export function findAvailablePanelForWorkspace(
       panelId: firstIdle.panelId,
       alreadyMountedIdle: true,
       wakeForLaunch: firstIdle.wakeForLaunch,
+      wakeForNewShell: firstIdle.wakeForNewShell,
     };
   }
 
-  if (!primaryMountedInWorkspace) {
+  if (
+    !primaryMountedInWorkspace &&
+    !isPanelSlotReserved(workspaceId, PRIMARY_PANEL_ID, now) &&
+    !evictedAlivePanels.has(slotKey(workspaceId, PRIMARY_PANEL_ID))
+  ) {
     return {
       panelId: PRIMARY_PANEL_ID,
       alreadyMountedIdle: false,
@@ -99,6 +343,45 @@ export function findAvailablePanelForWorkspace(
   }
 
   return null;
+}
+
+export function isPanelIdMountedInWorkspace(
+  workspaceId: string,
+  panelId: string,
+): boolean {
+  for (const entry of mountedPanels.values()) {
+    if (entry.workspaceId === workspaceId && entry.panelId === panelId) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isPanelIdOccupiedInWorkspace(
+  workspaceId: string,
+  panelId: string,
+  now: number = Date.now(),
+): boolean {
+  if (isPanelSlotReserved(workspaceId, panelId, now)) {
+    return true;
+  }
+  if (evictedAlivePanels.has(slotKey(workspaceId, panelId))) {
+    return true;
+  }
+  for (const entry of mountedPanels.values()) {
+    if (entry.workspaceId === workspaceId && entry.panelId === panelId) {
+      let busy = true;
+      try {
+        busy = entry.isBusy();
+      } catch {
+        busy = true;
+      }
+      if (busy) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 export function isPanelIdMountedAnywhere(panelId: string): boolean {
@@ -137,9 +420,36 @@ export function wakeMountedPanelForLaunch(
   return false;
 }
 
+export function wakeMountedPanelForNewShell(
+  workspaceId: string,
+  panelId: string,
+): boolean {
+  for (const entry of mountedPanels.values()) {
+    if (entry.workspaceId !== workspaceId || entry.panelId !== panelId) {
+      continue;
+    }
+    let busy = true;
+    try {
+      busy = entry.isBusy();
+    } catch {
+      busy = true;
+    }
+    if (!busy && typeof entry.wakeForNewShell === "function") {
+      try {
+        entry.wakeForNewShell();
+      } catch {
+        // Isolate panel wake errors.
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
 export function setLaunchTargetPanel(
   requestId: string,
   panelId: string,
+  workspaceId: string = "",
   now: number = Date.now(),
 ): void {
   const trimmedReqId = requestId.trim();
@@ -151,6 +461,7 @@ export function setLaunchTargetPanel(
   launchTargetPanels.delete(trimmedReqId);
   launchTargetPanels.set(trimmedReqId, {
     panelId: trimmedPanelId,
+    workspaceId: workspaceId.trim(),
     createdAt: now,
   });
   while (launchTargetPanels.size > MAX_TARGETED_LAUNCHES) {
@@ -177,11 +488,51 @@ export function getLaunchTargetPanel(
   return entry.panelId;
 }
 
+export function getTargetedRequestIdsForPanel(
+  workspaceId: string,
+  panelId: string,
+  now: number = Date.now(),
+): string[] {
+  pruneExpiredLaunchTargets(now);
+  const out: string[] = [];
+  for (const [requestId, entry] of launchTargetPanels) {
+    if (
+      entry.panelId === panelId &&
+      (entry.workspaceId === "" || entry.workspaceId === workspaceId)
+    ) {
+      out.push(requestId);
+    }
+  }
+  return out;
+}
+
+export function getRequestIdsTargetedToOtherPanels(
+  workspaceId: string,
+  panelId: string,
+  now: number = Date.now(),
+): string[] {
+  pruneExpiredLaunchTargets(now);
+  const out: string[] = [];
+  for (const [requestId, entry] of launchTargetPanels) {
+    if (
+      entry.panelId !== panelId &&
+      (entry.workspaceId === "" || entry.workspaceId === workspaceId)
+    ) {
+      out.push(requestId);
+    }
+  }
+  return out;
+}
+
 export function clearLaunchTargetPanel(requestId: string): void {
   launchTargetPanels.delete(requestId);
 }
 
 export function resetPanelRegistryForTests(): void {
   mountedPanels.clear();
+  evictedAlivePanels.clear();
+  slotReservations.clear();
+  revealOpenMarkers.clear();
   launchTargetPanels.clear();
+  nextReservationSeq = 1;
 }

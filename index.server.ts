@@ -164,25 +164,86 @@ export async function loadPaseoTerminalProfiles(
   }));
 }
 
+function matchTemplateEntry(
+  template: string,
+  actual: string,
+  expectedPrompt: string | null,
+): { readonly matched: boolean; readonly prompt: string | null } {
+  if (!template.includes(PROMPT_SENTINEL)) {
+    return actual === template
+      ? { matched: true, prompt: expectedPrompt }
+      : { matched: false, prompt: expectedPrompt };
+  }
+
+  const parts = template.split(PROMPT_SENTINEL);
+  if (expectedPrompt !== null) {
+    return actual === parts.join(expectedPrompt)
+      ? { matched: true, prompt: expectedPrompt }
+      : { matched: false, prompt: expectedPrompt };
+  }
+
+  if (parts.length === 2) {
+    const [prefix, suffix] = parts;
+    if (
+      actual.length < prefix.length + suffix.length ||
+      !actual.startsWith(prefix) ||
+      !actual.endsWith(suffix)
+    ) {
+      return { matched: false, prompt: null };
+    }
+    return {
+      matched: true,
+      prompt: actual.slice(prefix.length, actual.length - suffix.length),
+    };
+  }
+
+  const prefix = parts[0];
+  const suffix = parts[parts.length - 1];
+  if (
+    actual.length < prefix.length + suffix.length ||
+    !actual.startsWith(prefix) ||
+    !actual.endsWith(suffix)
+  ) {
+    return { matched: false, prompt: null };
+  }
+  const staticLen = parts.reduce((sum, part) => sum + part.length, 0);
+  const placeholderCount = parts.length - 1;
+  const remainder = actual.length - staticLen;
+  if (remainder < 0 || remainder % placeholderCount !== 0) {
+    return { matched: false, prompt: null };
+  }
+  const promptLen = remainder / placeholderCount;
+  const candidatePrompt = actual.slice(prefix.length, prefix.length + promptLen);
+  if (actual !== parts.join(candidatePrompt)) {
+    return { matched: false, prompt: null };
+  }
+  return { matched: true, prompt: candidatePrompt };
+}
+
 /**
- * R2-M1: Validates `reqArgs` strictly against a configured Paseo Terminal Profile's
+ * R2-M1 & R3-L2: Validates `reqArgs` strictly against a configured Paseo Terminal Profile's
  * `args` template: either exact element-for-element match against `resolveProfileArgs(profileArgs, "")`
- * (no prompt) OR exact `{{{prompt}}}` template substitution (every non-placeholder arg
- * matches verbatim at its index, and all placeholders agree on the substituted prompt).
+ * (when no non-empty `expectedPrompt` is bound) OR exact `{{{prompt}}}` template substitution
+ * where every placeholder agrees on one shared prompt value (including any `expectedPrompt`
+ * already extracted from `profile.command`).
  */
 export function matchesProfileArgsTemplate(
   profileArgs: readonly string[],
   reqArgs: readonly string[],
+  expectedPrompt?: string | null,
 ): boolean {
-  const noPromptArgs = resolveProfileArgs(profileArgs, "");
-  if (
-    reqArgs.length === noPromptArgs.length &&
-    reqArgs.every((arg, index) => arg === noPromptArgs[index])
-  ) {
-    return true;
+  if (expectedPrompt === undefined || expectedPrompt === null || expectedPrompt === "") {
+    const noPromptArgs = resolveProfileArgs(profileArgs, "");
+    if (
+      reqArgs.length === noPromptArgs.length &&
+      reqArgs.every((arg, index) => arg === noPromptArgs[index])
+    ) {
+      return true;
+    }
   }
 
-  if (!profileArgs.some((arg) => arg.includes(PROMPT_SENTINEL))) {
+  const hasArgPlaceholder = profileArgs.some((arg) => arg.includes(PROMPT_SENTINEL));
+  if (!hasArgPlaceholder && (expectedPrompt === undefined || expectedPrompt === null)) {
     return false;
   }
 
@@ -190,64 +251,13 @@ export function matchesProfileArgsTemplate(
     return false;
   }
 
-  let extractedPrompt: string | null = null;
+  let sharedPrompt: string | null = expectedPrompt ?? null;
   for (let i = 0; i < profileArgs.length; i++) {
-    const template = profileArgs[i];
-    const actual = reqArgs[i];
-    if (!template.includes(PROMPT_SENTINEL)) {
-      if (actual !== template) {
-        return false;
-      }
-      continue;
-    }
-
-    const parts = template.split(PROMPT_SENTINEL);
-    if (parts.length === 2) {
-      const [prefix, suffix] = parts;
-      if (
-        actual.length < prefix.length + suffix.length ||
-        !actual.startsWith(prefix) ||
-        !actual.endsWith(suffix)
-      ) {
-        return false;
-      }
-      const candidatePrompt = actual.slice(prefix.length, actual.length - suffix.length);
-      if (extractedPrompt === null) {
-        extractedPrompt = candidatePrompt;
-      } else if (extractedPrompt !== candidatePrompt) {
-        return false;
-      }
-      continue;
-    }
-
-    if (extractedPrompt !== null) {
-      if (actual !== parts.join(extractedPrompt)) {
-        return false;
-      }
-      continue;
-    }
-
-    const prefix = parts[0];
-    const suffix = parts[parts.length - 1];
-    if (
-      actual.length < prefix.length + suffix.length ||
-      !actual.startsWith(prefix) ||
-      !actual.endsWith(suffix)
-    ) {
+    const match = matchTemplateEntry(profileArgs[i], reqArgs[i], sharedPrompt);
+    if (!match.matched) {
       return false;
     }
-    const staticLen = parts.reduce((sum, part) => sum + part.length, 0);
-    const placeholderCount = parts.length - 1;
-    const remainder = actual.length - staticLen;
-    if (remainder < 0 || remainder % placeholderCount !== 0) {
-      return false;
-    }
-    const promptLen = remainder / placeholderCount;
-    const candidatePrompt = actual.slice(prefix.length, prefix.length + promptLen);
-    if (actual !== parts.join(candidatePrompt)) {
-      return false;
-    }
-    extractedPrompt = candidatePrompt;
+    sharedPrompt = match.prompt;
   }
 
   return true;
@@ -269,15 +279,39 @@ export function isEligibleInteractiveTakeoverRequest(
     return reqArgs.length === 0;
   }
 
-  // R2-M1: Explicit command MUST match one of Paseo's configured terminalProfiles
-  // with exact resolved args or valid `{{{prompt}}}` template substitution.
-  // NEVER match by `command + title` alone when `args` differ!
+  // R2-M1 & R3-L2: Explicit command MUST match one of Paseo's configured terminalProfiles
+  // with exact resolved args or a single shared `{{{prompt}}}` substitution across BOTH
+  // `profile.command` AND `profile.args`. NEVER match by `command + title` alone!
   for (const profile of profiles) {
-    const profileCommand = profile.command.split(PROMPT_SENTINEL).join("").trim();
-    if (profileCommand.length === 0 || profileCommand !== rawCommand) {
+    const trimmedCommandTemplate = profile.command.trim();
+    if (trimmedCommandTemplate.length === 0) {
       continue;
     }
-    if (matchesProfileArgsTemplate(profile.args, reqArgs)) {
+
+    // 1. Exact no-prompt match (prompt === "")
+    const noPromptCommand = trimmedCommandTemplate.split(PROMPT_SENTINEL).join("").trim();
+    if (noPromptCommand.length > 0 && noPromptCommand === rawCommand) {
+      const noPromptArgs = resolveProfileArgs(profile.args, "");
+      if (
+        reqArgs.length === noPromptArgs.length &&
+        reqArgs.every((arg, index) => arg === noPromptArgs[index])
+      ) {
+        return true;
+      }
+    }
+
+    // 2. Shared `{{{prompt}}}` substitution across command AND args
+    const hasCommandPlaceholder = trimmedCommandTemplate.includes(PROMPT_SENTINEL);
+    const hasArgPlaceholder = profile.args.some((arg) => arg.includes(PROMPT_SENTINEL));
+    if (!hasCommandPlaceholder && !hasArgPlaceholder) {
+      continue;
+    }
+
+    const commandMatch = matchTemplateEntry(trimmedCommandTemplate, rawCommand, null);
+    if (!commandMatch.matched) {
+      continue;
+    }
+    if (matchesProfileArgsTemplate(profile.args, reqArgs, commandMatch.prompt)) {
       return true;
     }
   }
@@ -290,6 +324,12 @@ export type LaunchClientPlatform = "web" | "native" | "unknown";
 export interface ClaimLaunchResult {
   readonly launch: GhosttyLaunchEvent | null;
   readonly claimId: string | null;
+  readonly hasActiveLeasedForWorkspace: boolean;
+}
+
+export interface AckLaunchDetails {
+  readonly ok: boolean;
+  readonly sessionId: string | null;
 }
 
 interface PendingLaunchEntry {
@@ -420,57 +460,112 @@ export class LaunchCoordinator {
   }
 
   /**
-   * H5 & R2-M4: Assigns a temporary claim lease (`leaseExpiresAt = now + leaseMs`)
-   * with a unique `claimId` without deleting the pending launch. Concurrent claimers
-   * receive `{ launch: null, claimId: null }` while the lease is active.
+   * H5, R2-M4 & R3-M8: Assigns a temporary claim lease (`leaseExpiresAt = now + leaseMs`)
+   * with a unique `claimId` without deleting the pending launch. Skips any requestId listed
+   * in `excludeRequestIds` so Panel A never leases a launch targeted to Panel B, and reports
+   * `hasActiveLeasedForWorkspace` when another eligible launch is currently leased.
    */
-  claimLaunch(workspaceId: string, requestId?: string): ClaimLaunchResult {
-    if (this.disposed) return { launch: null, claimId: null };
+  claimLaunch(
+    workspaceId: string,
+    requestId?: string,
+    excludeRequestIds?: readonly string[],
+  ): ClaimLaunchResult {
+    if (this.disposed) {
+      return { launch: null, claimId: null, hasActiveLeasedForWorkspace: false };
+    }
     this.pruneExpired();
     const currentNow = this.now();
 
+    const excluded = new Set<string>();
+    if (excludeRequestIds) {
+      for (const rawId of excludeRequestIds) {
+        const trimmed = rawId.trim();
+        if (trimmed.length > 0) {
+          excluded.add(trimmed);
+        }
+      }
+    }
+
+    const computeHasActiveLeased = (ignoreRequestId?: string): boolean => {
+      for (const entry of this.pending.values()) {
+        if (entry.event.workspaceId !== workspaceId) continue;
+        if (entry.event.requestId === ignoreRequestId) continue;
+        if (excluded.has(entry.event.requestId)) continue;
+        if (entry.leaseExpiresAt > currentNow) {
+          return true;
+        }
+      }
+      return false;
+    };
+
     if (requestId !== undefined) {
+      if (excluded.has(requestId)) {
+        return {
+          launch: null,
+          claimId: null,
+          hasActiveLeasedForWorkspace: computeHasActiveLeased(),
+        };
+      }
       const entry = this.pending.get(requestId);
       if (
         !entry ||
         entry.event.workspaceId !== workspaceId ||
         entry.leaseExpiresAt > currentNow
       ) {
-        return { launch: null, claimId: null };
+        return {
+          launch: null,
+          claimId: null,
+          hasActiveLeasedForWorkspace: computeHasActiveLeased(),
+        };
       }
       const claimId = crypto.randomUUID();
       entry.activeClaimId = claimId;
       entry.leaseExpiresAt = currentNow + this.leaseMs;
-      return { launch: entry.event, claimId };
+      return {
+        launch: entry.event,
+        claimId,
+        hasActiveLeasedForWorkspace: computeHasActiveLeased(entry.event.requestId),
+      };
     }
 
     for (const entry of this.pending.values()) {
-      if (entry.event.workspaceId === workspaceId && entry.leaseExpiresAt <= currentNow) {
+      if (
+        entry.event.workspaceId === workspaceId &&
+        !excluded.has(entry.event.requestId) &&
+        entry.leaseExpiresAt <= currentNow
+      ) {
         const claimId = crypto.randomUUID();
         entry.activeClaimId = claimId;
         entry.leaseExpiresAt = currentNow + this.leaseMs;
-        return { launch: entry.event, claimId };
+        return {
+          launch: entry.event,
+          claimId,
+          hasActiveLeasedForWorkspace: computeHasActiveLeased(entry.event.requestId),
+        };
       }
     }
 
-    return { launch: null, claimId: null };
+    return {
+      launch: null,
+      claimId: null,
+      hasActiveLeasedForWorkspace: computeHasActiveLeased(),
+    };
   }
 
   /**
-   * R2-M4 & R2-M5: Settles a pending launch ONLY when `claimId` matches the entry's
-   * active `activeClaimId`. Stale claimants return `false` and never interfere with
-   * a newer claim's lease. On `"release"`, wakes active subscribers for `workspaceId`
-   * so waiting panels immediately re-drain the released launch.
+   * R2-M4, R2-M5 & R3-H1: Settles a pending launch ONLY when `claimId` matches the entry's
+   * active `activeClaimId`, returning `{ ok, sessionId }` so `ackLaunchRequestRpc` can tag
+   * the confirmed session's `ownerPanelId`.
    */
-  ackLaunch(
+  ackLaunchWithDetails(
     workspaceId: string,
     requestId: string,
     claimId: string,
     outcome: "attached" | "release",
-  ): boolean {
-    if (this.disposed) return false;
+  ): AckLaunchDetails {
+    if (this.disposed) return { ok: false, sessionId: null };
     if (typeof claimId !== "string" || claimId.trim().length === 0) {
-      return false;
+      return { ok: false, sessionId: null };
     }
     this.pruneExpired();
 
@@ -481,12 +576,13 @@ export class LaunchCoordinator {
       entry.activeClaimId === null ||
       entry.activeClaimId !== claimId
     ) {
-      return false;
+      return { ok: false, sessionId: null };
     }
 
+    const sessionId = entry.event.sessionId;
     if (outcome === "attached") {
       this.pending.delete(requestId);
-      return true;
+      return { ok: true, sessionId };
     }
 
     entry.activeClaimId = null;
@@ -499,7 +595,19 @@ export class LaunchCoordinator {
     // NEVER app-lifetime multi-workspace panel openers (`sub.workspaceId === null`), so releasing
     // a lease never re-opens a closed Ghostty tab.
     this.notifySubscribers(releasedEvent, { wakeAppLauncher: false });
-    return true;
+    return { ok: true, sessionId };
+  }
+
+  /**
+   * R2-M4 & R2-M5: Boolean convenience wrapper around `ackLaunchWithDetails`.
+   */
+  ackLaunch(
+    workspaceId: string,
+    requestId: string,
+    claimId: string,
+    outcome: "attached" | "release",
+  ): boolean {
+    return this.ackLaunchWithDetails(workspaceId, requestId, claimId, outcome).ok;
   }
 
   /**
@@ -603,6 +711,31 @@ export class LaunchCoordinator {
       this.activeDesktopWebRenderers++;
     }
     options.signal.addEventListener("abort", sub.onAbort, { once: true });
+
+    // R3-H3: Replay any unexpired, currently unleased pending launches matching this
+    // subscriber so a brief disconnect/reconnect right after an irreversible 0x06 ACK
+    // commit never loses a committed launch!
+    this.pruneExpired();
+    const currentNow = this.now();
+    for (const entry of this.pending.values()) {
+      if (entry.leaseExpiresAt > currentNow) continue;
+      const targetWorkspace = entry.event.workspaceId.trim();
+      const matchesSingle = sub.workspaceId === targetWorkspace;
+      const matchesMulti =
+        sub.workspaceId === null &&
+        sub.eligibleDesktopRenderer &&
+        sub.workspaceIds !== null &&
+        sub.workspaceIds.has(targetWorkspace);
+      if (!matchesSingle && !matchesMulti) continue;
+      if (sub.queue.length >= 64) {
+        sub.queue.shift();
+      }
+      sub.queue.push({ ...entry.event, reason: "launch" });
+    }
+    if (sub.queue.length > 0 && !sub.draining) {
+      void this.drainSubscriber(sub);
+    }
+
     return lifecyclePromise;
   }
 
@@ -724,12 +857,7 @@ export interface TakeoverCommitServerOptions {
   ) => Promise<boolean>;
 }
 
-const TRANSIENT_WRAP_ENV_KEYS = new Set([
-  "SHLVL",
-  "OLDPWD",
-  "_",
-  "ELECTRON_RUN_AS_NODE",
-]);
+const WRAPPER_OWNED_ENV_KEYS = new Set(["_", "ELECTRON_RUN_AS_NODE"]);
 
 export interface BuildTakeoverWrapArgvOptions {
   readonly platform?: NodeJS.Platform;
@@ -748,7 +876,7 @@ export interface BuildTakeoverWrapArgvOptions {
  * `ELECTRON_RUN_AS_NODE` before spawning any terminal (including `wrap`). Prefixing
  * `[envBin, "ELECTRON_RUN_AS_NODE=1", runtimeExecPath, ...]` on POSIX restores
  * Node-mode execution inside the short-lived commit wrapper after Paseo scrubs the
- * spawn env, while `TRANSIENT_WRAP_ENV_KEYS` strips `ELECTRON_RUN_AS_NODE` before
+ * spawn env, while `WRAPPER_OWNED_ENV_KEYS` strips `ELECTRON_RUN_AS_NODE` before
  * spawning the Ghostty PTY so Electron GUI apps launched in the shell stay unaffected.
  */
 export function buildTakeoverWrapArgv(
@@ -830,13 +958,14 @@ function extractSafeWrapEnv(raw: unknown): Record<string, string> {
 }
 
 /**
- * R2-H2: Builds the authoritative post-hook PTY environment strictly from the
- * wrapper's captured `process.env`, preserving variable removals and resets to
- * baseline made by later policy hooks (never resurrecting stripped keys from
- * staged request env or daemon `process.env`).
+ * R2-H2 & R3-M12: Builds the authoritative post-hook PTY environment strictly from the
+ * wrapper's captured `process.env`, preserving variable removals, baseline resets, and
+ * shell/policy keys (`OLDPWD`, `SHLVL`, explicit `""`). Strips wrapper-owned keys
+ * (`_`, `ELECTRON_RUN_AS_NODE`) UNLESS explicitly provided in `stagedHookEnv`.
  */
 export function buildAuthoritativeTakeoverEnv(
   wrapEnv: Readonly<Record<string, string>>,
+  stagedHookEnv?: Readonly<Record<string, string>>,
 ): Record<string, string> {
   const authoritative: Record<string, string> = {};
   for (const [key, value] of Object.entries(wrapEnv)) {
@@ -848,7 +977,16 @@ export function buildAuthoritativeTakeoverEnv(
     ) {
       continue;
     }
-    if (TRANSIENT_WRAP_ENV_KEYS.has(key)) {
+    if (WRAPPER_OWNED_ENV_KEYS.has(key)) {
+      if (
+        stagedHookEnv !== undefined &&
+        Object.prototype.hasOwnProperty.call(stagedHookEnv, key)
+      ) {
+        const stagedValue = stagedHookEnv[key];
+        if (typeof stagedValue === "string" && !stagedValue.includes("\0")) {
+          authoritative[key] = stagedValue;
+        }
+      }
       continue;
     }
     authoritative[key] = value;
@@ -1474,10 +1612,11 @@ export function createServerPlugin(
         return false;
       }
 
-      // R2-H2: Use the wrapper's complete post-hook environment as authoritativeEnv
-      // so policy variable removals and baseline resets are preserved 100%.
+      // R2-H2 & R3-M12: Use the wrapper's complete post-hook environment as authoritativeEnv
+      // so policy variable removals and baseline resets are preserved 100%, while only
+      // stripping wrapper-owned keys (`_`, `ELECTRON_RUN_AS_NODE`) when absent from entry.env.
       const targetCwd = isExistingDirectory(entry.cwd) ? entry.cwd : os.homedir();
-      const authoritativeEnv = buildAuthoritativeTakeoverEnv(wrapEnv);
+      const authoritativeEnv = buildAuthoritativeTakeoverEnv(wrapEnv, entry.env);
       const effectiveEnv = buildPtyEnv({ authoritativeEnv });
 
       let resolvedExecutable: string;
@@ -1532,15 +1671,19 @@ export function createServerPlugin(
           {
             readyTimeoutMs: Math.min(3000, remainingBeforeSpawnMs),
             earlyExitWindowMs: 30,
+            shouldAbort: () =>
+              sessionManager.isDisposed ||
+              !commitCtx.isSocketAlive() ||
+              !launchCoordinator.hasEligibleDesktopRendererForWorkspace(entry.workspaceId),
+            deadlineAt: commitCtx.commitDeadlineAt,
           },
         );
       } catch {
         return false;
       }
 
-      // R2-H1 & R2-M2: Atomic cancel-or-commit! If deadline expired, socket dropped,
-      // plugin disposed, or eligible renderer vanished while creating the PTY,
-      // immediately terminate the PTY and NEVER publish a GhosttyLaunchEvent!
+      // R2-H1, R2-M2 & R3-H3: Perform ALL readiness, liveness, deadline, and renderer
+      // checks strictly BEFORE the irreversible 0x06 ACK commit point.
       const cancelCreatedSession = (): false => {
         sessionManager.close(created.sessionId);
         return false;
@@ -1556,17 +1699,8 @@ export function createServerPlugin(
         return cancelCreatedSession();
       }
 
-      // R2-H1: Confirm positive 0x06 ACK write succeeds BEFORE publishing launch event!
-      const acked = await commitCtx.sendAck();
-      if (
-        !acked ||
-        sessionManager.isDisposed ||
-        !launchCoordinator.hasEligibleDesktopRendererForWorkspace(entry.workspaceId)
-      ) {
-        return cancelCreatedSession();
-      }
-
-      launchCoordinator.publishLaunch({
+      // R3-H3: Stage the GhosttyLaunchEvent BEFORE calling sendAck().
+      const launchEvent: GhosttyLaunchEvent = {
         requestId: crypto.randomUUID(),
         workspaceId: entry.workspaceId,
         sessionId: created.sessionId,
@@ -1576,7 +1710,18 @@ export function createServerPlugin(
         backend: created.backend,
         createdAt: created.createdAt,
         source: "paseo-terminal",
-      });
+        reason: "launch",
+      };
+
+      // R2-H1 & R3-H3: Confirm positive 0x06 ACK write succeeds. If `!acked`, cancel PTY.
+      // Once `acked === true` (IRREVERSIBLE COMMIT POINT), NEVER re-check renderer presence
+      // and NEVER close the PTY — always publish & store so reconnecting clients replay it!
+      const acked = await commitCtx.sendAck();
+      if (!acked) {
+        return cancelCreatedSession();
+      }
+
+      launchCoordinator.publishLaunch(launchEvent);
       return true;
     },
   });
@@ -1624,6 +1769,7 @@ export function createServerPlugin(
           maxReplayBytes,
           tmuxSession: null,
           title: profile.name,
+          ownerPanelId: input.ownerPanelId,
           replaceSessionId: input.replaceSessionId,
         },
         { earlyExitWindowMs: 30 },
@@ -1662,6 +1808,7 @@ export function createServerPlugin(
           env: buildTmuxControlEnv(baseEnv),
           maxReplayBytes,
           tmuxSession: sanitizedTarget,
+          ownerPanelId: input.ownerPanelId,
           replaceSessionId: input.replaceSessionId,
         },
         { earlyExitWindowMs: 120 },
@@ -1698,6 +1845,7 @@ export function createServerPlugin(
                 env: tmuxEnv,
                 maxReplayBytes,
                 tmuxSession: autoAction.sessionName,
+                ownerPanelId: input.ownerPanelId,
                 replaceSessionId: input.replaceSessionId,
               },
               { earlyExitWindowMs: 120 },
@@ -1723,6 +1871,7 @@ export function createServerPlugin(
         env,
         maxReplayBytes,
         tmuxSession: null,
+        ownerPanelId: input.ownerPanelId,
         replaceSessionId: input.replaceSessionId,
       },
       { earlyExitWindowMs: 30 },
@@ -1883,17 +2032,31 @@ export function createServerPlugin(
   });
 
   server.handle(claimLaunchRequestRpc, (input) => {
-    return launchCoordinator.claimLaunch(input.workspaceId, input.requestId);
+    return launchCoordinator.claimLaunch(
+      input.workspaceId,
+      input.requestId,
+      input.excludeRequestIds,
+    );
   });
 
   server.handle(ackLaunchRequestRpc, (input) => {
+    const result = launchCoordinator.ackLaunchWithDetails(
+      input.workspaceId,
+      input.requestId,
+      input.claimId,
+      input.outcome,
+    );
+    if (
+      result.ok &&
+      input.outcome === "attached" &&
+      result.sessionId !== null &&
+      typeof input.ownerPanelId === "string" &&
+      input.ownerPanelId.trim().length > 0
+    ) {
+      sessionManager.setSessionOwnerPanel(result.sessionId, input.ownerPanelId);
+    }
     return {
-      ok: launchCoordinator.ackLaunch(
-        input.workspaceId,
-        input.requestId,
-        input.claimId,
-        input.outcome,
-      ),
+      ok: result.ok,
     };
   });
 
@@ -1917,9 +2080,9 @@ export function createServerPlugin(
     });
   });
 
-  // Bug #230: Reaps 0-viewer detached PTYs in a workspace when a freshly opened
-  // top-level Ghostty tab detects a prior close, while preserving any pending
-  // (unacknowledged) intercepted Paseo Terminal launches in LaunchCoordinator.
+  // Bug #230, R2-H3 & R3-H1: Reaps 0-viewer detached PTYs in a workspace when a freshly
+  // opened top-level Ghostty tab detects a prior close, strictly scoped to `ownerPanelId`
+  // when supplied, while preserving any pending (unacknowledged) launches in LaunchCoordinator.
   server.handle(cleanupDetachedSessionsRpc, (input) => {
     assertNotDisposed();
     const excludeIds = new Set<string>(input.excludeSessionIds ?? []);
@@ -1929,6 +2092,7 @@ export function createServerPlugin(
     const closedCount = sessionManager.closeDetachedWorkspaceSessions(
       input.workspaceId,
       [...excludeIds],
+      input.ownerPanelId,
     );
     return {
       ok: true,

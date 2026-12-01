@@ -422,7 +422,11 @@ const { harness } = vi.hoisted(() => {
               };
             }
             case "ghostty.launch.claim":
-              return { launch: null, claimId: null };
+              return {
+                launch: null,
+                claimId: null,
+                hasActiveLeasedForWorkspace: false,
+              };
             case "ghostty.launch.ack":
               return { ok: true };
             case "ghostty.sessions.cleanup-detached":
@@ -696,16 +700,46 @@ vi.mock("@getpaseo/plugin/client", async () => {
     typeof import("../shared/i18n")
   >("../shared/i18n");
 
-  const t = (key: string, vars?: Record<string, unknown>) =>
-    harness.resolveTemplate(enResources.en, key, vars);
-  const translationApi = { locale: "en", t };
+  const defaultTranslationApi = {
+    locale: "en",
+    t: (key: string, vars?: Record<string, unknown>) =>
+      harness.resolveTemplate(
+        enResources.en as unknown as Record<string, unknown>,
+        key,
+        vars,
+      ),
+  };
+  const translationApiCache = new WeakMap<
+    object,
+    { locale: string; t: (key: string, vars?: Record<string, unknown>) => string }
+  >();
 
   return {
     defineTranslations: (def: { resources: Record<string, unknown> }) => ({
       resources: def.resources,
-      message: (key: string) => ({ key }),
+      message: (key: string, params?: Record<string, unknown>) =>
+        params ? { key, params } : { key },
     }),
-    useTranslation: () => translationApi,
+    useTranslation: (messages?: {
+      readonly resources?: { readonly en?: Record<string, unknown> };
+    }) => {
+      if (!messages || typeof messages !== "object") {
+        return defaultTranslationApi;
+      }
+      let cached = translationApiCache.get(messages);
+      if (!cached) {
+        const resourceMap =
+          messages.resources?.en ??
+          (enResources.en as unknown as Record<string, unknown>);
+        cached = {
+          locale: "en",
+          t: (key: string, vars?: Record<string, unknown>) =>
+            harness.resolveTemplate(resourceMap, key, vars),
+        };
+        translationApiCache.set(messages, cached);
+      }
+      return cached;
+    },
     useWorkspace: () => harness.workspaceSnapshot,
     useSettings: () => harness.settingsState,
     useRpc: (contract: { name: string }) => harness.getRpcFn(contract.name),
@@ -1061,20 +1095,30 @@ vi.mock("restty", async (importOriginal) => {
 });
 
 import contribute from "../index.client";
-import { resetPanelRegistryForTests } from "../client/panel-registry";
+import { ghosttyMessages } from "../client/i18n";
+import {
+  getEvictedPanelSession,
+  markRevealOpen,
+  resetPanelRegistryForTests,
+  setLaunchTargetPanel,
+  wakeMountedPanelForNewShell,
+} from "../client/panel-registry";
 import {
   ackPendingClientLaunch,
   claimPendingClientLaunch,
+  clearPendingLaunchErrorsForTests,
   GhosttySettingsScreen,
   publishPendingClientLaunch,
+  publishPendingLaunchError,
 } from "../client/settings-screen";
 import {
   GhosttyTerminalPanel,
   type GhosttyTerminalPanelProps,
 } from "../client/terminal-panel";
 import {
+  clearPersistedOverflowPanels,
   invalidateManagedWebGpuSession,
-  savePersistedOverflowPanels,
+  resetGpuSupportProbeCache,
 } from "../client/web";
 
 function getTestGlobals(): TestGlobalScope {
@@ -1449,8 +1493,10 @@ function createPanelHarness(
 beforeEach(() => {
   installDefaultMockGeometry();
   invalidateManagedWebGpuSession();
+  resetGpuSupportProbeCache();
   resetPanelRegistryForTests();
-  savePersistedOverflowPanels([]);
+  clearPendingLaunchErrorsForTests();
+  clearPersistedOverflowPanels();
   harness.reset(DEFAULT_GHOSTTY_SETTINGS);
 });
 
@@ -2086,7 +2132,8 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     expect(panel.container.textContent ?? "").not.toContain(
       "GPU renderer unavailable",
     );
-    expect(harness.toastError).toHaveBeenCalledTimes(1);
+    expect(panel.container.textContent ?? "").toContain("Session switch failed:");
+    expect(harness.toastError).not.toHaveBeenCalled();
 
     const closedAfterReject = harness.rpcCalls
       .filter((c) => c.method === "ghostty.session.close")
@@ -2128,7 +2175,8 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     expect(panel.container.textContent ?? "").not.toContain(
       "GPU renderer unavailable",
     );
-    expect(harness.toastError).toHaveBeenCalledTimes(1);
+    expect(panel.container.textContent ?? "").toContain("Session switch failed:");
+    expect(harness.toastError).not.toHaveBeenCalled();
 
     const closedAfterBackendNone = harness.rpcCalls
       .filter((c) => c.method === "ghostty.session.close")
@@ -2540,7 +2588,8 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     expect(getActiveOutputSubs("sess-1").length).toBe(1);
     expect(getActiveOutputSubs("sess-2").length).toBe(0);
     expect(panel.getTabState().sessionId).toBe("sess-1");
-    expect(harness.toastError).toHaveBeenCalledTimes(1);
+    expect(panel.container.textContent ?? "").toContain("ERR_SUBSCRIPTION_REJECTED");
+    expect(harness.toastError).not.toHaveBeenCalled();
 
     const closedIds = harness.rpcCalls
       .filter((c) => c.method === "ghostty.session.close")
@@ -2657,7 +2706,8 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     expect(getActiveOutputSubs("sess-1").length).toBe(1);
     expect(getActiveOutputSubs("sess-2").length).toBe(0);
     expect(panel.getTabState().sessionId).toBe("sess-1");
-    expect(harness.toastError).toHaveBeenCalledTimes(1);
+    expect(panel.container.textContent ?? "").toContain("Session switch failed:");
+    expect(harness.toastError).not.toHaveBeenCalled();
 
     const closedIds = harness.rpcCalls
       .filter((c) => c.method === "ghostty.session.close")
@@ -3116,7 +3166,8 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     expect(getActiveOutputSubs("sess-1").length).toBe(1);
     expect(getActiveOutputSubs("sess-2").length).toBe(0);
     expect(panel.getTabState().sessionId).toBe("sess-1");
-    expect(harness.toastError).toHaveBeenCalledTimes(1);
+    expect(panel.container.textContent ?? "").toContain("ERR_STATUS_SUB_REJECTED");
+    expect(harness.toastError).not.toHaveBeenCalled();
 
     const closedIds = harness.rpcCalls
       .filter((c) => c.method === "ghostty.session.close")
@@ -3368,7 +3419,8 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     ).toEqual(["sess-3"]);
     expect(inst2.destroyed).toBe(false);
     expect(panel.getTabState().sessionId).toBe("sess-2");
-    expect(harness.toastError).toHaveBeenCalledTimes(1);
+    expect(panel.container.textContent ?? "").toContain("Session switch failed:");
+    expect(harness.toastError).not.toHaveBeenCalled();
 
     // Original sess-2 continues accepting user input untouched
     harness.rpcCalls.length = 0;
@@ -3591,7 +3643,10 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
         .filter((c) => c.method === "ghostty.session.close")
         .map((c) => c.input.sessionId),
     ).toEqual(["sess-2"]);
-    expect(harness.toastError).toHaveBeenCalledTimes(1);
+    expect(panel.container.textContent ?? "").toContain(
+      "Status viewer not registered",
+    );
+    expect(harness.toastError).not.toHaveBeenCalled();
 
     // Part B: browser "offline" event fires while confirm-handover is in flight -> revokes readiness
     let resolveConfirmB!: (value: {
@@ -4318,7 +4373,12 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     expect(createCalls).toEqual([
       {
         method: "ghostty.session.create",
-        input: { workspaceId: "ws-1", cols: 120, rows: 36 },
+        input: {
+          workspaceId: "ws-1",
+          cols: 120,
+          rows: 36,
+          ownerPanelId: "terminal",
+        },
       },
     ]);
     expect(
@@ -5435,6 +5495,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
           workspaceId: "ws-1",
           cols: 120,
           rows: 36,
+          ownerPanelId: "terminal",
           profileId: "claude-limited",
         },
       },
@@ -5892,7 +5953,8 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     });
     await flushAsync(16);
 
-    expect(harness.toastError).toHaveBeenCalled();
+    expect(panel.container.textContent ?? "").toContain("Failed to end session:");
+    expect(harness.toastError).not.toHaveBeenCalled();
     expect(panel.getTabState().sessionId).toBe("sess-1");
     expect(requireActiveOutputSub("sess-1").input.sessionId).toBe("sess-1");
 
@@ -5968,8 +6030,23 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     );
   });
 
-  it("Bug #230: cleans up orphaned detached workspace PTYs when reopening a closed top-level tab while preserving freshly claimed launches and retained tabs", async () => {
-    // 1. Fresh top-level tab after closing previous tab (initialized: false, sessionId: null)
+  it("Bug #230 + R3-H1: cleans up panel-owned detached PTYs ONLY when revealed via plugin openPanel (not Paseo '+' picker) while preserving freshly claimed launches and retained tabs", async () => {
+    // 0. R3-H1: Direct Paseo '+ -> Ghostty Terminal' (no markRevealOpen) MUST NOT call cleanup-detached!
+    const directNewPanel = createPanelHarness(null, {
+      initialized: false,
+      panelId: "terminal-2",
+    });
+    await directNewPanel.mount();
+    expect(
+      harness.rpcCalls.filter(
+        (c) => c.method === "ghostty.sessions.cleanup-detached",
+      ),
+    ).toEqual([]);
+    await directNewPanel.unmount();
+
+    // 1. Revealed fresh top-level tab after closing previous tab (initialized: false, sessionId: null)
+    harness.rpcCalls.length = 0;
+    markRevealOpen("ws-1", "terminal");
     const freshPanel = createPanelHarness(null, { initialized: false });
     await freshPanel.mount();
 
@@ -5979,14 +6056,19 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     expect(freshCleanupCalls).toEqual([
       {
         method: "ghostty.sessions.cleanup-detached",
-        input: { workspaceId: "ws-1", excludeSessionIds: [] },
+        input: {
+          workspaceId: "ws-1",
+          ownerPanelId: "terminal",
+          excludeSessionIds: [],
+        },
       },
     ]);
     expect(freshPanel.getTabState().initialized).toBe(true);
-    expect(freshPanel.getTabState().sessionId).toBe("sess-1");
+    expect(freshPanel.getTabState().sessionId).toBe("sess-2");
 
-    // 2. Fresh top-level tab opened by a freshly intercepted Paseo launch excludes that launch sessionId from cleanup
+    // 2. Revealed fresh top-level tab opened by a freshly intercepted Paseo launch excludes that launch sessionId from panel-scoped cleanup
     harness.rpcCalls.length = 0;
+    markRevealOpen("ws-1", "terminal");
     const freshLaunch: GhosttyLaunchEvent = {
       requestId: "req-fresh-launch-1",
       workspaceId: "ws-1",
@@ -6019,6 +6101,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
         method: "ghostty.sessions.cleanup-detached",
         input: {
           workspaceId: "ws-1",
+          ownerPanelId: "terminal",
           excludeSessionIds: ["sess-fresh-paseo"],
         },
       },
@@ -6029,6 +6112,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     // 3. Restoring a retained / Cmd+R reloaded tab (initialized: true, sessionId: "sess-retained")
     // MUST NOT call cleanupDetachedSessionsRpc and seamlessly reattaches "sess-retained"
     harness.rpcCalls.length = 0;
+    markRevealOpen("ws-1", "terminal");
     const retainedPanel = createPanelHarness("sess-retained", {
       initialized: true,
     });
@@ -7148,9 +7232,9 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       // Busy Tab 1 MUST NOT steal launch2 or overwrite sess-1!
       expect(tab1.getTabState().sessionId).toBe("sess-1");
       expect(claimedLaunch2).toBe(false);
-      // index.client.tsx dynamically registered "terminal-2" titled "Antigravity Limited" and called openPanel!
-      expect(registeredPanels.get("terminal-2")?.title).toBe(
-        "Antigravity Limited",
+      // index.client.tsx dynamically registered "terminal-2" with stable localized slot label (R3-L1) and called openPanel!
+      expect(registeredPanels.get("terminal-2")?.title).toEqual(
+        ghosttyMessages.message("panel.slotTitle", { slot: 2 }),
       );
       expect(openedPanels).toEqual([
         { panelId: "terminal-2", opts: { workspaceId: "ws-1" } },
@@ -7223,5 +7307,274 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     // Cleanup removes "terminal-2" cleanly!
     expect(removedPanelIds).toContain("terminal");
     expect(removedPanelIds).toContain("terminal-2");
+  });
+
+  it("R3-M3: WorkspaceLaunchSubscriber subscribes with canOpenPanel: false so panel instances never claim global panel-opening capability", async () => {
+    const panel = createPanelHarness(null, { initialized: false });
+    await panel.mount();
+
+    const launchSubs = getActiveLaunchSubs("ws-1");
+    expect(launchSubs.length).toBeGreaterThan(0);
+    for (const sub of launchSubs) {
+      expect(sub.input.canOpenPanel).toBe(false);
+    }
+    await panel.unmount();
+  });
+
+  it("R3-M9: attachExistingSession awaits ghostty.launch.ack (outcome:'attached', ownerPanelId) BEFORE subscribing to PTY output or mutating tabState, and aborts cleanly on { ok: false }", async () => {
+    const launchA: GhosttyLaunchEvent = {
+      requestId: "req-stale-ack",
+      workspaceId: "ws-1",
+      sessionId: "sess-stale-ack",
+      title: "Stale Lease",
+      shell: "/bin/zsh",
+      cwd: "/workspace/demo",
+      backend: "node-pty",
+      createdAt: Date.now(),
+      source: "paseo-terminal",
+      reason: "launch",
+    };
+
+    let claimedOnce = false;
+    harness.customRpcHandlers.set("ghostty.launch.claim", () => {
+      if (!claimedOnce) {
+        claimedOnce = true;
+        return {
+          launch: launchA,
+          claimId: "claim-stale-ack",
+          hasActiveLeasedForWorkspace: false,
+        };
+      }
+      return {
+        launch: null,
+        claimId: null,
+        hasActiveLeasedForWorkspace: false,
+      };
+    });
+
+    let resolveAck!: (value: { ok: boolean }) => void;
+    const ackPromise = new Promise<{ ok: boolean }>((resolve) => {
+      resolveAck = resolve;
+    });
+    harness.customRpcHandlers.set("ghostty.launch.ack", () => ackPromise);
+    harness.customRpcHandlers.set("ghostty.session.get", () => ({
+      exists: true,
+      alive: true,
+      exitCode: null,
+      cwd: "/workspace/demo",
+      shell: "/bin/zsh",
+      cols: 120,
+      rows: 36,
+      backend: "node-pty",
+      title: "Stale Lease",
+      streamOffset: 0,
+      replayStartOffset: 0,
+      initialAttachCompleted: false,
+    }));
+
+    const panel = createPanelHarness(null, {
+      initialized: false,
+      panelId: "terminal-2",
+    });
+    await panel.mount();
+
+    // While ghostty.launch.ack is still in flight, panel MUST NOT subscribe to sess-stale-ack or persist tabState!
+    const ackCalls = harness.rpcCalls.filter(
+      (c) => c.method === "ghostty.launch.ack",
+    );
+    expect(ackCalls).toEqual([
+      {
+        method: "ghostty.launch.ack",
+        input: {
+          workspaceId: "ws-1",
+          requestId: "req-stale-ack",
+          claimId: "claim-stale-ack",
+          outcome: "attached",
+          ownerPanelId: "terminal-2",
+        },
+      },
+    ]);
+    expect(getActiveOutputSubs("sess-stale-ack")).toEqual([]);
+    expect(panel.getTabState().sessionId).toBeNull();
+
+    // Resolve ack with { ok: false } (lease expired/reclaimed) -> MUST abort WITHOUT binding sess-stale-ack or sending redundant release!
+    await act(async () => {
+      resolveAck({ ok: false });
+    });
+    await flushAsync(20);
+
+    expect(getActiveOutputSubs("sess-stale-ack")).toEqual([]);
+    expect(
+      harness.rpcCalls.filter(
+        (c) =>
+          c.method === "ghostty.launch.ack" &&
+          c.input.requestId === "req-stale-ack" &&
+          c.input.outcome === "release",
+      ),
+    ).toEqual([]);
+    // Cleanly fell through to creating its own fresh shell session!
+    expect(panel.getTabState().sessionId).toBe("sess-1");
+    await panel.unmount();
+  });
+
+  it("R3-M8: excludes launches targeted to sibling panels via excludeRequestIds and retries briefly on hasActiveLeasedForWorkspace during bootstrap", async () => {
+    // Route "req-for-panel-2" explicitly to "terminal-2" on "ws-1"
+    setLaunchTargetPanel("req-for-panel-2", "terminal-2", "ws-1");
+
+    const launchForSelf: GhosttyLaunchEvent = {
+      requestId: "req-for-panel-1",
+      workspaceId: "ws-1",
+      sessionId: "sess-for-panel-1",
+      title: "Released For Self",
+      shell: "/bin/zsh",
+      cwd: "/workspace/demo",
+      backend: "node-pty",
+      createdAt: Date.now(),
+      source: "paseo-terminal",
+      reason: "launch",
+    };
+
+    const claimInputs: Array<Record<string, unknown>> = [];
+    let attemptNum = 0;
+    harness.customRpcHandlers.set("ghostty.launch.claim", (input) => {
+      claimInputs.push(input);
+      attemptNum += 1;
+      if (attemptNum === 1) {
+        // First claim sees another active lease in-flight -> panel waits briefly instead of spawning default shell!
+        return {
+          launch: null,
+          claimId: null,
+          hasActiveLeasedForWorkspace: true,
+        };
+      }
+      if (attemptNum === 2) {
+        return {
+          launch: launchForSelf,
+          claimId: "claim-for-panel-1",
+          hasActiveLeasedForWorkspace: false,
+        };
+      }
+      return {
+        launch: null,
+        claimId: null,
+        hasActiveLeasedForWorkspace: false,
+      };
+    });
+    harness.customRpcHandlers.set("ghostty.session.get", () => ({
+      exists: true,
+      alive: true,
+      exitCode: null,
+      cwd: "/workspace/demo",
+      shell: "/bin/zsh",
+      cols: 120,
+      rows: 36,
+      backend: "node-pty",
+      title: "Released For Self",
+      streamOffset: 0,
+      replayStartOffset: 0,
+      initialAttachCompleted: false,
+    }));
+
+    const panel = createPanelHarness(null, {
+      initialized: false,
+      panelId: "terminal",
+    });
+    await panel.mount();
+
+    await waitForCondition(
+      () => panel.getTabState().sessionId === "sess-for-panel-1",
+      2000,
+    );
+
+    expect(claimInputs.length).toBeGreaterThanOrEqual(2);
+    expect(claimInputs[0]?.excludeRequestIds).toEqual(["req-for-panel-2"]);
+    expect(claimInputs[1]?.excludeRequestIds).toEqual(["req-for-panel-2"]);
+    // Never prematurely spawned a default shell!
+    expect(
+      harness.rpcCalls.filter((c) => c.method === "ghostty.session.create"),
+    ).toEqual([]);
+    await panel.unmount();
+  });
+
+  it("R3-M2 & R3-H2: waking an ended tab via wakeMountedPanelForNewShell spawns a fresh shell automatically, and unmounting a live tab records its evicted session", async () => {
+    const panel = createPanelHarness(null, {
+      initialized: false,
+      minimalMode: false,
+      panelId: "terminal",
+    });
+    await panel.mount();
+    expect(panel.getTabState().sessionId).toBe("sess-1");
+
+    // End sess-1 so Tab 1 enters "ended" idle state
+    await act(async () => {
+      findButton(panel.container, "End").click();
+    });
+    await flushAsync(10);
+    expect(panel.getTabState().sessionId).toBeNull();
+    expect(panel.container.textContent ?? "").toContain("Session ended.");
+
+    // R3-M2: Header quick-launch wakes idle Tab 1 -> spawns fresh sess-2 automatically!
+    await act(async () => {
+      expect(wakeMountedPanelForNewShell("ws-1", "terminal")).toBe(true);
+    });
+    await flushAsync(16);
+    expect(panel.getTabState().sessionId).toBe("sess-2");
+
+    // R3-H2: Unmounting a live tab (e.g. Paseo cap:3 eviction) records its evicted session!
+    await panel.unmount();
+    expect(getEvictedPanelSession("ws-1", "terminal")).toMatchObject({
+      workspaceId: "ws-1",
+      panelId: "terminal",
+      sessionId: "sess-2",
+    });
+  });
+
+  it("R3-M7: surfaces pending Command Center profile launch error inline with Retry Profile action without spawning a default shell", async () => {
+    publishPendingLaunchError({
+      workspaceId: "ws-1",
+      targetPanelId: "terminal",
+      profileId: "claude-limited",
+      profileName: "Claude Limited",
+      message: "Executable not found",
+    });
+
+    const panel = createPanelHarness(null, {
+      initialized: false,
+      minimalMode: false,
+      panelId: "terminal",
+    });
+    await panel.mount();
+
+    // MUST NOT have spawned a default shell!
+    expect(
+      harness.rpcCalls.filter((c) => c.method === "ghostty.session.create"),
+    ).toEqual([]);
+    expect(panel.container.textContent ?? "").toContain("Claude Limited");
+    expect(panel.container.textContent ?? "").toContain("Executable not found");
+    expect(harness.toastError).not.toHaveBeenCalled();
+
+    // Clicking Retry Profile retries createSession with the exact profileId and ownerPanelId!
+    await act(async () => {
+      findButton(panel.container, "Retry Profile").click();
+    });
+    await flushAsync(16);
+
+    const createCalls = harness.rpcCalls.filter(
+      (c) => c.method === "ghostty.session.create",
+    );
+    expect(createCalls).toEqual([
+      {
+        method: "ghostty.session.create",
+        input: {
+          workspaceId: "ws-1",
+          cols: 120,
+          rows: 36,
+          ownerPanelId: "terminal",
+          profileId: "claude-limited",
+        },
+      },
+    ]);
+    expect(panel.getTabState().sessionId).toBe("sess-1");
+    await panel.unmount();
   });
 });

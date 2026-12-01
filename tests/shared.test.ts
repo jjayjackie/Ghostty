@@ -253,6 +253,29 @@ describe("shared/contracts", () => {
       profileId: "claude-limited",
     });
     expect(
+      createSessionRpc.input.parse({
+        workspaceId: "ws-1",
+        ownerPanelId: "terminal-2",
+      }),
+    ).toEqual({
+      workspaceId: "ws-1",
+      cols: 120,
+      rows: 36,
+      ownerPanelId: "terminal-2",
+    });
+    expect(
+      createSessionRpc.input.safeParse({
+        workspaceId: "ws-1",
+        ownerPanelId: "",
+      }).success,
+    ).toBe(false);
+    expect(
+      createSessionRpc.input.safeParse({
+        workspaceId: "ws-1",
+        ownerPanelId: "p".repeat(65),
+      }).success,
+    ).toBe(false);
+    expect(
       createSessionRpc.input.safeParse({
         workspaceId: "ws-1",
         profileId: "",
@@ -782,14 +805,37 @@ describe("shared/contracts", () => {
       claimLaunchRequestRpc.input.parse({
         workspaceId: "ws-1",
         requestId: "req-1",
+        excludeRequestIds: ["req-other-1", "req-other-2"],
       }),
-    ).toEqual({ workspaceId: "ws-1", requestId: "req-1" });
+    ).toEqual({
+      workspaceId: "ws-1",
+      requestId: "req-1",
+      excludeRequestIds: ["req-other-1", "req-other-2"],
+    });
+    expect(
+      claimLaunchRequestRpc.input.safeParse({
+        workspaceId: "ws-1",
+        excludeRequestIds: [""],
+      }).success,
+    ).toBe(false);
     expect(
       claimLaunchRequestRpc.input.safeParse({ workspaceId: "" }).success,
     ).toBe(false);
     expect(claimLaunchRequestRpc.output.parse({ launch: null })).toEqual({
       launch: null,
       claimId: null,
+      hasActiveLeasedForWorkspace: false,
+    });
+    expect(
+      claimLaunchRequestRpc.output.parse({
+        launch: null,
+        claimId: null,
+        hasActiveLeasedForWorkspace: true,
+      }),
+    ).toEqual({
+      launch: null,
+      claimId: null,
+      hasActiveLeasedForWorkspace: true,
     });
     expect(
       claimLaunchRequestRpc.output.parse({
@@ -799,6 +845,7 @@ describe("shared/contracts", () => {
     ).toEqual({
       launch: sampleLaunch,
       claimId: "claim-abc",
+      hasActiveLeasedForWorkspace: false,
     });
     expect(
       claimLaunchRequestRpc.output.safeParse({
@@ -813,13 +860,24 @@ describe("shared/contracts", () => {
         requestId: "req-1",
         claimId: "claim-abc",
         outcome: "attached",
+        ownerPanelId: "terminal-3",
       }),
     ).toEqual({
       workspaceId: "ws-1",
       requestId: "req-1",
       claimId: "claim-abc",
       outcome: "attached",
+      ownerPanelId: "terminal-3",
     });
+    expect(
+      ackLaunchRequestRpc.input.safeParse({
+        workspaceId: "ws-1",
+        requestId: "req-1",
+        claimId: "claim-abc",
+        outcome: "attached",
+        ownerPanelId: "",
+      }).success,
+    ).toBe(false);
     expect(
       ackLaunchRequestRpc.input.parse({
         workspaceId: "ws-1",

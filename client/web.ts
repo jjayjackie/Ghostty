@@ -180,10 +180,14 @@ interface ResttyPaneDomLike {
   readonly focusTarget?: WebElementLike | null;
 }
 
+interface WebGpuLike {
+  requestAdapter?(): Promise<unknown>;
+}
+
 interface WebNavigatorLike {
   readonly platform?: string;
   readonly userAgent?: string;
-  readonly gpu?: unknown;
+  readonly gpu?: WebGpuLike | null;
 }
 
 interface WebDocumentLike {
@@ -388,32 +392,48 @@ export function isWebHost(): boolean {
   return typeof getWebGlobals().document !== "undefined";
 }
 
-let cachedGpuSupportResult: boolean | null = null;
+let cachedWebGl2Support: boolean | null = null;
+let cachedWebGpuAdapterSupported: boolean | null = null;
+let webGpuAdapterProbePromise: Promise<boolean> | null = null;
+let rendererBackendFailureReason: string | null = null;
+let lastNotifiedGpuSupport: boolean | null = null;
+const gpuSupportListeners = new Set<(supported: boolean) => void>();
+
+function notifyGpuSupportListeners(supported: boolean): void {
+  if (lastNotifiedGpuSupport === supported) {
+    return;
+  }
+  lastNotifiedGpuSupport = supported;
+  for (const listener of [...gpuSupportListeners]) {
+    try {
+      listener(supported);
+    } catch {
+      // Isolate subscriber errors.
+    }
+  }
+}
 
 export function resetGpuSupportProbeCache(): void {
-  cachedGpuSupportResult = null;
+  cachedWebGl2Support = null;
+  cachedWebGpuAdapterSupported = null;
+  webGpuAdapterProbePromise = null;
+  rendererBackendFailureReason = null;
+  lastNotifiedGpuSupport = null;
 }
 
 /**
- * R2-M2: Verifies real browser GPU capability (WebGPU `navigator.gpu` or a
- * creatable `webgl2` canvas context) before advertising desktop Ghostty
- * takeover eligibility to the daemon.
+ * R3-M4: Synchronously probes whether a real WebGL2 canvas context can be
+ * acquired (and immediately releases the temporary probe context via
+ * `WEBGL_lose_context`).
  */
-export function probeWebGpuOrWebGl2Support(): boolean {
+export function probeWebGl2Support(): boolean {
   if (!isWebHost()) {
     return false;
   }
-  if (cachedGpuSupportResult !== null) {
-    return cachedGpuSupportResult;
+  if (cachedWebGl2Support !== null) {
+    return cachedWebGl2Support;
   }
   const globals = getWebGlobals();
-  if (
-    typeof globals.navigator?.gpu !== "undefined" &&
-    globals.navigator.gpu !== null
-  ) {
-    cachedGpuSupportResult = true;
-    return true;
-  }
   let supported = false;
   try {
     const canvas = globals.document?.createElement?.("canvas") as
@@ -435,8 +455,99 @@ export function probeWebGpuOrWebGl2Support(): boolean {
   } catch {
     supported = false;
   }
-  cachedGpuSupportResult = supported;
+  cachedWebGl2Support = supported;
   return supported;
+}
+
+/**
+ * R2-M2 & R3-M4: Verifies real browser GPU capability before advertising
+ * desktop Ghostty takeover eligibility to the daemon. Never blindly returns
+ * `true` merely because `"gpu" in navigator`; returns `true` only when a real
+ * WebGL2 context succeeded or a prior async `navigator.gpu.requestAdapter()`
+ * confirmed a non-null adapter, AND no runtime backend failure has revoked it.
+ */
+export function probeWebGpuOrWebGl2Support(): boolean {
+  if (!isWebHost()) {
+    return false;
+  }
+  if (rendererBackendFailureReason !== null) {
+    return false;
+  }
+  if (cachedWebGpuAdapterSupported === true) {
+    return true;
+  }
+  return probeWebGl2Support();
+}
+
+/**
+ * R3-M4: Asynchronously verifies `navigator.gpu.requestAdapter()` once per
+ * host lifecycle and notifies `subscribeGpuSupportChange` listeners when
+ * effective GPU eligibility changes.
+ */
+export async function probeWebGpuAdapterAsync(): Promise<boolean> {
+  if (!isWebHost() || rendererBackendFailureReason !== null) {
+    return false;
+  }
+  if (cachedWebGpuAdapterSupported !== null) {
+    return cachedWebGpuAdapterSupported;
+  }
+  if (webGpuAdapterProbePromise !== null) {
+    return webGpuAdapterProbePromise;
+  }
+  const gpu = getWebGlobals().navigator?.gpu;
+  if (!gpu || typeof gpu.requestAdapter !== "function") {
+    cachedWebGpuAdapterSupported = false;
+    return false;
+  }
+  const probe = (async (): Promise<boolean> => {
+    let ok = false;
+    try {
+      const adapter = await gpu.requestAdapter!();
+      ok = adapter !== null && adapter !== undefined;
+    } catch {
+      ok = false;
+    }
+    cachedWebGpuAdapterSupported = ok;
+    webGpuAdapterProbePromise = null;
+    notifyGpuSupportListeners(probeWebGpuOrWebGl2Support());
+    return ok;
+  })();
+  webGpuAdapterProbePromise = probe;
+  return probe;
+}
+
+/**
+ * R3-M4: Revokes advertised desktop GPU takeover eligibility when runtime GPU
+ * initialization fails or exhausts context-loss recovery.
+ */
+export function reportRendererBackendFailure(reason: string): void {
+  const normalized = reason.trim() || "renderer-backend-failed";
+  const wasFailed = rendererBackendFailureReason !== null;
+  rendererBackendFailureReason = normalized;
+  if (!wasFailed) {
+    notifyGpuSupportListeners(false);
+  }
+}
+
+/**
+ * R3-M4: Restores advertised GPU takeover eligibility once a live renderer
+ * reports ready again (e.g. after manual Reload GPU recovery).
+ */
+export function clearRendererBackendFailure(): void {
+  if (rendererBackendFailureReason === null) {
+    return;
+  }
+  rendererBackendFailureReason = null;
+  notifyGpuSupportListeners(probeWebGpuOrWebGl2Support());
+}
+
+export function subscribeGpuSupportChange(
+  listener: (supported: boolean) => void,
+): () => void {
+  gpuSupportListeners.add(listener);
+  return () => {
+    gpuSupportListeners.delete(listener);
+  };
 }
 
 /**
@@ -3509,10 +3620,22 @@ export interface PersistedOverflowPanelEntry {
   readonly workspaceId: string;
 }
 
-const OVERFLOW_PANELS_STORAGE_KEY = "paseo.ghostty.overflowPanels.v1";
+const OVERFLOW_PANELS_LEGACY_KEY = "paseo.ghostty.overflowPanels.v1";
+const OVERFLOW_PANELS_KEY_PREFIX = "paseo.ghostty.overflowPanels.v2:";
 const OVERFLOW_PANEL_ID_PATTERN = /^terminal-[2-9]\d*$/;
 const MAX_PERSISTED_OVERFLOW_PANELS = 8;
 const MAX_OVERFLOW_PANEL_TITLE_LEN = 64;
+
+function resolveOverflowStorageKey(namespace?: string): string {
+  const clean =
+    typeof namespace === "string"
+      ? namespace
+          .trim()
+          .replace(/[^a-zA-Z0-9._-]+/g, "_")
+          .slice(0, 64)
+      : "";
+  return `${OVERFLOW_PANELS_KEY_PREFIX}${clean || "default"}`;
+}
 
 function sanitizeOverflowPanelEntries(
   rawEntries: readonly unknown[],
@@ -3549,31 +3672,61 @@ function sanitizeOverflowPanelEntries(
   return sanitized;
 }
 
-export function loadPersistedOverflowPanels(): readonly PersistedOverflowPanelEntry[] {
+function readRawOverflowEntries(
+  storage: WebStorageLike,
+  key: string,
+): PersistedOverflowPanelEntry[] {
+  if (typeof storage.getItem !== "function") {
+    return [];
+  }
+  const raw = storage.getItem(key);
+  if (!raw) {
+    return [];
+  }
+  const parsed: unknown = JSON.parse(raw);
+  if (!Array.isArray(parsed)) {
+    return [];
+  }
+  return sanitizeOverflowPanelEntries(parsed);
+}
+
+/**
+ * R3-M5: Loads persisted overflow panel registrations scoped to `namespace`
+ * (sanitized daemon/host ID, defaulting to `"default"`), falling back to legacy
+ * v1 storage only for the default namespace.
+ */
+export function loadPersistedOverflowPanels(
+  namespace?: string,
+): readonly PersistedOverflowPanelEntry[] {
   if (!isWebHost()) {
     return [];
   }
   try {
     const storage = getWebGlobals().localStorage;
-    if (!storage || typeof storage.getItem !== "function") {
+    if (!storage) {
       return [];
     }
-    const raw = storage.getItem(OVERFLOW_PANELS_STORAGE_KEY);
-    if (!raw) {
-      return [];
+    const key = resolveOverflowStorageKey(namespace);
+    const entries = readRawOverflowEntries(storage, key);
+    if (entries.length > 0 || (namespace && namespace.trim().length > 0)) {
+      return entries;
     }
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) {
-      return [];
-    }
-    return sanitizeOverflowPanelEntries(parsed);
+    return readRawOverflowEntries(storage, OVERFLOW_PANELS_LEGACY_KEY);
   } catch {
     return [];
   }
 }
 
+/**
+ * R3-M5: Persists overflow panel registrations using read-merge-write scoped to
+ * `namespace` so concurrent same-origin Paseo windows never clobber each
+ * other's registered overflow slots (pass `{ replace: true }` only when
+ * explicitly clearing or replacing the entire namespace).
+ */
 export function savePersistedOverflowPanels(
   entries: readonly PersistedOverflowPanelEntry[],
+  namespace?: string,
+  options?: { readonly replace?: boolean },
 ): void {
   if (!isWebHost()) {
     return;
@@ -3583,13 +3736,75 @@ export function savePersistedOverflowPanels(
     if (!storage || typeof storage.setItem !== "function") {
       return;
     }
-    const sanitized = sanitizeOverflowPanelEntries(entries);
-    if (sanitized.length === 0 && typeof storage.removeItem === "function") {
-      storage.removeItem(OVERFLOW_PANELS_STORAGE_KEY);
+    const key = resolveOverflowStorageKey(namespace);
+    const incoming = sanitizeOverflowPanelEntries(entries);
+    if (options?.replace === true) {
+      if (incoming.length === 0 && typeof storage.removeItem === "function") {
+        storage.removeItem(key);
+        return;
+      }
+      storage.setItem(key, JSON.stringify(incoming));
       return;
     }
-    storage.setItem(OVERFLOW_PANELS_STORAGE_KEY, JSON.stringify(sanitized));
+
+    const mergedById = new Map<string, PersistedOverflowPanelEntry>();
+    for (const existing of readRawOverflowEntries(storage, key)) {
+      mergedById.set(existing.id, existing);
+    }
+    for (const entry of incoming) {
+      mergedById.set(entry.id, entry);
+    }
+    const merged = sanitizeOverflowPanelEntries([...mergedById.values()]);
+    if (merged.length === 0 && typeof storage.removeItem === "function") {
+      storage.removeItem(key);
+      return;
+    }
+    storage.setItem(key, JSON.stringify(merged));
   } catch {
     // Ignore storage quota or restricted context errors.
   }
+}
+
+export function clearPersistedOverflowPanels(namespace?: string): void {
+  savePersistedOverflowPanels([], namespace, { replace: true });
+}
+
+/**
+ * R3-M5: Subscribes to cross-window `storage` events for the given overflow
+ * persistence namespace so same-origin windows immediately register overflow
+ * slots allocated by sibling windows.
+ */
+export function subscribeOverflowPanelsStorage(
+  namespace: string | undefined,
+  listener: (entries: readonly PersistedOverflowPanelEntry[]) => void,
+): () => void {
+  if (!isWebHost()) {
+    return () => {};
+  }
+  const globals = getWebGlobals();
+  if (
+    typeof globals.addEventListener !== "function" ||
+    typeof globals.removeEventListener !== "function"
+  ) {
+    return () => {};
+  }
+  const storageKey = resolveOverflowStorageKey(namespace);
+  const handler = (event?: unknown) => {
+    const key =
+      event && typeof event === "object" && "key" in event
+        ? (event as { readonly key?: string | null }).key
+        : undefined;
+    if (key !== undefined && key !== null && key !== storageKey) {
+      return;
+    }
+    try {
+      listener(loadPersistedOverflowPanels(namespace));
+    } catch {
+      // Isolate listener errors.
+    }
+  };
+  globals.addEventListener("storage", handler);
+  return () => {
+    globals.removeEventListener?.("storage", handler);
+  };
 }
