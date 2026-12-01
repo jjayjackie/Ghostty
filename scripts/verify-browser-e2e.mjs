@@ -669,15 +669,30 @@ function buildBrowserBootstrapScript(workspaceDir) {
     const root = ReactDOMClient.createRoot(rootEl);
     root.render(
       React.createElement(
-        pluginClientHost.PluginTranslationProvider,
-        { runtime: translationRuntime },
+        "div",
+        {
+          id: "paseo-retained-panel-sim",
+          style: {
+            display: "flex",
+            flexDirection: "column",
+            flex: 1,
+            width: "100%",
+            height: "100%",
+            minWidth: 0,
+            minHeight: 0,
+          },
+        },
         React.createElement(
-          pluginClientHost.PluginClientStateProvider,
-          { source: clientStateSource },
+          pluginClientHost.PluginTranslationProvider,
+          { runtime: translationRuntime },
           React.createElement(
-            pluginClientHost.PluginRpcProvider,
-            { invoke: pluginRpcInvoke, subscribe: pluginRpcSubscribe },
-            React.createElement(E2EPanelHost, { PanelComponent: registeredPanel.Component }),
+            pluginClientHost.PluginClientStateProvider,
+            { source: clientStateSource },
+            React.createElement(
+              pluginClientHost.PluginRpcProvider,
+              { invoke: pluginRpcInvoke, subscribe: pluginRpcSubscribe },
+              React.createElement(E2EPanelHost, { PanelComponent: registeredPanel.Component }),
+            ),
           ),
         ),
       ),
@@ -1609,6 +1624,7 @@ async function main() {
   const createdSessionIds = [];
   const closedSessionIds = [];
   const writeSessionIds = [];
+  const resizeRpcCalls = [];
   const ackInitialCalls = [];
   const confirmHandoverCalls = [];
   const loadedFonts = [];
@@ -1737,6 +1753,13 @@ async function main() {
           closedSessionIds.push(input.sessionId);
         } else if (method === "ghostty.session.write" && input?.sessionId) {
           writeSessionIds.push({ sessionId: input.sessionId, data: input.data, replyId: input.replyId ?? null });
+        } else if (method === "ghostty.session.resize" && input?.sessionId) {
+          resizeRpcCalls.push({
+            sessionId: input.sessionId,
+            cols: input.cols,
+            rows: input.rows,
+            ok: Boolean(output?.ok),
+          });
         } else if (method === "ghostty.session.ack-initial" && input?.sessionId) {
           ackInitialCalls.push({
             sessionId: input.sessionId,
@@ -2065,7 +2088,7 @@ async function main() {
       "--ignore-gpu-blocklist",
       "--disable-background-timer-throttling",
       "--disable-renderer-backgrounding",
-      "--window-size=1280,720",
+      "--window-size=1280,800",
       "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost",
       "--remote-debugging-pipe",
       `--user-data-dir=${chromeProfileDir}`,
@@ -2091,16 +2114,21 @@ async function main() {
     }
     await cdp.sendPage("Runtime.enable");
     await cdp.sendPage("Page.enable");
+    // HiDPI (2x Retina) viewport reproducing macOS Desktop DPR scaling.
     await cdp.sendPage("Emulation.setDeviceMetricsOverride", {
       width: 1280,
-      height: 720,
-      deviceScaleFactor: 1,
+      height: 800,
+      deviceScaleFactor: 2,
       mobile: false,
     });
 
-    // Inject the 256-bit capability token PRIVATELY into Chromium before navigation (never in HTML/URLs!).
+    // Inject the 256-bit capability token PRIVATELY into Chromium before navigation (never in HTML/URLs!),
+    // and simulate navigator.maxTouchPoints = 1 (reproducing macOS Sidecar/touch where restty skips nativeScrollHost).
     await cdp.sendPage("Page.addScriptToEvaluateOnNewDocument", {
-      source: `Object.defineProperty(window, "__PASEO_E2E_TOKEN__", { value: ${JSON.stringify(bridgeToken)}, writable: false, configurable: false, enumerable: false });`,
+      source: [
+        `Object.defineProperty(window, "__PASEO_E2E_TOKEN__", { value: ${JSON.stringify(bridgeToken)}, writable: false, configurable: false, enumerable: false });`,
+        `try { Object.defineProperty(Navigator.prototype, "maxTouchPoints", { get: () => 1, configurable: true }); } catch { try { Object.defineProperty(navigator, "maxTouchPoints", { get: () => 1, configurable: true }); } catch {} }`,
+      ].join("\n"),
     });
 
     pass(
@@ -2138,6 +2166,7 @@ async function main() {
         binaryEventFrameCount,
         createdSessionIds,
         closedSessionIds,
+        resizeRpcCalls,
         ackInitialCalls,
         confirmHandoverCalls,
         offsetGapEvents,
@@ -2210,6 +2239,84 @@ async function main() {
     const initialSessionId = stepAReady.sessionId;
     const totalFontBytes = loadedFonts.reduce((acc, f) => acc + f.bytes, 0);
 
+    const inspectFullBleedLayout = () =>
+      cdp.evaluate(`(() => {
+        const surfaces = Array.from(document.querySelectorAll('[data-testid="terminal-surface"]'));
+        const surface = surfaces.find((el) => {
+          let cur = el;
+          while (cur && cur !== document.body) {
+            const cs = window.getComputedStyle(cur);
+            if (cs.opacity === "0" || cs.pointerEvents === "none" || cs.display === "none") return false;
+            cur = cur.parentElement;
+          }
+          const rect = el.getBoundingClientRect();
+          return rect.width > 10 && rect.height > 10;
+        });
+        if (!surface) return null;
+        const pane = surface.querySelector(".pane");
+        const canvas = surface.querySelector("canvas");
+        const ime = surface.querySelector("textarea");
+        const sRect = surface.getBoundingClientRect();
+        const cRect = canvas ? canvas.getBoundingClientRect() : null;
+        const bodyText = document.body?.innerText || "";
+        const gridMatch = /(\\d+)\\s*[×x]\\s*(\\d+)/.exec(bodyText);
+        return {
+          dpr: window.devicePixelRatio,
+          maxTouchPoints: navigator.maxTouchPoints,
+          surfaceRect: { x: sRect.left, y: sRect.top, width: sRect.width, height: sRect.height },
+          canvasRect: cRect ? { x: cRect.left, y: cRect.top, width: cRect.width, height: cRect.height } : null,
+          canvasWidth: canvas?.width || 0,
+          canvasHeight: canvas?.height || 0,
+          canvasClasses: canvas ? Array.from(canvas.classList) : [],
+          imeClasses: ime ? Array.from(ime.classList) : [],
+          paneClasses: pane ? Array.from(pane.classList) : [],
+          paneBackground: pane ? window.getComputedStyle(pane).backgroundColor : null,
+          gridCols: gridMatch ? Number(gridMatch[1]) : 0,
+          gridRows: gridMatch ? Number(gridMatch[2]) : 0,
+          sameCanvas: window.__paseoE2E?.isSameCanvasAsOriginal?.() || false,
+        };
+      })()`);
+
+    const assertCanvasNonBlankPixels = async (canvasRect, label) => {
+      const shot = await cdp.sendPage("Page.captureScreenshot", {
+        format: "png",
+        clip: {
+          x: Math.max(0, Math.floor(canvasRect.x)),
+          y: Math.max(0, Math.floor(canvasRect.y)),
+          width: Math.min(Math.floor(canvasRect.width), 640),
+          height: Math.min(Math.floor(canvasRect.height), 360),
+          scale: 1,
+        },
+      });
+      const stats = countDistinctPngRgbColors(Buffer.from(shot.data, "base64"));
+      if (stats.distinctColors < 4) {
+        throw new Error(
+          `${label}: rendered terminal canvas appears blank/solid (${stats.distinctColors} distinct RGB color(s) across ${stats.width}x${stats.height})`,
+        );
+      }
+      return stats;
+    };
+
+    const assertFullBleedGeometry = (layout, label) => {
+      if (!layout || !layout.canvasRect) {
+        throw new Error(`${label}: missing visible terminal-surface or canvas (${JSON.stringify(layout)})`);
+      }
+      const widthDiff = Math.abs(layout.canvasRect.width - layout.surfaceRect.width);
+      const heightDiff = Math.abs(layout.canvasRect.height - layout.surfaceRect.height);
+      if (widthDiff > 2 || heightDiff > 2) {
+        throw new Error(
+          `${label}: canvas CSS box does not match terminal-surface within 2px (surface=${JSON.stringify(layout.surfaceRect)}, canvas=${JSON.stringify(layout.canvasRect)}, diff=${widthDiff}x${heightDiff})`,
+        );
+      }
+      const expectedMinW = Math.floor(layout.canvasRect.width * 2) - 4;
+      const expectedMinH = Math.floor(layout.canvasRect.height * 2) - 4;
+      if (layout.canvasWidth < expectedMinW || layout.canvasHeight < expectedMinH) {
+        throw new Error(
+          `${label}: HiDPI (2x) canvas backing store too small (${layout.canvasWidth}x${layout.canvasHeight}, expected >= ${expectedMinW}x${expectedMinH} for CSS ${layout.canvasRect.width}x${layout.canvasRect.height})`,
+        );
+      }
+    };
+
     // Record exact original <canvas> DOM node identity & active output subscription ID!
     const origCanvasInfo = await cdp.evaluate("window.__paseoE2E.captureOriginalCanvas()");
     const origSubInfo = await cdp.evaluate("window.__paseoE2E.getActiveOutputSubInfo()");
@@ -2219,27 +2326,54 @@ async function main() {
       );
     }
 
+    // Bug #1 Regression Gate: HiDPI (2x) + maxTouchPoints=1 full-bleed sizing, restty DOM classes, and themed .pane bg.
+    const stepALayout = await waitFor(
+      "Step A: HiDPI 2x full-bleed layout with pane-canvas & themed .pane",
+      10_000,
+      async () => {
+        const l = await inspectFullBleedLayout();
+        if (!l || !l.canvasRect) return null;
+        const wDiff = Math.abs(l.canvasRect.width - l.surfaceRect.width);
+        const hDiff = Math.abs(l.canvasRect.height - l.surfaceRect.height);
+        const minW = Math.floor(l.canvasRect.width * 2) - 4;
+        const minH = Math.floor(l.canvasRect.height * 2) - 4;
+        if (wDiff <= 2 && hDiff <= 2 && l.canvasWidth >= minW && l.canvasHeight >= minH && l.gridCols >= 80 && l.gridRows >= 20) {
+          return l;
+        }
+        return null;
+      },
+      getDiagnostics,
+    );
+
+    if (stepALayout.dpr !== 2 || stepALayout.maxTouchPoints < 1) {
+      throw new Error(`Expected HiDPI dpr=2 and maxTouchPoints>=1, got ${JSON.stringify(stepALayout)}`);
+    }
+    if (!stepALayout.canvasClasses.includes("pane-canvas") || !stepALayout.canvasClasses.includes("ghostty-canvas")) {
+      throw new Error(`Expected canvas to include BOTH "pane-canvas" and "ghostty-canvas", got ${JSON.stringify(stepALayout.canvasClasses)}`);
+    }
+    if (
+      !stepALayout.imeClasses.includes("pane-ime-input") ||
+      !stepALayout.imeClasses.includes("restty-pane-ime-input") ||
+      !stepALayout.imeClasses.includes("ghostty-ime-input")
+    ) {
+      throw new Error(`Expected IME textarea to include restty + ghostty classes, got ${JSON.stringify(stepALayout.imeClasses)}`);
+    }
+    if (
+      !stepALayout.paneBackground ||
+      stepALayout.paneBackground === "rgb(0, 0, 0)" ||
+      stepALayout.paneBackground === "rgba(0, 0, 0, 1)" ||
+      stepALayout.paneBackground === "rgba(0, 0, 0, 0)"
+    ) {
+      throw new Error(`Expected themed .pane background (not #000), got ${JSON.stringify(stepALayout.paneBackground)}`);
+    }
+    assertFullBleedGeometry(stepALayout, "Step A HiDPI+touch full-bleed");
+
     // Type a real shell command via Chrome CDP keyboard events and verify via REAL restty@0.3.0 WASM Find UI (1/1)!
     await typeTerminalCommandViaCdp(cdp, "printf %s-%s browser e2e-ok\n");
     await assertMarkersInResttyWasmFind(cdp, ["browser-e2e-ok"], getDiagnostics);
 
     // Verify composited WebGL2 <canvas> screenshot contains non-blank rendered pixels (multiple RGB colors).
-    const shot = await cdp.sendPage("Page.captureScreenshot", {
-      format: "png",
-      clip: {
-        x: Math.max(0, Math.floor(origCanvasInfo.rect.x)),
-        y: Math.max(0, Math.floor(origCanvasInfo.rect.y)),
-        width: Math.min(Math.floor(origCanvasInfo.rect.width), 640),
-        height: Math.min(Math.floor(origCanvasInfo.rect.height), 360),
-        scale: 1,
-      },
-    });
-    const pixelStats = countDistinctPngRgbColors(Buffer.from(shot.data, "base64"));
-    if (pixelStats.distinctColors < 4) {
-      throw new Error(
-        `Rendered terminal canvas appears blank/solid (${pixelStats.distinctColors} distinct RGB color(s) across ${pixelStats.width}x${pixelStats.height})`,
-      );
-    }
+    const pixelStats = await assertCanvasNonBlankPixels(stepALayout.canvasRect, "Step A");
 
     const stepAWrites = writeSessionIds.filter((w) => w.sessionId === initialSessionId);
     if (stepAWrites.length === 0) {
@@ -2247,7 +2381,7 @@ async function main() {
     }
 
     pass(
-      `Browser E2E Step A passed (real Paseo 0.18.2 DaemonClient + PluginRpcProvider, backend=${stepAReady.backend}, canvas=${stepAReady.canvasWidth}x${stepAReady.canvasHeight}, ${pixelStats.distinctColors}+ distinct composited RGB colors, ${loadedFonts.length} daemon font(s) / ${totalFontBytes} B over ${binaryOutputFrameCount} binary 0x21 WS frame(s), ${binaryEventFrameCount} binary 0x20 PTY frames, ack-initial ok, real restty WASM Find verified "browser-e2e-ok" 1/1, zero CDN)`,
+      `Browser E2E Step A passed (real Paseo 0.18.2 DaemonClient + PluginRpcProvider, backend=${stepAReady.backend}, dpr=${stepALayout.dpr}, maxTouchPoints=${stepALayout.maxTouchPoints}, full-bleed canvas=${stepALayout.canvasWidth}x${stepALayout.canvasHeight} / CSS ${Math.round(stepALayout.canvasRect.width)}x${Math.round(stepALayout.canvasRect.height)}, grid=${stepALayout.gridCols}x${stepALayout.gridRows}, paneBg=${stepALayout.paneBackground}, ${pixelStats.distinctColors}+ distinct composited RGB colors, ${loadedFonts.length} daemon font(s) / ${totalFontBytes} B over ${binaryOutputFrameCount} binary 0x21 WS frame(s), ${binaryEventFrameCount} binary 0x20 PTY frames, ack-initial ok, real restty WASM Find verified "browser-e2e-ok" 1/1, zero CDN)`,
     );
 
     // === Step B: Atomic handover rollback on staging output subscription rpc_error + canvas/sub identity survival ===
@@ -2460,6 +2594,174 @@ async function main() {
 
     pass(
       `Browser E2E Step C passed (REAL Paseo DaemonClient WS reconnect #${wsConnectionCount} + OwnedSubscriptions.restore(), wrapped ring replayStartOffset=${wrappedInfo.replayStartOffset}, stale fromOffset=0 triggered "${resumedState.newGap.error}", resumed seamlessly at mode="continue" fromOffset=${resumedState.newContinue.fromOffset} with same <canvas> & zero historyGap banner, real restty WASM Find verified BOTH "after-wrap-ok" 1/1 AND pre-reconnect "pre-wrap-marker" 1/1, 0 uncaught page exceptions)`,
+    );
+
+    // === Step C2 (Bug #2 Regression): Paseo <RetainedPanel display: none> Hide -> Background Output -> Visible Restore ===
+    const preHideLayout = await inspectFullBleedLayout();
+    if (!preHideLayout || preHideLayout.gridCols < 80 || preHideLayout.gridRows < 20 || !preHideLayout.sameCanvas) {
+      throw new Error(`Step C2 pre-hide layout unexpected: ${JSON.stringify(preHideLayout)}`);
+    }
+
+    await cdp.evaluate(`(() => {
+      const host = document.getElementById("paseo-retained-panel-sim");
+      if (!host) throw new Error("Missing #paseo-retained-panel-sim container");
+      host.style.display = "none";
+    })()`);
+    await sleep(200);
+
+    // Deliver fresh PTY output while the RetainedPanel is hidden under display: none.
+    const bgWrite = await invokeWorkerRpc("ghostty.session.write", {
+      sessionId: initialSessionId,
+      data: "printf '%s-%s\\n' background resume-ok\n",
+    });
+    if (!bgWrite?.ok) {
+      throw new Error(`Step C2 background PTY write failed: ${JSON.stringify(bgWrite)}`);
+    }
+    await sleep(200);
+
+    await cdp.evaluate(`(() => {
+      const host = document.getElementById("paseo-retained-panel-sim");
+      host.style.display = "flex";
+    })()`);
+
+    const restoredLayout = await waitFor(
+      "Step C2: RetainedPanel restored from display:none with full-bleed canvas, full grid (>=80x20), and same <canvas>",
+      STEP_TIMEOUT_MS,
+      async () => {
+        const l = await inspectFullBleedLayout();
+        if (!l || !l.canvasRect) return null;
+        const wDiff = Math.abs(l.canvasRect.width - l.surfaceRect.width);
+        const hDiff = Math.abs(l.canvasRect.height - l.surfaceRect.height);
+        const minW = Math.floor(l.canvasRect.width * 2) - 4;
+        const minH = Math.floor(l.canvasRect.height * 2) - 4;
+        if (
+          wDiff <= 2 &&
+          hDiff <= 2 &&
+          l.canvasWidth >= minW &&
+          l.canvasHeight >= minH &&
+          l.gridCols >= 80 &&
+          l.gridRows >= 20 &&
+          l.sameCanvas
+        ) {
+          return l;
+        }
+        return null;
+      },
+      getDiagnostics,
+    );
+
+    const collapsedResizes = resizeRpcCalls.filter((r) => r.cols <= 10 || r.rows <= 4);
+    if (collapsedResizes.length > 0) {
+      throw new Error(
+        `Step C2 regression: collapsed 10x4 resize RPC(s) emitted while hidden: ${JSON.stringify(collapsedResizes)}`,
+      );
+    }
+    assertFullBleedGeometry(restoredLayout, "Step C2 restored");
+    // Give unpaused renderer a couple frames to paint restored pixels before screenshot capture.
+    await sleep(150);
+    const restoredPixelStats = await assertCanvasNonBlankPixels(restoredLayout.canvasRect, "Step C2 restored");
+    await assertMarkersInResttyWasmFind(cdp, ["background-resume-ok"], getDiagnostics);
+
+    pass(
+      `Browser E2E Step C2 passed (RetainedPanel display:none 400ms -> visible restore, 0 collapsed <=10x4 resize RPCs, grid=${restoredLayout.gridCols}x${restoredLayout.gridRows}, full-bleed canvas=${restoredLayout.canvasWidth}x${restoredLayout.canvasHeight} preserved exact DOM identity, ${restoredPixelStats.distinctColors}+ distinct composited RGB colors, real restty WASM Find verified "background-resume-ok" 1/1 without reload)`,
+    );
+
+    // === Step C3 (Bug #2 Regression): Automatic GPU Context-Loss Recovery Without Losing PTY Session ===
+    const createdBeforeLoss = createdSessionIds.length;
+    const closedBeforeLoss = closedSessionIds.length;
+
+    const lossDispatch = await cdp.evaluate(`(() => {
+      const surfaces = Array.from(document.querySelectorAll('[data-testid="terminal-surface"]'));
+      const surface = surfaces.find((el) => {
+        const rect = el.getBoundingClientRect();
+        return rect.width > 10 && rect.height > 10;
+      });
+      const canvas = surface?.querySelector("canvas");
+      if (!canvas) return { ok: false, defaultPrevented: false };
+      window.__e2ePreLossCanvas = canvas;
+      const evt = new Event("webglcontextlost", { cancelable: true });
+      canvas.dispatchEvent(evt);
+      return { ok: true, defaultPrevented: evt.defaultPrevented };
+    })()`);
+    if (!lossDispatch?.ok || !lossDispatch.defaultPrevented) {
+      throw new Error(`Step C3: failed to dispatch handled webglcontextlost event (${JSON.stringify(lossDispatch)})`);
+    }
+
+    const recoveredState = await waitFor(
+      "Step C3: automatic renderer recovery mounting a fresh full-bleed <canvas> on the SAME PTY session",
+      STEP_TIMEOUT_MS,
+      async () => {
+        const snap = await cdp.evaluate(`(() => {
+          const e2e = window.__paseoE2E;
+          const surfaces = Array.from(document.querySelectorAll('[data-testid="terminal-surface"]'));
+          const surface = surfaces.find((el) => {
+            let cur = el;
+            while (cur && cur !== document.body) {
+              const cs = window.getComputedStyle(cur);
+              if (cs.opacity === "0" || cs.pointerEvents === "none" || cs.display === "none") return false;
+              cur = cur.parentElement;
+            }
+            const rect = el.getBoundingClientRect();
+            return rect.width > 10 && rect.height > 10;
+          });
+          const canvas = surface?.querySelector("canvas") || null;
+          const bodyText = document.body?.innerText || "";
+          const outSub = e2e?.getActiveOutputSubInfo?.() || null;
+          return {
+            sessionId: e2e?.tabState?.sessionId || null,
+            hasFreshCanvas: Boolean(canvas && window.__e2ePreLossCanvas && canvas !== window.__e2ePreLossCanvas),
+            outputLive: outSub?.status === "live",
+            unavailable: bodyText.includes("GPU renderer unavailable"),
+            hasGpuBackend: /(WebGPU|WebGL2)/.test(bodyText),
+          };
+        })()`);
+        if (snap?.unavailable) {
+          throw new Error("Step C3: renderer settled on GPU renderer unavailable after webglcontextlost");
+        }
+        if (!snap || snap.sessionId !== initialSessionId || !snap.hasFreshCanvas || !snap.outputLive || !snap.hasGpuBackend) {
+          return null;
+        }
+        const layout = await inspectFullBleedLayout();
+        if (!layout || !layout.canvasRect) return null;
+        const wDiff = Math.abs(layout.canvasRect.width - layout.surfaceRect.width);
+        const hDiff = Math.abs(layout.canvasRect.height - layout.surfaceRect.height);
+        const minW = Math.floor(layout.canvasRect.width * 2) - 4;
+        const minH = Math.floor(layout.canvasRect.height * 2) - 4;
+        if (wDiff <= 2 && hDiff <= 2 && layout.canvasWidth >= minW && layout.canvasHeight >= minH) {
+          return { snap, layout };
+        }
+        return null;
+      },
+      getDiagnostics,
+    );
+
+    if (createdSessionIds.length !== createdBeforeLoss) {
+      throw new Error(
+        `Step C3 regression: GPU context-loss recovery created a new PTY session instead of reusing ${initialSessionId} (created=${JSON.stringify(createdSessionIds)})`,
+      );
+    }
+    if (closedSessionIds.length !== closedBeforeLoss || closedSessionIds.includes(initialSessionId)) {
+      throw new Error(
+        `Step C3 regression: GPU context-loss recovery closed original PTY session ${initialSessionId} (closed=${JSON.stringify(closedSessionIds)})`,
+      );
+    }
+    assertFullBleedGeometry(recoveredState.layout, "Step C3 recovered");
+
+    // Verify earlier marker replayed from server 2 MiB ring into the freshly recovered GPU canvas!
+    await assertMarkersInResttyWasmFind(cdp, ["background-resume-ok"], getDiagnostics);
+
+    // Type new command into the SAME PTY after automatic GPU recovery and verify BOTH markers in WASM Find!
+    await typeTerminalCommandViaCdp(cdp, "printf %s-%s after gpu-recover-ok\n");
+    await assertMarkersInResttyWasmFind(cdp, ["after-gpu-recover-ok", "background-resume-ok"], getDiagnostics);
+
+    const recoveredPixelStats = await assertCanvasNonBlankPixels(recoveredState.layout.canvasRect, "Step C3 recovered");
+
+    if (cdp.pageExceptions.length > 0) {
+      throw new Error(`Uncaught browser page exception(s) after Step C3: ${JSON.stringify(cdp.pageExceptions)}`);
+    }
+
+    pass(
+      `Browser E2E Step C3 passed (webglcontextlost triggered automatic GPU recovery on SAME PTY ${initialSessionId}, fresh full-bleed canvas=${recoveredState.layout.canvasWidth}x${recoveredState.layout.canvasHeight}, ${recoveredPixelStats.distinctColors}+ distinct composited RGB colors, real restty WASM Find verified BOTH replayed "background-resume-ok" 1/1 AND new "after-gpu-recover-ok" 1/1, 0 uncaught page exceptions)`,
     );
 
     // === Step D: Clean DaemonClient + Chrome pipe close + graceful plugin-process.js shutdown (exit code 0) ===

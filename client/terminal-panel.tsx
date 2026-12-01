@@ -224,6 +224,56 @@ export interface ResyncTracker {
   getAttempts(): number;
 }
 
+export interface AutoRecoveryBudget {
+  tryConsume(now?: number): boolean;
+  getRecentCount(now?: number): number;
+  reset(): void;
+}
+
+export const MAX_AUTO_GPU_RECOVERIES = 3;
+export const AUTO_GPU_RECOVERY_WINDOW_MS = 30_000;
+
+/**
+ * Sliding-window budget bounding automatic GPU context-loss recoveries so
+ * transient macOS/Electron sleep or swapchain losses self-heal seamlessly
+ * without ever entering an infinite reload loop.
+ */
+export function createAutoRecoveryBudget(
+  maxAttempts: number = MAX_AUTO_GPU_RECOVERIES,
+  windowMs: number = AUTO_GPU_RECOVERY_WINDOW_MS,
+): AutoRecoveryBudget {
+  const safeMax =
+    Number.isInteger(maxAttempts) && maxAttempts >= 0 ? maxAttempts : 0;
+  const safeWindow =
+    Number.isFinite(windowMs) && windowMs > 0 ? windowMs : 1;
+  const timestamps: number[] = [];
+
+  const prune = (now: number): void => {
+    const cutoff = now - safeWindow;
+    while (timestamps.length > 0 && timestamps[0] <= cutoff) {
+      timestamps.shift();
+    }
+  };
+
+  return {
+    tryConsume(now: number = Date.now()): boolean {
+      prune(now);
+      if (timestamps.length >= safeMax) {
+        return false;
+      }
+      timestamps.push(now);
+      return true;
+    },
+    getRecentCount(now: number = Date.now()): number {
+      prune(now);
+      return timestamps.length;
+    },
+    reset(): void {
+      timestamps.length = 0;
+    },
+  };
+}
+
 export const MAX_STAGED_HANDOVER_BYTES = 512 * 1024;
 export const HANDOVER_TIMEOUT_MS = 10_000;
 export const HANDOVER_CONFIRM_TIMEOUT_MS = 5_000;
@@ -1204,6 +1254,8 @@ export function GhosttyTerminalPanel({
 
   const [suspendingForReload, setSuspendingForReload] =
     useState<boolean>(false);
+  const suspendingForReloadRef = useRef<boolean>(suspendingForReload);
+  suspendingForReloadRef.current = suspendingForReload;
   const [mountedRendererConfig, setMountedRendererConfig] =
     useState<RendererMountConfig | null>(null);
 
@@ -1214,6 +1266,14 @@ export function GhosttyTerminalPanel({
 
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [rendererError, setRendererError] = useState<string | null>(null);
+  const rendererErrorRef = useRef<string | null>(rendererError);
+  rendererErrorRef.current = rendererError;
+  const autoRecoveryBudgetRef = useRef<AutoRecoveryBudget>(
+    createAutoRecoveryBudget(
+      MAX_AUTO_GPU_RECOVERIES,
+      AUTO_GPU_RECOVERY_WINDOW_MS,
+    ),
+  );
   const [fontWarning, setFontWarning] = useState<boolean>(false);
   const [historyGapNotice, setHistoryGapNotice] = useState<boolean>(false);
   const [isResyncing, setIsResyncing] = useState<boolean>(false);
@@ -4105,13 +4165,15 @@ export function GhosttyTerminalPanel({
    * R2-H4: Suspend active & provisional subscriptions BEFORE remounting the GPU
    * renderer, then wait for onRendererReady + reattach to mount one clean replay.
    */
-  const handleReloadRenderer = useCallback(() => {
+  const reloadRendererSurface = useCallback(() => {
     cancelActiveProvisionalHandover();
     clearResizeRetryTimer();
     const nextSlot = ++nextSlotIdRef.current;
     activeSlotIdRef.current = nextSlot;
     terminalRef.current = null;
     rendererReadyRef.current = false;
+    suspendingForReloadRef.current = true;
+    rendererErrorRef.current = null;
     setRendererReady(false);
     setSuspendingForReload(true);
     setRendererError(null);
@@ -4129,6 +4191,49 @@ export function GhosttyTerminalPanel({
     setStreamMode("reconstruct");
     setActiveSlotId(nextSlot);
   }, [cancelActiveProvisionalHandover, clearResizeRetryTimer]);
+
+  const handleReloadRenderer = useCallback(() => {
+    autoRecoveryBudgetRef.current.reset();
+    reloadRendererSurface();
+  }, [reloadRendererSurface]);
+
+  /**
+   * Bounded automatic GPU recovery handler wired to WebGL context loss,
+   * WebGPU device loss, and post-resume collapsed-surface detection. Remounts
+   * the GPU canvas & replays from the server ring without closing the PTY.
+   */
+  const handleSlotRendererContextLost = useCallback(
+    (slotId: number, reason: string) => {
+      if (slotId !== activeSlotIdRef.current) {
+        const target = provisionalTargetRef.current;
+        if (target && target.slotId === slotId) {
+          abortProvisionalHandover(
+            target.handoverId,
+            reason || "Replacement renderer context lost",
+          );
+        }
+        return;
+      }
+      if (
+        suspendingForReloadRef.current ||
+        rendererErrorRef.current !== null
+      ) {
+        return;
+      }
+      if (autoRecoveryBudgetRef.current.tryConsume()) {
+        reloadRendererSurface();
+        return;
+      }
+      const detail = reason.trim() || "context-lost";
+      rendererReadyRef.current = false;
+      suspendingForReloadRef.current = false;
+      rendererErrorRef.current = detail;
+      setRendererReady(false);
+      setSuspendingForReload(false);
+      setRendererError(detail);
+    },
+    [abortProvisionalHandover, reloadRendererSurface],
+  );
 
   const handleCycleTheme = useCallback(() => {
     const nextOverride = getNextThemeOverride(tabStateRef.current.themeOverride);
@@ -4973,6 +5078,9 @@ export function GhosttyTerminalPanel({
                 onRendererError={(backend, message) => {
                   handleSlotRendererError(slotId, backend, message);
                 }}
+                onRendererContextLost={(reason) => {
+                  handleSlotRendererContextLost(slotId, reason);
+                }}
                 onFontWarning={(missing) => {
                   handleSlotFontWarning(slotId, missing);
                 }}
@@ -5138,16 +5246,18 @@ const styles = StyleSheet.create({
   terminalSurfaceHost: {
     position: "relative",
     flex: 1,
+    width: "100%",
+    height: "100%",
     minWidth: 0,
     minHeight: 0,
     overflow: "hidden",
   },
   activeSlotHost: {
-    flex: 1,
-    width: "100%",
-    height: "100%",
-    minWidth: 0,
-    minHeight: 0,
+    position: "absolute",
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
     opacity: 1,
   },
   stagingSlotHost: {

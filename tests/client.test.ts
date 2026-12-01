@@ -45,6 +45,21 @@ vi.mock("@getpaseo/plugin/client", async (importOriginal) => {
   };
 });
 
+vi.mock("restty/internal/runtime", () => {
+  const makeSession = () => ({
+    getWasm: vi.fn(async () => ({})),
+    getWebGPUCore: vi.fn(async () => null),
+    getFontResourceStore: vi.fn(() => ({})),
+    addWasmLogListener: vi.fn(),
+    removeWasmLogListener: vi.fn(),
+  });
+  const shared = makeSession();
+  return {
+    createResttyRuntimeSession: vi.fn(() => makeSession()),
+    getDefaultResttyRuntimeSession: vi.fn(() => shared),
+  };
+});
+
 import contribute from "../index.client";
 import { GHOSTTY_PLUGIN_ICON, GHOSTTY_SVG } from "../client/icon";
 import {
@@ -53,11 +68,14 @@ import {
   detectSettingsFieldConflicts,
 } from "../client/settings-screen";
 import {
+  AUTO_GPU_RECOVERY_WINDOW_MS,
   computeSuppressReplies,
+  createAutoRecoveryBudget,
   createResyncTracker,
   createStagedHandoverBuffer,
   decideGapRecovery,
   mapWithConcurrencyLimit,
+  MAX_AUTO_GPU_RECOVERIES,
   MAX_CONCURRENT_FONT_FETCHES,
   MAX_STAGED_HANDOVER_BYTES,
   resolveRecoverySubscribeMode,
@@ -65,14 +83,17 @@ import {
 import {
   createFontReconciler,
   createLatestOnlySerializer,
+  evaluateContainerVisibility,
   filterValidLocalFonts,
   getAvailableBuiltinGhosttyThemes,
+  ghosttyColorToHex,
   hasValidFontMagicBytes,
   isTerminalAutoReply,
   isTerminalKeyTarget,
   isWebHost,
   mapMacOptionKeyToMetaSequence,
   MAX_PENDING_OUTPUT_BYTES,
+  MIN_RENDERABLE_CONTAINER_PX,
   resolveGhosttyTheme,
   VT_FULL_RESET_SEQUENCE,
   type LocalFontBuffer,
@@ -301,6 +322,15 @@ describe("client static DOM, Node isolation, and Round 1/2/3 safety invariants",
     );
     expect(MAX_PENDING_OUTPUT_BYTES).toBe(512 * 1024);
     expect(webSource).toMatch(/\bautoInit\s*:\s*false\b/);
+    expect(webSource).toMatch(/\bautoResize\s*:\s*false\b/);
+    expect(webSource).toMatch(/\bpaneStyles\s*:/);
+    expect(webSource).toMatch(/paneClassName\s*:\s*"pane ghostty-pane xterm"/);
+    expect(webSource).toMatch(
+      /canvasClassName\s*:\s*"pane-canvas ghostty-canvas"/,
+    );
+    expect(webSource).toMatch(
+      /imeInputClassName\s*:\s*"pane-ime-input restty-pane-ime-input ghostty-ime-input"/,
+    );
     expect(webSource).toMatch(/\.runtime\.lifecycle\.init\s*\(\s*\)/);
     expect(webSource).toMatch(/\bMAX_PENDING_OUTPUT_BYTES\b/);
     expect(webSource).toMatch(/\bdefaultContextMenu\s*:\s*false\b/);
@@ -363,6 +393,122 @@ describe("client/web.ts pure helpers", () => {
 
     Reflect.set(globalThis, "document", {});
     expect(isWebHost()).toBe(true);
+  });
+
+  it("evaluates container visibility cleanly across visible, document-hidden, display-none, collapsed, and happy-dom no-layout states", () => {
+    expect(MIN_RENDERABLE_CONTAINER_PX).toBe(16);
+
+    // Visible full-size container
+    expect(
+      evaluateContainerVisibility({
+        documentVisibilityState: "visible",
+        hasDisplayNoneAncestor: false,
+        rectWidth: 1280,
+        rectHeight: 680,
+        hasObservedNonZeroSize: true,
+      }),
+    ).toEqual({ visible: true, reason: "visible" });
+
+    // Background browser/Electron tab
+    expect(
+      evaluateContainerVisibility({
+        documentVisibilityState: "hidden",
+        hasDisplayNoneAncestor: false,
+        rectWidth: 1280,
+        rectHeight: 680,
+        hasObservedNonZeroSize: true,
+      }),
+    ).toEqual({ visible: false, reason: "document-hidden" });
+
+    // Paseo <RetainedPanel display: none> (visibilityState stays "visible")
+    expect(
+      evaluateContainerVisibility({
+        documentVisibilityState: "visible",
+        hasDisplayNoneAncestor: true,
+        rectWidth: 0,
+        rectHeight: 0,
+        hasObservedNonZeroSize: false,
+      }),
+    ).toEqual({ visible: false, reason: "display-none" });
+
+    // Collapsed after having observed non-zero layout dimensions
+    expect(
+      evaluateContainerVisibility({
+        documentVisibilityState: "visible",
+        hasDisplayNoneAncestor: false,
+        rectWidth: 0,
+        rectHeight: 0,
+        hasObservedNonZeroSize: true,
+      }),
+    ).toEqual({ visible: false, reason: "collapsed" });
+    expect(
+      evaluateContainerVisibility({
+        documentVisibilityState: "visible",
+        hasDisplayNoneAncestor: false,
+        rectWidth: 12,
+        rectHeight: 400,
+        hasObservedNonZeroSize: true,
+      }),
+    ).toEqual({ visible: false, reason: "collapsed" });
+
+    // happy-dom no-layout-engine (0x0 rect, never observed non-zero size, no display:none) stays visible
+    expect(
+      evaluateContainerVisibility({
+        documentVisibilityState: "visible",
+        hasDisplayNoneAncestor: false,
+        rectWidth: 0,
+        rectHeight: 0,
+        hasObservedNonZeroSize: false,
+      }),
+    ).toEqual({ visible: true, reason: "visible" });
+  });
+
+  it("normalizes Ghostty RGB/hex colors via ghosttyColorToHex and extracts background from resolved themes", () => {
+    expect(ghosttyColorToHex({ r: 17, g: 19, b: 24 }, "#000000")).toBe(
+      "#111318",
+    );
+    expect(ghosttyColorToHex({ r: 0, g: 0, b: 0 }, "#111318")).toBe("#000000");
+    expect(ghosttyColorToHex({ r: 0.5, g: 0.25, b: 1 }, "#111318")).toBe(
+      "#8040ff",
+    );
+    expect(ghosttyColorToHex("#1A1E26", "#111318")).toBe("#1a1e26");
+    expect(ghosttyColorToHex("#abc", "#111318")).toBe("#aabbcc");
+    expect(ghosttyColorToHex("252b37", "#111318")).toBe("#252b37");
+    expect(ghosttyColorToHex(undefined, "#1a1e26")).toBe("#1a1e26");
+    expect(ghosttyColorToHex("not-a-color", "#1a1e26")).toBe("#1a1e26");
+
+    const paseoTheme = resolveGhosttyTheme(
+      { ...DEFAULT_GHOSTTY_SETTINGS, themeMode: "paseo" },
+      DARK_PASEO_PALETTE,
+    );
+    expect(
+      ghosttyColorToHex(paseoTheme.colors.background, DARK_PASEO_PALETTE.surface0),
+    ).toBe("#111318");
+  });
+
+  it("bounds automatic GPU recovery retries within a sliding time window via createAutoRecoveryBudget", () => {
+    expect(MAX_AUTO_GPU_RECOVERIES).toBe(3);
+    expect(AUTO_GPU_RECOVERY_WINDOW_MS).toBe(30_000);
+
+    const budget = createAutoRecoveryBudget(3, 30_000);
+    expect(budget.getRecentCount(1_000)).toBe(0);
+    expect(budget.tryConsume(1_000)).toBe(true);
+    expect(budget.tryConsume(5_000)).toBe(true);
+    expect(budget.tryConsume(10_000)).toBe(true);
+    expect(budget.getRecentCount(10_000)).toBe(3);
+
+    // 4th rapid loss within 30s is rejected so recovery never infinite-loops
+    expect(budget.tryConsume(12_000)).toBe(false);
+
+    // Once the earliest attempt ages past 30s (t = 31_001), 1 slot frees cleanly
+    expect(budget.getRecentCount(31_001)).toBe(2);
+    expect(budget.tryConsume(31_001)).toBe(true);
+    expect(budget.tryConsume(31_002)).toBe(false);
+
+    // Manual reset clears history immediately
+    budget.reset();
+    expect(budget.getRecentCount(31_002)).toBe(0);
+    expect(budget.tryConsume(31_002)).toBe(true);
   });
 
   it("validates SFNT/OpenType/TTC font magic headers and filters invalid local font buffers", () => {

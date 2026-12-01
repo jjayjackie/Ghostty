@@ -21,25 +21,39 @@ import {
   STREAM_FLAG_STARTUP_PROBE,
 } from "../shared/stream-frame";
 
+interface DomEventLike {
+  readonly defaultPrevented: boolean;
+}
+
 interface DomElementLike {
   textContent: string | null;
+  className: string;
+  readonly style: {
+    display: string;
+    width: string;
+    height: string;
+    backgroundColor: string;
+  };
   getAttribute(name: string): string | null;
   querySelectorAll(selector: string): Iterable<DomElementLike>;
   appendChild(child: DomElementLike): DomElementLike;
+  dispatchEvent(event: unknown): boolean;
   remove(): void;
   click(): void;
 }
 
 interface DomDocumentLike {
   readonly body: DomElementLike;
+  readonly visibilityState?: string;
   createElement(tag: string): DomElementLike;
+  dispatchEvent(event: unknown): boolean;
 }
 
 interface TestGlobalScope {
   document: DomDocumentLike;
   IS_REACT_ACT_ENVIRONMENT: boolean;
   dispatchEvent?: (event: unknown) => boolean;
-  Event?: new (type: string) => unknown;
+  Event?: new (type: string, init?: { cancelable?: boolean }) => DomEventLike;
 }
 
 type SubscriptionStatusState =
@@ -72,9 +86,15 @@ interface MockResttyInstance {
   readonly id: number;
   readonly config: ResttyConfig;
   readonly transport: PtyTransport;
+  readonly paneContainer: DomElementLike;
+  readonly canvas: DomElementLike;
   screen: string;
   destroyed: boolean;
   clearedCount: number;
+  paused: boolean;
+  readonly pauseHistory: boolean[];
+  updateSizeCalls: number;
+  readonly paneStyleOptionsHistory: unknown[];
   simulateUserInput(text: string): boolean;
   simulateResize(cols: number, rows: number): boolean;
 }
@@ -161,6 +181,10 @@ const { harness } = vi.hoisted(() => {
     >(),
     nextResttyInitMode: "ready" as MockResttyInitMode,
     nextResttyInitGate: null as Promise<void> | null,
+    webGpuSessionCount: 0,
+    webGpuLostResolvers: [] as Array<
+      (info: { reason?: string; message?: string }) => void
+    >,
     consumeNextResttyInitMode(): MockResttyInitMode {
       const mode = state.nextResttyInitMode;
       state.nextResttyInitMode = "ready";
@@ -257,6 +281,8 @@ const { harness } = vi.hoisted(() => {
       state.customRpcHandlers.clear();
       state.nextResttyInitMode = "ready";
       state.nextResttyInitGate = null;
+      state.webGpuSessionCount = 0;
+      state.webGpuLostResolvers = [];
       state.toastShow.mockReset();
       state.toastError.mockReset();
       state.settingsState.values = defaultSettings;
@@ -415,6 +441,43 @@ vi.mock("@getpaseo/plugin/client", async () => {
   };
 });
 
+vi.mock("restty/internal/runtime", () => {
+  const shared = {
+    getWasm: vi.fn(async () => ({})),
+    getWebGPUCore: vi.fn(async () => null),
+    getFontResourceStore: vi.fn(() => ({})),
+    addWasmLogListener: vi.fn(),
+    removeWasmLogListener: vi.fn(),
+  };
+
+  return {
+    createResttyRuntimeSession: vi.fn(() => {
+      harness.webGpuSessionCount += 1;
+      let corePromise: Promise<{
+        device: { lost: Promise<{ reason?: string; message?: string }> };
+      }> | null = null;
+      return {
+        getWasm: shared.getWasm,
+        getFontResourceStore: shared.getFontResourceStore,
+        addWasmLogListener: shared.addWasmLogListener,
+        removeWasmLogListener: shared.removeWasmLogListener,
+        getWebGPUCore: vi.fn(() => {
+          if (!corePromise) {
+            const lost = new Promise<{ reason?: string; message?: string }>(
+              (resolve) => {
+                harness.webGpuLostResolvers.push(resolve);
+              },
+            );
+            corePromise = Promise.resolve({ device: { lost } });
+          }
+          return corePromise;
+        }),
+      };
+    }),
+    getDefaultResttyRuntimeSession: vi.fn(() => shared),
+  };
+});
+
 vi.mock("restty", async (importOriginal) => {
   const actual = await importOriginal<typeof import("restty")>();
 
@@ -422,9 +485,15 @@ vi.mock("restty", async (importOriginal) => {
     readonly id: number;
     readonly config: ResttyConfig;
     readonly transport: PtyTransport;
+    readonly paneContainer: DomElementLike;
+    readonly canvas: DomElementLike;
     screen = "";
     destroyed = false;
     clearedCount = 0;
+    paused = false;
+    readonly pauseHistory: boolean[] = [];
+    updateSizeCalls = 0;
+    readonly paneStyleOptionsHistory: unknown[] = [];
     private readonly initMode: MockResttyInitMode;
     private readonly initGate: Promise<void> | null;
     private lifecycleState: "created" | "ready" | "destroyed" = "created";
@@ -442,12 +511,28 @@ vi.mock("restty", async (importOriginal) => {
         throw new Error("MockRestty requires services.ptyTransport");
       }
       this.transport = services.ptyTransport;
+
+      const doc = (globalThis as unknown as TestGlobalScope).document;
+      const paneEl = doc.createElement("div");
+      paneEl.className = config.surface?.paneDom?.paneClassName ?? "pane";
+      const canvasEl = doc.createElement("canvas");
+      canvasEl.className =
+        config.surface?.paneDom?.canvasClassName ?? "pane-canvas";
+      paneEl.appendChild(canvasEl);
+      const rootEl = config.root as unknown as DomElementLike | undefined;
+      rootEl?.appendChild?.(paneEl);
+      this.paneContainer = paneEl;
+      this.canvas = canvasEl;
+
       harness.resttyInstances.push(this);
       harness.timeline.push({ kind: "restty_construct", resttyId: this.id });
     }
 
     getActivePane() {
       return {
+        container: this.paneContainer,
+        canvas: this.canvas,
+        focusTarget: this.canvas,
         runtime: {
           lifecycle: {
             init: async () => {
@@ -456,6 +541,11 @@ vi.mock("restty", async (importOriginal) => {
               }
               if (this.initMode === "init_reject") {
                 throw new Error("WebGPU adapter unavailable");
+              }
+              if (this.initMode === "ready") {
+                await this.config.session?.getWebGPUCore?.(
+                  this.canvas as never,
+                );
               }
               this.lifecycleState = "ready";
             },
@@ -508,7 +598,18 @@ vi.mock("restty", async (importOriginal) => {
       return this.transport.resize(cols, rows);
     }
 
-    updateSize(): void {}
+    setPaused(value: boolean): void {
+      this.paused = Boolean(value);
+      this.pauseHistory.push(this.paused);
+    }
+
+    setPaneStyleOptions(options: unknown): void {
+      this.paneStyleOptionsHistory.push(options);
+    }
+
+    updateSize(): void {
+      this.updateSizeCalls += 1;
+    }
     clearScreen(): void {
       this.screen = "";
       this.clearedCount += 1;
@@ -531,6 +632,7 @@ vi.mock("restty", async (importOriginal) => {
     destroy(): void {
       this.destroyed = true;
       this.lifecycleState = "destroyed";
+      this.paneContainer.remove();
       harness.timeline.push({ kind: "restty_destroy", resttyId: this.id });
     }
   }
@@ -542,6 +644,7 @@ vi.mock("restty", async (importOriginal) => {
 });
 
 import { GhosttyTerminalPanel } from "../client/terminal-panel";
+import { invalidateManagedWebGpuSession } from "../client/web";
 
 function getTestGlobals(): TestGlobalScope {
   return globalThis as unknown as TestGlobalScope;
@@ -718,6 +821,7 @@ function createPanelHarness(initialSessionId: string | null = null) {
 }
 
 beforeEach(() => {
+  invalidateManagedWebGpuSession();
   harness.reset(DEFAULT_GHOSTTY_SETTINGS);
 });
 
@@ -3267,5 +3371,280 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
         input: { sessionId: "sess-1", cols: 140, rows: 42 },
       },
     ]);
+  });
+
+  it("Bug #1 regression: preserves restty paneDom classes, applies theme-matched paneStyles, enforces full-bleed styles, and disables autoResize", async () => {
+    const panel = createPanelHarness();
+    await panel.mount();
+
+    expect(harness.resttyInstances.length).toBe(1);
+    const inst = harness.resttyInstances[0];
+
+    expect(inst.config.surface?.paneDom).toEqual({
+      paneClassName: "pane ghostty-pane xterm",
+      canvasClassName: "pane-canvas ghostty-canvas",
+      imeInputClassName:
+        "pane-ime-input restty-pane-ime-input ghostty-ime-input",
+    });
+    expect(inst.config.surface?.paneStyles).toEqual({
+      paneBackground: "#111318",
+      splitBackground: "#111318",
+      inactivePaneOpacity: 1,
+      activePaneOpacity: 1,
+    });
+    const terminalConfig =
+      typeof inst.config.terminal === "function"
+        ? inst.config.terminal({} as never)
+        : inst.config.terminal;
+    expect(terminalConfig?.autoResize).toBe(false);
+
+    expect(inst.paneContainer.className).toBe("pane ghostty-pane xterm");
+    expect(inst.canvas.className).toBe("pane-canvas ghostty-canvas");
+    expect(inst.paneContainer.style.width).toBe("100%");
+    expect(inst.paneContainer.style.height).toBe("100%");
+    expect(inst.canvas.style.width).toBe("100%");
+    expect(inst.canvas.style.height).toBe("100%");
+    expect(inst.canvas.style.display).toBe("block");
+  });
+
+  it("Bug #2 regression (visibility & resize guard): pauses restty, skips updateSize, and drops 10x4 resize while hidden under display:none or visibilityState:hidden, then resumes & refits on restore", async () => {
+    const panel = createPanelHarness();
+    await panel.mount();
+
+    const inst1 = harness.resttyInstances[0];
+    const sub1 = requireActiveOutputSub("sess-1");
+    await act(async () => {
+      sub1.setState({ status: "live" });
+      sub1.onEventRef.current(
+        makeFrame(
+          0,
+          "vis-ok$ ",
+          STREAM_FLAG_REPLAY |
+            STREAM_FLAG_INITIAL |
+            STREAM_FLAG_REPLAY_END |
+            STREAM_FLAG_SESSION_ALIVE |
+            STREAM_FLAG_PRIMARY_VIEWER,
+          1,
+        ),
+      );
+    });
+    await flushAsync(6);
+
+    const globals = getTestGlobals();
+    expect(typeof globals.dispatchEvent).toBe("function");
+    expect(typeof globals.Event).toBe("function");
+
+    // Path A: Paseo <RetainedPanel> toggles ancestor display: "none"
+    expect(inst1.paused).toBe(false);
+    harness.rpcCalls.length = 0;
+
+    await act(async () => {
+      panel.container.style.display = "none";
+      globals.dispatchEvent!(new globals.Event!("resize"));
+    });
+    await flushAsync(4);
+
+    expect(inst1.paused).toBe(true);
+    const updateCallsWhileHidden = inst1.updateSizeCalls;
+
+    // Further resize events and 1x1 PTY shrink while hidden MUST be ignored (no 10x4 sent!)
+    await act(async () => {
+      globals.dispatchEvent!(new globals.Event!("resize"));
+      expect(inst1.simulateResize(1, 1)).toBe(false);
+    });
+    await flushAsync(4);
+
+    expect(inst1.updateSizeCalls).toBe(updateCallsWhileHidden);
+    expect(
+      harness.rpcCalls.filter((c) => c.method === "ghostty.session.resize"),
+    ).toEqual([]);
+    expect(panel.container.textContent ?? "").not.toContain("10×4");
+
+    // Restore display: "flex" -> unpauses and refits immediately
+    await act(async () => {
+      panel.container.style.display = "flex";
+      globals.dispatchEvent!(new globals.Event!("resize"));
+    });
+    await flushAsync(6);
+
+    expect(inst1.paused).toBe(false);
+    expect(inst1.updateSizeCalls).toBeGreaterThan(updateCallsWhileHidden);
+
+    // Path B: document.visibilityState = "hidden" -> pauses & drops resize, then resumes on "visible"
+    let mockVisibilityState = "hidden";
+    Object.defineProperty(globals.document, "visibilityState", {
+      configurable: true,
+      get: () => mockVisibilityState,
+    });
+    try {
+      harness.rpcCalls.length = 0;
+      await act(async () => {
+        globals.document.dispatchEvent(new globals.Event!("visibilitychange"));
+      });
+      await flushAsync(4);
+
+      expect(inst1.paused).toBe(true);
+      const callsAtDocHidden = inst1.updateSizeCalls;
+      await act(async () => {
+        expect(inst1.simulateResize(1, 1)).toBe(false);
+      });
+      expect(
+        harness.rpcCalls.filter((c) => c.method === "ghostty.session.resize"),
+      ).toEqual([]);
+
+      mockVisibilityState = "visible";
+      await act(async () => {
+        globals.document.dispatchEvent(new globals.Event!("visibilitychange"));
+      });
+      await flushAsync(6);
+
+      expect(inst1.paused).toBe(false);
+      expect(inst1.updateSizeCalls).toBeGreaterThan(callsAtDocHidden);
+    } finally {
+      Reflect.deleteProperty(globals.document, "visibilityState");
+    }
+  });
+
+  it("Bug #2 regression (GPU recovery): auto-recovers on webglcontextlost and GPUDevice.lost without closing PTY, deferring recovery while hidden", async () => {
+    const panel = createPanelHarness();
+    await panel.mount();
+
+    const inst1 = harness.resttyInstances[0];
+    const sub1 = requireActiveOutputSub("sess-1");
+    await act(async () => {
+      sub1.setState({ status: "live" });
+      sub1.onEventRef.current(
+        makeFrame(
+          0,
+          "before-loss$ ",
+          STREAM_FLAG_REPLAY |
+            STREAM_FLAG_INITIAL |
+            STREAM_FLAG_REPLAY_END |
+            STREAM_FLAG_SESSION_ALIVE |
+            STREAM_FLAG_PRIMARY_VIEWER,
+          1,
+        ),
+      );
+    });
+    await flushAsync(6);
+
+    const globals = getTestGlobals();
+    expect(typeof globals.Event).toBe("function");
+
+    // Part A: webglcontextlost on active canvas -> calls preventDefault() & reloads renderer on SAME sess-1
+    harness.rpcCalls.length = 0;
+    const lostEvent = new globals.Event!("webglcontextlost", {
+      cancelable: true,
+    });
+    await act(async () => {
+      inst1.canvas.dispatchEvent(lostEvent);
+    });
+    await flushAsync(20);
+
+    expect(lostEvent.defaultPrevented).toBe(true);
+    expect(harness.resttyInstances.length).toBe(2);
+    expect(inst1.destroyed).toBe(true);
+    const inst2 = harness.resttyInstances[1];
+    expect(inst2.destroyed).toBe(false);
+    expect(panel.getTabState().sessionId).toBe("sess-1");
+    expect(
+      harness.rpcCalls.filter(
+        (c) =>
+          c.method === "ghostty.session.close" ||
+          c.method === "ghostty.session.create",
+      ),
+    ).toEqual([]);
+
+    const subAfterWebGl = requireActiveOutputSub("sess-1");
+    expect(subAfterWebGl.input).toEqual({
+      sessionId: "sess-1",
+      fromOffset: 0,
+      mode: "reconstruct",
+      viewerId: expect.any(String),
+    });
+
+    // Part B: GPUDevice.lost while container is hidden -> deferred until container becomes visible again
+    const sessionsBeforeGpuLoss = harness.webGpuSessionCount;
+    expect(harness.webGpuLostResolvers.length).toBeGreaterThanOrEqual(1);
+
+    await act(async () => {
+      panel.container.style.display = "none";
+      globals.dispatchEvent!(new globals.Event!("resize"));
+    });
+    await flushAsync(4);
+    expect(inst2.paused).toBe(true);
+
+    harness.rpcCalls.length = 0;
+    const latestLostResolver =
+      harness.webGpuLostResolvers[harness.webGpuLostResolvers.length - 1];
+    await act(async () => {
+      latestLostResolver({ reason: "destroyed", message: "Metal GPU reset" });
+    });
+    await flushAsync(12);
+
+    // Still hidden -> recovery MUST be deferred (no 3rd Restty mounted while display:none)
+    expect(harness.resttyInstances.length).toBe(2);
+    expect(inst2.destroyed).toBe(false);
+
+    // Restoring visibility triggers deferred recovery, acquires a fresh WebGPU session, and preserves sess-1
+    await act(async () => {
+      panel.container.style.display = "flex";
+      globals.dispatchEvent!(new globals.Event!("resize"));
+    });
+    await flushAsync(20);
+
+    expect(harness.resttyInstances.length).toBe(3);
+    expect(inst2.destroyed).toBe(true);
+    expect(harness.resttyInstances[2].destroyed).toBe(false);
+    expect(harness.webGpuSessionCount).toBeGreaterThan(sessionsBeforeGpuLoss);
+    expect(panel.getTabState().sessionId).toBe("sess-1");
+    expect(
+      harness.rpcCalls.filter(
+        (c) =>
+          c.method === "ghostty.session.close" ||
+          c.method === "ghostty.session.create",
+      ),
+    ).toEqual([]);
+  });
+
+  it("Bug #2 regression (bounded auto-recovery): stops auto-reloading after 3 rapid context losses and surfaces manual Reload banner without closing PTY", async () => {
+    const panel = createPanelHarness();
+    await panel.mount();
+
+    const globals = getTestGlobals();
+    expect(typeof globals.Event).toBe("function");
+
+    // 3 rapid context losses within 30s auto-recover cleanly (inst1 -> inst2 -> inst3 -> inst4)
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      const current = harness.resttyInstances[harness.resttyInstances.length - 1];
+      await act(async () => {
+        current.canvas.dispatchEvent(
+          new globals.Event!("webglcontextlost", { cancelable: true }),
+        );
+      });
+      await flushAsync(20);
+      expect(harness.resttyInstances.length).toBe(attempt + 1);
+      expect(current.destroyed).toBe(true);
+    }
+
+    // 4th rapid context loss exhausts the sliding-window budget -> surfaces error banner instead of looping
+    harness.rpcCalls.length = 0;
+    const fourthInst =
+      harness.resttyInstances[harness.resttyInstances.length - 1];
+    await act(async () => {
+      fourthInst.canvas.dispatchEvent(
+        new globals.Event!("webglcontextlost", { cancelable: true }),
+      );
+    });
+    await flushAsync(12);
+
+    expect(harness.resttyInstances.length).toBe(4);
+    expect(panel.container.textContent ?? "").toContain(
+      "GPU renderer unavailable",
+    );
+    expect(panel.getTabState().sessionId).toBe("sess-1");
+    expect(
+      harness.rpcCalls.filter((c) => c.method === "ghostty.session.close"),
+    ).toEqual([]);
   });
 });
