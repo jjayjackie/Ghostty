@@ -17,7 +17,7 @@ export const DEFAULT_INFLIGHT_UPLOAD_TTL_MS = 5 * 60 * 1000; // 5 minutes
 export const DEFAULT_ATTACHMENT_CLEANUP_INTERVAL_MS = 60 * 1000; // 1 minute
 
 const VALID_UPLOAD_ID_PATTERN = /^[a-zA-Z0-9_-]{8,64}$/;
-const FORBIDDEN_PATH_CHAR_PATTERN = /[\0\r\n]/;
+const FORBIDDEN_PATH_CHAR_PATTERN = /[\x00-\x1f\x7f]/;
 const SAFE_EXT_PATTERN = /^\.[a-z0-9]{1,12}$/i;
 
 const MIME_TO_EXTENSION: Readonly<Record<string, string>> = {
@@ -557,7 +557,11 @@ export class AttachmentStore {
     filePath: string,
     expectedSize?: number,
   ): Promise<VerifyLocalFileOutput> {
-    if (this.disposed || typeof filePath !== "string") {
+    if (
+      this.disposed ||
+      typeof filePath !== "string" ||
+      FORBIDDEN_PATH_CHAR_PATTERN.test(filePath)
+    ) {
       return { exists: false, normalizedPath: null };
     }
 
@@ -565,7 +569,6 @@ export class AttachmentStore {
     if (
       trimmed.length === 0 ||
       trimmed.length > 4096 ||
-      FORBIDDEN_PATH_CHAR_PATTERN.test(trimmed) ||
       !path.isAbsolute(trimmed)
     ) {
       return { exists: false, normalizedPath: null };
