@@ -8179,17 +8179,20 @@ describe("index.server.ts contribute()", () => {
 
     // 2. End-to-end RPC wiring: ackLaunchRequestRpc confirm -> attached -> retry + listSessionsRpc ownerPanelId
     const harness = createMockPtyHarness({ autoExitOnKill: true });
+    const sessionManager = new SessionManager({ spawner: harness.spawner });
     const mock = createMockServerHarness({
       ...DEFAULT_GHOSTTY_SETTINGS,
       defaultShell: "/bin/sh",
     });
     const launchCoord = new LaunchCoordinator();
     const cleanup = createServerPlugin(mock.server, {
-      ptySpawner: harness.spawner,
+      sessionManager,
       launchCoordinator: launchCoord,
       env: { PATH: "/usr/bin:/bin", HOME: os.tmpdir() },
     });
-    const paseo = createMockPaseo({ "ws-rpc-h2": os.tmpdir() });
+    const paseo = createMockPaseo({
+      "ws-rpc-h2": { workspaceDirectory: os.tmpdir(), projectRootPath: os.tmpdir() },
+    });
     try {
       const createHandler = mock.rpcHandlers.get(createSessionRpc.name)!;
       const listHandler = mock.rpcHandlers.get(listSessionsRpc.name)!;
