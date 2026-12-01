@@ -3105,7 +3105,7 @@ export function GhosttyTerminalPanel({
                 "attached",
                 panelId,
               );
-              if (status === "ok" || status === "rejected") {
+              if (status === "ok") {
                 if (pendingFinalAckLeases.get(pending.claimId) === pending) {
                   pendingFinalAckLeases.delete(pending.claimId);
                 }

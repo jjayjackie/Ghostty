@@ -8868,7 +8868,7 @@ describe("index.server.ts contribute()", () => {
       // 4. Admission eviction (at maxSessions=2, minDetachedEvictionAgeMs=0) MUST refuse to evict leased sessions!
       await expect(
         createHandler({ workspaceId: "ws-lease-2", cols: 80, rows: 24 }, { paseo }),
-      ).rejects.toThrow(/maximum concurrent terminal sessions/i);
+      ).rejects.toThrow(/session limit reached/i);
 
       // 5. Dropping s2 from renewTabOwnershipRpc re-arms s2's detachTimer while s1 stays protected!
       const narrowed = (await renewHandler(

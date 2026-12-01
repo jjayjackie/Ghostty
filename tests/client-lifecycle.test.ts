@@ -7952,6 +7952,14 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     harness.customRpcHandlers.set("ghostty.fonts.read", () =>
       primaryBytes.slice(),
     );
+    harness.customRpcHandlers.set("ghostty.fonts.stat", (input) => ({
+      id: String(input.id ?? "font-cjk-ttc"),
+      revision: String(input.revision ?? "rev-pf-1"),
+      sizeBytes: cjkTotalBytes,
+      sha256: cjkSha256,
+      sourceFormat: "ttc-extracted",
+      transferToken: "tok-cjk-1",
+    }));
     harness.customRpcHandlers.set("ghostty.fonts.read-chunk", (input) => {
       const offset = Number(input.offset ?? 0);
       const length = Number(input.length ?? 0);
@@ -10890,7 +10898,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     });
 
     harness.customRpcHandlers.set("ghostty.launch.ack", (input) => {
-      if (input.claimId === "claim-m3-remount" && input.stage === "attached") {
+      if (input.claimId === "claim-m3-remount" && input.outcome === "attached") {
         attachedAckAttempts += 1;
         if (!allowAttachedAck) {
           throw new Error("transient attached ack failure before unmount");
@@ -10909,9 +10917,12 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     await panel1.mount();
     await flushAsync(10);
 
+    setLaunchTargetPanel("req-m3-remount", "terminal", "ws-1", {
+      takeover: true,
+    });
     await act(async () => {
       expect(
-        wakeMountedPanelForTakeover("ws-1", "terminal", "req-m3-remount"),
+        wakeMountedPanelForTakeover("ws-1", "req-m3-remount", "terminal"),
       ).toBe(true);
     });
     await waitForCondition(
@@ -10955,7 +10966,7 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
 
     // 2. R6-M4 (Part A): Confirm RPC transport error releases exact claim, retains FIFO queue entry, and retries cleanly!
     let m4TransportClaims = 0;
-    const m4AckLog: Array<{ readonly claimId: string; readonly stage: string }> = [];
+    const m4AckLog: Array<{ readonly claimId: string; readonly outcome: string }> = [];
     harness.customRpcHandlers.set("ghostty.launch.claim", (input) => {
       if (input.requestId === "req-m4-transport" && m4TransportClaims < 2) {
         m4TransportClaims += 1;
@@ -10997,20 +11008,23 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
 
     harness.customRpcHandlers.set("ghostty.launch.ack", (input) => {
       const claimId = String(input.claimId ?? "");
-      const stage = String(input.stage ?? "");
-      m4AckLog.push({ claimId, stage });
-      if (claimId === "claim-m4-t1" && stage === "confirm") {
+      const outcome = String(input.outcome ?? "");
+      m4AckLog.push({ claimId, outcome });
+      if (claimId === "claim-m4-t1" && outcome === "confirm") {
         throw new Error("transient confirm timeout");
       }
-      if (claimId === "claim-m4-rej" && stage === "confirm") {
+      if (claimId === "claim-m4-rej" && outcome === "confirm") {
         return { ok: false };
       }
       return { ok: true };
     });
 
+    setLaunchTargetPanel("req-m4-transport", "terminal", "ws-1", {
+      takeover: true,
+    });
     await act(async () => {
       expect(
-        wakeMountedPanelForTakeover("ws-1", "terminal", "req-m4-transport"),
+        wakeMountedPanelForTakeover("ws-1", "req-m4-transport", "terminal"),
       ).toBe(true);
     });
     await waitForCondition(
@@ -11019,27 +11033,30 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     );
     // Exact claim-m4-t1 was released after transport error, then claim-m4-t2 confirmed cleanly!
     expect(m4TransportClaims).toBe(2);
-    expect(m4AckLog).toContainEqual({ claimId: "claim-m4-t1", stage: "confirm" });
-    expect(m4AckLog).toContainEqual({ claimId: "claim-m4-t1", stage: "release" });
-    expect(m4AckLog).toContainEqual({ claimId: "claim-m4-t2", stage: "confirm" });
+    expect(m4AckLog).toContainEqual({ claimId: "claim-m4-t1", outcome: "confirm" });
+    expect(m4AckLog).toContainEqual({ claimId: "claim-m4-t1", outcome: "release" });
+    expect(m4AckLog).toContainEqual({ claimId: "claim-m4-t2", outcome: "confirm" });
 
     // 3. R6-M4 (Part B): Explicit { ok: false } confirm rejection drops stale claim with ZERO redundant release!
+    setLaunchTargetPanel("req-m4-reject", "terminal", "ws-1", {
+      takeover: true,
+    });
     await act(async () => {
       expect(
-        wakeMountedPanelForTakeover("ws-1", "terminal", "req-m4-reject"),
+        wakeMountedPanelForTakeover("ws-1", "req-m4-reject", "terminal"),
       ).toBe(true);
     });
     await waitForCondition(
       () =>
         m4AckLog.some(
-          (a) => a.claimId === "claim-m4-rej" && a.stage === "confirm",
+          (a) => a.claimId === "claim-m4-rej" && a.outcome === "confirm",
         ),
       2000,
     );
     await flushAsync(14);
     expect(
       m4AckLog.some(
-        (a) => a.claimId === "claim-m4-rej" && a.stage === "release",
+        (a) => a.claimId === "claim-m4-rej" && a.outcome === "release",
       ),
     ).toBe(false);
     expect(panel2.getTabState().sessionId).toBe("sess-m4-transport");

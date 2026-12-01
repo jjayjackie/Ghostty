@@ -6220,8 +6220,10 @@ describe("Terminal mode state, complete keyboard shortcut matrix, and screenshot
       cancelled: true,
       buffers: [],
     });
-    const validSfnt = new Uint8Array([0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0]);
-    const invalidMagic = new Uint8Array([0xde, 0xad, 0xbe, 0xef, 0, 0, 0, 0, 0, 0, 0, 0]);
+    const validSfnt = new Uint8Array(32);
+    validSfnt[1] = 0x01; // SFNT 0x00010000 (> 12 bytes required by hasValidFontMagicBytes)
+    const invalidMagic = new Uint8Array(32);
+    invalidMagic.set([0xde, 0xad, 0xbe, 0xef], 0);
     const partitioned = partitionValidLocalFonts([
       { data: validSfnt, name: "Good.ttf", id: "f-good", revision: "r1", kind: "primary" },
       { data: invalidMagic, name: "Bad.ttf", id: "f-bad", revision: "r2", kind: "cjk" },

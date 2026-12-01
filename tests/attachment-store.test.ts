@@ -1109,7 +1109,7 @@ describe("AttachmentStore", () => {
       cleanupIntervalMs: 0,
       now: () => fakeNow,
       unlinkFile: async (filePath) => {
-        if (filePath.endsWith(".part")) {
+        if (path.basename(filePath).startsWith(".part-")) {
           if (failPartUnlinkMode === "eacces") {
             throw Object.assign(new Error("permission denied on part"), { code: "EACCES" });
           }
