@@ -3599,14 +3599,15 @@ async function main() {
       const ime = surface.querySelector("textarea.ghostty-ime-input, textarea") || surface;
       if (typeof ime.focus === "function") ime.focus();
 
-      // Issue 2: Verify custom right-click context menu opens with Copy/Paste/Find/Clear and dismisses on Escape!
+      // Issue 2: Verify custom right-click context menu opens on canvas/surface with Copy/Paste/Find/Clear and dismisses on Escape!
+      const ctxTarget = surface.querySelector("canvas") || surface;
       const ctxEvt = new MouseEvent("contextmenu", {
         bubbles: true,
         cancelable: true,
         clientX: 200,
         clientY: 200,
       });
-      surface.dispatchEvent(ctxEvt);
+      ctxTarget.dispatchEvent(ctxEvt);
       const ctxMenu = document.querySelector('[data-testid="ghostty-context-menu"]');
       const ctxActions = ctxMenu
         ? Array.from(ctxMenu.querySelectorAll('[role="menuitem"]')).map((el) =>
@@ -3663,6 +3664,9 @@ async function main() {
       ime.dispatchEvent(pasteEvt);
       return {
         ok: true,
+        surfaceClass: surface.className || "",
+        ctxTargetTag: ctxTarget.tagName || "",
+        ctxTargetClass: ctxTarget.className || "",
         imeTag: ime.tagName || "",
         imeClass: ime.className || "",
         ctxPrevented: ctxEvt.defaultPrevented,

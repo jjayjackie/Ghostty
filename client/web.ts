@@ -2573,6 +2573,39 @@ function hasClassToken(className: string | undefined, token: string): boolean {
   return className.split(/\s+/).includes(token);
 }
 
+function isInsideExcludedControl(
+  target: WebEventTargetLike | null | undefined,
+  container: WebElementLike | null | undefined,
+  selector: string,
+  paneContainer?: WebElementLike | null,
+): boolean {
+  if (!target || typeof target.closest !== "function") {
+    return false;
+  }
+  const matched = target.closest(selector);
+  if (!matched) {
+    return false;
+  }
+  // Never exclude the terminal surface root itself, the restty pane wrapper,
+  // or any outer host ancestor above container (e.g. if restty attaches a
+  // search-enabled class/attribute to root or pane when searchUi is enabled).
+  if (container && matched === container) {
+    return false;
+  }
+  if (paneContainer && matched === paneContainer) {
+    return false;
+  }
+  const matchedEl = matched as WebElementLike;
+  if (
+    container &&
+    typeof matchedEl.contains === "function" &&
+    matchedEl.contains(container)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 function resolvePaneImeTarget(
   pane: ResttyPaneDomLike | null | undefined,
   container: WebElementLike | null | undefined,
@@ -2585,8 +2618,11 @@ function resolvePaneImeTarget(
       return false;
     }
     if (
-      el.closest?.(
+      isInsideExcludedControl(
+        el,
+        container,
         "[class*='search'], [data-restty-search], [role='dialog'], [role='menu']",
+        pane?.container,
       )
     ) {
       return false;
@@ -2623,6 +2659,7 @@ export function isTerminalKeyTarget(
   target: WebEventTargetLike | null | undefined,
   container: WebElementLike | null | undefined,
   knownImeTarget?: WebEventTargetLike | null,
+  paneContainer?: WebElementLike | null,
 ): boolean {
   if (!target) {
     return false;
@@ -2632,8 +2669,11 @@ export function isTerminalKeyTarget(
   }
 
   if (
-    target.closest?.(
+    isInsideExcludedControl(
+      target,
+      container,
       "[class*='search'], [data-restty-search], [role='dialog'], [role='menu']",
+      paneContainer,
     )
   ) {
     return false;
@@ -4459,7 +4499,12 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         const tag = target.tagName?.toUpperCase() ?? "";
         if (
           tag === "INPUT" ||
-          target.closest?.("[class*='search'], [data-restty-search], [role='menu']")
+          isInsideExcludedControl(
+            target,
+            container,
+            ".restty-pane-search, [data-restty-search-bar], [role='menu'], [data-testid='ghostty-context-menu']",
+            activePaneRef?.container,
+          )
         ) {
           return;
         }
@@ -4486,8 +4531,11 @@ export const GhosttyWebTerminalCanvas = forwardRef<
           tag === "BUTTON" ||
           tag === "A" ||
           tag === "SELECT" ||
-          target.closest?.(
+          isInsideExcludedControl(
+            target,
+            container,
             "[class*='search'], [data-restty-search], [role='dialog'], [role='menu']",
+            activePaneRef?.container,
           )
         ) {
           return;
@@ -4556,6 +4604,7 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         event.target,
         container,
         knownImeTarget,
+        activePaneRef?.container,
       );
       const inContainer =
         inTerminalTarget ||
@@ -4728,18 +4777,29 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       if (fromDocument) {
         const targetMatches =
           event.target != null &&
-          isTerminalKeyTarget(event.target, container, knownImeTarget);
+          isTerminalKeyTarget(
+            event.target,
+            container,
+            knownImeTarget,
+            activePaneRef?.container,
+          );
         const activeMatches = isTerminalKeyTarget(
           globals.document?.activeElement,
           container,
           knownImeTarget,
+          activePaneRef?.container,
         );
         if (!targetMatches && !activeMatches) {
           return;
         }
       } else if (
         event.target != null &&
-        !isTerminalKeyTarget(event.target, container, knownImeTarget)
+        !isTerminalKeyTarget(
+          event.target,
+          container,
+          knownImeTarget,
+          activePaneRef?.container,
+        )
       ) {
         return;
       }
@@ -4839,6 +4899,23 @@ export const GhosttyWebTerminalCanvas = forwardRef<
         bracketedPaste: terminalModeStateRef.current.bracketedPaste,
       });
     };
+
+    // Register capture-phase surface listeners BEFORE new Restty(...) so our
+    // keyboard, screenshot paste, drag-drop, and custom right-click context
+    // menu handlers ALWAYS run ahead of any internal restty DOM listeners!
+    container.addEventListener?.("keydown", handleKeyDown, { capture: true });
+    container.addEventListener?.("paste", handlePaste, { capture: true });
+    container.addEventListener?.("contextmenu", handleContextMenu, {
+      capture: true,
+    });
+    container.addEventListener?.("pointerdown", handleContainerPointerDown);
+    container.addEventListener?.("dragenter", handleDragEnter);
+    container.addEventListener?.("dragover", handleDragOver);
+    container.addEventListener?.("dragleave", handleDragLeave);
+    container.addEventListener?.("drop", handleDrop);
+    globals.document?.addEventListener?.("paste", handleDocumentPaste, {
+      capture: true,
+    });
 
     const mountRestty = async () => {
       const initialFontKey = fontReloadKeyRef.current;
@@ -5308,18 +5385,6 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       attachCanvasContextLostListener(activePaneRef);
       instrumentPaneCanvasGetContext(activePaneRef);
 
-      container.addEventListener?.("keydown", handleKeyDown, { capture: true });
-      container.addEventListener?.("paste", handlePaste, { capture: true });
-      container.addEventListener?.("contextmenu", handleContextMenu);
-      container.addEventListener?.("pointerdown", handleContainerPointerDown);
-      container.addEventListener?.("dragenter", handleDragEnter);
-      container.addEventListener?.("dragover", handleDragOver);
-      container.addEventListener?.("dragleave", handleDragLeave);
-      container.addEventListener?.("drop", handleDrop);
-      globals.document?.addEventListener?.("paste", handleDocumentPaste, {
-        capture: true,
-      });
-
       const ResizeObserverCtor = globals.ResizeObserver;
       if (typeof ResizeObserverCtor === "function") {
         resizeObserver = new ResizeObserverCtor(() => {
@@ -5505,7 +5570,9 @@ export const GhosttyWebTerminalCanvas = forwardRef<
       container.removeEventListener?.("paste", handlePaste, {
         capture: true,
       });
-      container.removeEventListener?.("contextmenu", handleContextMenu);
+      container.removeEventListener?.("contextmenu", handleContextMenu, {
+        capture: true,
+      });
       container.removeEventListener?.(
         "pointerdown",
         handleContainerPointerDown,
