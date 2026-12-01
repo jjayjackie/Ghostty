@@ -6982,6 +6982,8 @@ describe("index.server.ts contribute()", () => {
         claimId: null,
         hasActiveLeasedForWorkspace: false,
       });
+      // R4-H2: Duplicate "attached" with the same (workspaceId, claimId) is idempotent,
+      // whereas a mismatched claimId or post-settlement "release" returns ok: false
       expect(
         await ackLaunchHandler(
           {
@@ -6989,6 +6991,28 @@ describe("index.server.ts contribute()", () => {
             requestId: firstRequestId,
             claimId: reclaimed.claimId!,
             outcome: "attached",
+          },
+          { paseo: paseoWithProfiles },
+        ),
+      ).toEqual({ ok: true });
+      expect(
+        await ackLaunchHandler(
+          {
+            workspaceId: "ws-p",
+            requestId: firstRequestId,
+            claimId: "stale-claim-id",
+            outcome: "attached",
+          },
+          { paseo: paseoWithProfiles },
+        ),
+      ).toEqual({ ok: false });
+      expect(
+        await ackLaunchHandler(
+          {
+            workspaceId: "ws-p",
+            requestId: firstRequestId,
+            claimId: reclaimed.claimId!,
+            outcome: "release",
           },
           { paseo: paseoWithProfiles },
         ),

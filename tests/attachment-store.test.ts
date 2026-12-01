@@ -375,23 +375,25 @@ describe("AttachmentStore", () => {
       await expect(fs.stat(f1.path!)).rejects.toThrow();
       await expect(fs.stat(f2.path!)).resolves.toBeDefined();
 
-      // Start an abandoned in-flight upload
+      // Start an abandoned in-flight upload that fits alongside f2 within maxTotalBytes (60 + 40 <= 100)
       const partial = await store.uploadChunk({
         uploadId: "abandoned_00001",
         fileName: "stale.png",
         mimeType: "image/png",
-        totalSize: 60,
+        totalSize: 40,
         offset: 0,
         chunk: PNG_HEADER,
         isFinal: false,
       });
       expect(partial.ok).toBe(true);
       expect(store.activeUploadCount).toBe(1);
+      expect(store.totalReservedBytes).toBe(40);
 
       // Advance past inFlightTtlMs (2_000ms) -> abandoned upload aborted, f2 still alive
       fakeNow += 2_500;
       await store.pruneExpired();
       expect(store.activeUploadCount).toBe(0);
+      expect(store.totalReservedBytes).toBe(0);
       expect(store.storedFileCount).toBe(1);
 
       // Advance past f2 ttlMs (5_000ms) -> f2 deleted

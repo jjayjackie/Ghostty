@@ -8257,7 +8257,13 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
       await act(async () => {
         surfaceEl!.dispatchEvent(dropEvt);
       });
-      await flushAsync(12);
+      await waitForCondition(
+        () =>
+          harness.rpcCalls.some(
+            (c) => c.method === "ghostty.session.write",
+          ),
+        2000,
+      );
 
       expect(
         harness.rpcCalls.filter(
@@ -8763,7 +8769,14 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
         // Expire handle right after the synchronous paste event tick!
         clipHandleValid = false;
       });
-      await flushAsync(20);
+      // R4-M4 computes SHA-256 via real WebCrypto subtle.digest (macrotask) before verify-local -> upload-chunk.
+      await waitForCondition(
+        () =>
+          harness.rpcCalls.some(
+            (c) => c.method === "ghostty.session.write",
+          ),
+        2000,
+      );
       expect(
         harness.rpcCalls.some(
           (c) => c.method === "ghostty.attachment.upload-chunk",
@@ -9175,7 +9188,14 @@ describe("GhosttyTerminalPanel component lifecycle (happy-dom)", () => {
     await act(async () => {
       surface!.dispatchEvent(remoteFileDrop);
     });
-    await flushAsync(16);
+    await waitForCondition(
+      () =>
+        verifyInputs.length >= 1 &&
+        harness.rpcCalls.some(
+          (c) => c.method === "ghostty.attachment.upload-chunk",
+        ),
+      2000,
+    );
     expect(verifyInputs.length).toBe(1);
     expect(verifyInputs[0]!.sampleBytes).toBe(remoteFileBytes.byteLength);
     expect(String(verifyInputs[0]!.sampleSha256 ?? "")).toMatch(/^[a-f0-9]{64}$/);
