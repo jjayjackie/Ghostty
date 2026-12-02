@@ -43,6 +43,10 @@
 - **Minimal Paseo-Native Design:** Clean single **Ghostty** item in Paseo's `+` menu, edge-to-edge Minimal Mode, an auto-appearing multi-session switcher strip (`0px` hidden for 1 session; compact `[title ×]` + `[+]` bar when 2+ concurrent sessions run via `Terminal`, profiles, or clicking top-bar **Ghostty** while visible), Paseo theme sync, themed right-click menu (**Copy**, **Paste**, **Find**, **Clear**), and zero top-bar-blocking toasts.
 - **Bilingual & Built-in Diagnostics:** Native English & 简体中文 interface with live **Font Diagnostics** right inside Settings.
 
+<p align="center">
+  <img src="assets/screenshot-multisession.png" alt="Ghostty multi-session switcher strip and coding-agent CLI in Paseo" width="100%" />
+</p>
+
 ---
 
 ## Quick Start

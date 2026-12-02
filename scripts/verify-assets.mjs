@@ -771,7 +771,7 @@ async function verifyInlineSvgIcon() {
 }
 
 async function main() {
-  console.log("=== Paseo Ghostty Terminal Asset Verification ===");
+  console.log("=== Paseo Ghostty Asset Verification ===");
 
   const manifestPath = path.join(ROOT, "paseo-plugin.json");
   if (!fs.existsSync(manifestPath)) {

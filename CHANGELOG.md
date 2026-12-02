@@ -24,6 +24,7 @@ All notable changes to **Ghostty for Paseo** (`ghostty-paseo`) are documented he
 
 ### Changed
 
+- **Redesigned Paseo-compliant icon and full-bleed promotional screenshots**: Replaced legacy assets with a high-contrast matte Zinc `512×512` `assets/icon.png` and 3 full-bleed `16:9` dark Paseo Desktop interface screenshots (`assets/screenshot-main.png`, `assets/screenshot-multisession.png`, `assets/screenshot-settings.png`) matching Paseo's official plugin publishing guide, Zinc-950 design language, `16:10` card / `16:9` gallery framing, current **Ghostty** name, default Minimal Mode, auto-appearing multi-session strip, and live Font Diagnostics UI.
 - **Renamed GitHub repository to `Ghostty` and plugin ID to `ghostty-paseo`**: Moved the repository to `https://github.com/jjayjackie/Ghostty` and updated `paseo-plugin.json#id` (`ghostty-paseo`), `package.json`, documentation, and verification scripts.
 - **Renamed display name to `Ghostty`**: Updated manifest and bilingual UI display titles to **Ghostty**.
 - **Default `fontHinting` set to `false` with `buildAtlas` `padding: 1` patching**: Kept the 4-stage crispness pipeline always enabled while enforcing runtime `fontHinting: false` and patching `text-shaper@0.1.28`'s `buildAtlas` `padding: 0` -> `padding: 1` (eliminating `px = -1` left-stem clipping on CFF `.otf` fonts like `SF Mono` with zero placement shift).

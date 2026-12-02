@@ -11,6 +11,7 @@
   "icon": "assets/icon.png",
   "media": [
     "assets/screenshot-main.png",
+    "assets/screenshot-multisession.png",
     "assets/screenshot-settings.png"
   ],
   "requirements": {
