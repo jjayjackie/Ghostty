@@ -37,7 +37,7 @@
 ## 核心特性
 
 - **GPU 加速与锐利字形：** 基于 WebGPU/WebGL2 运行 `libghostty-vt` WASM，支持 1:1 物理像素画布对齐、整数步进 `NEAREST` 采样、笔画对比度增强及 GPU 异常自动恢复。
-- **原生级中英混排与图标：** 自动校准中英文字体比例（支持 `SF Mono`、`Menlo`、`PingFang SC` 及最高 256 MiB TTC 流式单字面抽离与 2 MiB 分片传输），并内置零 CDN 的 Nerd Fonts、Powerline 与彩色 Emoji。
+- **原生级中英混排与图标：** 自动校准中英文字体比例并配对交付主字体真实粗体、斜体与粗斜体字面（支持 `SF Mono`、`Menlo`、`Hack Nerd Font Mono`、`PingFang SC` 及最高 256 MiB TTC 流式单字面抽离与 2 MiB 分片传输），并内置零 CDN 的 Nerd Fonts、Powerline 与彩色 Emoji。
 - **通用终端快捷键引擎：** 完整实现 Kitty 键盘协议（`CSI u`）、xterm `modifyOtherKeys`、`DECCKM` 与全量 `Alt`/`Ctrl` 组合编码 —— `claude`、`codex`、`agy`、`vim`、`tmux` 的所有现有及未来快捷键均开箱即用。
 - **丝滑的截图与文件导入：** 支持 Windows（`Win+V`、Snipaste、ShareX）与 macOS 剪贴板工具（Paste、Maccy、Raycast、CleanShot、PixPin）截图粘贴及文件拖放，全面兼容本地与远端主机。
 - **极简的 Paseo 原生体验：** Paseo `+` 菜单中仅保留单一 **Ghostty** 入口，默认无边框精简模式，内置自动显隐多会话切换条（单会话 `0px` 隐藏；通过 `Terminal`、配置档或已可见时点击顶栏 **Ghostty** 启动 2 个及以上并发会话时自动出现紧凑 `[标题 ×]` + `[+]` 栏，回落至 1 个会话自动隐藏），自动同步 Paseo 主题，提供主题化右键菜单（**复制**、**粘贴**、**搜索**、**清屏**）且绝不弹出遮挡顶栏的悬浮 Toast。

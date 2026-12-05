@@ -2949,11 +2949,12 @@ describe("FontDiscoveryService", () => {
 
     const fonts = await service.listFonts({ preferredFamily: "JetBrains Mono" });
     const hostFonts = fonts.filter((f) => !BUNDLED_FONT_IDS.has(f.id));
-    expect(hostFonts.map((f) => f.kind)).toEqual(["primary", "symbol", "emoji", "cjk"]);
+    expect(hostFonts.map((f) => f.kind)).toEqual(["primary", "primary", "symbol", "emoji", "cjk"]);
     expect(hostFonts[0].name).toBe("JetBrainsMono-Regular");
-    expect(hostFonts[1].name).toBe(BUNDLED_NERD_SYMBOLS_FONT_NAME);
-    expect(hostFonts[2].name).toBe("NotoColorEmoji");
-    expect(hostFonts[3].name).toBe("NotoSansCJKsc-Regular");
+    expect(hostFonts[1].name).toBe("JetBrainsMono Bold Italic");
+    expect(hostFonts[2].name).toBe(BUNDLED_NERD_SYMBOLS_FONT_NAME);
+    expect(hostFonts[3].name).toBe("NotoColorEmoji");
+    expect(hostFonts[4].name).toBe("NotoSansCJKsc-Regular");
 
     for (const font of fonts) {
       expect(font.id).toMatch(/^[a-f0-9]{24}$/);

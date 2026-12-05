@@ -37,7 +37,7 @@
 ## Features
 
 - **GPU-Accelerated & Razor-Sharp:** Powered by `libghostty-vt` WASM on WebGPU/WebGL2 with 1:1 physical-pixel snapping, integer-advance `NEAREST` rendering, stem-contrast optimization, and automatic GPU recovery.
-- **Native-Grade CJK & Icons:** Auto-calibrated CJK/Latin typography (`SF Mono`, `Menlo`, `PingFang SC`, up to 256 MiB TTC with streaming single-face extraction & 2 MiB chunked transfer) plus zero-CDN bundled Nerd Fonts, Powerline, and Color Emoji.
+- **Native-Grade CJK & Icons:** Auto-calibrated CJK/Latin typography with paired primary Bold, Italic, and Bold Italic face delivery (`SF Mono`, `Menlo`, `Hack Nerd Font Mono`, `PingFang SC`, up to 256 MiB TTC with streaming single-face extraction & 2 MiB chunked transfer) plus zero-CDN bundled Nerd Fonts, Powerline, and Color Emoji.
 - **Universal Terminal Keyboard Engine:** Full Kitty Keyboard Protocol (`CSI u`), xterm `modifyOtherKeys`, `DECCKM`, and complete `Alt`/`Ctrl` support — every current and future shortcut in `claude`, `codex`, `agy`, `vim`, and `tmux` works out of the box.
 - **Effortless Screenshot & File Import:** Paste screenshots from Windows (`Win+V`, Snipaste, ShareX) or macOS clipboard managers (Paste, Maccy, Raycast, CleanShot, PixPin) or drag-and-drop files across local and remote hosts.
 - **Minimal Paseo-Native Design:** Clean single **Ghostty** item in Paseo's `+` menu, edge-to-edge Minimal Mode, an auto-appearing multi-session switcher strip (`0px` hidden for 1 session; compact `[title ×]` + `[+]` bar when 2+ concurrent sessions run via `Terminal`, profiles, or clicking top-bar **Ghostty** while visible), Paseo theme sync, themed right-click menu (**Copy**, **Paste**, **Find**, **Clear**), and zero top-bar-blocking toasts.

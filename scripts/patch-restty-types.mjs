@@ -21,6 +21,44 @@ const RELATIVE_TS_SPECIFIER_RE =
 const RELATIVE_TS_SPECIFIER_CHECK_RE =
   /\b(?:from\s+|import\s+|import\s*\(\s*|require\s*\(\s*)["']\.\.?\/[^"']+?(?<!\.d)\.(?:ts|tsx)["']/;
 
+// restty@0.3.0's styled picker in the chunk and minified ESM builds.
+// Reuse their WIDE_FONT_HINTS classifiers (fontMaxCellSpan2 and W4).
+const CHUNK_STYLED_PICKER = [
+  "    const pickWithStyle = (predicate, allowSequenceShapingFallback = false) => {",
+  "      if (styleHintsEnabled) {",
+  "        for (let i = 0;i < stylePredicates.length; i += 1) {",
+  "          const stylePredicate = stylePredicates[i];",
+  "          const styledIndex = pickFirstMatch((entry) => {",
+  "            if (!stylePredicate(entry))",
+  "              return false;",
+  "            return predicate ? !!predicate(entry) : true;",
+  "          }, allowSequenceShapingFallback);",
+  "          if (styledIndex >= 0)",
+  "            return styledIndex;",
+  "        }",
+  "      }",
+  "      return pickFirstMatch(predicate, allowSequenceShapingFallback);",
+  "    };",
+].join("\n");
+const CHUNK_STYLED_PICKER_PATCHED = CHUNK_STYLED_PICKER
+  .replace(
+    "      if (styleHintsEnabled) {",
+    [
+      "      const unstyledIndex = pickFirstMatch(predicate, allowSequenceShapingFallback);",
+      "      if (styleHintsEnabled) {",
+      "        const excludeWide = unstyledIndex >= 0 && fontMaxCellSpan2(fontState.fonts[unstyledIndex]) === 1;",
+    ].join("\n"),
+  )
+  .replace("if (!stylePredicate(entry))", "if (!stylePredicate(entry) || (excludeWide && fontMaxCellSpan2(entry) > 1))")
+  .replace("return pickFirstMatch(predicate, allowSequenceShapingFallback);", "return unstyledIndex;");
+
+const ESM_STYLED_PICKER =
+  "k=(S,F=!1)=>{if(y)for(let P=0;P<I.length;P+=1){let R=I[P],M=v((D)=>{if(!R(D))return!1;return S?!!S(D):!0},F);if(M>=0)return M}return v(S,F)}";
+const ESM_STYLED_PICKER_PATCHED = ESM_STYLED_PICKER
+  .replace("if(y)for", "const unstyledIndex=v(S,F);if(y){const excludeWide=unstyledIndex>=0&&W4(e.fonts[unstyledIndex])===1;for")
+  .replace("if(!R(D))", "if(!R(D)||(excludeWide&&W4(D)>1))")
+  .replace("return v(S,F)", "}return unstyledIndex");
+
 // Patch `buildAtlas` in text-shaper@0.1.28 (and restty@0.3.0's inlined
 // `dist/chunk-*.js` and `dist/restty.esm.js` copies):
 // 1. Change `padding: 0` -> `padding: 1` on `rasterizeGlyph(...)` inside `buildAtlas`.
@@ -319,8 +357,9 @@ function main() {
   const webglVerifiedCounts = new Map();
   const webgpuVerifiedCounts = new Map();
 
-  const resttyDistDirForTag = path.join(resttyDir, "dist");
-  for (const filePath of collectFilesBySuffix(resttyDistDirForTag, ".js")) {
+  const resttyDistDir = path.join(resttyDir, "dist");
+  const resttyJsFiles = collectFilesBySuffix(resttyDistDir, ".js");
+  for (const filePath of resttyJsFiles) {
     let glChanged = false;
     let gpuChanged = false;
     const result = patchFile(filePath, (content) => {
@@ -418,14 +457,43 @@ function main() {
     }
   }
 
+  // 5. Keep styled wide fonts from taking glyphs covered by the unstyled narrow font.
+  const resttyEsmFile = path.join(resttyDistDir, "restty.esm.js");
+  const resttyChunkFiles = resttyJsFiles.filter(
+    (filePath) =>
+      path.dirname(filePath) === resttyDistDir &&
+      /^chunk-.*\.js$/.test(path.basename(filePath)),
+  );
+  let chunkStyledPickerCount = 0;
+  for (const filePath of [...resttyChunkFiles, resttyEsmFile]) {
+    const isEsm = filePath === resttyEsmFile;
+    if (!fs.existsSync(filePath)) {
+      if (STRICT) {
+        fail("Missing restty/dist/restty.esm.js during --strict styled font picker verification");
+      }
+      continue;
+    }
+    const original = isEsm ? ESM_STYLED_PICKER : CHUNK_STYLED_PICKER;
+    const patched = isEsm ? ESM_STYLED_PICKER_PATCHED : CHUNK_STYLED_PICKER_PATCHED;
+    const result = patchFile(filePath, (content) => content.replaceAll(original, patched));
+    const count = result.content.split(patched).length - 1;
+    if (isEsm) {
+      if (STRICT && count !== 1) {
+        fail(`restty/dist/restty.esm.js matched ${count} patched styled font pickers (expected 1) under --strict`);
+      }
+    } else {
+      chunkStyledPickerCount += count;
+    }
+    if (result.changed) {
+      patchedCount += 1;
+      console.log(`Patched styled font picker in ${path.relative(ROOT, filePath)}`);
+    }
+  }
+
   if (STRICT) {
-    const resttyDistDir = path.join(resttyDir, "dist");
-    const resttyEsmFile = path.join(resttyDistDir, "restty.esm.js");
-    const resttyChunkFiles = collectFilesBySuffix(resttyDistDir, ".js").filter(
-      (filePath) =>
-        path.dirname(filePath) === resttyDistDir &&
-        /^chunk-.*\.js$/.test(path.basename(filePath)),
-    );
+    if (chunkStyledPickerCount !== 1) {
+      fail(`restty/dist/chunk-*.js matched ${chunkStyledPickerCount} patched styled font pickers (expected 1) under --strict`);
+    }
     const textShaperIndexFiles = existingTextShaperDirs.map((dir) =>
       path.join(dir, "index.js"),
     );

@@ -4,6 +4,22 @@ All notable changes to **Ghostty for Paseo** (`ghostty-paseo`) are documented he
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-05
+
+### Added
+
+- **Companion primary monospace font styles (`primary-bold`, `primary-italic`, `primary-bold-italic`)** ([#1](https://github.com/jjayjackie/Ghostty/issues/1))
+  - Automatically discovers and delivers companion Bold, Italic, and Bold Italic faces immediately after `primary` (before symbol and CJK slots) from both multi-face `.ttc` collections (e.g., `Menlo.ttc` faces `#0`–`#3`, prioritizing public non-condensed faces over private `.`-prefixed or mismatched width faces) and scanned standalone SFNT siblings (e.g., `HackNerdFontMono-*.ttf`, `SF-Mono-*.otf`, `Courier New*.ttf`).
+  - Matches standalone siblings strictly by exact normalized family stem and style suffix with SFNT metadata verification (preventing cross-family pairing such as `HackNerdFontMono` vs. `HackNerdFont` / `Propo` or `JetBrainsMono` vs. `NL` / `NerdFont`), prefers same directory and extension, ranks italic weight to match the primary face (`SF-Mono-RegularItalic.otf` over `SF-Mono-MediumItalic.otf`, `Italic` over `Oblique`), and supports same-weight `primary-bold-italic` when an already-bold primary is selected.
+  - Normalizes delivered styled primary labels (`normalizePrimaryFontLabel`) with word-bounded `Bold` / `Italic` / `Bold Italic` tokens so `restty@0.3.0`'s `/\bbold\b/i` and `/\b(italic|oblique)\b/i` matchers resolve authentic faces (splitting `BoldItalic`, `RegularItalic`, `_Bold`, and mapping `Semibold`).
+
+### Fixed
+
+- **Prevented wide `cjk-bold` fonts from hijacking bold/italic Latin glyphs** ([#1](https://github.com/jjayjackie/Ghostty/issues/1)): Added a strict idempotent `pickWithStyle` patch in `scripts/patch-restty-types.mjs` (`restty/dist/chunk-*.js` and `restty/dist/restty.esm.js`) reusing `WIDE_FONT_HINTS` so wide CJK bold fallbacks (e.g., `Hiragino Sans GB W6`, `PingFang SC Semibold`) never steal glyphs already covered by a non-wide font (such as single-weight `Monaco`), fixing overlapping proportional bold Latin text while keeping genuine bold CJK intact.
+- **Font Diagnostics exact-name descriptor matching**: Updated `findMatchingFontDescriptor` in `client/settings-screen.tsx` to match exact `(faceIndex, name === familyName)` / `name === familyName` before falling back to `faceName`, keeping per-slot load statuses isolated when companion faces share identical SFNT `nameID=4` full names.
+
+## [0.1.0] - 2026-12-01
+
 ### Added
 
 - **Automatic CJK / Latin typography calibration & razor-sharp rendering**

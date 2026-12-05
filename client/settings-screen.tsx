@@ -672,21 +672,17 @@ function findMatchingFontDescriptor(
       "id" | "revision" | "name" | "faceName" | "faceIndex" | "kind"
     >
   | undefined {
-  const exact = descriptors.find(
-    (d) =>
-      d.faceIndex === entry.faceIndex &&
-      (d.name === entry.familyName ||
-        (entry.faceName !== null && d.faceName === entry.faceName) ||
-        (entry.faceName !== null && d.name === entry.faceName)),
-  );
-  if (exact) {
-    return exact;
+  const nameMatch =
+    descriptors.find((d) => d.faceIndex === entry.faceIndex && d.name === entry.familyName) ??
+    descriptors.find((d) => d.name === entry.familyName);
+  if (nameMatch || entry.faceName === null) {
+    return nameMatch;
   }
-  return descriptors.find(
-    (d) =>
-      d.name === entry.familyName ||
-      (entry.faceName !== null &&
-        (d.name === entry.faceName || d.faceName === entry.faceName)),
+  const matchesFace = (d: { name: string; faceName: string | null }) =>
+    d.faceName === entry.faceName || d.name === entry.faceName;
+  return (
+    descriptors.find((d) => d.faceIndex === entry.faceIndex && matchesFace(d)) ??
+    descriptors.find(matchesFace)
   );
 }
 

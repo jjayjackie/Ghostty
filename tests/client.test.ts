@@ -5561,65 +5561,68 @@ describe("Terminal mode state, complete keyboard shortcut matrix, and screenshot
         '    const alignedBytesPerRow = Math.ceil(bytesPerRow / 256) * 256;\n' +
         '    let upload = rgba;\n' +
         '    device.queue.writeTexture({ texture }, (colorGlyphs?upload:Object.assign(upload,{[Symbol.for("ghostty.monoGlyphAtlasBytes")]:!0})), { bytesPerRow: alignedBytesPerRow, rowsPerImage: height }, { width, height, depthOrArrayLayers: 1 });\n';
+      const unpatchedChunkStyledPicker =
+        "    const pickWithStyle = (predicate, allowSequenceShapingFallback = false) => {\n      if (styleHintsEnabled) {\n        for (let i = 0;i < stylePredicates.length; i += 1) {\n          const stylePredicate = stylePredicates[i];\n          const styledIndex = pickFirstMatch((entry) => {\n            if (!stylePredicate(entry))\n              return false;\n            return predicate ? !!predicate(entry) : true;\n          }, allowSequenceShapingFallback);\n          if (styledIndex >= 0)\n            return styledIndex;\n        }\n      }\n      return pickFirstMatch(predicate, allowSequenceShapingFallback);\n    };\n";
+      const expectedChunkStyledPicker = unpatchedChunkStyledPicker
+        .replace(
+          "      if (styleHintsEnabled) {",
+          "      const unstyledIndex = pickFirstMatch(predicate, allowSequenceShapingFallback);\n      if (styleHintsEnabled) {\n        const excludeWide = unstyledIndex >= 0 && fontMaxCellSpan2(fontState.fonts[unstyledIndex]) === 1;",
+        )
+        .replace("if (!stylePredicate(entry))", "if (!stylePredicate(entry) || (excludeWide && fontMaxCellSpan2(entry) > 1))")
+        .replace("return pickFirstMatch(predicate, allowSequenceShapingFallback);", "return unstyledIndex;");
+      const unpatchedEsmStyledPicker =
+        "k=(S,F=!1)=>{if(y)for(let P=0;P<I.length;P+=1){let R=I[P],M=v((D)=>{if(!R(D))return!1;return S?!!S(D):!0},F);if(M>=0)return M}return v(S,F)}\n";
+      const expectedEsmStyledPicker =
+        "k=(S,F=!1)=>{const unstyledIndex=v(S,F);if(y){const excludeWide=unstyledIndex>=0&&W4(e.fonts[unstyledIndex])===1;for(let P=0;P<I.length;P+=1){let R=I[P],M=v((D)=>{if(!R(D)||(excludeWide&&W4(D)>1))return!1;return S?!!S(D):!0},F);if(M>=0)return M}}return unstyledIndex}\n";
       const chunkPath = path.join(resttyDist, "chunk-abc123.js");
       const esmPath = path.join(resttyDist, "restty.esm.js");
       const shaperPath = path.join(textShaperDist, "index.js");
-      fs.writeFileSync(
-        chunkPath,
-        unpatchedJs + unpatchedPrettyChunkWebGl2 + unpatchedPrettyChunkWebGpu,
-      );
-      fs.writeFileSync(
-        esmPath,
-        legacyHintingPatchedJs + unpatchedWebGl2Upload + unpatchedWebGpuUpload,
-      );
+      fs.writeFileSync(chunkPath, unpatchedJs + unpatchedPrettyChunkWebGl2 + unpatchedPrettyChunkWebGpu + unpatchedChunkStyledPicker);
+      fs.writeFileSync(esmPath, legacyHintingPatchedJs + unpatchedWebGl2Upload + unpatchedWebGpuUpload + unpatchedEsmStyledPicker);
       fs.writeFileSync(shaperPath, unpatchedJs);
 
       const scriptPath = path.join(ROOT, "scripts", "patch-restty-types.mjs");
-      // 1st run patches .d.ts imports, upgrades padding: 0 -> padding: 1, strips legacy hinting forwarding,
-      // and injects WebGL2 + WebGPU monoGlyphAtlasBytes taggers in BOTH pretty-printed chunk-*.js AND minified restty.esm.js!
-      const run1 = spawnSync(process.execPath, [scriptPath, "--strict"], {
-        cwd: tmpDir,
-        encoding: "utf8",
-      });
+      const run1 = spawnSync(process.execPath, [scriptPath, "--strict"], { cwd: tmpDir, encoding: "utf8" });
       expect(run1.status, run1.stderr).toBe(0);
-      expect(fs.readFileSync(path.join(panesDir, "types.d.ts"), "utf8")).toContain(
-        'import("../../runtime/core/api")',
-      );
-      expect(fs.readFileSync(path.join(textShaperDist, "index.d.ts"), "utf8")).toBe(
-        'export * from "./types";\n',
-      );
-      expect(fs.readFileSync(chunkPath, "utf8")).toBe(
-        expectedPatchedJs + expectedPrettyChunkWebGl2 + expectedPrettyChunkWebGpu,
-      );
-      expect(fs.readFileSync(esmPath, "utf8")).toBe(
-        expectedPatchedJs + expectedWebGl2Upload + expectedWebGpuUpload,
-      );
+      expect(fs.readFileSync(path.join(panesDir, "types.d.ts"), "utf8")).toContain('import("../../runtime/core/api")');
+      expect(fs.readFileSync(path.join(textShaperDist, "index.d.ts"), "utf8")).toBe('export * from "./types";\n');
+      expect(fs.readFileSync(chunkPath, "utf8")).toBe(expectedPatchedJs + expectedPrettyChunkWebGl2 + expectedPrettyChunkWebGpu + expectedChunkStyledPicker);
+      expect(fs.readFileSync(esmPath, "utf8")).toBe(expectedPatchedJs + expectedWebGl2Upload + expectedWebGpuUpload + expectedEsmStyledPicker);
       expect(fs.readFileSync(shaperPath, "utf8")).toBe(expectedPatchedJs);
 
-      // 2nd run is idempotent and exits 0 (3 buildAtlas + 2 mono-atlas tagger files already verified)
-      const run2 = spawnSync(process.execPath, [scriptPath, "--strict"], {
-        cwd: tmpDir,
-        encoding: "utf8",
-      });
+      // Runtime check on patched pickWithStyle (single-weight Monaco vs paired HackNerdFontMono + wide CJK bold)
+      const pickBold = (fonts: Array<{ label: string; chars: string }>, ch: string) =>
+        new Function("fontState", "styleHintsEnabled", "stylePredicates", "fontMaxCellSpan2", "pickFirstMatch", `${expectedChunkStyledPicker}return pickWithStyle();`)(
+          { fonts }, true, [(e: { label: string }) => /\bbold\b/i.test(e.label)],
+          (e: { label: string }) => (/cjk|hiragino|pingfang/i.test(e.label) ? 2 : 1),
+          (pred?: (e: { label: string; chars: string }) => boolean) => fonts.findIndex((f) => f.chars.includes(ch) && (!pred || pred(f))),
+        );
+      const cjk = [{ label: "Hiragino Sans GB", chars: "BOLD中文" }, { label: "Hiragino Sans GB Bold", chars: "BOLD中文" }];
+      expect(pickBold([{ label: "Monaco", chars: "BOLD" }, ...cjk], "B")).toBe(0);
+      expect(pickBold([{ label: "Monaco", chars: "BOLD" }, ...cjk], "中")).toBe(2);
+      expect(pickBold([{ label: "HackNerdFontMono-Regular", chars: "BOLD" }, { label: "HackNerdFontMono Bold", chars: "BOLD" }, ...cjk], "B")).toBe(1);
+      expect(pickBold([{ label: "HackNerdFontMono-Regular", chars: "BOLD" }, { label: "HackNerdFontMono Bold", chars: "BOLD" }, ...cjk], "中")).toBe(3);
+
+      // 2nd run is idempotent and exits 0
+      const run2 = spawnSync(process.execPath, [scriptPath, "--strict"], { cwd: tmpDir, encoding: "utf8" });
       expect(run2.status, run2.stderr).toBe(0);
       expect(run2.stdout).toContain("0 file(s) updated");
       expect(run2.stdout).toContain("3 already verified");
       expect(run2.stdout).toContain("2 already verified");
 
+      // Missing styled picker fails --strict
+      fs.writeFileSync(esmPath, expectedPatchedJs + expectedWebGl2Upload + expectedWebGpuUpload);
+      const runMissingPicker = spawnSync(process.execPath, [scriptPath, "--strict"], { cwd: tmpDir, encoding: "utf8" });
+      expect(runMissingPicker.status).not.toBe(0);
+      expect(runMissingPicker.stderr).toMatch(/matched 0 patched styled font pickers/i);
+
       // Unmatched WebGL2/WebGPU mono-atlas tagger in restty.esm.js under --strict must fail non-zero!
-      fs.writeFileSync(esmPath, expectedPatchedJs);
-      const runUnmatchedTag = spawnSync(process.execPath, [scriptPath, "--strict"], {
-        cwd: tmpDir,
-        encoding: "utf8",
-      });
+      fs.writeFileSync(esmPath, expectedPatchedJs + expectedEsmStyledPicker);
+      const runUnmatchedTag = spawnSync(process.execPath, [scriptPath, "--strict"], { cwd: tmpDir, encoding: "utf8" });
       expect(runUnmatchedTag.status).not.toBe(0);
       expect(runUnmatchedTag.stderr).toMatch(/matched 0 WebGL2 monoGlyphAtlasBytes tagger sites/i);
 
-      // Restore esmPath and verify unmatched buildAtlas runtime file fails non-zero!
-      fs.writeFileSync(
-        esmPath,
-        expectedPatchedJs + expectedWebGl2Upload + expectedWebGpuUpload,
-      );
+      fs.writeFileSync(esmPath, expectedPatchedJs + expectedWebGl2Upload + expectedWebGpuUpload + expectedEsmStyledPicker);
       fs.writeFileSync(shaperPath, "export function buildAtlas() { return null; }\n");
       const runUnmatched = spawnSync(process.execPath, [scriptPath, "--strict"], {
         cwd: tmpDir,
@@ -6636,12 +6639,16 @@ describe("Terminal mode state, complete keyboard shortcut matrix, and screenshot
       // 2nd untagged WebGL2 upload with NO colorGlyphs binding in lookback (>900 chars away)
       const orphanUntaggedGl =
         `${"/*pad*/".repeat(160)}\nfunction secondUpload(gl, a, buf){ gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,a.bitmap.width,a.bitmap.rows,0,gl.RGBA,gl.UNSIGNED_BYTE,buf); }\n`;
+      const validChunkPicker =
+        "    const pickWithStyle = (predicate, allowSequenceShapingFallback = false) => {\n      const unstyledIndex = pickFirstMatch(predicate, allowSequenceShapingFallback);\n      if (styleHintsEnabled) {\n        const excludeWide = unstyledIndex >= 0 && fontMaxCellSpan2(fontState.fonts[unstyledIndex]) === 1;\n        for (let i = 0;i < stylePredicates.length; i += 1) {\n          const stylePredicate = stylePredicates[i];\n          const styledIndex = pickFirstMatch((entry) => {\n            if (!stylePredicate(entry) || (excludeWide && fontMaxCellSpan2(entry) > 1))\n              return false;\n            return predicate ? !!predicate(entry) : true;\n          }, allowSequenceShapingFallback);\n          if (styledIndex >= 0)\n            return styledIndex;\n        }\n      }\n      return unstyledIndex;\n    };\n";
+      const validEsmPicker =
+        "k=(S,F=!1)=>{const unstyledIndex=v(S,F);if(y){const excludeWide=unstyledIndex>=0&&W4(e.fonts[unstyledIndex])===1;for(let P=0;P<I.length;P+=1){let R=I[P],M=v((D)=>{if(!R(D)||(excludeWide&&W4(D)>1))return!1;return S?!!S(D):!0},F);if(M>=0)return M}}return unstyledIndex}\n";
       const chunkPath = path.join(resttyDist, "chunk-r7.js");
       const esmPath = path.join(resttyDist, "restty.esm.js");
       const shaperPath = path.join(textShaperDist, "index.js");
-      fs.writeFileSync(chunkPath, patchedAtlas + validGl + validGpu);
+      fs.writeFileSync(chunkPath, patchedAtlas + validGl + validGpu + validChunkPicker);
       fs.writeFileSync(shaperPath, patchedAtlas);
-      fs.writeFileSync(esmPath, patchedAtlas + validGl + validGpu + orphanUntaggedGl);
+      fs.writeFileSync(esmPath, patchedAtlas + validGl + validGpu + validEsmPicker + orphanUntaggedGl);
 
       const scriptPath = path.join(ROOT, "scripts", "patch-restty-types.mjs");
       const runUntagged = spawnSync(process.execPath, [scriptPath, "--strict"], {
@@ -6652,13 +6659,31 @@ describe("Terminal mode state, complete keyboard shortcut matrix, and screenshot
       expect(runUntagged.stderr).toMatch(/still contains 1 untagged WebGL2 glyph-atlas upload/i);
 
       // Duplicate tagged WebGL2 upload site (count = 2 !== expected 1) MUST also fail --strict!
-      fs.writeFileSync(esmPath, patchedAtlas + validGl + validGl + validGpu);
+      fs.writeFileSync(esmPath, patchedAtlas + validGl + validGl + validGpu + validEsmPicker);
       const runDouble = spawnSync(process.execPath, [scriptPath, "--strict"], {
         cwd: tmpDir,
         encoding: "utf8",
       });
       expect(runDouble.status).not.toBe(0);
       expect(runDouble.stderr).toMatch(/matched 2 WebGL2 monoGlyphAtlasBytes tagger sites \(expected 1\)/i);
+
+      // 5. Issue #1: mergeFontDiagnosticsWithClientStatus prefers exact delivered name over shared faceName.
+      recordClientFontRendererStatuses("host-issue1", [
+        { id: "f-reg", revision: "r1", familyName: "SameFaceMono-Regular", faceName: "SameFace Mono", faceIndex: 0, kind: "primary", status: "loaded", reason: null },
+        { id: "f-bold", revision: "r1", familyName: "SameFaceMono Bold", faceName: "SameFace Mono", faceIndex: 0, kind: "primary", status: "error", reason: "bad bold table" },
+      ]);
+      const merged = mergeFontDiagnosticsWithClientStatus(
+        "host-issue1",
+        [
+          { slot: "primary", familyName: "SameFaceMono-Regular", faceName: "SameFace Mono", filePath: "/fonts/SameFaceMono-Regular.ttf", faceIndex: 0, fileSizeBytes: 100, deliveredSizeBytes: 100, sourceFormat: "sfnt", status: "discovered", reason: null },
+          { slot: "primary-bold", familyName: "SameFaceMono Bold", faceName: "SameFace Mono", filePath: "/fonts/SameFaceMono-Bold.ttf", faceIndex: 0, fileSizeBytes: 100, deliveredSizeBytes: 100, sourceFormat: "sfnt", status: "discovered", reason: null },
+        ],
+        [
+          { id: "f-reg", revision: "r1", name: "SameFaceMono-Regular", faceName: "SameFace Mono", faceIndex: 0, kind: "primary" },
+          { id: "f-bold", revision: "r1", name: "SameFaceMono Bold", faceName: "SameFace Mono", faceIndex: 0, kind: "primary" },
+        ],
+      );
+      expect(merged.map((m) => [m.slot, m.status])).toEqual([["primary", "loaded"], ["primary-bold", "error"]]);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

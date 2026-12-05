@@ -36,16 +36,20 @@ import {
 } from "./bundled-nerd-symbols-font";
 import { resolveTrustedPythonBinary } from "./pty-adapter";
 import {
+  MONOSPACE_STYLE_SUFFIX,
   STREAMING_TTC_COPY_CHUNK_BYTES,
   extractSingleFaceFromTtcBatched,
   extractSingleFaceFromTtcHandle,
   extractSingleFaceFromTtcHandleToFileHandle,
   extractSingleFaceFromTtcToFileHandle,
+  getMonospaceFamilyStem,
   inspectFontBatched,
   inspectFontHandle,
+  matchesMonospaceFaceStyle,
   selectBestCjkBoldFace,
   selectBestCjkRegularFace,
   selectBestMonospaceFace,
+  selectBestMonospaceStyledFace,
   type FontFaceMetadata,
   type FontFileInspection,
 } from "./ttf-ttc";
@@ -98,6 +102,35 @@ export function normalizeCjkFontLabel(
   }
   return label;
 }
+
+export function normalizePrimaryFontLabel(
+  name: string,
+  options?: { readonly bold?: boolean; readonly italic?: boolean },
+): string {
+  if (!options?.bold && !options?.italic) {
+    return name;
+  }
+  const family = name.trim().replace(MONOSPACE_STYLE_SUFFIX, "");
+  return [family, options.bold ? "Bold" : "", options.italic ? "Italic" : ""]
+    .filter(Boolean)
+    .join(" ");
+}
+
+const PRIMARY_STYLES = [
+  { style: "bold", suffix: /^(?:bold|semibold|demibold)$/, bold: true, italic: false },
+  {
+    style: "italic",
+    suffix: /^(?:regular|normal|book|roman|medium)?(?:italic|oblique)$/,
+    bold: false,
+    italic: true,
+  },
+  {
+    style: "bold-italic",
+    suffix: /^(?:bold|semibold|demibold)(?:italic|oblique)$/,
+    bold: true,
+    italic: true,
+  },
+] as const;
 
 const DEFAULT_MAX_SCAN_DEPTH = 4;
 const DEFAULT_MAX_ALLOWLIST_ENTRIES = 256;
@@ -3974,38 +4007,125 @@ export class FontDiscoveryService {
 
     if (primary) {
       const primaryInspection = await this.inspectValidatedFont(primary);
-      if (primaryInspection?.format === "ttc" && primaryInspection.faces.length > 0) {
-        const monoFace = selectBestMonospaceFace(primaryInspection.faces, options?.preferredFamily);
-        if (monoFace && monoFace.estimatedFaceBytes <= this.maxFontBytes) {
+      const collectionFaces = primaryInspection?.format === "ttc" ? primaryInspection.faces : [];
+      const monoFace = selectBestMonospaceFace(collectionFaces, options?.preferredFamily);
+      const extractedFace =
+        monoFace && monoFace.estimatedFaceBytes <= this.maxFontBytes ? monoFace : null;
+      const primaryFace =
+        extractedFace ??
+        (primaryInspection?.format === "sfnt" ? primaryInspection.faces[0] : null);
+      const regularWeight = primaryFace?.weightClass ?? 400;
+      const nameStyle = MONOSPACE_STYLE_SUFFIX.exec(primary.name);
+      const primaryBold = primaryFace?.weightClass != null
+        ? regularWeight >= 550
+        : /bold|black|heavy/i.test(nameStyle?.[1] ?? "");
+      const primaryItalic = primaryFace?.isItalic ?? Boolean(nameStyle?.[2]);
+      registerFileDescriptor({
+        slot: "primary",
+        file: primary,
+        kind: "primary",
+        displayName: normalizePrimaryFontLabel(primary.name, {
+          bold: primaryBold,
+          italic: primaryItalic,
+        }),
+        faceIndex: primaryFace?.faceIndex ?? 0,
+        faceName:
+          primaryFace?.fullName || primaryFace?.postScriptName || extractedFace?.familyName || null,
+        weight: primaryFace?.weightClass ?? null,
+        sourceFormat: extractedFace ? "ttc-extracted" : primary.extension === ".ttc" ? "ttc-raw" : "sfnt",
+        deliveredBytes: extractedFace?.estimatedFaceBytes ?? primary.bytes,
+        metrics: primaryFace?.metrics ?? undefined,
+      });
+
+      const eligibleCollectionFaces = collectionFaces.filter(
+        (face) => face.estimatedFaceBytes <= this.maxFontBytes,
+      );
+      const baseFamilyStem = getMonospaceFamilyStem(primary.name);
+      const metadataFamilyStem = getMonospaceFamilyStem(primaryFace?.familyName ?? "");
+      const primaryDirectory = path.dirname(primary.path);
+      const checkedPaths = new Set(selectedPaths);
+
+      for (const styled of PRIMARY_STYLES) {
+        if (styled.bold === primaryBold && styled.italic === primaryItalic) {
+          continue;
+        }
+        const slot = "primary-" + styled.style;
+        const styledFace = extractedFace
+          ? selectBestMonospaceStyledFace(eligibleCollectionFaces, extractedFace, styled.style)
+          : null;
+        if (styledFace) {
           registerFileDescriptor({
-            slot: "primary",
+            slot,
             file: primary,
             kind: "primary",
-            displayName: primary.name,
-            faceIndex: monoFace.faceIndex,
-            faceName: monoFace.fullName || monoFace.postScriptName || monoFace.familyName || null,
-            weight: monoFace.weightClass,
+            displayName: normalizePrimaryFontLabel(primary.name, styled),
+            faceIndex: styledFace.faceIndex,
+            faceName: styledFace.fullName || styledFace.postScriptName || styledFace.familyName || null,
+            weight: styledFace.weightClass,
             sourceFormat: "ttc-extracted",
-            deliveredBytes: monoFace.estimatedFaceBytes,
-            metrics: monoFace.metrics ?? undefined,
+            deliveredBytes: styledFace.estimatedFaceBytes,
+            metrics: styledFace.metrics ?? undefined,
           });
-        } else {
-          registerSimple("primary", primary, "primary");
+          continue;
         }
-      } else {
-        const sfntFace = primaryInspection?.faces[0] ?? null;
-        registerFileDescriptor({
-          slot: "primary",
-          file: primary,
-          kind: "primary",
-          displayName: primary.name,
-          faceIndex: 0,
-          faceName: sfntFace ? sfntFace.fullName || sfntFace.postScriptName || null : null,
-          weight: sfntFace?.weightClass ?? null,
-          sourceFormat: primary.extension === ".ttc" ? "ttc-raw" : "sfnt",
-          deliveredBytes: primary.bytes,
-          metrics: sfntFace?.metrics ?? undefined,
-        });
+        if (!baseFamilyStem) {
+          continue;
+        }
+
+        // Retry lower-ranked filenames when parsed metadata rules out a sibling.
+        const scoreSibling = (candidate: ValidatedFontFile): number | null => {
+          if (candidate.extension === ".ttc" || !candidate.normalizedName.startsWith(baseFamilyStem)) {
+            return null;
+          }
+          const suffix = candidate.normalizedName.slice(baseFamilyStem.length);
+          if (!styled.suffix.test(suffix)) {
+            return null;
+          }
+          const sameDirectory = path.dirname(candidate.path) === primaryDirectory;
+          const sameExtension = candidate.extension === primary.extension;
+          const locationScore = (sameDirectory ? 8 : 0) + (sameExtension ? 4 : 0);
+          if (styled.style === "italic") {
+            const matchesWeight = suffix.startsWith("medium") === (regularWeight >= 450);
+            return locationScore + (matchesWeight ? 2 : 0) + (suffix.endsWith("italic") ? 1 : 0);
+          }
+          return locationScore + (suffix.startsWith("bold") ? 1 : 0);
+        };
+        while (true) {
+          const sibling = selectBestCandidate(candidates, checkedPaths, scoreSibling);
+          if (!sibling) {
+            break;
+          }
+          checkedPaths.add(sibling.path);
+          const inspection = await this.inspectValidatedFont(sibling);
+          if (inspection?.format === "ttc") {
+            continue;
+          }
+          const face = inspection?.faces[0];
+          const siblingFamilyStem = getMonospaceFamilyStem(face?.familyName ?? "");
+          if (
+            face &&
+            (!matchesMonospaceFaceStyle(face, regularWeight, styled.style) ||
+              (metadataFamilyStem && siblingFamilyStem && metadataFamilyStem !== siblingFamilyStem))
+          ) {
+            continue;
+          }
+
+          const suffix = sibling.normalizedName.slice(baseFamilyStem.length);
+          const fallbackWeight = styled.bold ? (suffix.startsWith("bold") ? 700 : 600) : regularWeight;
+          registerFileDescriptor({
+            slot,
+            file: sibling,
+            kind: "primary",
+            displayName: normalizePrimaryFontLabel(sibling.name, styled),
+            faceIndex: 0,
+            faceName: face?.fullName || face?.postScriptName || null,
+            weight: face?.weightClass ?? fallbackWeight,
+            sourceFormat: "sfnt",
+            deliveredBytes: sibling.bytes,
+            metrics: face?.metrics ?? undefined,
+          });
+          break;
+        }
       }
     }
 
