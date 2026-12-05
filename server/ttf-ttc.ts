@@ -1091,6 +1091,40 @@ function normalizeMatchToken(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, "");
 }
 
+export type MonospaceFontStyle = "bold" | "italic" | "bold-italic";
+
+export const MONOSPACE_STYLE_SUFFIX =
+  /[\s_-]*(?:(regular|normal|book|roman|medium|(?:extra[\s_-]*|ultra[\s_-]*)?light|thin|(?:(?:semi|demi|extra|ultra)[\s_-]*)?bold|black|heavy)[\s_-]*)?(italic|oblique)?$/i;
+
+export function getMonospaceFamilyStem(name: string): string {
+  return normalizeMatchToken(name.replace(MONOSPACE_STYLE_SUFFIX, ""));
+}
+
+export function matchesMonospaceFaceStyle(
+  face: FontFaceMetadata,
+  regularWeight: number,
+  style: MonospaceFontStyle,
+): boolean {
+  if (face.isItalic !== (style !== "bold")) {
+    return false;
+  }
+  const hasHeavyStyle = [face.subfamilyName, face.fullName, face.postScriptName].some(
+    (name) => /(?:black|heavy|extrabold|ultrabold)(?:italic|oblique)?$/.test(normalizeMatchToken(name)),
+  );
+  if (hasHeavyStyle) {
+    return false;
+  }
+  const weight = face.weightClass ?? 400;
+  if (style === "italic") {
+    return weight < 550 && Math.abs(weight - regularWeight) <= 100;
+  }
+  return (
+    weight >= 550 &&
+    weight <= 750 &&
+    (weight > regularWeight || (style === "bold-italic" && weight === regularWeight))
+  );
+}
+
 function isPrivateSystemFace(face: FontFaceMetadata): boolean {
   return (
     face.familyName.startsWith(".") ||
@@ -1202,6 +1236,54 @@ export function selectBestMonospaceFace(
     }
   }
 
+  return best;
+}
+
+export function selectBestMonospaceStyledFace(
+  faces: readonly FontFaceMetadata[],
+  regularFace: FontFaceMetadata,
+  style: MonospaceFontStyle,
+): FontFaceMetadata | null {
+  const family = getMonospaceFamilyStem(regularFace.familyName);
+  if (!family) {
+    return null;
+  }
+  const regularWeight = regularFace.weightClass ?? 400;
+  const preferredWeight = style === "italic" ? regularWeight : 700;
+  const regularIsPrivate = isPrivateSystemFace(regularFace);
+  const widthPattern = /\b(condensed|narrow|compressed)\b/i;
+  const getWidthQualifier = (face: FontFaceMetadata) => {
+    const text = getFaceSearchText(face).replace(/([a-z])([A-Z])/g, "$1 $2").replace(/_/g, " ");
+    return widthPattern.exec(text)?.[1]?.toLowerCase();
+  };
+  const regularWidth = getWidthQualifier(regularFace);
+  let best: FontFaceMetadata | null = null;
+  let bestPenalty = Number.POSITIVE_INFINITY;
+  let bestDistance = Number.POSITIVE_INFINITY;
+  for (const face of faces) {
+    if (
+      face.faceIndex === regularFace.faceIndex ||
+      getMonospaceFamilyStem(face.familyName) !== family ||
+      !matchesMonospaceFaceStyle(face, regularWeight, style)
+    ) {
+      continue;
+    }
+    const privatePenalty = !regularIsPrivate && isPrivateSystemFace(face) ? 2 : 0;
+    const widthPenalty = getWidthQualifier(face) !== regularWidth ? 1 : 0;
+    const penalty = privatePenalty + widthPenalty;
+    const distance = Math.abs((face.weightClass ?? 400) - preferredWeight);
+    if (
+      !best ||
+      penalty < bestPenalty ||
+      (penalty === bestPenalty &&
+        (distance < bestDistance ||
+          (distance === bestDistance && face.faceIndex < best.faceIndex)))
+    ) {
+      best = face;
+      bestPenalty = penalty;
+      bestDistance = distance;
+    }
+  }
   return best;
 }
 

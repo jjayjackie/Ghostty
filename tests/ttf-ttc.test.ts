@@ -26,6 +26,7 @@ import {
   WIDE_FONT_HINTS_PATTERN,
   getDefaultFontDirectories,
   normalizeCjkFontLabel,
+  normalizePrimaryFontLabel,
 } from "../server/font-discovery";
 import { resolveTrustedPythonBinary } from "../server/pty-adapter";
 import {
@@ -44,6 +45,7 @@ import {
   selectBestCjkBoldFace,
   selectBestCjkRegularFace,
   selectBestMonospaceFace,
+  selectBestMonospaceStyledFace,
 } from "../server/ttf-ttc";
 
 interface SyntheticFaceSpec {
@@ -2604,5 +2606,112 @@ describe("FontDiscoveryService Feature A (TTC extraction, CJK labels, chunked re
     } finally {
       await out129Fh.close();
     }
+  });
+
+  it("discovers primary-bold, primary-italic, and primary-bold-italic with word-bounded labels and no cross-family pairing (Issue #1)", async () => {
+    expect(normalizePrimaryFontLabel("HackNerdFontMono-Regular")).toBe("HackNerdFontMono-Regular");
+    expect(normalizePrimaryFontLabel("HackNerdFontMono-BoldItalic", { bold: true, italic: true })).toBe("HackNerdFontMono Bold Italic");
+    expect(normalizePrimaryFontLabel("SF-Mono-RegularItalic", { italic: true })).toBe("SF-Mono Italic");
+    expect(normalizePrimaryFontLabel("JetBrainsMono_Bold", { bold: true })).toBe("JetBrainsMono Bold");
+    expect(normalizePrimaryFontLabel("SF-Mono-Semibold", { bold: true })).toBe("SF-Mono Bold");
+
+    const fontsDir = path.join(tmpDir, "issue1-fonts");
+    await fs.mkdir(fontsDir, { recursive: true });
+    const writeSfnt = (file: string, spec: SyntheticFaceSpec) =>
+      fs.writeFile(path.join(fontsDir, file), buildSyntheticSfnt(spec));
+
+    // HackNerdFontMono + non-Mono / Propo decoys
+    await writeSfnt("HackNerdFontMono-Regular.ttf", { familyName: "Hack Nerd Font Mono", subfamilyName: "Regular", postScriptName: "HackNFM-Regular", weightClass: 400 });
+    await writeSfnt("HackNerdFontMono-Bold.ttf", { familyName: "Hack Nerd Font Mono", subfamilyName: "Bold", postScriptName: "HackNFM-Bold", weightClass: 700 });
+    await writeSfnt("HackNerdFontMono-Italic.ttf", { familyName: "Hack Nerd Font Mono", subfamilyName: "Italic", postScriptName: "HackNFM-Italic", weightClass: 400, isItalic: true });
+    await writeSfnt("HackNerdFontMono-BoldItalic.ttf", { familyName: "Hack Nerd Font Mono", subfamilyName: "Bold Italic", postScriptName: "HackNFM-BoldItalic", weightClass: 700, isItalic: true });
+    await writeSfnt("HackNerdFont-Bold.ttf", { familyName: "Hack Nerd Font", subfamilyName: "Bold", postScriptName: "HackNF-Bold", weightClass: 700 });
+    await writeSfnt("HackNerdFontPropo-Bold.ttf", { familyName: "Hack Nerd Font Propo", subfamilyName: "Bold", postScriptName: "HackNFP-Bold", weightClass: 700 });
+
+    // JetBrainsMono Regular + NL / NerdFont decoys (must NOT cross-pair)
+    await writeSfnt("JetBrainsMono-Regular.ttf", { familyName: "JetBrains Mono", subfamilyName: "Regular", postScriptName: "JetBrainsMono-Regular", weightClass: 400 });
+    await writeSfnt("JetBrainsMonoNL-Bold.ttf", { familyName: "JetBrains Mono NL", subfamilyName: "Bold", postScriptName: "JetBrainsMonoNL-Bold", weightClass: 700 });
+    await writeSfnt("JetBrainsMonoNerdFont-Bold.ttf", { familyName: "JetBrainsMono Nerd Font", subfamilyName: "Bold", postScriptName: "JetBrainsMonoNF-Bold", weightClass: 700 });
+
+    // SF-Mono with MediumItalic (alphabetically before RegularItalic!) + Heavy
+    await writeSfnt("SF-Mono-Regular.otf", { sfntVersion: 0x4f54544f, familyName: "SF Mono", subfamilyName: "Regular", postScriptName: "SFMono-Regular", weightClass: 400 });
+    await writeSfnt("SF-Mono-Bold.otf", { sfntVersion: 0x4f54544f, familyName: "SF Mono", subfamilyName: "Bold", postScriptName: "SFMono-Bold", weightClass: 700 });
+    await writeSfnt("SF-Mono-MediumItalic.otf", { sfntVersion: 0x4f54544f, familyName: "SF Mono", subfamilyName: "Medium Italic", postScriptName: "SFMono-MediumItalic", weightClass: 500, isItalic: true });
+    await writeSfnt("SF-Mono-RegularItalic.otf", { sfntVersion: 0x4f54544f, familyName: "SF Mono", subfamilyName: "Regular Italic", postScriptName: "SFMono-RegularItalic", weightClass: 400, isItalic: true });
+    await writeSfnt("SF-Mono-BoldItalic.otf", { sfntVersion: 0x4f54544f, familyName: "SF Mono", subfamilyName: "Bold Italic", postScriptName: "SFMono-BoldItalic", weightClass: 700, isItalic: true });
+    await writeSfnt("SF-Mono-Heavy.otf", { sfntVersion: 0x4f54544f, familyName: "SF Mono", subfamilyName: "Heavy", postScriptName: "SFMono-Heavy", weightClass: 800 });
+
+    // Menlo.ttc multi-face primary collection
+    await fs.writeFile(
+      path.join(fontsDir, "Menlo.ttc"),
+      buildSyntheticTtc([
+        { familyName: "Menlo", subfamilyName: "Regular", postScriptName: "Menlo-Regular", weightClass: 400 },
+        { familyName: "Menlo", subfamilyName: "Bold", postScriptName: "Menlo-Bold", weightClass: 700 },
+        { familyName: "Menlo", subfamilyName: "Italic", postScriptName: "Menlo-Italic", weightClass: 400, isItalic: true },
+        { familyName: "Menlo", subfamilyName: "Bold Italic", postScriptName: "Menlo-BoldItalic", weightClass: 700, isItalic: true },
+      ]),
+    );
+
+    const svc = new FontDiscoveryService({ fontDirs: [fontsDir], homeDir: tmpDir, scanCacheTtlMs: 0 });
+    try {
+      const hack = await svc.listFontsWithDiagnostics({ preferredFamily: "HackNerdFontMono-Regular" });
+      expect(hack.diagnostics.slice(0, 4).map((d) => [d.slot, path.basename(d.filePath)])).toEqual([
+        ["primary", "HackNerdFontMono-Regular.ttf"],
+        ["primary-bold", "HackNerdFontMono-Bold.ttf"],
+        ["primary-italic", "HackNerdFontMono-Italic.ttf"],
+        ["primary-bold-italic", "HackNerdFontMono-BoldItalic.ttf"],
+      ]);
+      expect(hack.fonts.slice(0, 4).map((f) => [f.kind, f.name])).toEqual([
+        ["primary", "HackNerdFontMono-Regular"],
+        ["primary", "HackNerdFontMono Bold"],
+        ["primary", "HackNerdFontMono Italic"],
+        ["primary", "HackNerdFontMono Bold Italic"],
+      ]);
+      expect(/\bbold\b/i.test(hack.fonts[1]!.name) && !/\b(italic|oblique)\b/i.test(hack.fonts[1]!.name)).toBe(true);
+      expect(/\b(italic|oblique)\b/i.test(hack.fonts[2]!.name) && !/\bbold\b/i.test(hack.fonts[2]!.name)).toBe(true);
+      expect(/\bbold\b/i.test(hack.fonts[3]!.name) && /\b(italic|oblique)\b/i.test(hack.fonts[3]!.name)).toBe(true);
+
+      // Already-bold primary skips primary-bold while still resolving primary-bold-italic
+      const hackBold = await svc.listFontsWithDiagnostics({ preferredFamily: "HackNerdFontMono-Bold" });
+      const hackBoldSlots = hackBold.diagnostics.filter((d) => d.slot.startsWith("primary")).map((d) => d.slot);
+      expect(hackBoldSlots).not.toContain("primary-bold");
+      expect(hackBoldSlots).toContain("primary-bold-italic");
+
+      // JetBrainsMono does not cross-pair with NL or NerdFont Bold
+      const jb = await svc.listFontsWithDiagnostics({ preferredFamily: "JetBrainsMono-Regular" });
+      expect(jb.diagnostics.filter((d) => d.slot.startsWith("primary")).map((d) => d.slot)).toEqual(["primary"]);
+
+      // SF-Mono picks RegularItalic (wt=400), NOT alphabetically earlier MediumItalic (wt=500)
+      const sf = await svc.listFontsWithDiagnostics({ preferredFamily: "SF-Mono-Regular" });
+      expect(sf.diagnostics.slice(0, 4).map((d) => [d.slot, path.basename(d.filePath)])).toEqual([
+        ["primary", "SF-Mono-Regular.otf"],
+        ["primary-bold", "SF-Mono-Bold.otf"],
+        ["primary-italic", "SF-Mono-RegularItalic.otf"],
+        ["primary-bold-italic", "SF-Mono-BoldItalic.otf"],
+      ]);
+
+      // Menlo.ttc extracts distinct faces 0..3
+      const menlo = await svc.listFontsWithDiagnostics({ preferredFamily: "Menlo" });
+      expect(menlo.diagnostics.slice(0, 4).map((d) => [d.slot, d.faceIndex, d.sourceFormat, d.familyName])).toEqual([
+        ["primary", 0, "ttc-extracted", "Menlo"],
+        ["primary-bold", 1, "ttc-extracted", "Menlo Bold"],
+        ["primary-italic", 2, "ttc-extracted", "Menlo Italic"],
+        ["primary-bold-italic", 3, "ttc-extracted", "Menlo Bold Italic"],
+      ]);
+    } finally {
+      await svc.dispose();
+    }
+
+    // selectBestMonospaceStyledFace skips private dot-prefixed and condensed TTC faces when public normal Bold exists
+    const ttcInfo = await inspectFontBuffer(
+      buildSyntheticTtc([
+        { familyName: ".Menlo", subfamilyName: "Bold", postScriptName: ".Menlo-Bold", weightClass: 700 },
+        { familyName: "Menlo", subfamilyName: "Regular", postScriptName: "Menlo-Regular", weightClass: 400 },
+        { familyName: "Menlo", subfamilyName: "Condensed Bold", postScriptName: "Menlo-CondensedBold", weightClass: 700 },
+        { familyName: "Menlo", subfamilyName: "Bold", postScriptName: "Menlo-Bold", weightClass: 700 },
+      ]),
+    );
+    const regFace = selectBestMonospaceFace(ttcInfo.faces, "Menlo")!;
+    expect(selectBestMonospaceStyledFace(ttcInfo.faces, regFace, "bold")?.faceIndex).toBe(3);
   });
 });
